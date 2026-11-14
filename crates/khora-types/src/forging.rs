@@ -41,7 +41,7 @@
 
 use khora_db::{Db, SourceFile};
 use khora_hir::body::Expr;
-use khora_hir::{HirError, ModulePath, Resolution};
+use khora_hir::{HirError, ItemKind, ModulePath, Resolution};
 use khora_syntax::ast::AstNode;
 
 /// A std effect whose handler reaches the machine, and the functions that
@@ -232,13 +232,12 @@ pub fn constructor(module: &ModulePath, effect: &str, function: &str) -> Option<
 
 /// Whether code in `file` may build a real capability.
 ///
-/// **The one place the answer lives**, so the plugin target can change it in
-/// one: there, a plugin is a package being built and nothing it writes may
-/// reach the machine except through its `pub extern fn` exports' arguments,
-/// so this is where that target's exports become the entry points and the rest
-/// of the plugin a dependency.
+/// **The answer for a file, and on the plugin target not the whole answer.**
+/// There the package being built may make one only in its `pub extern fn`s,
+/// which is a question about a function rather than a file;
+/// [`forged_capability_errors`] asks it, for the files this says yes to.
 ///
-/// The answer for a native build: everything but a dependency's files. Which
+/// The answer for a file: everything but a dependency's files. Which
 /// files are a dependency's is the package resolver's to say, through
 /// [`khora_db::DependencyFiles`], because a dependency picks its own module
 /// path -- `module std::..` and `module app::..` are both open to it -- and so
@@ -254,17 +253,138 @@ pub fn may_construct_capabilities(db: &dyn Db, file: SourceFile) -> bool {
     package == "std" || crate::imports::root_packages(db, root).contains(&package)
 }
 
-/// Each place in `file` that names a capability's constructor it may not.
-pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
-    if may_construct_capabilities(db, file) {
-        return Vec::new();
+/// The functions of `file` a plugin host calls: its `pub extern fn`s with a
+/// body.
+fn plugin_exports(db: &dyn Db, file: SourceFile) -> Vec<String> {
+    khora_db::parse(db, file)
+        .source_file()
+        .decls()
+        .filter_map(|decl| match decl {
+            khora_syntax::ast::Decl::Fn(f) if f.is_exported() && f.is_extern() && f.body().is_some() => {
+                f.name().and_then(|n| n.ident())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `body`, in `file`, names a capability's constructor.
+fn makes_a_capability(db: &dyn Db, file: SourceFile, body: &khora_hir::body::Body) -> bool {
+    let homes = crate::type_homes(db, file);
+    body.exprs().any(|(_, expr)| {
+        let Expr::Path(Resolution::TraitItem { owner, name: function }) = expr else { return false };
+        homes.of(owner).is_some_and(|(module, effect)| constructor(&module, &effect, function).is_some())
+    })
+}
+
+/// The exports of the package being built that make a capability, by the
+/// module that declares each: what a call from inside the plugin may not
+/// name.
+///
+/// Not a tracked query: it is asked only on the plugin target, of a plugin's
+/// own files, and walks the plugin's own files once per file checked. A
+/// plugin is one package, so that is a few files.
+fn forging_exports(db: &dyn Db) -> Vec<(ModulePath, String)> {
+    let Some(root) = khora_db::source_root(db) else { return Vec::new() };
+    let mut found = Vec::new();
+    for file in root.files(db) {
+        if !may_construct_capabilities(db, *file) || is_standard_library(db, *file) {
+            continue;
+        }
+        let Some(module) = khora_hir::item_map(db, *file).module.clone() else { continue };
+        let exports = plugin_exports(db, *file);
+        for (name, body) in khora_hir::body::bodies(db, *file) {
+            if exports.contains(name) && makes_a_capability(db, *file, body) {
+                found.push((module.clone(), name.clone()));
+            }
+        }
     }
+    found
+}
+
+/// The module that declares the function `file` calls `called` in `module`,
+/// and the name it declares it under.
+///
+/// **What this prevents: `import p::exports::{reader as harmless}` making an
+/// export into another function.** A resolution carries the *local*
+/// spelling, which every downstream map is keyed by; only an alias makes it
+/// differ from the declared one, and the file's scope records where each
+/// alias came from. A path written out in full, `p::exports::reader()`,
+/// already carries the declared name, and so does a function of the file's
+/// own module.
+fn declared_as(scope: &khora_hir::FileScope, module: &ModulePath, called: &str) -> (ModulePath, String) {
+    match scope.origin(called) {
+        Some(origin) if &origin.module == module && origin.kind == ItemKind::Function => {
+            (origin.module.clone(), origin.name.clone())
+        }
+        _ => (module.clone(), called.to_string()),
+    }
+}
+
+/// Each place in `file` that names a capability's constructor it may not.
+///
+/// **On the plugin target, the package being built is not exempt as a
+/// whole.** A plugin has no `main`: a host calls its `pub extern fn`s, so
+/// those are its entry points and may make a capability, which there means
+/// "whatever this host granted this instance". Every other function in the
+/// plugin is held to the rule a dependency is, so that a plugin helper's
+/// signature says what it reaches. `std` stays exempt, and a dependency of a
+/// plugin is refused everywhere, its own exports included: a host calls the
+/// plugin, never the dependency, and only the plugin's own exports are
+/// published from the module.
+///
+/// **An export is an entry only when the host calls it.** Called from
+/// inside the plugin it is an ordinary function, so naming an export that
+/// makes a capability -- from a helper or from another export -- is refused
+/// too: otherwise `fn innocent() -> Int { reader() }` reads a file with no
+/// row saying so. An export that makes nothing may be called from anywhere.
+///
+/// What it costs on that target: a parse of each of the plugin's own files
+/// for its exports, which the parse cache already holds, and a walk of the
+/// plugin's export bodies per file checked.
+pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
+    let entries = if may_construct_capabilities(db, file) {
+        if !khora_db::is_plugin_target() || is_standard_library(db, file) {
+            return Vec::new();
+        }
+        Some(plugin_exports(db, file))
+    } else {
+        None
+    };
     let homes = crate::type_homes(db, file);
     let package = crate::imports::package_of(db, file);
     let mut found = Vec::new();
+    let forging = if entries.is_some() { forging_exports(db) } else { Vec::new() };
+    let scope = khora_hir::file_scope(db, file);
     let every = khora_hir::body::bodies(db, file).iter().chain(khora_hir::body::const_bodies(db, file));
     for (name, body) in every {
         if khora_hir::is_test(name) {
+            continue;
+        }
+        for (id, expr) in body.exprs() {
+            let Expr::Path(Resolution::Item { module, name: called, kind: ItemKind::Function }) = expr else {
+                continue;
+            };
+            let (home, declared) = declared_as(scope, module, called);
+            if forging.iter().any(|(m, n)| *m == home && *n == declared) {
+                let named = if declared == *called {
+                    format!("`{called}`")
+                } else {
+                    format!("`{called}`, imported as another name for `{}::{declared}`,", home.segments().join("::"))
+                };
+                found.push(HirError {
+                    message: format!(
+                        "{named} is an entry point -- a `pub extern fn` that makes a capability -- \
+                         and an entry point is the host's to call, not the plugin's. Called from here \
+                         it reaches that capability with no row saying so. Move what both need into \
+                         a function that takes the capability as a parameter or in its `with` row, \
+                         and call that from each"
+                    ),
+                    range: body.range(id),
+                });
+            }
+        }
+        if entries.as_ref().is_some_and(|exports| exports.contains(name)) {
             continue;
         }
         for (id, expr) in body.exprs() {
@@ -275,6 +395,21 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
             let Expr::Path(Resolution::TraitItem { owner, name: function }) = expr else { continue };
             let Some((module, effect)) = homes.of(owner) else { continue };
             let Some(made) = constructor(&module, &effect, function) else { continue };
+            if entries.is_some() {
+                found.push(HirError {
+                    message: format!(
+                        "`{owner}::{function}` makes a real `{effect}`, and in a plugin only its \
+                         entry points -- each `pub extern fn` a host calls -- may make one. Take \
+                         it from the caller instead, so this function's signature says it uses \
+                         it: `with {{ {label}: {effect} }}` after the return type, or `{label}: \
+                         {effect}` among the parameters, and make it in the export that calls \
+                         this",
+                        label = made.label,
+                    ),
+                    range: body.range(id),
+                });
+                continue;
+            }
             found.push(HirError {
                 message: format!(
                     "`{owner}::{function}` makes a real `{effect}`, and only the package being built \

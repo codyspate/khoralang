@@ -44,7 +44,7 @@ pub unsafe extern "C" fn khora_unhandled(name: *const u8, len: u64) {
         // SAFETY: the caller's contract, above.
         unsafe { std::slice::from_raw_parts(name, len as usize) }
     };
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::print::stderr_locked();
     let _ = writeln!(
         err,
         "khora: `{}` reached the entry point and nothing handled it",
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn khora_unhandled_value(what: *const u8, what_len: u64) {
         // SAFETY: the caller's contract, above.
         unsafe { std::slice::from_raw_parts(what, what_len as usize) }
     };
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::print::stderr_locked();
     let _ = writeln!(err, "  value: {}", one_bounded_line(&String::from_utf8_lossy(bytes)));
 }
 
@@ -122,7 +122,7 @@ fn one_bounded_line(text: &str) -> String {
 /// an error at `main`, and how to keep one from getting there.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_unhandled_note() {
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::print::stderr_locked();
     let _ = writeln!(
         err,
         "note: `main` has nowhere to hand an error, so the program ends here \
@@ -156,7 +156,7 @@ pub unsafe extern "C" fn khora_unhandled_context(note: *const u8, note_len: u64,
         }
     };
     let (note, what) = (read(note, note_len), read(what, what_len));
-    let mut err = std::io::stderr().lock();
+    let mut err = crate::print::stderr_locked();
     let _ = writeln!(
         err,
         "failure: {}: {}",
@@ -204,7 +204,7 @@ pub unsafe extern "C" fn khora_overflow(what: *const u8, len: u64) -> ! {
         // length differed run to run. Flushing first costs nothing on the way
         // out of a process that is about to die.
         let _ = std::io::stdout().flush();
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::print::stderr_locked();
         let _ = writeln!(
             err,
             "khora: {}{}",
@@ -237,7 +237,7 @@ pub extern "C" fn khora_todo() -> ! {
         // length differed run to run. Flushing first costs nothing on the way
         // out of a process that is about to die.
         let _ = std::io::stdout().flush();
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::print::stderr_locked();
         let _ = writeln!(err, "khora: this is not written yet{}", on_which_fiber());
         where_from(&mut err);
         say_what_happens_next(&mut err)
@@ -257,7 +257,7 @@ pub extern "C" fn khora_race_empty() -> ! {
     // The same block, for the same reason as `khora_overflow`.
     let contained = {
         let _ = std::io::stdout().flush();
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::print::stderr_locked();
         let _ = writeln!(
             err,
             "khora: `race` was given no branches, so there is nothing to wait for{}",
@@ -279,7 +279,7 @@ pub(crate) fn nursery_limit_fail(limit: i64) -> ! {
     // The same block, for the same reason as `khora_overflow`.
     let contained = {
         let _ = std::io::stdout().flush();
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::print::stderr_locked();
         let _ = writeln!(
             err,
             "khora: `bounded_nursery` needs a limit of at least 1, and this one is {limit}. \
@@ -309,7 +309,7 @@ pub extern "C" fn khora_bounds_fail(index: i64, len: i64) -> ! {
         // length differed run to run. Flushing first costs nothing on the way
         // out of a process that is about to die.
         let _ = std::io::stdout().flush();
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::print::stderr_locked();
         let _ = writeln!(
             err,
             "khora: index {index} is outside an array of {len}{}",

@@ -68,6 +68,35 @@ fn two_targets_versions_never_meet() {
     }
 }
 
+/// **A plugin is a wasm module with a host behind it**, so it reads `_wasm`
+/// files as a Worker does, and `_plugin` files that a Worker does not: those
+/// are the files whose capabilities call the host, and a Worker has no host
+/// imports at all. Nothing `_native` is in either.
+#[test]
+fn a_plugin_reads_wasm_files_and_its_own_and_a_worker_reads_no_plugin_file() {
+    assert!(on("fs_plugin.kh", "plugin"));
+    assert!(on("separator_wasm.kh", "plugin"));
+    assert!(on("core.kh", "plugin"));
+    assert!(!on("fs_native.kh", "plugin"));
+    assert!(!on("socket_linux.kh", "plugin"));
+    assert!(!on("process_posix.kh", "plugin"));
+    assert!(!on("fs_plugin.kh", "wasm"), "a Worker must not import from a plugin host");
+    for native in ["windows", "linux", "macos"] {
+        assert!(!on("fs_plugin.kh", native), "a plugin's fs is not {native}'s");
+    }
+}
+
+/// The plugin triple selects the plugin family, and the code it generates is
+/// ordinary `wasm32-unknown-unknown`: the difference is in which `std` files
+/// are read and what the link may leave for the host, not in the machine code.
+#[test]
+fn the_plugin_triple_is_its_own_family_over_wasm32_code() {
+    assert_eq!(khora_db::family_of_triple(khora_db::PLUGIN_TRIPLE), "plugin");
+    assert_eq!(khora_db::family_of_triple("wasm32-unknown-unknown"), "wasm");
+    assert_eq!(khora_db::code_triple_of(khora_db::PLUGIN_TRIPLE), "wasm32-unknown-unknown");
+    assert_eq!(khora_db::code_triple_of("aarch64-unknown-linux-gnu"), "aarch64-unknown-linux-gnu");
+}
+
 /// And the host names itself the same way a file does, so the two can be
 /// compared without a translation table in between.
 #[test]

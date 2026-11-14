@@ -590,10 +590,16 @@ fn std_itself_may_name_its_internal_modules() {
 
 /// The modules of `std` declared by more than one file, one per target, that
 /// a program is meant to use.
-const PER_TARGET_PUBLIC: [&str; 1] = [
+const PER_TARGET_PUBLIC: [&str; 4] = [
     // The raw network: what a program, and `postgres`, dials through, under
     // `[permissions] network`.
     "std::net::socket",
+    // A native file and a plugin file each, declaring the same capability:
+    // the plugin's `real()` asks its host. A program uses the capability
+    // whichever target it is built for, which is the point of the split.
+    "std::fs",
+    "std::env",
+    "std::log",
 ];
 
 /// **Every module `std` splits by target is decided**: one target's half of

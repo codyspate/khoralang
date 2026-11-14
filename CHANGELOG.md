@@ -765,6 +765,33 @@ it will behave differently now.
 
 ### Added
 
+- Sandboxed plugins, experimental. `khora build --plugin` (target
+  `wasm32-khora-plugin`) builds a library as a WebAssembly module that a host
+  loads with a grant per instance: directories it may read, an explicit map of
+  environment variables, a memory cap and a deadline. `FsRead`, `Env` and
+  `Log` have the same types as natively and ask the host; writes, directory
+  listing, the network and processes are not on the target. Only a plugin's
+  `pub extern fn`s may make a capability; its other functions take one from
+  their caller, and calling an export that makes one from inside the plugin
+  is refused too, under any name it is imported as. Only the package's own
+  `pub extern fn`s are exported, not a dependency's.
+  `KHORA_TARGET=plugin khora check` applies the same rules as the build.
+  Only the standard library may declare a `khora_host_*`
+  function. The host is a Rust library (`packages/plugin-host/host`, wasmtime
+  and cap-std) that refuses an import outside the plugin's world, checks
+  every pointer a plugin passes against its memory, and turns a plugin's trap
+  into an error rather than an abort. A plugin's tables are held to 10,000
+  entries and a 64-bit memory is refused; a granted path that is not a
+  regular file is refused without blocking, and a read goes straight into the
+  plugin's own memory; a call given a deadline of `D` runs for at least `D`
+  and at most one 10 ms tick past it, even after its host is dropped; an
+  instance reserves address space for its memory and 64 MiB of room to grow;
+  and loading and calling leave the thread's alternate signal stack as they
+  found it. Compiling a module is outside the grant, so a host caps the size
+  of what it loads. A Khora program cannot link the host yet. `khora-rt`
+  and `std` do not depend on it. Worker modules
+  (`--target wasm32-unknown-unknown`) still import nothing. See
+  `/docs/deployment/plugins`.
 - Every release archive carries the WebAssembly runtime, in
   `targets/wasm32-unknown-unknown/`, so a released toolchain links
   `khora build --lib --target wasm32-unknown-unknown` with nothing set. It

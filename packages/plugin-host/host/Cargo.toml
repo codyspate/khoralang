@@ -1,0 +1,36 @@
+[package]
+name = "khora-plugin-host"
+description = "Runs sandboxed Khora plugins: wasmtime, cap-std, and a grant per instance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# **Here, and nowhere a program that loads no plugin can reach.** `khora-rt`
+# and `std` are linked into every Khora program; wasmtime with Cranelift is
+# megabytes of machine code and minutes of cold build, and cap-std is a second
+# file-system layer. A program pays for them only by depending on
+# `packages/plugin-host`.
+[dependencies]
+# `default-features = false` on purpose, and the omissions are the point (the
+# signal handlers wasmtime would install are turned off at run time, in
+# `Host::new`, because no feature turns them off):
+#
+# - no `wasi`, `component-model` or `wat`: a plugin gets no ambient imports,
+#   and the world is core-module imports only.
+# - no `cache`, `parallel-compilation` or `pooling-allocator`: fewer threads
+#   and files for a host to reason about; a module compiles on the caller.
+wasmtime = { version = "37", default-features = false, features = ["cranelift", "runtime", "std"] }
+cap-std = "3"
+
+# `O_NONBLOCK` and `O_NOCTTY` for opening a granted file; see `open_beneath`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+# To read back the SIGSEGV handler `Host::new` must leave alone.
+libc = "0.2"

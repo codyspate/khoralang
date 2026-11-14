@@ -628,6 +628,7 @@ code that is trying to get out:
 
 **For code you do not trust, use an operating-system boundary**: run it as a
 separate process under its own user, in a container, or in a virtual machine,
-and give that boundary the files and the network the code may have. A Wasm
-plugin target, where a plugin runs isolated inside the host process with only
-what the host grants it, is planned and not yet available.
+and give that boundary the files and the network the code may have. A
+[plugin](/docs/deployment/plugins/) runs isolated inside the host process with
+only what the host grants it; building one works, and hosting one from a Khora
+program does not yet.

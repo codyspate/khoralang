@@ -1,0 +1,384 @@
+module std::fs;
+
+import std::core::{Array, Eq, List, Option, Ptr, Show};
+import std::permissions::separator::{backslash_separates};
+
+// The file system, inside a sandboxed plugin.
+//
+// **The same `FsRead`, `FsWrite` and `IoError` as a native build**, and the
+// same functions over them, so a library written against `FsRead` becomes a
+// plugin without edits. What differs is behind `FsRead::real()`.
+//
+// A plugin has no file system of its own. `real()` here makes no check of
+// its own: it asks the host that loaded this plugin, and the host answers
+// from the directories it granted *this instance*. The check is on the host
+// side of the boundary because this side is the plugin author's code, and a
+// check the checked party compiles is not a check. So `FsRead::real()` in a
+// plugin means "whatever this host granted", and never more.
+//
+// **What a plugin can do with a file:** read it whole, read part of it, ask
+// its size and whether it can be read. Listing a directory and asking
+// whether a path is one fail with `IoError::Failed`, and every write is
+// refused with `IoError::Denied`: a host grants reading only.
+
+// The plugin world's two file operations. Negative answers are -1 not found,
+// -2 failed, -3 not granted to this plugin.
+extern fn khora_host_fs_size(path: Ptr, length: Int) -> Int;
+extern fn khora_host_fs_read(path: Ptr, length: Int, into: Ptr, capacity: Int) -> Int;
+
+// ---------------------------------------------------------------------------
+// The interface
+// ---------------------------------------------------------------------------
+
+/// Why a file operation did not work.
+///
+/// The same three cases as a native build. `Denied` here is the host's word:
+/// the path is not inside anything the host granted this plugin.
+derive(Show, Eq)
+pub type IoError =
+  | NotFound(path: String)
+  | Failed(path: String)
+  /// The host did not grant this path to this plugin.
+  | Denied(path: String);
+
+/// Reading the file system, as far as the host granted it.
+pub effect FsRead {
+  /// The whole file, as bytes.
+  read: (String) -> Array<U8> raises IoError,
+  /// Whether the path can be opened for reading. A path the host did not
+  /// grant raises `Denied` rather than answering `false`.
+  exists: (String) -> Bool raises IoError,
+  /// How many bytes the file holds.
+  size: (String) -> Int raises IoError,
+  /// At most `size` bytes, starting at `offset`.
+  read_at: (String, Int, Int) -> Array<U8> raises IoError,
+  /// The names in a directory. Not in the plugin world: always `Failed`.
+  read_dir: (String) -> List<String> raises IoError,
+  /// Whether the path is a directory. Not in the plugin world: always
+  /// `Failed`.
+  is_dir: (String) -> Bool raises IoError,
+}
+
+/// Changing the file system, which a plugin host does not grant.
+pub effect FsWrite {
+  /// Replaces the file's contents.
+  write: (String, Array<U8>) -> () raises IoError,
+  /// Adds to the end of a file.
+  append: (String, Array<U8>) -> () raises IoError,
+  /// Deletes a file.
+  remove: (String) -> () raises IoError,
+  /// Moves or renames.
+  rename: (String, String) -> () raises IoError,
+  /// Creates one directory.
+  create_dir: (String) -> () raises IoError,
+  /// Removes an empty directory.
+  remove_dir: (String) -> () raises IoError,
+}
+
+impl FsRead {
+  /// The host's file system, as far as the host granted it to this plugin.
+  pub fn real() -> FsRead {
+    handler for FsRead {
+      read: fn path => read_whole(path)!,
+      exists: fn path => {
+        let n = asked_size(path);
+        if n == denied() { raise IoError::Denied(path) } else { n >= 0 }
+      },
+      size: fn path => size_of(path)!,
+      read_at: fn (path, offset, want) => read_part(path, offset, want)!,
+      read_dir: fn path => raise IoError::Failed(path),
+      is_dir: fn path => raise IoError::Failed(path),
+    }
+  }
+}
+
+impl FsWrite {
+  /// Every write refused: a plugin host grants reading only.
+  pub fn real() -> FsWrite {
+    handler for FsWrite {
+      write: fn (path, _) => raise IoError::Denied(path),
+      append: fn (path, _) => raise IoError::Denied(path),
+      remove: fn path => raise IoError::Denied(path),
+      rename: fn (from, _) => raise IoError::Denied(from),
+      create_dir: fn path => raise IoError::Denied(path),
+      remove_dir: fn path => raise IoError::Denied(path),
+    }
+  }
+}
+
+/// The bytes of a file, as text; `Failed` when they are not UTF-8.
+pub fn read_text(path: String) -> String
+  with { reads: FsRead }
+  raises IoError
+{
+  let bytes = reads.read(path)!;
+  if Array::is_utf8(bytes) { String::from_bytes(bytes) } else { raise IoError::Failed(path) }
+}
+
+/// Writes text to a file, replacing whatever was there.
+pub fn write_text(path: String, text: String) -> ()
+  with { writes: FsWrite }
+  raises IoError
+{
+  writes.write(path, String::bytes(text))!
+}
+
+/// Adds text to the end of a file. No newline is added.
+pub fn append_text(path: String, text: String) -> ()
+  with { writes: FsWrite }
+  raises IoError
+{
+  writes.append(path, String::bytes(text))!
+}
+
+/// How much of a file to read at a time: 64 KiB.
+pub fn chunk_size() -> Int { 65536 }
+
+/// Folds over a file in chunks, without holding it in memory.
+pub fn fold_chunks<A>(path: String, start: A, step: (A, Array<U8>) -> A) -> A
+  with { reads: FsRead }
+  raises IoError
+{
+  fold_from(path, 0, start, step)!
+}
+
+/// The loop behind [`fold_chunks`], carrying the offset.
+fn fold_from<A>(path: String, offset: Int, acc: A, step: (A, Array<U8>) -> A) -> A
+  with { reads: FsRead }
+  raises IoError
+{
+  let mut offset = offset;
+  let mut acc = acc;
+  let mut going = true;
+  while going {
+    let chunk = reads.read_at(path, offset, chunk_size())!;
+    let got = Array::length(chunk);
+    if got == 0 {
+      going = false;
+    } else {
+      offset = offset + got;
+      acc = step(acc, chunk);
+    }
+  };
+  acc
+}
+
+/// What a fold over lines carries between chunks.
+type Lines<A> = {
+  done: A,
+  partial: String,
+  text: Bool,
+};
+
+/// Folds over a file's lines, without holding it in memory. Lines are split
+/// on `\n` and a trailing `\r` is dropped; bytes that are not UTF-8 raise
+/// `IoError::Failed`.
+pub fn fold_lines<A>(path: String, start: A, step: (A, String) -> A) -> A
+  with { reads: FsRead }
+  raises IoError
+{
+  let carried = fold_chunks(
+    path,
+    { done: start, partial: "", text: true },
+    fn (state, chunk) =>
+    if !state.text {
+      state
+    } else if Array::is_utf8(chunk) {
+      absorb(state, String::from_bytes(chunk), step)
+    } else {
+      { done: state.done, partial: state.partial, text: false }
+    },
+  )!;
+  if !carried.text {
+    raise IoError::Failed(path)
+  } else if String::byte_length(carried.partial) == 0 {
+    carried.done
+  } else {
+    step(carried.done, carried.partial)
+  }
+}
+
+/// Takes whole lines out of `text`, keeping the remainder.
+fn absorb<A>(state: Lines<A>, text: String, step: (A, String) -> A) -> Lines<A> {
+  let joined = "${state.partial}${text}";
+  split_lines({ done: state.done, partial: joined, text: state.text }, step)
+}
+
+/// Peels complete lines off the front of `partial`.
+fn split_lines<A>(state: Lines<A>, step: (A, String) -> A) -> Lines<A> {
+  let text = state.partial;
+  let mut done = state.done;
+  let mut at = 0;
+  let mut newline = String::find(text, "\n", 0);
+  while newline >= 0 {
+    done = step(done, without_return(String::slice(text, at, newline)));
+    at = newline + 1;
+    newline = String::find(text, "\n", at);
+  };
+  if at == 0 {
+    state
+  } else {
+    { done: done, partial: String::slice(text, at, String::byte_length(text)), text: state.text }
+  }
+}
+
+/// Drops a trailing carriage return, so `\r\n` and `\n` read alike.
+fn without_return(line: String) -> String {
+  let length = String::byte_length(line);
+  if length > 0 && String::byte(line, length - 1) == 13 {
+    String::slice(line, 0, length - 1)
+  } else {
+    line
+  }
+}
+
+/// Copies a file, replacing the destination. Needs both capabilities.
+pub fn copy(from: String, to: String) -> ()
+  with { reads: FsRead, writes: FsWrite }
+  raises IoError
+{
+  writes.write(to, reads.read(from)!)!
+}
+
+// ---------------------------------------------------------------------------
+// Paths, which are strings and need no capability
+// ---------------------------------------------------------------------------
+
+/// Joins two path pieces with a single `/`.
+pub fn join(base: String, child: String) -> String {
+  if String::byte_length(base) == 0 {
+    child
+  } else if ends_with_separator(base) {
+    "${base}${child}"
+  } else {
+    "${base}/${child}"
+  }
+}
+
+/// Everything before the last separator, or `None` for a bare name.
+pub fn parent(path: String) -> Option<String> {
+  match last_separator(path) {
+    Option::None => Option::None,
+    Option::Some(at) => Option::Some(String::slice(path, 0, at)),
+  }
+}
+
+/// Everything after the last separator, which is the whole path when there is
+/// none.
+pub fn file_name(path: String) -> String {
+  match last_separator(path) {
+    Option::None => path,
+    Option::Some(at) => String::slice(path, at + 1, String::byte_length(path)),
+  }
+}
+
+/// The extension of the last component, without its dot; `None` for a name
+/// with no dot or only a leading one.
+pub fn extension(path: String) -> Option<String> {
+  let name = file_name(path);
+  match last_dot(name) {
+    Option::None => Option::None,
+    Option::Some(at) =>
+      if at == 0 {
+        Option::None
+      } else {
+        Option::Some(String::slice(name, at + 1, String::byte_length(name)))
+      },
+  }
+}
+
+/// The last component without its extension.
+pub fn stem(path: String) -> String {
+  let name = file_name(path);
+  match last_dot(name) {
+    Option::None => name,
+    Option::Some(at) => if at == 0 { name } else { String::slice(name, 0, at) },
+  }
+}
+
+fn last_separator(path: String) -> Option<Int> {
+  last_byte_of(path, String::byte_length(path) - 1, fn b => is_separator(b))
+}
+
+fn last_dot(name: String) -> Option<Int> {
+  last_byte_of(name, String::byte_length(name) - 1, fn b => b == 46)
+}
+
+fn last_byte_of(text: String, at: Int, wanted: (U8) -> Bool) -> Option<Int> {
+  let mut at = at;
+  while at >= 0 && !wanted(String::byte(text, at)) {
+    at = at - 1;
+  };
+  if at < 0 { Option::None } else { Option::Some(at) }
+}
+
+fn is_separator(byte: U8) -> Bool {
+  byte == 47 || (byte == 92 && backslash_separates())
+}
+
+fn ends_with_separator(text: String) -> Bool {
+  let length = String::byte_length(text);
+  if length == 0 { false } else { is_separator(String::byte(text, length - 1)) }
+}
+
+// ---------------------------------------------------------------------------
+// Asking the host
+// ---------------------------------------------------------------------------
+
+/// The host's "not granted" answer.
+fn denied() -> Int { -3 }
+
+/// The failure the host's negative answer names.
+fn refusal(path: String, code: Int) -> IoError {
+  if code == -1 {
+    IoError::NotFound(path)
+  } else if code == denied() {
+    IoError::Denied(path)
+  } else {
+    IoError::Failed(path)
+  }
+}
+
+/// The host's answer about the size, negative codes and all.
+fn asked_size(path: String) -> Int {
+  String::with_data(path, fn (p, len) => khora_host_fs_size(p, len))
+}
+
+fn size_of(path: String) -> Int raises IoError {
+  let n = asked_size(path);
+  if n < 0 { raise refusal(path, n) } else { n }
+}
+
+/// The whole file. **Refused when it changed size between the two asks**,
+/// rather than handing back a truncated or zero-padded file as if it were
+/// the one that was there.
+fn read_whole(path: String) -> Array<U8> raises IoError {
+  let n = size_of(path)!;
+  let bytes: Array<U8> = Array::new(n, 0);
+  let got = String::with_data(path, fn (p, len) =>
+    Array::with_data(bytes, fn (into, capacity) => khora_host_fs_read(p, len, into, capacity)));
+  if got < 0 {
+    raise refusal(path, got)
+  } else if got == n {
+    bytes
+  } else {
+    raise IoError::Failed(path)
+  }
+}
+
+/// At most `want` bytes from `offset`. The plugin world reads whole files,
+/// so this reads the file and copies the part: a large file read in chunks
+/// costs a whole read per chunk.
+fn read_part(path: String, offset: Int, want: Int) -> Array<U8> raises IoError {
+  let whole = read_whole(path)!;
+  let total = Array::length(whole);
+  if offset >= total || want <= 0 {
+    Array::empty()
+  } else {
+    let left = total - offset;
+    let n = if want < left { want } else { left };
+    let part: Array<U8> = Array::new(n, 0);
+    Array::copy_into(whole, offset, part, 0, n);
+    part
+  }
+}

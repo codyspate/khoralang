@@ -408,7 +408,7 @@ fn object_layout(field_bytes: u32) -> Layout {
 /// Aborts rather than panics: the caller is generated machine code across a C
 /// ABI boundary, which has no frames to unwind through.
 fn fatal(message: &str) -> ! {
-    let _ = writeln!(std::io::stderr(), "khora runtime: {message}");
+    let _ = writeln!(crate::print::stderr_locked(), "khora runtime: {message}");
     let _ = std::io::stderr().flush();
     // **134, and not `abort()`.** `abort()` leaves the status to the platform,
     // and on Windows what a POSIX shell then reports is 127 -- which is also

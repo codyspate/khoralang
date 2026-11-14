@@ -201,14 +201,22 @@ impl Db for KhoraDatabase {}
 ///
 /// Ordered longest-first is not needed — the suffixes are disjoint — but they
 /// are listed the way a reader would group them.
-const TARGET_SUFFIXES: [(&str, &[&str]); 6] = [
+const TARGET_SUFFIXES: [(&str, &[&str]); 7] = [
     ("_windows", &["windows"]),
     ("_linux", &["linux"]),
     ("_macos", &["macos"]),
     // The two that share almost everything. A file that works on both says so
     // once rather than existing twice.
     ("_posix", &["linux", "macos"]),
-    ("_wasm", &["wasm"]),
+    // **A plugin is a wasm module too**, so what a Worker can use without a
+    // host -- `\` is not a separator -- a plugin can use.
+    ("_wasm", &["wasm", "plugin"]),
+    // **The capabilities that call a plugin host, and nothing else reads
+    // them.** `fs_plugin.kh` is `std::fs` with `FsRead::real()` asking the
+    // host through a `khora_host_*` import. A Worker selecting it would gain
+    // an import no Worker runtime provides, and a native build would get a
+    // file system with no grant check of its own -- the check is the host's.
+    ("_plugin", &["plugin"]),
     // **Everything except WebAssembly.** The other three families are an
     // operating system with a libc and a filesystem; `wasm32-unknown-unknown`
     // is a sandbox with neither, so a file that needs `getenv` or `fseek`
@@ -267,7 +275,9 @@ pub fn selected_for_target(path: &std::path::Path, target: &str) -> bool {
 /// and a `_wasi` family of its own rather than being folded in here. Recorded
 /// in `targets.md` rather than guessed at.
 fn family_of(triple: &str) -> &'static str {
-    if triple.contains("wasm") {
+    if triple == PLUGIN_TRIPLE {
+        "plugin"
+    } else if triple.contains("wasm") {
         "wasm"
     } else if triple.contains("windows") {
         "windows"
@@ -276,6 +286,53 @@ fn family_of(triple: &str) -> &'static str {
     } else {
         "linux"
     }
+}
+
+/// The target a sandboxed plugin is built for: `khora build --plugin`.
+///
+/// **A name of its own rather than `wasm32-unknown-unknown` with a flag**,
+/// because the two must never be mixed up and both are read from the one
+/// variable, `KHORA_TARGET`. A Worker module imports nothing, which is what
+/// lets it run on a platform that provides nothing; a plugin imports the fixed
+/// plugin world from its host. One spelling for both made either the Worker
+/// gain imports or the plugin lose its capabilities.
+///
+/// Not a triple LLVM knows. [`code_triple_of`] is what code is generated for.
+pub const PLUGIN_TRIPLE: &str = "wasm32-khora-plugin";
+
+/// Which file family a triple selects; see [`selected_for_target`].
+pub fn family_of_triple(triple: &str) -> &'static str {
+    family_of(triple)
+}
+
+/// The triple machine code and the runtime archive are for, given the one a
+/// build names: the plugin target's code is plain `wasm32-unknown-unknown`,
+/// and its runtime archive the same one a Worker links. Every other triple is
+/// its own.
+pub fn code_triple_of(triple: &str) -> &str {
+    if triple == PLUGIN_TRIPLE {
+        "wasm32-unknown-unknown"
+    } else {
+        triple
+    }
+}
+
+/// [`target_triple`] as code generation and the linker need it, through
+/// [`code_triple_of`].
+pub fn code_triple() -> Option<String> {
+    target_triple().map(|t| code_triple_of(&t).to_string())
+}
+
+/// Whether this build or check is a plugin's: `KHORA_TARGET` is
+/// [`PLUGIN_TRIPLE`] or the bare `plugin` family.
+///
+/// **Both spellings, because both select the plugin's `std` files.** What
+/// this prevents: `KHORA_TARGET=plugin khora check` -- and the editor, which
+/// reads the same variable -- checking a plugin with the plugin's `std` and a
+/// native build's forging rule, so that a package `khora build --plugin`
+/// refuses checks clean.
+pub fn is_plugin_target() -> bool {
+    matches!(std::env::var("KHORA_TARGET").ok().as_deref(), Some(PLUGIN_TRIPLE | "plugin"))
 }
 
 /// The triple to generate code for.
@@ -317,6 +374,8 @@ pub fn host_target() -> &'static str {
         // subset without also asking for a triple this host cannot link for —
         // which is what checking that subset is coherent needs.
         Some("wasm") => return "wasm",
+        // The plugin target's `std` subset, bare for the same reason.
+        Some("plugin") => return "plugin",
         // **A full triple selects the family too.** `KHORA_TARGET` began as
         // three names because all it chose was which `std` files to read;
         // cross-compilation needs the same setting to reach the code
@@ -325,7 +384,7 @@ pub fn host_target() -> &'static str {
         Some(triple) if triple.contains('-') => return family_of(triple),
         Some(other) => panic!(
             "KHORA_TARGET={other:?} is not a target; expected `windows`, `macos`, `linux`, \
-             `wasm`, or a target triple such as `aarch64-unknown-linux-gnu`"
+             `wasm`, `plugin`, or a target triple such as `aarch64-unknown-linux-gnu`"
         ),
         None => {}
     }

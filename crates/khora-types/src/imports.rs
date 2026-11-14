@@ -47,7 +47,7 @@ pub struct ForeignDecl {
 }
 
 /// Every target family a file name can select for.
-const FAMILIES: [&str; 4] = ["linux", "macos", "windows", "wasm"];
+const FAMILIES: [&str; 5] = ["linux", "macos", "windows", "wasm", "plugin"];
 
 /// Every `extern fn` in the program, by the C symbol it names.
 ///
@@ -105,6 +105,24 @@ pub(crate) fn foreign_import_errors(db: &dyn Db, file: SourceFile) -> Vec<HirErr
         let Some(name) = f.name().and_then(|n| n.ident()) else { continue };
         let Some(signature) = signatures.get(&name) else { continue };
         let range = f.syntax().text_range();
+
+        // **The plugin world is the standard library's to declare.** A
+        // plugin naming `khora_host_fs_read` itself would reach the host's
+        // file read without an `FsRead`, which the forging rule then never
+        // sees. The host still checks its grant; this keeps a plugin's
+        // signatures saying what it reaches. Asked of the resolver, never
+        // of the `module` line.
+        if name.starts_with("khora_host_") && !crate::standard_library::is_std_file(db, file) {
+            found.push(HirError {
+                message: format!(
+                    "`{name}` is the plugin host's, and only the standard library declares it. \
+                     Use the capability it serves -- `FsRead`, `Env` or `print` -- which reaches \
+                     the host through `std`"
+                ),
+                range,
+            });
+            continue;
+        }
 
         // An export's own shape is `exports.rs`'s, which says it in the
         // export's terms; this is the import's.

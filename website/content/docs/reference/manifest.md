@@ -328,10 +328,12 @@ per build, with `khora build --target <triple>`, and this key selects nothing
 than of the package: `khora test` and `khora run` have to build for the machine
 they run on whatever a manifest says. Choose it on the command line with
 `khora build --target`, and see [Supported targets](/docs/deployment/supported-targets/)
-for which triples link. `plugin` waits on the
-sandboxed WASM plugin mechanism; until it exists, [`[tasks]`](#tasks--project-commands)
-is the thing that runs commands, and it runs only what you wrote in a manifest
-you are standing in.
+for which triples link. `plugin` names a *build-step* plugin, a tool run
+while building, such as a code generator. That is not the run-time
+[plugin](/docs/deployment/plugins/) that `khora build --plugin` produces, and
+nothing reads the key yet. Until something does,
+[`[tasks]`](#tasks--project-commands) is the thing that runs commands, and it
+runs only what you wrote in a manifest you are standing in.
 
 ## `[tasks]` — project commands
 

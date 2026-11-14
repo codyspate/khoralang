@@ -215,7 +215,7 @@ pub fn runtime_archive() -> Option<PathBuf> {
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let triple = khora_db::target_triple();
+    let triple = khora_db::code_triple();
 
     // **A cross build's archive is looked for first, before anything sitting
     // next to the compiler.** The probes below find the *host* archive — it is
@@ -293,7 +293,7 @@ pub fn runtime_archive() -> Option<PathBuf> {
 /// target's own convention, so a wasm or Linux cross build produces
 /// `libkhora_rt.a` even when the compiler doing the building runs on Windows.
 fn cross_archive() -> &'static str {
-    match khora_db::target_triple() {
+    match khora_db::code_triple() {
         Some(triple) if triple.contains("windows") => "khora_rt.lib",
         _ => "libkhora_rt.a",
     }
@@ -345,7 +345,7 @@ fn host_libc_is_musl() -> bool {
 /// The triple a link is for when it is a static musl link: the one
 /// `KHORA_TARGET` names, or a musl host's own when it names none.
 fn musl_link_triple() -> Option<String> {
-    match khora_db::target_triple() {
+    match khora_db::code_triple() {
         Some(named) => is_musl(&named).then_some(named),
         None => host_musl_triple(),
     }
@@ -616,9 +616,9 @@ pub fn link_with_runtime(
     profile: Profile,
 ) -> Result<(), String> {
     let natives = natives();
-    let wasm = khora_db::target_triple().is_some_and(|t| t.contains("wasm"));
+    let wasm = khora_db::code_triple().is_some_and(|t| t.contains("wasm"));
     let runtime = runtime_archive().ok_or_else(|| {
-        let (archive, how) = match khora_db::target_triple() {
+        let (archive, how) = match khora_db::code_triple() {
             Some(triple) if is_musl(&triple) => (
                 cross_archive().to_string(),
                 format!("sh scripts/build-musl-runtime.sh {triple}"),
@@ -649,7 +649,7 @@ pub fn link_with_runtime(
     // process loading it, which already has the machine's. Only a library for
     // a musl triple named with `--target` is refused, because then there is no
     // machine C library to link against.
-    let explicit = khora_db::target_triple().is_some();
+    let explicit = khora_db::code_triple().is_some();
     if let Some(triple) = musl_link_triple().filter(|_| explicit || !library) {
         if library {
             return Err(format!(
@@ -752,6 +752,72 @@ fn drive_static_musl(
     }
     Ok(())
 }
+
+/// The type of one value crossing into or out of a plugin, as wasm names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasmType {
+    /// A 32-bit integer: on wasm32, an offset into the plugin's memory.
+    I32,
+    /// A 64-bit integer: a Khora `Int`.
+    I64,
+}
+
+/// One function a plugin host provides.
+#[derive(Debug, Clone, Copy)]
+pub struct HostImport {
+    /// The import's name in the `env` module.
+    pub name: &'static str,
+    /// Its parameters.
+    pub params: &'static [WasmType],
+    /// What it returns, if anything.
+    pub result: Option<WasmType>,
+}
+
+/// The functions a plugin host provides, and the only imports a plugin may
+/// have: `env.<name>` with exactly this signature.
+///
+/// **What this prevents: a plugin that imports whatever it likes.** The link
+/// may leave these, and only these, undefined (`drive_wasm_ld`), and a host
+/// refuses at instantiation any import that is not on this list or whose
+/// signature differs (`packages/plugin-host`). Each is a capability operation
+/// with the host's grant check behind it. A plugin can ask for less -- it is
+/// linked only against what it calls -- and cannot ask for more.
+///
+/// **Internal to the toolchain, `std/*_plugin.kh` and the host.** A plugin's
+/// author writes `FsRead` and `Env`, never these, so that changing the
+/// transport later (to a WIT component world) changes no plugin's source.
+///
+/// Negative answers: `-1` not found or not set, `-2` failed, `-3` not granted.
+/// Each pointer is an offset into the plugin's own memory, which the host
+/// bounds-checks with its length before reading or writing.
+pub const PLUGIN_WORLD: &[HostImport] = &[
+    // (text, length, stream): stream 1 is standard output, 2 standard error.
+    HostImport {
+        name: "khora_host_print",
+        params: &[WasmType::I32, WasmType::I32, WasmType::I32],
+        result: None,
+    },
+    // (path, length) -> size of the file.
+    HostImport {
+        name: "khora_host_fs_size",
+        params: &[WasmType::I32, WasmType::I64],
+        result: Some(WasmType::I64),
+    },
+    // (path, length, into, capacity) -> bytes the file holds; at most
+    // `capacity` of them written at `into`.
+    HostImport {
+        name: "khora_host_fs_read",
+        params: &[WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I64],
+        result: Some(WasmType::I64),
+    },
+    // (name, length, into, capacity) -> the value's length; at most
+    // `capacity` bytes of it written at `into`.
+    HostImport {
+        name: "khora_host_env",
+        params: &[WasmType::I32, WasmType::I64, WasmType::I32, WasmType::I64],
+        result: Some(WasmType::I64),
+    },
+];
 
 /// Which `wasm-ld` links a WebAssembly module: the LLVM prefix's, else the
 /// first on `PATH`. Takes both lookups' answers, so a test can give it a
@@ -882,6 +948,22 @@ fn drive_wasm_ld(
     // where generated code passes an `i64` made every `print` in a wasm module
     // a trap that way. With the flag it is a link error naming the function.
     cmd.arg("--fatal-warnings");
+    // **The plugin world, and nothing else, may be left for the host** -- on
+    // the plugin target only. `--allow-undefined-file` names the symbols a
+    // link may leave undefined, each becoming an `env.` import; every other
+    // undefined symbol is still the link error described above, so a
+    // plugin's own `extern fn open` fails here rather than becoming an import
+    // a careless host might satisfy. A Worker build passes nothing, and so
+    // imports nothing.
+    if khora_db::is_plugin_target() {
+        let mut world = out.as_os_str().to_os_string();
+        world.push(".world");
+        let world = PathBuf::from(world);
+        let names: Vec<&str> = PLUGIN_WORLD.iter().map(|import| import.name).collect();
+        std::fs::write(&world, names.join("\n"))
+            .map_err(|e| format!("writing {}: {e}", world.display()))?;
+        cmd.arg(format!("--allow-undefined-file={}", world.display()));
+    }
     cmd.args(objects).arg(runtime).arg("-o").arg(out);
 
     let output = cmd.output().map_err(|e| format!("running {}: {e}", linker.display()))?;
@@ -1046,7 +1128,7 @@ fn drive_clang(
         // is missing is a linker and a sysroot for the target, which
         // `docs/design/targets.md` lists as steps three and four and this is
         // step one. Saying so beats letting somebody debug their program.
-        let crossing = khora_db::target_triple();
+        let crossing = khora_db::code_triple();
         let note = match &crossing {
             Some(triple) => format!(
                 "\n\nThe object was generated for `{triple}` and this host's linker cannot \
@@ -1111,7 +1193,7 @@ pub fn archive_target(archive: &Path) -> Option<String> {
 /// file. Costs one read of the archive's symbol table per link, about 2 MB.
 fn check_archive_target(archive: &Path) -> Result<(), String> {
     let Some(built_for) = archive_target(archive) else { return Ok(()) };
-    let Some(wanted) = khora_db::target_triple().or_else(host_linux_triple) else {
+    let Some(wanted) = khora_db::code_triple().or_else(host_linux_triple) else {
         return Ok(());
     };
     if built_for == wanted {

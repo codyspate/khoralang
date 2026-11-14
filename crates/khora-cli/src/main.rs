@@ -183,6 +183,15 @@ enum Command {
         /// same as setting `KHORA_TARGET`, which this overrides.
         #[arg(long, value_name = "TRIPLE")]
         target: Option<String>,
+        /// Build a sandboxed WebAssembly plugin: `--target wasm32-khora-plugin`.
+        ///
+        /// A library module whose `pub extern fn`s are the plugin's entry
+        /// points and whose only imports are the plugin world a host such as
+        /// `packages/plugin-host` provides. `FsRead`, `Env` and `Log` ask that
+        /// host; modules a plugin cannot have (`std::net`, `std::process`, a
+        /// clock) are not there to import.
+        #[arg(long, conflicts_with = "target")]
+        plugin: bool,
     },
     /// Write a software bill of materials for a package's dependencies.
     ///
@@ -522,7 +531,13 @@ fn dispatch() -> Result<ExitCode> {
         Command::Fmt { paths, check, since } => fmt(&paths, check, since.as_deref()),
         Command::Lex { path } => lex(&path).map(|()| true),
         Command::Parse { path, no_trivia } => parse_cmd(&path, no_trivia),
-        Command::Build { path, out, lib, release, no_cache, target } => {
+        Command::Build { path, out, lib, release, no_cache, target, plugin } => {
+            // **A plugin is a library**: its `pub extern fn`s are what a host
+            // calls, and it has no `main` to run.
+            let lib = lib || plugin;
+            if plugin {
+                select_target(khora_db::PLUGIN_TRIPLE)?;
+            }
             if let Some(triple) = target {
                 select_target(&triple)?;
             }
@@ -2576,6 +2591,12 @@ fn make_room_for(target: &Path) -> Result<()> {
 /// Only `build` asks, and `build` needs the backend.
 #[cfg(feature = "llvm")]
 fn library_extension(lib: bool) -> &'static str {
+    // **A plugin is a `.wasm` on every host**, which is what a plugin host
+    // loads; the host's own `.so` or `.dll` would name a file that is not
+    // one. A Worker library keeps the name it has always had.
+    if khora_db::is_plugin_target() {
+        return "wasm";
+    }
     if lib { std::env::consts::DLL_EXTENSION } else { std::env::consts::EXE_EXTENSION }
 }
 

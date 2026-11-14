@@ -1,0 +1,9 @@
+module std::net::http;
+
+// A plugin-mutant fixture: `scripts/plugin-mutants.py httpplugin` copies this
+// to `std/net/http_plugin.kh`, giving the plugin target an HTTP module, so
+// the test that a plugin cannot import one goes red. Not part of `std`.
+
+pub effect HttpClient {
+  get: (String) -> String,
+}

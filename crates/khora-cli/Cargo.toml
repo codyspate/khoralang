@@ -36,6 +36,11 @@ llvm = ["khora-codegen-llvm/llvm"]
 
 [dev-dependencies]
 khora-manifest.workspace = true
+# `tests/plugins.rs` loads what `khora build --plugin` writes. A dev-dependency
+# only: the `khora` binary does not link wasmtime.
+khora-plugin-host = { path = "../../packages/plugin-host/host" }
+cap-std = "3"
+wasmtime = { version = "37", default-features = false, features = ["cranelift", "runtime", "std"] }
 tempfile = "3"
 serde_json = "1"
 url = "2"

@@ -360,12 +360,24 @@ pub(super) fn build(
 
     // **The published C symbols, after every body exists.** A wrapper calls a
     // definition, so nothing may be emitted before the thing it forwards to.
+    //
+    // **On the plugin target, only the package being built publishes.** A
+    // plugin's exports are the entry points its host calls and the forging
+    // rule exempts; a dependency's `pub extern fn` is code the plugin calls,
+    // and published it would be a host entry point the plugin's author never
+    // wrote, which a dependency update could add in silence. It still links
+    // and runs: only the C symbol is withheld.
+    let plugin = khora_db::is_plugin_target();
     let exports: Vec<(String, String)> = mono
         .instances
         .iter()
         .filter(|(instance, _)| {
             backend.signature_of(&instance.symbol()).is_some_and(|s| s.is_extern)
                 && body_of(instance).is_some_and(|b| b.root.is_some())
+                && (!plugin
+                    || mono
+                        .home(&instance.symbol())
+                        .is_some_and(|home| khora_types::may_construct_capabilities(db, home)))
         })
         .map(|(instance, _)| (instance.function.clone(), instance.symbol()))
         .collect();
@@ -482,6 +494,11 @@ pub(super) fn build(
         }
     }
     drop(_lowering);
+
+    // `khora-rt`'s output goes through this on wasm; see `backend::plugin`.
+    if khora_db::code_triple().is_some_and(|t| t.contains("wasm")) {
+        backend.emit_wasm_out(khora_db::is_plugin_target());
+    }
 
     if !backend.errors.is_empty() {
         return Err(backend.errors);
@@ -893,7 +910,9 @@ fn target_machine(profile: Profile) -> Result<TargetMachine, Vec<HirError>> {
     // cross build move together — `khora_db::host_target` reads the same
     // variable to pick which `std` files are compiled — so a build cannot
     // generate for one platform while reading another's bindings.
-    let triple = match khora_db::target_triple() {
+    // The plugin target's code is `wasm32-unknown-unknown`'s; only its `std`
+    // files and its link differ, so LLVM is given the triple it knows.
+    let triple = match khora_db::code_triple() {
         Some(named) => TargetTriple::create(&named),
         None => TargetMachine::get_default_triple(),
     };

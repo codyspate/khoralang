@@ -268,6 +268,7 @@ mod functions;
 mod glue;
 mod handoff;
 mod inline;
+mod plugin;
 use inline::Adjust;
 mod header;
 pub(crate) mod raised;

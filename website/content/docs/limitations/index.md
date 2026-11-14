@@ -729,6 +729,13 @@ write them to. Cloudflare Workers in particular is **not** an experimental
 target — the Worker-facing pieces do not exist, and
 [that page](/docs/deployment/cloudflare/) says what they would be.
 
+A **plugin** (`khora build --plugin`) is a wasm module that does reach its
+host: `FsRead`, `Env` and `Log` ask the host, which answers from what it
+granted that instance. It reads files and nothing else — no writes, no
+directory listing, no network and no processes — and a host is a Rust library
+that a Khora program cannot link yet. [Plugins](/docs/deployment/plugins/)
+has the rest.
+
 ## Stability
 
 Khora has not reached 1.0. Source compatibility across arbitrary development revisions is not promised. Pin the toolchain version for applications where reproducible builds matter, and review migration notes when deliberately moving between incompatible releases.

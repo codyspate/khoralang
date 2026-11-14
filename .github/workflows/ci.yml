@@ -143,6 +143,17 @@ jobs:
       # examples in the documentation stop being compiled at all.
       - run: cargo test --workspace --doc
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # **The plugin's `std` on every leg.** A plugin's `_plugin` files are
+      # read by no check for this host, so a type error or bad formatting in
+      # one would wait for a Linux backend leg; `khora check` and `fmt` need no
+      # LLVM, so this job runs them under the plugin family.
+      - name: The plugin target's std
+        shell: bash
+        env:
+          KHORA_TARGET: plugin
+        run: |
+          cargo run -q --bin khora -- check std
+          cargo run -q --bin khora -- fmt std --check
 
       # No `cargo fmt --check`. This source is deliberately not rustfmt output —
       # running it rewrites some 2,200 lines — and the formatting that *is*
@@ -279,6 +290,11 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p khora-rt --target wasm32-unknown-unknown
           cargo nextest run -p khora-codegen-llvm --features llvm --test targets -E 'not test(/musl/)'
+          # The plugin suite needs the same archive, and the host's limits
+          # are only tested under an address-space cap: 4 GiB, the most a
+          # wasm32 memory can address.
+          prlimit --as=4294967296 -- cargo nextest run -p khora-cli --features llvm -E 'binary(plugins)'
+          prlimit --as=4294967296 -- cargo nextest run -p khora-plugin-host
 
       # **The musl tarball, cached under its version and hash**, so the musl
       # job does not depend on musl.libc.org, or any download, once one fetch

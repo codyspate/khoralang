@@ -7,6 +7,72 @@
 use super::*;
 use std::io::Write;
 
+// **Where output goes on wasm: the generated module's `khora_wasm_out`.**
+//
+// What this prevents: a plugin's `print` and trap text vanishing.
+// `wasm32-unknown-unknown` has no standard streams, and Rust's
+// `std::io::stdout` there discards every byte, so a plugin that trapped told
+// its host nothing. The runtime cannot import from the host itself, because
+// one archive serves both wasm targets and a Worker module must import
+// nothing; so it calls a symbol the *code generator* defines in every wasm
+// module. On the plugin target that function hands the bytes to the host's
+// `khora_host_print`; on the Worker target it does nothing, which is what a
+// Worker had before.
+//
+// Stream 1 is standard output, 2 is standard error.
+#[cfg(target_family = "wasm")]
+unsafe extern "C" {
+    fn khora_wasm_out(ptr: *const u8, len: u64, stream: u32);
+}
+
+/// A writer onto `khora_wasm_out`, above.
+///
+/// **Unbuffered**, so text reaches the host as it is written: a plugin
+/// stopped by its deadline or a trap has no shutdown in which to flush.
+#[cfg(target_family = "wasm")]
+pub(crate) struct HostStream(u32);
+
+#[cfg(target_family = "wasm")]
+impl Write for HostStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !bytes.is_empty() {
+            // SAFETY: `bytes` is live for the call, and `khora_wasm_out` is
+            // generated code that reads at most `len` bytes from `ptr` (on the
+            // plugin target, by a host that bounds-checks them against this
+            // module's memory) and keeps nothing.
+            unsafe { khora_wasm_out(bytes.as_ptr(), bytes.len() as u64, self.0) };
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Standard output, as this target has it.
+#[cfg(target_family = "wasm")]
+pub(crate) fn stdout_locked() -> HostStream {
+    HostStream(1)
+}
+
+/// Standard error, as this target has it.
+#[cfg(target_family = "wasm")]
+pub(crate) fn stderr_locked() -> HostStream {
+    HostStream(2)
+}
+
+/// Standard output, as this target has it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn stdout_locked() -> std::io::StdoutLock<'static> {
+    std::io::stdout().lock()
+}
+
+/// Standard error, as this target has it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn stderr_locked() -> std::io::StderrLock<'static> {
+    std::io::stderr().lock()
+}
+
 //
 // Each of these takes the lock once and emits the value and its newline
 // together, so two prints cannot interleave halfway through a line. Rust's
@@ -21,7 +87,7 @@ use std::io::Write;
 /// Prints an `Int` and a newline to stdout.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_int(value: i64) {
-    let mut out = std::io::stdout().lock();
+    let mut out = stdout_locked();
     let _ = writeln!(out, "{value}");
 }
 
@@ -31,7 +97,7 @@ pub extern "C" fn khora_print_int(value: i64) {
 /// 1 — see the module documentation.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_bool(value: bool) {
-    let mut out = std::io::stdout().lock();
+    let mut out = stdout_locked();
     let _ = out.write_all(if value { b"true\n" } else { b"false\n" });
 }
 
@@ -55,7 +121,7 @@ pub extern "C" fn khora_print_bool(value: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn khora_print_str(ptr: *const u8, len: u64) {
     let len = len as usize;
-    let mut out = std::io::stdout().lock();
+    let mut out = stdout_locked();
     if len != 0 {
         if ptr.is_null() {
             fatal("print of a null string with a non-zero length");
@@ -76,7 +142,7 @@ pub unsafe extern "C" fn khora_print_str(ptr: *const u8, len: u64) {
 /// stored, and any two distinct doubles still print differently.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_float(value: f64) {
-    let mut out = std::io::stdout().lock();
+    let mut out = stdout_locked();
     let _ = writeln!(out, "{value}");
 }
 
@@ -107,7 +173,7 @@ pub extern "C" fn khora_print_float(value: f64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn khora_eprint(ptr: *const u8, len: u64) {
     let len = len as usize;
-    let mut out = std::io::stderr().lock();
+    let mut out = stderr_locked();
     if !ptr.is_null() && len > 0 {
         // SAFETY: the caller's guarantee, and `len` is far below `isize::MAX`
         // because it came from an allocation.

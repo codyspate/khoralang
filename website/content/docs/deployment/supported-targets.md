@@ -213,6 +213,8 @@ WebAssembly is a distinct runtime environment, not Linux with a different object
 
 What is missing is everything a deployment needs. `std` has no Worker-shaped platform surface, and no host-provided networking or storage capabilities are modeled. That is the difference between a module that runs and a deployment path, and only the first exists.
 
+**A plugin** is the other kind of WebAssembly module: `khora build --plugin` (target `wasm32-khora-plugin`) builds a library that a host program loads in a sandbox and grants files, environment variables, a memory cap and a deadline, one instance at a time. It is **experimental**: the build is tested, and a host exists as a Rust library but cannot yet be linked into a Khora program. Unlike a Worker module, a plugin imports the host's functions, and `print` and a trap's message reach the host. [Plugins](/docs/deployment/plugins/) has the model and what the sandbox does not cover.
+
 Cloudflare Workers is the motivating first wasm deployment target, and its host-provided networking model and single-threaded isolate mean its runtime contract will differ intentionally from native server targets. [Cloudflare Workers](/docs/deployment/cloudflare/) says what would have to exist, and tells you not to choose it in the meantime.
 
 ## Release rule

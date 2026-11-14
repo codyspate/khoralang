@@ -235,6 +235,11 @@ step 'the corpus checks'
 # the compiler rather than resolved through a manifest, and it has no
 # `khora.toml` at all.
 "$khora" check std
+# The two WebAssembly families' `std` are other files (`_wasm`, `_plugin`),
+# which a check for this host never reads; and under `plugin` the plugin's
+# forging rule applies, as it does to a plugin build.
+KHORA_TARGET=wasm "$khora" check std
+KHORA_TARGET=plugin "$khora" check std
 # And everything else in one command. This used to be a `for` loop over
 # `examples/*/` with a comment explaining that each example is its own package
 # and a walk over the directory would resolve one manifest for four programs.
@@ -244,6 +249,8 @@ step 'the corpus checks'
 
 step 'the corpus is formatted'
 "$khora" fmt std --check
+KHORA_TARGET=wasm "$khora" fmt std --check
+KHORA_TARGET=plugin "$khora" fmt std --check
 "$khora" fmt . --check
 
 step 'the standard library reference matches the standard library'

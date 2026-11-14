@@ -46,8 +46,11 @@ as a duplicate of the document that already describes it:
 - **The permissions table does not contain hostile code.** Every package in a
   program shares one address space, and an `extern fn` reaches native code
   directly. The gaps listed on the documentation's limitations page are known
-  and being closed. Until a sandboxed plugin target exists, do not run code you
-  do not trust inside your process.
+  and being closed. Code you do not trust belongs in a sandboxed plugin
+  (`khora build --plugin`), which a host runs inside wasmtime with only what
+  it grants. A Khora program cannot host one yet; the host is a Rust library
+  (`packages/plugin-host/host`). Until then, do not run code you do not trust
+  inside a Khora process.
 - **`publish = true` is an intent marker, not a permission.** Anyone can set
   it; anyone can write a dependency entry by hand. It prevents an accident, not
   an adversary. `docs/design/distribution.md`.

@@ -16,8 +16,15 @@
 
 use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 
-/// Every target `selected_for_target` knows how to choose between.
+/// Every operating-system target `selected_for_target` knows how to choose
+/// between: the ones with sockets.
 const TARGETS: [&str; 3] = ["windows", "linux", "macos"];
+
+/// And the two WebAssembly families, whose `std` is a smaller set: a Worker's
+/// and a plugin's. Checked for types beside the three, so a type error in a
+/// `_wasm` or `_plugin` file is found on every leg rather than only where a
+/// wasm module is built.
+const WASM_TARGETS: [&str; 2] = ["wasm", "plugin"];
 
 fn std_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("std")
@@ -45,7 +52,7 @@ fn sources_for(target: &str) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn the_standard_library_checks_for_every_target() {
-    for target in TARGETS {
+    for target in TARGETS.into_iter().chain(WASM_TARGETS) {
         let db = KhoraDatabase::new();
         let files: Vec<SourceFile> = sources_for(target)
             .into_iter()

@@ -1,0 +1,162 @@
+module std::log;
+
+// Saying what happened, from inside a sandboxed plugin.
+//
+// **The same `Log`, `Severity` and five level functions as a native build**,
+// so code that logs through `Log` becomes a plugin without edits. Every line
+// goes to the host that loaded the plugin, on its standard-error stream; the
+// host decides where it ends up.
+//
+// **No `Log::json` or `Log::json_using`.** Each line of those carries the
+// time, and a plugin has no clock: the plugin world grants none. A plugin
+// logs with `Log::plain`, and a host that wants timestamps adds them as the
+// lines arrive.
+
+import std::core::{Eq, List, Option, Ord, Ordering, Show};
+import std::trace::{Attribute, Value};
+
+/// How much something matters, in the order everybody already filters on.
+derive(Eq, Ord, Show)
+pub type Severity =
+  /// The finest detail, off outside a debugging session.
+  | Trace
+  /// What a developer wants while working on this code.
+  | Debug
+  /// What an operator wants while the program is behaving.
+  | Info
+  /// Something is wrong and the program is carrying on.
+  | Warn
+  /// Something is wrong and something did not happen.
+  | Error;
+
+impl Severity {
+  /// The five-character name, padded, so lines align in a terminal.
+  pub fn label(self) -> String {
+    match self {
+      Severity::Trace => "TRACE",
+      Severity::Debug => "DEBUG",
+      Severity::Info => "INFO ",
+      Severity::Warn => "WARN ",
+      Severity::Error => "ERROR",
+    }
+  }
+
+  /// The lower-case name.
+  pub fn name(self) -> String {
+    match self {
+      Severity::Trace => "trace",
+      Severity::Debug => "debug",
+      Severity::Info => "info",
+      Severity::Warn => "warn",
+      Severity::Error => "error",
+    }
+  }
+
+  /// Where this sits, for comparing against a minimum.
+  pub fn severity(self) -> Int {
+    match self {
+      Severity::Trace => 0,
+      Severity::Debug => 1,
+      Severity::Info => 2,
+      Severity::Warn => 3,
+      Severity::Error => 4,
+    }
+  }
+
+  /// The level `name` spells, or `None`. `WARNING` is taken as well as
+  /// `WARN`.
+  pub fn of_name(name: String) -> Option<Severity> {
+    match name {
+      "trace" => Option::Some(Severity::Trace),
+      "TRACE" => Option::Some(Severity::Trace),
+      "debug" => Option::Some(Severity::Debug),
+      "DEBUG" => Option::Some(Severity::Debug),
+      "info" => Option::Some(Severity::Info),
+      "INFO" => Option::Some(Severity::Info),
+      "warn" => Option::Some(Severity::Warn),
+      "WARN" => Option::Some(Severity::Warn),
+      "warning" => Option::Some(Severity::Warn),
+      "WARNING" => Option::Some(Severity::Warn),
+      "error" => Option::Some(Severity::Error),
+      "ERROR" => Option::Some(Severity::Error),
+      _ => Option::None,
+    }
+  }
+}
+
+/// Writing a line somebody will read later.
+pub effect Log {
+  /// Records one line at `level`, with whatever structure is attached.
+  record: (Severity, String, List<Attribute>) -> (),
+}
+
+impl Log {
+  /// A logger that records nothing.
+  pub fn none() -> Log {
+    handler for Log {
+      record: fn (_level, _message, _attributes) => (),
+    }
+  }
+
+  /// A logger that hands the host a plain line -- the level, the message,
+  /// then `key=value` for each attribute -- at `minimum` and above.
+  pub fn plain(minimum: Severity) -> Log {
+    handler for Log {
+      record: fn (level, message, attributes) =>
+      if Severity::severity(level) >= Severity::severity(minimum) {
+        eprint("${Severity::label(level)} ${message}${rendered(attributes)}")
+      } else {
+      },
+    }
+  }
+}
+
+/// The attributes as ` key=value`, or nothing at all when there are none.
+fn rendered(attributes: List<Attribute>) -> String {
+  List::fold(attributes, "", fn (sofar, each) =>
+    "${sofar} ${each.name}=${shown(each.value)}")
+}
+
+/// One attribute value, as text.
+fn shown(value: Value) -> String {
+  match value {
+    Value::Text(text) => text,
+    Value::Number(number) => Int::to_string(number),
+    Value::Decimal(number) => Float::to_string(number),
+    Value::Flag(flag) => if flag { "true" } else { "false" },
+  }
+}
+
+/// The finest detail.
+pub fn trace(message: String) -> () with { log: Log } {
+  log.record(Severity::Trace, message, List::Nil)
+}
+
+/// What a developer wants while working on this code.
+pub fn debug(message: String) -> () with { log: Log } {
+  log.record(Severity::Debug, message, List::Nil)
+}
+
+/// What an operator wants while the program is behaving.
+pub fn info(message: String) -> () with { log: Log } {
+  log.record(Severity::Info, message, List::Nil)
+}
+
+/// Something is wrong and the program is carrying on.
+pub fn warn(message: String) -> () with { log: Log } {
+  log.record(Severity::Warn, message, List::Nil)
+}
+
+/// Something is wrong and something did not happen.
+pub fn error(message: String) -> () with { log: Log } {
+  log.record(Severity::Error, message, List::Nil)
+}
+
+/// Writes a line to the host's standard-error stream.
+pub fn eprint(text: String) -> () {
+  String::with_data(text, fn (from, n) => khora_eprint(from, n))
+}
+
+/// Writes `len` bytes and a newline to standard error, which on this target
+/// is the host's `khora_host_print`.
+extern fn khora_eprint(from: Ptr, len: Int) -> ();

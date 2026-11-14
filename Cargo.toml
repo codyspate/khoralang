@@ -19,6 +19,9 @@ members = [
     "crates/khora-pkg",
     "crates/khora-toolchain",
     "crates/khora-cli",
+    # The Rust half of `packages/plugin-host`: wasmtime and cap-std, kept out
+    # of every crate a Khora program links.
+    "packages/plugin-host/host",
 ]
 
 [workspace.package]

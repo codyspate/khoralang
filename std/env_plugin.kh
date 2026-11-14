@@ -1,0 +1,75 @@
+module std::env;
+
+import std::core::{Array, Eq, List, Option, Ptr, Show};
+
+// The environment, inside a sandboxed plugin.
+//
+// **The same `Env` and `EnvError` as a native build**, so code written
+// against `Env` becomes a plugin without edits. `Env::real()` here asks the
+// host that loaded this plugin, and sees only the variables the host chose
+// to show this instance -- an explicit map, never the host process's own
+// environment. A variable the host did not put in that map is `Denied`, as
+// an ungranted one is natively.
+//
+// A plugin has no command line, so `arguments` is empty.
+
+// The plugin world's environment operation: the value's length, or -3 for a
+// name this plugin was not shown; at most `capacity` bytes are written.
+extern fn khora_host_env(name: Ptr, length: Int, into: Ptr, capacity: Int) -> Int;
+
+/// Why reading the environment did not work: the host did not show this
+/// plugin the variable.
+derive(Show, Eq)
+pub type EnvError = | Denied(name: String);
+
+/// What the plugin was given to read.
+pub effect Env {
+  /// The value of a variable, or `None` when it is not set.
+  variable: (String) -> Option<String> raises EnvError,
+  /// The arguments: none, for a plugin.
+  arguments: () -> List<String>,
+}
+
+impl Env {
+  /// The variables the host showed this plugin.
+  pub fn real() -> Env {
+    handler for Env {
+      variable: fn name => asked(name)!,
+      arguments: fn () => List::Nil,
+    }
+  }
+}
+
+/// A variable, or a default when it is not set. A denial passes through
+/// rather than becoming the default.
+pub fn variable_or(name: String, fallback: String) -> String
+  with { env: Env }
+  raises EnvError
+{
+  match env.variable(name)! {
+    Option::None => fallback,
+    Option::Some(found) => found,
+  }
+}
+
+/// The host's answer: the length first, then the bytes. **Refused when the
+/// value changed length between the two asks**, rather than handing back a
+/// value that is part of one and part of another; a host's map does not
+/// change during a call, so this does not happen with one that is correct.
+fn asked(name: String) -> Option<String> raises EnvError {
+  let n = String::with_data(name, fn (p, len) => khora_host_env(p, len, Ptr::null(), 0));
+  if n == -3 {
+    raise EnvError::Denied(name)
+  } else if n < 0 {
+    Option::None
+  } else {
+    let bytes: Array<U8> = Array::new(n, 0);
+    let again = String::with_data(name, fn (p, len) =>
+      Array::with_data(bytes, fn (into, capacity) => khora_host_env(p, len, into, capacity)));
+    if again == n && Array::is_utf8(bytes) {
+      Option::Some(String::from_bytes(bytes))
+    } else {
+      raise EnvError::Denied(name)
+    }
+  }
+}
