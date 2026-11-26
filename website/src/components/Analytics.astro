@@ -1,0 +1,16 @@
+---
+// Page-view analytics for khoralang.com, on every page: the docs (through
+// `Head.astro`, Starlight's head override) and the home page
+// (`src/pages/index.astro`), which has its own `<head>`.
+//
+// `is:inline` so Astro emits the tag as written instead of bundling the
+// script. `data-domains` keeps local builds and preview deploys from counting.
+---
+<script
+  is:inline
+  defer
+  src="https://analytics.spate.dev/script.js"
+  data-website-id="8ce8505c-22b1-492b-abfb-201bae6049a5"
+  data-host-url="https://analytics.spate.dev"
+  data-domains="khoralang.com,www.khoralang.com"
+></script>
