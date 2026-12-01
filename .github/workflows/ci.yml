@@ -115,7 +115,7 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: check-${{ matrix.os }}
 
@@ -134,7 +134,7 @@ jobs:
       # `inputs.tool` comes out empty, `main.sh` warns "no tool specified" and
       # then **exits 0** for backward compatibility. The step would pass, and
       # nextest would not be installed.
-      - uses: taiki-e/install-action@37f7c5781271959fb65b6b35224e28652ff2b63d # v2.87.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
       - run: cargo nextest run --workspace
@@ -196,7 +196,7 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: llvm-tools, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: backend-${{ matrix.os }}
 
@@ -266,7 +266,7 @@ jobs:
       # `inputs.tool` comes out empty, `main.sh` warns "no tool specified" and
       # then **exits 0** for backward compatibility. The step would pass, and
       # nextest would not be installed.
-      - uses: taiki-e/install-action@37f7c5781271959fb65b6b35224e28652ff2b63d # v2.87.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
@@ -344,7 +344,7 @@ jobs:
       # built in about 30 s from an empty module cache on a developer machine.
       - name: Go, for the Prometheus parser test
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: crates/khora-codegen-llvm/tests/fixtures/prometheus_go/go.mod
           cache-dependency-path: crates/khora-codegen-llvm/tests/fixtures/prometheus_go/go.sum
