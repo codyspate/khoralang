@@ -2045,7 +2045,7 @@ fn local_dial(port: Int) -> Int {
 /// `invalid_handle()` when the port will not bind, which [`wire`] takes as
 /// a cue to try the next one.
 fn local_listen(port: Int) -> Int {
-  listen_on(port)! catch {
+  listen_on("127.0.0.1", port)! catch {
     SocketError::Denied(_) => refused_handle(),
     SocketError::Unreachable(_) => invalid_handle(),
     SocketError::TimedOut(_) => invalid_handle(),

@@ -357,6 +357,14 @@ jobs:
           echo "KHORA_PROMETHEUS_PYTHON=$RUNNER_TEMP/prometheus-python/bin/python" >> "$GITHUB_ENV"
           echo "KHORA_PROMETHEUS_GO=$(command -v go)" >> "$GITHUB_ENV"
 
+      # Ubuntu 24.04 runners refuse unprivileged user namespaces through
+      # AppArmor. One khora-rt test re-runs itself under `unshare -rm` with its
+      # own `/etc/hosts` and `/etc/gai.conf` to check that a name is dialed
+      # IPv6-first whatever order the resolver gives; without this it skips.
+      - name: Allow unprivileged user namespaces, for the resolver-order test
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       # The whole baseline: the suite, clippy, the corpus check and formatter
       # over `std`, every reference application built, and twelve HTTP
       # conformance checks against a real `curl`. On Windows the script is

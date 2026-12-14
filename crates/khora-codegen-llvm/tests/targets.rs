@@ -804,7 +804,7 @@ pub fn main() -> () raises TlsError {
   with { scope: Scope::root() } {
     start();
     let settings = server(certificate, key)!;
-    let listener = (listen_on(18991)! catch { _ => -1 });
+    let listener = (listen_on("0.0.0.0", 18991)! catch { _ => -1 });
     let caller = trusting(authority)!;
     let calling = Fiber::spawn(fn () => call(caller));
     let taken = accept_on(listener);

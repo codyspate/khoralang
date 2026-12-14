@@ -117,7 +117,7 @@ pub fn main() raises HttpError + ChildFailed {
     |> Router::head(\"/cheap\", SharedFn::of(cheap))
     |> Router::get(\"/cors\", SharedFn::of(tagged))
     |> Router::options(\"/cors\", SharedFn::of(cors))
-    |> Router::listen(@PORT@)!
+    |> Router::listen(\"0.0.0.0\", @PORT@)!
 }
 ";
 

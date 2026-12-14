@@ -488,9 +488,9 @@ pub fn main() -> Int raises HttpError + EnvError + IoError + Unusable + ChildFai
       |> Router::get("/balance/:account", SharedFn::of(fn request => balance(pool, tracer, request)))
       |> Router::get("/health", SharedFn::of(fn request => health(pool, tracer, request)));
     // Serving does not return; a refusal does, before anything is bound.
-    Router::listen(router, chosen)! catch {
+    Router::listen(router, "0.0.0.0", chosen)! catch {
       HttpError::Denied(_) => status = not_granted(chosen),
-      HttpError::BindFailed(port) => raise HttpError::BindFailed(port),
+      HttpError::BindFailed(address) => raise HttpError::BindFailed(address),
       HttpError::MalformedRequest(why) => raise HttpError::MalformedRequest(why),
     };
     status

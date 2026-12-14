@@ -32,7 +32,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
            answer
          }))
       |> mount(registry)!
-      |> Router::listen(8080)!
+      |> Router::listen("0.0.0.0", 8080)!
   }
 }
 ```

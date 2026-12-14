@@ -1324,6 +1324,55 @@ pub(crate) fn wait_until_ready_by(
     }
 }
 
+/// [`wait_until_ready_by`] for several sockets at once: suspends the running
+/// fiber until any of `sockets` is ready or `deadline` passes.
+///
+/// **What it prevents: a race between connects that only hears from one of
+/// them.** Happy Eyeballs (`crate::net::race`) has several connects in
+/// flight and must take whichever answers first; waiting on the newest alone
+/// left an older attempt that had already connected unheard until the newest
+/// gave up, which for an address that drops packets is the kernel's two
+/// minutes.
+///
+/// One watch per socket, all for this fiber, and only the first carries the
+/// deadline, so the deadline wakes the fiber once. What it costs: a
+/// readiness on two sockets in the same pass wakes the fiber twice, and the
+/// second wake is a notification left standing, which makes the fiber's next
+/// park return at once. Every park in the runtime is in a loop that looks
+/// again, so that is one extra turn of some later loop. A separate function
+/// rather than a generalization of [`wait_until_ready_by`], which is on every
+/// read that would block and stays exactly as it was.
+pub(crate) fn wait_until_any_ready_by(
+    sockets: &[Socket],
+    interest: Interest,
+    deadline: Option<std::time::Instant>,
+) -> Waited {
+    let Some(shared) = shared_pool() else { return Waited::Unscheduled };
+    let fiber = crate::current::current(|f| f.id());
+
+    if let Some(at) = deadline {
+        if std::time::Instant::now() >= at {
+            return Waited::TimedOut;
+        }
+    }
+    for (index, socket) in sockets.iter().enumerate() {
+        let deadline = if index == 0 { deadline } else { None };
+        shared.reactor.register(Watch { socket: *socket, interest, fiber, deadline });
+    }
+    let parked = park_current_for(Why::Socket, 0);
+    // Whichever watch woke the fiber is gone; the others must come off too,
+    // as in `wait_until_ready_by`.
+    shared.reactor.forget(fiber);
+
+    if !parked {
+        return Waited::Unscheduled;
+    }
+    match deadline {
+        Some(at) if std::time::Instant::now() >= at => Waited::TimedOut,
+        _ => Waited::Ready,
+    }
+}
+
 /// Wakes every fiber whose socket has become ready, when no worker is looking.
 ///
 /// **A backstop, not the poller.** Workers look at the reactor themselves --

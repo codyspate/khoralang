@@ -707,7 +707,26 @@ pub(crate) fn block_until_ready(
 ) -> bool {
     // The deadline is honored by the caller's own loop here rather than by a
     // reactor that is not running: this is the no-scheduler path.
-    let watch = [Watch { socket, interest, fiber: 0, deadline: None }];
+    block_until_watched(&[Watch { socket, interest, fiber: 0, deadline: None }], deadline)
+}
+
+/// [`block_until_ready`] for several sockets: blocks this thread until any of
+/// `sockets` is ready.
+///
+/// The thread backend's half of `crate::scheduler::wait_until_any_ready_by`,
+/// for a Happy Eyeballs race with no worker to give back.
+pub(crate) fn block_until_any_ready(
+    sockets: &[Socket],
+    interest: Interest,
+    deadline: Option<std::time::Instant>,
+) -> bool {
+    let watch: Vec<Watch> =
+        sockets.iter().map(|socket| Watch { socket: *socket, interest, fiber: 0, deadline: None }).collect();
+    block_until_watched(&watch, deadline)
+}
+
+/// The loop behind [`block_until_ready`] and [`block_until_any_ready`].
+fn block_until_watched(watch: &[Watch], deadline: Option<std::time::Instant>) -> bool {
     loop {
         // **A cancellation ends this wait, and only a check here can see it.**
         // The fiber running this loop executes nothing else: `accept` on an
@@ -733,7 +752,7 @@ pub(crate) fn block_until_ready(
             }
             slice = slice.min(left);
         }
-        if !poll_sockets(&watch, slice).is_empty() {
+        if !poll_sockets(watch, slice).is_empty() {
             return true;
         }
     }

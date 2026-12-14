@@ -233,7 +233,7 @@ fn a_canceled_listen_leaves_no_listener_open() {
     let program = storm(
         "import std::net::http::{Router};",
         "",
-        "  let _ = attempt(fn () => Router::listen_quietly(Router::new(), 0)!);",
+        "  let _ = attempt(fn () => Router::listen_quietly(Router::new(), \"0.0.0.0\", 0)!);",
         "0",
     );
     for (backend, ran) in on_both("acquire_listen", &program, PATIENCE) {

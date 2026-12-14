@@ -91,6 +91,7 @@ mod modules;
 mod mutation;
 mod namesakes;
 mod net_cancel;
+mod netbind;
 mod newtypes;
 mod nursery_bound;
 mod packages;

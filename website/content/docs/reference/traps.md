@@ -320,7 +320,7 @@ the process with status 134, taking every request in flight with it:
 Router::new()
   |> Router::uncontained
   |> Router::get("/", SharedFn::of(index))
-  |> Router::listen(8080)!
+  |> Router::listen("0.0.0.0", 8080)!
 ```
 
 A contained trap is still a bug. Design for it in three places.

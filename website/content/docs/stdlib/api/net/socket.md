@@ -68,11 +68,12 @@ bind the operating system refuses is still [`invalid_handle`](#invalid_handle).
 
 `host` is `name:port`, as the caller wrote the name, which is what a grant
 in `[permissions] network` is written against; for [`listen_on`](#listen_on) it is
-`0.0.0.0:<port>`, the address a grant in `[permissions] listen` covers.
+`<address>:<port>` as bound, the address a grant in `[permissions] listen`
+covers.
 
 **The value does not say which key refused it; the call does.** A refused
 [`connect_to`](#connect_to) or [`connect_by`](#connect_by) is `[permissions] network`, and a refused
-[`listen_on`](#listen_on) is `[permissions] listen`, and `Denied(0.0.0.0:8080)` prints
+[`listen_on`](#listen_on) is `[permissions] listen`, and `Denied(127.0.0.1:8080)` prints
 the same from either. A caller that reports one should name the key from
 the call it made.
 
@@ -139,21 +140,52 @@ that skipped this would work everywhere except there. Call it anyway.
 ### listen_on
 
 ```khora
-pub fn listen_on(port: Int) -> Int raises SocketError
+pub fn listen_on(address: String, port: Int) -> Int raises SocketError
 ```
 
-A socket listening on `port` on every IPv4 interface, or
-[`invalid_handle`](#invalid_handle) when the bind or the listen fails or `port` is not
-0 to 65535.
+A socket listening on `port` at `address`, or [`invalid_handle`](#invalid_handle) when
+the bind or the listen fails, `port` is not 0 to 65535, or `address` is
+not one this can bind.
+
+`address` is the address to bind, written as an address:
+
+- an IPv4 address: `127.0.0.1` for loopback only, `0.0.0.0` for every
+  IPv4 interface, or one interface's own address;
+- an IPv6 address, without brackets: `::1`, or `::` for every interface;
+- `localhost`, which is `127.0.0.1`.
+
+**Nothing is looked up.** Any other name binds nothing, and so does an
+address written any way but exactly: `127.0.0.1 `, `0.0.0.00` and
+`127.0.0.1.nip.io` are not addresses (`std::net::address` has the
+grammar). A listener that resolved a name would bind wherever the
+resolver said that day.
+
+**`::` takes IPv4 connections too only where IPv4 on every interface is
+granted as well**: by a `listen` entry with no address, or one naming
+`0.0.0.0`, that covers this port. No `[permissions]` table, or one that
+leaves `listen` to `default = "allow"`, grants that too. Then
+`IPV6_V6ONLY` is cleared and one socket takes both families, so a client
+dialing `127.0.0.1` reaches the server. Under `[::]:8080` alone the
+socket is bound IPv6 only, which is all that grant names. Every other
+IPv6 address is bound IPv6 only as well, so `::ffff:127.0.0.1` is refused
+by the system rather than binding IPv4 loopback under an IPv6 name.
+**Where the system refuses to make a socket IPv6 only, nothing is
+bound**: that socket would answer IPv4 connections no grant named.
+
+Port `0` lets the operating system choose a free port; [`local_port`](#local_port)
+says which.
 
 **`[permissions] listen` governs this**, and is checked before anything
-is made, against `0.0.0.0:<port>`: the address as it is bound, every
-interface, so `8080` and `8000-8099` in a manifest cover it. Port `0`,
-which lets the operating system choose, is covered by `0` or `*` alone. A
-refusal raises `SocketError::Denied` with that address -- the same case a
-refused connect raises, so the key to change is `listen` because this is
-the call that raised it -- and no socket is made, so nothing is bound and
-the port stays free.
+is made, against `<address>:<port>` as it is bound -- `127.0.0.1:8080`,
+`[::1]:8080`, with `localhost` as `127.0.0.1` -- so `8080`, `8000-8099`
+and `127.0.0.1:8080` in a manifest each cover `listen_on("localhost",
+8080)`. The interface is compared as an address, and binding `0.0.0.0` or
+`::` takes a grant with no address or one naming that wildcard: a grant
+for `127.0.0.1` does not let a program answer on every interface. Port
+`0` is covered by `0` or `*` alone. A refusal raises `SocketError::Denied`
+with that address -- the same case a refused connect raises, so the key
+to change is `listen` because this is the call that raised it -- and no
+socket is made, so nothing is bound and the port stays free.
 
 **A port outside 0 to 65535 binds nothing**, under any grant: it is not a
 port, and the sixteen bits a socket address holds would have bound
@@ -161,10 +193,10 @@ another one (`70000` is 4464) that `*` then covered.
 
 **Nothing that can stop runs after the socket is made**, so a fiber
 canceled inside this call either has no socket yet or gets it back, and
-`acquire(listen_on(port)!, fn s => shut(s))` always closes what it opened.
-The socket is made last, inside the lambdas that lend the two buffers it
-needs, because each of those lambdas checks for a cancellation when it
-is entered. The check raises before either.
+`acquire(listen_on(address, port)!, fn s => shut(s))` always closes what
+it opened. The socket is made last, inside the lambdas that lend the
+buffers it needs, because each of those lambdas checks for a
+cancellation when it is entered. The check raises before any of them.
 
 ### accept_on
 
@@ -334,6 +366,20 @@ Windows cannot list; this count is kept by the runtime on every system.
 What it costs: nothing extra, since the runtime keeps the count for every
 accept anyway. It counts every fiber's accepts, so a test reads it where
 nothing else is accepting.
+
+### local_port
+
+```khora
+pub fn local_port(handle: Int) -> Int
+```
+
+The port `handle` is bound to, or -1 if it is not a bound socket.
+
+**For a listener on port 0**, which the operating system gave whatever
+port was free: this says which, so a server can announce where it is and
+a test can dial it. IPv4 and IPv6 alike.
+
+What it costs: one `getsockname`.
 
 ### connected_to
 

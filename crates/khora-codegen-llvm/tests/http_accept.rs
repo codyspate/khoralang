@@ -46,7 +46,7 @@ import std::net::http::{HttpError, Response, Router};
 pub fn main() raises HttpError + ChildFailed {
   Router::new()
     |> Router::get(\"/\", SharedFn::of(fn _request => Response::text(200, \"ok\")))
-    |> Router::listen(@PORT@)!
+    |> Router::listen(\"0.0.0.0\", @PORT@)!
 }
 ";
 
@@ -59,7 +59,7 @@ pub fn main() raises HttpError + TlsError + ChildFailed {
   with { scope: Scope::root() } {
     Router::new()
       |> Router::get(\"/\", SharedFn::of(fn _request => Response::text(200, \"ok\")))
-      |> Router::listen_tls(@PORT@, @CERT@, @KEY@)!
+      |> Router::listen_tls(\"0.0.0.0\", @PORT@, @CERT@, @KEY@)!
   }
 }
 ";

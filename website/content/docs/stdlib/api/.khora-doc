@@ -11,6 +11,7 @@ env.md
 fs.md
 json.md
 log.md
+net/address.md
 net/http.md
 net/socket.md
 net/tls.md

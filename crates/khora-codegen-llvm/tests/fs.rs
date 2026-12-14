@@ -40,14 +40,14 @@ fn run(name: &str, main: &str) -> Ran {
 
     let exe = dir.join(if cfg!(windows) { "program.exe" } else { "program" });
     let db = KhoraDatabase::new();
-    let files = vec![
+    let files: Vec<SourceFile> = harness::permissions_files(&db, &dir)
+        .into_iter()
+        .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
-        SourceFile::new(&db, dir.join("permissions.kh"), std_source("permissions.kh")),
-        { let (name, text) = harness::separator_source(); SourceFile::new(&db, dir.join(name), text) },
-        SourceFile::new(&db, dir.join("grants.kh"), std_source("grants.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
         SourceFile::new(&db, dir.join("main.kh"), main.replace("@DIR@", &here)),
-    ];
+        ])
+        .collect();
     let root = SourceRoot::new(&db, files);
     if let Err(errors) = khora_codegen_llvm::compile(&db, root, &exe) {
         let messages: Vec<String> = errors.into_iter().map(|e| e.message).collect();
@@ -310,11 +310,10 @@ fn nothing_reaches_a_file_without_the_capability() {
     std::fs::create_dir_all(&dir).expect("a workspace");
 
     let db = KhoraDatabase::new();
-    let files = vec![
+    let files: Vec<SourceFile> = harness::permissions_files(&db, &dir)
+        .into_iter()
+        .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
-        SourceFile::new(&db, dir.join("permissions.kh"), std_source("permissions.kh")),
-        { let (name, text) = harness::separator_source(); SourceFile::new(&db, dir.join(name), text) },
-        SourceFile::new(&db, dir.join("grants.kh"), std_source("grants.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
         SourceFile::new(
             &db,
@@ -331,7 +330,8 @@ fn main() -> Int {
 "
             .to_string(),
         ),
-    ];
+        ])
+        .collect();
     let root = SourceRoot::new(&db, files);
     let errors = khora_codegen_llvm::compile(&db, root, &dir.join("program"))
         .expect_err("reading a file without `fs` should be refused");
@@ -648,11 +648,10 @@ fn reading_does_not_grant_writing() {
     std::fs::create_dir_all(&dir).expect("a workspace");
 
     let db = KhoraDatabase::new();
-    let files = vec![
+    let files: Vec<SourceFile> = harness::permissions_files(&db, &dir)
+        .into_iter()
+        .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
-        SourceFile::new(&db, dir.join("permissions.kh"), std_source("permissions.kh")),
-        { let (name, text) = harness::separator_source(); SourceFile::new(&db, dir.join(name), text) },
-        SourceFile::new(&db, dir.join("grants.kh"), std_source("grants.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
         SourceFile::new(
             &db,
@@ -668,7 +667,8 @@ fn main() -> Int { 0 }
 "
             .to_string(),
         ),
-    ];
+        ])
+        .collect();
     let root = SourceRoot::new(&db, files);
     let errors = khora_codegen_llvm::compile(&db, root, &dir.join("program"))
         .expect_err("`remove` is not an operation of `FsRead`");

@@ -61,7 +61,7 @@ pub fn main()
 {
   Router::new()
     |> Router::post("/users", SharedFn::of(create_user))
-    |> Router::listen(8080)!
+    |> Router::listen("0.0.0.0", 8080)!
 }
 ```
 
@@ -91,7 +91,7 @@ Say so in the pipeline:
 Router::new()
   |> Router::holding(1048576)
   |> Router::post("/users", SharedFn::of(create_user))
-  |> Router::listen(8080)!
+  |> Router::listen("0.0.0.0", 8080)!
 ```
 
 What that number costs a full server is worked out in

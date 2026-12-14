@@ -120,11 +120,10 @@ fn program(name: &str, body: &str) -> (PathBuf, KhoraDatabase, SourceRoot) {
     let db = KhoraDatabase::new();
     // `std::config` is a source for `std::schema`, so the schema module and
     // everything it imports come too.
-    let files = vec![
+    let files: Vec<SourceFile> = harness::permissions_files(&db, &dir)
+        .into_iter()
+        .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
-        SourceFile::new(&db, dir.join("permissions.kh"), std_source("permissions.kh")),
-        { let (name, text) = harness::separator_source(); SourceFile::new(&db, dir.join(name), text) },
-        SourceFile::new(&db, dir.join("grants.kh"), std_source("grants.kh")),
         SourceFile::new(&db, dir.join("env_native.kh"), std_source("env_native.kh")),
         SourceFile::new(&db, dir.join("decimal.kh"), std_source("decimal.kh")),
         SourceFile::new(&db, dir.join("json.kh"), std_source("json.kh")),
@@ -132,7 +131,8 @@ fn program(name: &str, body: &str) -> (PathBuf, KhoraDatabase, SourceRoot) {
         SourceFile::new(&db, dir.join("schema.kh"), std_source("schema.kh")),
         SourceFile::new(&db, dir.join("config.kh"), std_source("config_native.kh")),
         SourceFile::new(&db, dir.join("main.kh"), format!("{HEAD}\n{body}\n")),
-    ];
+        ])
+        .collect();
     let root = SourceRoot::new(&db, files);
     (exe, db, root)
 }

@@ -22,7 +22,7 @@ pub fn main() -> Int raises HttpError + ChildFailed {
         Clock::real(), Random::real(), fn tracer =>
           Router::new()
             |> Router::get("/health", SharedFn::of(health))
-            |> Router::listen(8080)!))!
+            |> Router::listen("0.0.0.0", 8080)!))!
   };
   0
 }

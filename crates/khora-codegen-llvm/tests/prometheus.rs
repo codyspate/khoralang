@@ -523,7 +523,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
          Response::text(200, "hi")
        }))
     |> mount(registry)!
-    |> Router::listen(@PORT@)!
+    |> Router::listen("0.0.0.0", @PORT@)!
 }
 "#;
 
@@ -545,7 +545,7 @@ fn start(exe: &Path, backend: &str) -> Server {
         .spawn()
         .expect("the server should start");
     let mut stdout = child.stdout.take().expect("piped");
-    let announced = format!("listening on {PORT}");
+    let announced = format!("listening on 0.0.0.0:{PORT}");
     let mut said = Vec::new();
     let mut byte = [0u8; 1];
     while !String::from_utf8_lossy(&said).contains(&announced) {
@@ -658,8 +658,8 @@ fn as_the_page_shows(scrape: &str) -> String {
 #[test]
 fn the_documented_service_answers_as_documented() {
     let (program, shown) = documented();
-    assert!(program.contains("Router::listen(8080)"), "the example listens on 8080");
-    let exe = build("prometheus_documented", &program.replace("Router::listen(8080)", &format!("Router::listen({SHOP_PORT})")));
+    assert!(program.contains("Router::listen(\"0.0.0.0\", 8080)"), "the example listens on 8080");
+    let exe = build("prometheus_documented", &program.replace("Router::listen(\"0.0.0.0\", 8080)", &format!("Router::listen(\"0.0.0.0\", {SHOP_PORT})")));
     let mut child = Command::new(&exe).stdout(std::process::Stdio::piped()).spawn().expect("the service should start");
     let mut stdout = child.stdout.take().expect("piped");
     let mut said = Vec::new();

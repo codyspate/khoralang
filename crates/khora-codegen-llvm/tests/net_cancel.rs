@@ -141,7 +141,7 @@ fn mark() -> Int raises Oops {{ 1 }}
 /// What `Router::held_open` does, written out: take the port, register the
 /// close, then never reach a line that mentions it again.
 fn hold() -> () with {{ scope: Scope }} raises Oops {{
-  let server = acquire((listen_on({LISTENER_PORT})! catch {{ _ => -1 }}), fn s => shut(s));
+  let server = acquire((listen_on(\"0.0.0.0\", {LISTENER_PORT})! catch {{ _ => -1 }}), fn s => shut(s));
   if server == invalid_handle() {{
     print(\"the fiber could not bind, so this proves nothing\")
   }} else {{
@@ -172,7 +172,7 @@ fn serve(server: Int) -> () with {{ scope: Scope }} raises Oops {{
 fn the_port() -> () {{
   let f = Fiber::spawn(fn () => scoped(fn () => hold()!)!);
   Fiber::wait(f)! catch {{ Oops::Bad => () }};
-  let again = (listen_on({LISTENER_PORT})! catch {{ _ => -1 }});
+  let again = (listen_on(\"0.0.0.0\", {LISTENER_PORT})! catch {{ _ => -1 }});
   if again == invalid_handle() {{
     print(\"the port is still held\")
   }} else {{
@@ -183,7 +183,7 @@ fn the_port() -> () {{
 
 /// Left holding an accepted connection, with a peer watching.
 fn the_connection() -> () {{
-  let server = (listen_on({CONNECTION_PORT})! catch {{ _ => -1 }});
+  let server = (listen_on(\"0.0.0.0\", {CONNECTION_PORT})! catch {{ _ => -1 }});
   if server == invalid_handle() {{
     print(\"could not bind, so this proves nothing\")
   }} else {{
@@ -334,6 +334,7 @@ pub fn main() -> Int {{
       \"/stop\",
       SharedFn::of(fn r => stopping(r)!),
     ),
+    \"0.0.0.0\",
     {HANDLER_PORT},
   )! catch {{
     _ => print(\"the listener stopped\"),
@@ -351,7 +352,7 @@ pub fn main() -> Int {{
         .expect("the program should start");
     let mut stdout = child.stdout.take().expect("piped");
     let mut said = String::new();
-    if !wait_for(&mut stdout, &mut said, &format!("listening on {HANDLER_PORT}")) {
+    if !wait_for(&mut stdout, &mut said, &format!("listening on 0.0.0.0:{HANDLER_PORT}")) {
         let _ = child.kill();
         panic!("it never bound: {said}");
     }

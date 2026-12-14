@@ -564,7 +564,7 @@ pub fn main() raises HttpError + ChildFailed {
   Router::new()
     |> Router::post("/nest", SharedFn::of(take))
     |> Router::holding(1048576)
-    |> Router::listen(@PORT@)!
+    |> Router::listen("0.0.0.0", @PORT@)!
 }
 "#;
 

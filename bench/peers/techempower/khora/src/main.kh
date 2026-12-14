@@ -354,9 +354,9 @@ pub fn main() -> Int raises HttpError + EnvError + IoError + Unusable + ChildFai
       |> Router::get("/pipelined-queries", SharedFn::of(fn request => stamped(pipelined(pool, request))))
       |> Router::get("/fortunes", SharedFn::of(fn _request => stamped(fortunes(pool))));
     // Serving does not return; a refusal does, before anything is bound.
-    Router::listen_quietly(router, chosen)! catch {
+    Router::listen_quietly(router, "0.0.0.0", chosen)! catch {
       HttpError::Denied(_) => status = not_granted(chosen),
-      HttpError::BindFailed(port) => raise HttpError::BindFailed(port),
+      HttpError::BindFailed(address) => raise HttpError::BindFailed(address),
       HttpError::MalformedRequest(why) => raise HttpError::MalformedRequest(why),
     };
     status

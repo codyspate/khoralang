@@ -81,6 +81,31 @@ pub fn separator_source() -> (&'static str, String) {
     panic!("no `std/separator_*.kh` is selected for `{}`", khora_db::host_target())
 }
 
+/// Every `std` file `std::permissions` needs, for a test that compiles a
+/// hand-listed `std`: `permissions.kh` itself, `net/address.kh` (an
+/// interface in a `listen` grant is compared as an address), the host's
+/// separator module ([`separator_source`]) and `grants.kh`.
+///
+/// **What it prevents: one new import in `permissions.kh` breaking every
+/// hand-listed test at once.** `std::net::address` was such an import, and
+/// thirty `config` and `fs` tests stopped compiling on every runner with
+/// "cannot find module". The next one is added here, once.
+#[allow(dead_code)]
+pub fn permissions_files(db: &khora_db::KhoraDatabase, dir: &Path) -> Vec<khora_db::SourceFile> {
+    let std = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("std");
+    let read = |name: &str| {
+        let path = std.join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    };
+    let (separator, text) = separator_source();
+    vec![
+        khora_db::SourceFile::new(db, dir.join("permissions.kh"), read("permissions.kh")),
+        khora_db::SourceFile::new(db, dir.join("address.kh"), read("net/address.kh")),
+        khora_db::SourceFile::new(db, dir.join(separator), text),
+        khora_db::SourceFile::new(db, dir.join("grants.kh"), read("grants.kh")),
+    ]
+}
+
 /// The cargo target directory this test's artifacts were built into: where
 /// `khora` and every `libkhora_rt.a` cargo wrote are.
 ///

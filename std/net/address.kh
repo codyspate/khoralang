@@ -1,0 +1,248 @@
+module std::net::address;
+
+import std::core::{Eq, List, Option, Show};
+
+//! IP addresses, read from text.
+//!
+//! **What this prevents: an address compared as a string.** `[::1]` and
+//! `[0:0::1]` are one address and two strings; `0.0.0.0` and `0.0.0.00` are
+//! one string apart and only one of them is an address. A permission that
+//! compares text either refuses the first pair or, worse, is talked round by
+//! the second. Read here, an address is its value: [`Ip::of`] answers `None`
+//! for anything that is not exactly an address, and two readings of one
+//! address are `Eq`.
+//!
+//! The grammar is the one Rust's `std::net::IpAddr` reads, so that a grant
+//! the compiler checked and the address the program binds are read alike:
+//!
+//! - **IPv4** is four decimal parts, 0 to 255, separated by dots, with **no
+//!   leading zero**: `inet_aton` reads `010` as octal 8, so a part with a
+//!   leading zero is refused rather than guessed at. No shorter forms
+//!   (`127.1`), no hexadecimal.
+//! - **IPv6** is eight groups of one to four hexadecimal digits, in either
+//!   case, with at most one `::` standing for one or more zero groups, and
+//!   an optional dotted IPv4 address as the last two groups
+//!   (`::ffff:127.0.0.1`). No brackets, no zone (`%eth0`), no port.
+//!
+//! Nothing is trimmed: a space before or after is not an address.
+//!
+//! **An IPv4-mapped IPv6 address is an IPv6 address.** `::ffff:127.0.0.1`
+//! and `127.0.0.1` are not equal here, though a dual-stack socket may
+//! deliver the one as the other. A caller deciding whether something is
+//! allowed reads that as two addresses, which can only refuse more.
+
+/// An IP address, as its value rather than its spelling.
+derive(Show, Eq)
+pub type Ip =
+  /// An IPv4 address: its four octets, most significant first.
+  | V4(octets: List<Int>)
+  /// An IPv6 address: its eight 16-bit groups, most significant first.
+  | V6(groups: List<Int>);
+
+impl Ip {
+  /// `text` as an address, or `None` if it is not exactly one.
+  ///
+  /// The grammar is on this module's page. `localhost` is a name, not an
+  /// address, and is `None` here like every other name.
+  pub fn of(text: String) -> Option<Ip> {
+    let length = String::byte_length(text);
+    match quad_at(text, 0) {
+      Option::Some(read) =>
+        if read.end == length { Option::Some(Ip::V4(read.parts)) } else { Option::None },
+      Option::None => v6_of(text),
+    }
+  }
+
+  /// The address's bytes in network order: four for IPv4, sixteen for IPv6.
+  ///
+  /// The order a `sockaddr` holds them in.
+  pub fn octets(self) -> List<Int> {
+    match self {
+      Ip::V4(octets) => octets,
+      Ip::V6(groups) => List::flat_map(groups, fn group => List::Cons(Int::shr(group, 8), List::Cons(Int::and(group, 255), List::Nil))),
+    }
+  }
+
+  /// Whether this is an IPv6 address.
+  pub fn is_v6(self) -> Bool {
+    match self {
+      Ip::V4(_) => false,
+      Ip::V6(_) => true,
+    }
+  }
+}
+
+/// Parts read from `text` and the index just past the last of them.
+type Parts = { parts: List<Int>, end: Int };
+
+/// A number read from `text` and the index just past its last digit.
+type Number = { value: Int, end: Int };
+
+/// The groups of an IPv6 address read up to the first thing that is not
+/// one, how many there are, and whether the last two were a dotted IPv4
+/// address.
+type Groups = { groups: List<Int>, count: Int, end: Int, dotted: Bool };
+
+/// A dotted IPv4 address starting at `at`, and where it ends. `None` if
+/// what starts there is not one; what follows it is the caller's business.
+fn quad_at(text: String, at: Int) -> Option<Parts> {
+  let mut parts: List<Int> = List::Nil;
+  let mut position = at;
+  let mut index = 0;
+  let mut failed = false;
+  while !failed && index < 4 {
+    let start = if index == 0 { position } else if byte_is(text, position, 46) { position + 1 } else { -1 };
+    let part = if start < 0 { Option::None } else { number(text, start, 10, 3, zero_prefix: false) };
+    match part {
+      Option::Some(read) =>
+        if read.value > 255 {
+          failed = true
+        } else {
+          parts = List::Cons(read.value, parts);
+          position = read.end;
+          index = index + 1
+        },
+      Option::None => failed = true,
+    }
+  };
+  if failed { Option::None } else { Option::Some({ parts: List::reverse(parts), end: position }) }
+}
+
+/// `text` as an IPv6 address, all of it, or `None`.
+///
+/// The head is read up to a `::`; the tail after it fills the groups the
+/// `::` leaves, and the `::` stands for at least one zero group. A dotted
+/// IPv4 address may close either half, never stand before the `::`.
+fn v6_of(text: String) -> Option<Ip> {
+  let length = String::byte_length(text);
+  let head = groups_at(text, 0, 8);
+  if head.count == 8 {
+    if head.end == length { Option::Some(Ip::V6(head.groups)) } else { Option::None }
+  } else if head.dotted || !byte_is(text, head.end, 58) || !byte_is(text, head.end + 1, 58) {
+    Option::None
+  } else {
+    let tail = groups_at(text, head.end + 2, 8 - (head.count + 1));
+    if tail.end != length {
+      Option::None
+    } else {
+      let filler = zeros(8 - head.count - tail.count);
+      Option::Some(Ip::V6(List::concat(head.groups, List::concat(filler, tail.groups))))
+    }
+  }
+}
+
+/// Up to `most` colon-separated groups starting at `at`.
+///
+/// A dotted IPv4 address is tried first wherever two groups are still
+/// free, and ends the run when it is read. A colon is consumed only along
+/// with the group after it, so a run stops in front of a `::`.
+fn groups_at(text: String, at: Int, most: Int) -> Groups {
+  let mut groups: List<Int> = List::Nil;
+  let mut count = 0;
+  let mut position = at;
+  let mut dotted = false;
+  let mut going = true;
+  while going && count < most {
+    let start = if count == 0 { position } else if byte_is(text, position, 58) { position + 1 } else { -1 };
+    if start < 0 {
+      going = false
+    } else {
+      let quad = if count < most - 1 { quad_at(text, start) } else { Option::None };
+      match quad {
+        Option::Some(read) => {
+          groups = List::Cons(pair(read.parts, 2), List::Cons(pair(read.parts, 0), groups));
+          count = count + 2;
+          position = read.end;
+          dotted = true;
+          going = false
+        },
+        Option::None =>
+          match number(text, start, 16, 4, zero_prefix: true) {
+            Option::Some(read) => {
+              groups = List::Cons(read.value, groups);
+              count = count + 1;
+              position = read.end
+            },
+            Option::None => going = false,
+          },
+      }
+    }
+  };
+  { groups: List::reverse(groups), count: count, end: position, dotted: dotted }
+}
+
+/// The 16-bit group made of the octets at `at` and `at + 1` of `octets`.
+fn pair(octets: List<Int>, at: Int) -> Int {
+  let high = match List::nth(octets, at) { Option::Some(n) => n, Option::None => 0 };
+  let low = match List::nth(octets, at + 1) { Option::Some(n) => n, Option::None => 0 };
+  high * 256 + low
+}
+
+/// `count` zeros.
+fn zeros(count: Int) -> List<Int> {
+  let mut out: List<Int> = List::Nil;
+  let mut left = count;
+  while left > 0 {
+    out = List::Cons(0, out);
+    left = left - 1
+  };
+  out
+}
+
+/// A number of at most `most` digits in `radix` (10 or 16) starting at
+/// `at`, or `None` if no digit starts there, if more than `most` follow, or
+/// if it has a leading zero and `zero_prefix` is false.
+fn number(text: String, at: Int, radix: Int, most: Int, zero_prefix: Bool) -> Option<Number> {
+  match digit(text, at, radix) {
+    Option::None => Option::None,
+    Option::Some(first) => {
+      let mut value = first;
+      let mut count = 1;
+      let mut position = at + 1;
+      let mut too_long = false;
+      let mut going = true;
+      while going {
+        match digit(text, position, radix) {
+          Option::None => going = false,
+          Option::Some(next) =>
+            if count >= most {
+              too_long = true;
+              going = false
+            } else {
+              value = value * radix + next;
+              count = count + 1;
+              position = position + 1
+            },
+        }
+      };
+      if too_long || (!zero_prefix && first == 0 && count > 1) {
+        Option::None
+      } else {
+        Option::Some({ value: value, end: position })
+      }
+    },
+  }
+}
+
+/// The digit at `at` in `radix` (10 or 16), if there is one.
+fn digit(text: String, at: Int, radix: Int) -> Option<Int> {
+  if at < 0 || at >= String::byte_length(text) {
+    Option::None
+  } else {
+    let b = U8::to_int(String::byte(text, at));
+    if b >= 48 && b <= 57 {
+      Option::Some(b - 48)
+    } else if radix == 16 && b >= 97 && b <= 102 {
+      Option::Some(b - 87)
+    } else if radix == 16 && b >= 65 && b <= 70 {
+      Option::Some(b - 55)
+    } else {
+      Option::None
+    }
+  }
+}
+
+/// Whether the byte at `at` is `wanted`; false past either end.
+fn byte_is(text: String, at: Int, wanted: Int) -> Bool {
+  at >= 0 && at < String::byte_length(text) && U8::to_int(String::byte(text, at)) == wanted
+}
