@@ -121,7 +121,7 @@ pub fn main() raises HttpError + ChildFailed {
     |> Router::get(\"/slow\", SharedFn::of(slow))
     |> Router::get(\"/raise\", SharedFn::of(fn req => raising(req)! catch { _ => Response::text(500, \"raised\") }))
     |> Router::get(\"/trap\", SharedFn::of(trapping))
-    |> Router::listen(@PORT@)!
+    |> Router::listen(\"0.0.0.0\", @PORT@)!
 }
 ";
 

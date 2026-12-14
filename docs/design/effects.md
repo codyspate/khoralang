@@ -127,7 +127,7 @@ pub fn main() {
   with { ledger: live_ledger, ai: live_classifier, scope: Scope::root } {
     Router::new()
     |> Router::post("/analyze/:id", handle)
-    |> Router::listen(8080)
+    |> Router::listen("0.0.0.0", 8080)
   }
 }
 ```
@@ -284,7 +284,7 @@ pub fn main() {
   } {
     Router::new()
     |> Router::post("/analyze/:id", handle)
-    |> Router::listen(8080)
+    |> Router::listen("0.0.0.0", 8080)
   }
 }
 ```
@@ -310,7 +310,7 @@ pub context Production {
 
 pub fn main() {
   with Production {
-    Router::new() |> Router::post("/analyze/:id", handle) |> Router::listen(8080)
+    Router::new() |> Router::post("/analyze/:id", handle) |> Router::listen("0.0.0.0", 8080)
   }
 }
 ```

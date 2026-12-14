@@ -1250,7 +1250,7 @@ import std::net::socket::{SocketError, connect_to, listen_on, receive, start};
 @LOCAL_PORT@
 
 fn bound(port: Int) -> String raises SocketError {
-  let socket = listen_on(port)!;
+  let socket = listen_on("0.0.0.0", port)!;
   if socket < 0 { "failed" } else { "listening ${Int::to_string(local_port(socket))}" }
 }
 
@@ -1474,7 +1474,7 @@ import std::net::socket::{SocketError, listen_on, shut, start};
 @LOCAL_PORT@
 
 fn bound(port: Int) -> String raises SocketError {
-  let socket = listen_on(port)!;
+  let socket = listen_on("0.0.0.0", port)!;
   if socket < 0 {
     "${Int::to_string(port)} failed"
   } else {
@@ -1542,14 +1542,14 @@ import std::net::tls::{TlsError};
 fn quietly() -> String raises HttpError + ChildFailed {
   Router::new()
     |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
-    |> Router::listen_quietly(@PORT@)!;
+    |> Router::listen_quietly("0.0.0.0", @PORT@)!;
   "quietly served"
 }
 
 fn loudly() -> String raises HttpError + ChildFailed {
   Router::new()
     |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
-    |> Router::listen(@PORT@)!;
+    |> Router::listen("0.0.0.0", @PORT@)!;
   "loudly served"
 }
 
@@ -1557,7 +1557,7 @@ fn secured() -> String raises HttpError + TlsError + ChildFailed {
   scoped(fn () =>
     Router::new()
       |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
-      |> Router::listen_tls(@PORT@, @CERT@, @KEY@)!)!;
+      |> Router::listen_tls("0.0.0.0", @PORT@, @CERT@, @KEY@)!)!;
   "tls served"
 }
 

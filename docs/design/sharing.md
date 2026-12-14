@@ -226,7 +226,7 @@ nothing special said anywhere about routers:
 ```khora
 Router::new()
   |> Router::post("/analyze/:id", SharedFn::of(fn request => handle(request)!))
-  |> Router::listen(8080)!
+  |> Router::listen("0.0.0.0", 8080)!
 ```
 
 The wrapper does not exist at runtime: `of` returns its argument and `call` is

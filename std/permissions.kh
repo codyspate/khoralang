@@ -1,6 +1,7 @@
 module std::permissions;
 
 import std::core::{Eq, List, Option, Split};
+import std::net::address::{Ip};
 import std::permissions::grants::{fs_read, fs_write};
 import std::permissions::separator::{backslash_separates};
 
@@ -364,31 +365,42 @@ fn host_matches(grant: String, asked: Split) -> Bool {
 
 /// Whether any grant in `[permissions] listen` lets this program bind
 /// `address`, which is `<interface>:<port>` as the program binds it:
-/// `0.0.0.0:8080`, or `[::1]:9000` for an IPv6 interface, with port `0` for
-/// one the operating system chooses.
+/// `127.0.0.1:8080`, `0.0.0.0:8080`, or `[::1]:9000` for an IPv6 interface,
+/// with port `0` for one the operating system chooses.
 ///
-/// **Matched as bound, not as meant.** `std::net::socket::listen_on(8080)`
-/// binds every IPv4 interface, so it asks about `0.0.0.0:8080`, which `8080`
-/// covers.
+/// **Matched as bound, not as meant.**
+/// `std::net::socket::listen_on("0.0.0.0", 8080)` binds every IPv4
+/// interface, so it asks about `0.0.0.0:8080`.
 ///
-/// A manifest entry is a port (`8080`), a range (`8000-8099`), `0`, or `*`.
-/// **Port `0` is covered by `0` or a `*` alone**,
-/// never by a number or a range: the port the operating system picks can be
-/// any of them, so a grant of `8080` that also covered port 0 would let the
-/// program listen wherever it was handed.
+/// A manifest entry is a port (`8080`), a range (`8000-8099`), `0`, or `*`,
+/// any of them after an interface (`127.0.0.1:8080`, `[::1]:8000-8099`,
+/// `127.0.0.1:*`) or alone. **An entry with no interface covers every
+/// address**; one with an interface covers that address and no other.
 ///
-/// An entry naming an interface (`127.0.0.1:9000`, `[::1]:*`) is read here
-/// -- it covers that interface's address -- but no manifest can hold one: a
-/// listener binds every interface, so one would grant nothing, and a manifest
-/// refuses it when it loads. The shape is read so that this and the compiler
-/// agree about it for when one interface can be bound.
+/// **The interface is compared as an address, never as text.** Both sides
+/// are read by `std::net::address::Ip::of`, so `[::1]` and `[0:0::1]` are one
+/// address, and anything that is not exactly an address covers nothing and
+/// is covered by nothing narrower than `*`: `127.0.0.1.nip.io`, `127.`, a
+/// padded ` 127.0.0.1`, `0.0.0.00`. A comparison by prefix or by text would
+/// have read some of those as the loopback grant they resemble.
+///
+/// **A wildcard is its own address.** `0.0.0.0` and `::` are covered by an
+/// entry naming them or by one with no interface, and by nothing else: a
+/// grant for `127.0.0.1` does not cover binding `0.0.0.0`, which would
+/// answer on every interface. `0.0.0.0` and `::` do not cover each other,
+/// and an IPv4-mapped address (`[::ffff:127.0.0.1]`) is not the IPv4 address
+/// it maps.
+///
+/// **Port `0` is covered by `0` or a `*` alone**, never by a number or a
+/// range: the port the operating system picks can be any of them, so a grant
+/// of `8080` that also covered port 0 would let the program listen wherever
+/// it was handed.
 ///
 /// An entry that is none of those shapes covers nothing. A manifest refuses
 /// one when it loads, so this only matters for a list that reached `std`
-/// some other way. An interface is compared as written: `[::1]` and
-/// `[0:0::1]` are one address and two different entries. **`*` covers any
-/// address, even one that is not a port on an interface** -- `0.0.0.0:70000`
-/// -- so a program with no table binds exactly what it did without one.
+/// some other way. **`*` covers any address, even one that is not a port on
+/// an interface** -- `0.0.0.0:70000` -- so a program with no table binds
+/// exactly what it did without one.
 ///
 /// `granted_listen` in `khora-manifest` answers the same question for the
 /// compiler, and the two are tested against one table.
@@ -400,20 +412,20 @@ pub fn granted_listen(grants: List<String>, address: String) -> Bool {
 }
 
 /// An address split into the interface and the port, both read.
-type Bound = { interface: String, port: Int };
+type Bound = { interface: Ip, port: Int };
 
 /// `address` as an interface and a port, if it is `<interface>:<port>`.
 fn bound_address(address: String) -> Option<Bound> {
   match split_interface(address) {
     Option::None => Option::None,
     Option::Some(parts) =>
-      if !is_interface(parts.head) {
-        Option::None
-      } else {
-        match port_number(parts.rest) {
-          Option::None => Option::None,
-          Option::Some(port) => Option::Some({ interface: parts.head, port: port }),
-        }
+      match interface_of(parts.head) {
+        Option::None => Option::None,
+        Option::Some(interface) =>
+          match port_number(parts.rest) {
+            Option::None => Option::None,
+            Option::Some(port) => Option::Some({ interface: interface, port: port }),
+          },
       },
   }
 }
@@ -425,8 +437,11 @@ fn listen_matches(grant: String, bound: Bound) -> Bool {
   } else {
     match split_interface(grant) {
       Option::Some(parts) =>
-        is_interface(parts.head) && parts.head == bound.interface
-        && (parts.rest == "*" || ports_cover(parts.rest, bound.port)),
+        match interface_of(parts.head) {
+          Option::Some(interface) =>
+            Eq::eq(interface, bound.interface) && (parts.rest == "*" || ports_cover(parts.rest, bound.port)),
+          Option::None => false,
+        },
       Option::None =>
         !has_any(grant, ":[]") && ports_cover(grant, bound.port),
     }
@@ -474,27 +489,29 @@ fn split_interface(text: String) -> Option<Split> {
   }
 }
 
-/// Whether `text` is an interface a `listen` entry may name: a dotted IPv4
-/// address, four parts each 0 to 255 with no leading zero, or an IPv6
-/// address in brackets. A name is not one: a listener binds an address.
-fn is_interface(text: String) -> Bool {
+/// The address an interface in a `listen` entry or a bound address names:
+/// an IPv4 address as written, or an IPv6 address in brackets. `None` for
+/// anything else, a name included: a listener binds an address.
+///
+/// **The brackets decide the family.** `[1.2.3.4]` is not an IPv6 address
+/// and `::1` without brackets is not an interface, so no spelling is read as
+/// both.
+fn interface_of(text: String) -> Option<Ip> {
   let length = String::byte_length(text);
   if String::starts_with(text, "[") {
-    length > 2 && String::ends_with(text, "]")
-    && String::contains(String::slice(text, 1, length - 1), ":")
-    && all_bytes(String::slice(text, 1, length - 1), fn b => is_hex(b) || b == 58 || b == 46)
+    if length > 2 && String::ends_with(text, "]") {
+      match Ip::of(String::slice(text, 1, length - 1)) {
+        Option::Some(ip) => if Ip::is_v6(ip) { Option::Some(ip) } else { Option::None },
+        Option::None => Option::None,
+      }
+    } else {
+      Option::None
+    }
   } else {
-    let parts = String::split(text, ".");
-    List::length(parts) == 4 && List::all(parts, fn part => is_octet(part))
-  }
-}
-
-/// Whether `part` is one part of a dotted IPv4 address: 0 to 255, with no
-/// leading zero.
-fn is_octet(part: String) -> Bool {
-  match decimal(part) {
-    Option::Some(value) => value <= 255,
-    Option::None => false,
+    match Ip::of(text) {
+      Option::Some(ip) => if Ip::is_v6(ip) { Option::None } else { Option::Some(ip) },
+      Option::None => Option::None,
+    }
   }
 }
 
@@ -533,11 +550,6 @@ fn all_bytes(text: String, wanted: (U8) -> Bool) -> Bool {
     at = at + 1;
   };
   at == length
-}
-
-/// Whether `b` is a hexadecimal digit.
-fn is_hex(b: U8) -> Bool {
-  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
 }
 
 /// `name:port` split at the **last** colon, with an empty `rest` for no port.

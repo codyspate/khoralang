@@ -664,14 +664,14 @@ fn check_refuses_a_network_grant_with_an_empty_port() {
     assert!(output.contains("`[::1]:`") && output.contains("`[::1]:*`"), "{output}");
 }
 
-/// **`khora check` refuses a `listen` entry that names an interface, and its
-/// advice is a shape that loads.** The path this closes: `localhost:8080`
-/// was refused with advice to write `127.0.0.1:8080`, which loaded, passed
-/// `khora check`, and was refused at run time, because a listener binds
-/// every interface and so never asks about loopback. Each interface shape
-/// is refused here, under `deny`, and the port the advice offers passes.
+/// **`khora check` accepts a `listen` entry that names an address, and
+/// refuses one that names its interface by a name, with advice that loads.**
+/// A listener binds an address -- `listen_on("localhost", ..)` binds
+/// `127.0.0.1` -- so `localhost:8080` is a grant no bind ever asks about;
+/// the advice is the address it binds. Each address shape loads under
+/// `deny`, and so does the advice.
 #[test]
-fn check_refuses_a_listen_entry_that_names_an_interface() {
+fn check_accepts_a_listen_entry_that_names_an_address_and_refuses_a_name() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
     let app = tmp.path().join("app");
     write(&app.join("src").join("main.kh"), "module app::main;\n\npub fn main() -> Int { 0 }\n");
@@ -680,19 +680,20 @@ fn check_refuses_a_listen_entry_that_names_an_interface() {
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[permissions]\ndefault = \"deny\"\nlisten = [\"{entry}\"]\n"
         ))
     };
-    for entry in ["localhost:8080", "127.0.0.1:8080", "0.0.0.0:8080", "[::1]:*"] {
+    for entry in ["127.0.0.1:8080", "0.0.0.0:8080", "[::1]:*", "[::]:8000-8099", "8080"] {
+        write(&app.join("khora.toml"), &manifest(entry));
+        let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check"]);
+        assert!(ok, "`{entry}` should load:\n{output}");
+    }
+    for entry in ["localhost:8080", "127.0.0.1.nip.io:8080", "0.0.0.00:8080"] {
         write(&app.join("khora.toml"), &manifest(entry));
         let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check"]);
         assert!(!ok, "`{entry}` should be refused:\n{output}");
         assert!(output.contains("permissions.listen"), "{output}");
         assert!(output.contains(&format!("`{entry}`")), "names the entry:\n{output}");
-        assert!(output.contains("every interface"), "says why:\n{output}");
-        assert!(output.contains("`8080`") && output.contains("`8000-8099`"), "offers the shapes:\n{output}");
-        assert!(!output.contains("`127.0.0.1:9000`"), "offers no interface shape:\n{output}");
+        assert!(output.contains("as an address"), "says why:\n{output}");
+        assert!(output.contains("`127.0.0.1:8080`"), "offers the address shape:\n{output}");
     }
-    write(&app.join("khora.toml"), &manifest("8080"));
-    let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check"]);
-    assert!(ok, "the advice, `8080`, should load:\n{output}");
 }
 
 /// A program that tries `listen_on` on port 0 and then on port 1 -- which
@@ -702,7 +703,7 @@ const LISTENS: &str = "module main;\n\n\
      import std::core::{print};\n\
      import std::net::socket::{SocketError, listen_on, shut, start};\n\n\
      fn tried(port: Int) -> String raises SocketError {\n\
-     \x20 let socket = listen_on(port)!;\n\
+     \x20 let socket = listen_on(\"0.0.0.0\", port)!;\n\
      \x20 shut(socket);\n\
      \x20 if socket < 0 { \"failed\" } else { \"bound\" }\n\
      }\n\n\
@@ -741,6 +742,103 @@ fn a_listen_grant_reaches_the_built_program() {
         if table.is_empty() {
             assert!(!text.contains("Denied"), "{name}: no table refuses nothing:\n{text}");
         }
+    }
+}
+
+/// **A `listen` grant naming an address lets the program bind that address
+/// and no other**, through the whole path: the manifest, the grants
+/// `khora run` writes into the program, and `std::permissions` at run time.
+///
+/// Under `127.0.0.1:<port>`, `localhost` is the same address and binds; the
+/// wildcard, the IPv4-mapped form and `::1` are refused with the address as
+/// bound; another port on the granted address is refused; and look-alikes
+/// that are not addresses bind nothing at all, without a grant being asked.
+/// Under `[::1]:*`, a second spelling of `::1` binds.
+#[cfg(feature = "llvm")]
+#[test]
+fn an_address_grant_lets_the_program_bind_exactly_that_address() {
+    let port = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        free.local_addr().expect("an address").port()
+    };
+    let program = |tries: &[(&str, u16)]| {
+        let calls: String = tries
+            .iter()
+            .map(|(address, port)| {
+                format!("  print(\"{address} {port} \" + (tried(\"{address}\", {port})! catch {{ e => \"${{e}}\" }}));\n")
+            })
+            .collect();
+        format!(
+            "module main;\n\n\
+             import std::core::{{print}};\n\
+             import std::net::socket::{{SocketError, invalid_handle, listen_on, shut, start}};\n\n\
+             fn tried(address: String, port: Int) -> String raises SocketError {{\n\
+             \x20 let socket = listen_on(address, port)!;\n\
+             \x20 if socket == invalid_handle() {{ \"failed\" }} else {{ shut(socket); \"bound\" }}\n\
+             }}\n\n\
+             pub fn main() -> Int {{\n\
+             \x20 start();\n\
+             {calls}\
+             \x20 0\n\
+             }}\n"
+        )
+    };
+    let run = |name: &str, grant: &str, tries: &[(&str, u16)]| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("a src directory");
+        std::fs::write(
+            root.join("khora.toml"),
+            pinned(&format!(
+                "[package]\nname = \"binds\"\nversion = \"0.1.0\"\n\n[permissions]\ndefault = \"deny\"\nlisten = [\"{grant}\"]\n"
+            )),
+        )
+        .expect("a manifest");
+        std::fs::write(root.join("src").join("main.kh"), program(tries)).expect("a source file");
+        ran(&root)
+    };
+
+    let other = port.wrapping_add(1).max(1);
+    let text = run(
+        "perm_listen_address",
+        &format!("127.0.0.1:{port}"),
+        &[
+            ("127.0.0.1", port),
+            ("localhost", port),
+            ("0.0.0.0", port),
+            ("::ffff:127.0.0.1", port),
+            ("::1", port),
+            ("127.0.0.1", other),
+            ("127.0.0.1.nip.io", port),
+            ("0.0.0.00", port),
+            (" 127.0.0.1", port),
+        ],
+    );
+    for line in [
+        format!("127.0.0.1 {port} bound"),
+        format!("localhost {port} bound"),
+        format!("0.0.0.0 {port} SocketError::Denied(0.0.0.0:{port})"),
+        format!("::ffff:127.0.0.1 {port} SocketError::Denied([::ffff:127.0.0.1]:{port})"),
+        format!("::1 {port} SocketError::Denied([::1]:{port})"),
+        format!("127.0.0.1 {other} SocketError::Denied(127.0.0.1:{other})"),
+        format!("127.0.0.1.nip.io {port} failed"),
+        format!("0.0.0.00 {port} failed"),
+        format!(" 127.0.0.1 {port} failed"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "expected {line:?}:\n{text}");
+    }
+
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped the IPv6 half: this machine cannot bind ::1");
+        return;
+    }
+    let text = run("perm_listen_address_v6", "[::1]:*", &[("::1", port), ("0:0::1", port), ("127.0.0.1", port)]);
+    for line in [
+        format!("::1 {port} bound"),
+        format!("0:0::1 {port} bound"),
+        format!("127.0.0.1 {port} SocketError::Denied(127.0.0.1:{port})"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "expected {line:?}:\n{text}");
     }
 }
 

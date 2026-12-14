@@ -155,7 +155,7 @@ pub fn main() -> Int raises HttpError + ChildFailed + EnvError {
         Router::new()
           |> Router::post("/webhook", SharedFn::of(fn request =>
             with { clock: Clock::real() } { receive(keys, request) }))
-          |> Router::listen(8080)!;
+          |> Router::listen("0.0.0.0", 8080)!;
         0
       },
     }

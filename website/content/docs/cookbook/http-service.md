@@ -35,7 +35,7 @@ pub fn main()
   Router::new()
     |> Router::get("/health", SharedFn::of(health))
     |> Router::get("/hello", SharedFn::of(hello))
-    |> Router::listen(8080)!
+    |> Router::listen("0.0.0.0", 8080)!
 }
 ```
 
@@ -46,6 +46,27 @@ fn hello(request: Request) -> Response
 ```
 
 `SharedFn::of` certifies the handler for the router's concurrent serving boundary. The router can then invoke the handler from request fibers without turning the handler into a special async type.
+
+## Choose the address it answers on
+
+`Router::listen` takes the address to bind before the port. `"0.0.0.0"`
+answers on every IPv4 interface, which is what a service in a container
+wants; `"::"` answers on every interface of both families; and `"127.0.0.1"`
+or `"localhost"` answers this machine only, which is what an admin or
+metrics port wants:
+
+```khora
+Router::new()
+  |> Router::get("/metrics", SharedFn::of(metrics))
+  |> Router::listen("127.0.0.1", 9090)!
+```
+
+An IPv6 address goes without brackets (`"::1"`). Nothing is looked up: a host
+name other than `localhost` binds nothing and raises `HttpError::BindFailed`.
+Once bound, the server prints `listening on 127.0.0.1:9090`, with the port it
+got, so port `0` prints the one the operating system chose. Under
+`[permissions] listen`, a grant for `127.0.0.1:9090` lets this bind and no
+other address; [Capabilities](/docs/reference/capabilities/) has the rules.
 
 ## Read request data once it reaches the handler
 
@@ -167,7 +188,7 @@ pub fn main()
 
   Router::new()
     |> Router::get("/hello", SharedFn::of(fn request => greet(visits, request)))
-    |> Router::listen(8080)!
+    |> Router::listen("0.0.0.0", 8080)!
 }
 ```
 
@@ -220,7 +241,7 @@ together — and answers `413` past it, before the handler runs.
 Router::new()
   |> Router::holding(1048576)
   |> Router::post("/documents", SharedFn::of(store))
-  |> Router::listen(8080)!
+  |> Router::listen("0.0.0.0", 8080)!
 ```
 
 The default is a policy about how much an unauthenticated client may make a
@@ -263,7 +284,7 @@ let server = Fiber::spawn(fn () =>
         Shared::set(stop, true);
         Response::text(200, "stopping")
       }))
-    |> Router::listen(port)!);
+    |> Router::listen("0.0.0.0", port)!);
 
 loop {
   clock.sleep(50);
@@ -334,7 +355,7 @@ Ask the fiber instead. `Fiber::finished` answers without waiting, which is the
 one question a supervisor loop needs:
 
 ```khora
-let server = Fiber::spawn(fn () => Router::listen(router, port)!);
+let server = Fiber::spawn(fn () => Router::listen(router, "0.0.0.0", port)!);
 
 loop {
   clock.sleep(50);
@@ -417,7 +438,7 @@ A service that would rather stop on the first bug opts out:
 Router::new()
   |> Router::uncontained
   |> Router::get("/", SharedFn::of(index))
-  |> Router::listen(8080)!
+  |> Router::listen("0.0.0.0", 8080)!
 ```
 
 With that, a trap in a handler ends the process with status 134, taking every

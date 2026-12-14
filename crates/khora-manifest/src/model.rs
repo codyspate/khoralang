@@ -980,13 +980,21 @@ fn empty_port(grants: &[String]) -> Option<String> {
 }
 
 /// Whether any of `grants` lets a program bind `address`, which is
-/// `<interface>:<port>` as the program binds it: `0.0.0.0:8080`, or
-/// `[::1]:9000` for an IPv6 interface, with port `0` for one the operating
-/// system chooses.
+/// `<interface>:<port>` as the program binds it: `127.0.0.1:8080`,
+/// `0.0.0.0:8080`, or `[::1]:9000` for an IPv6 interface, with port `0` for
+/// one the operating system chooses.
 ///
-/// **Matched as bound, not as meant.** `std::net::socket::listen_on(8080)`
-/// binds every IPv4 interface, so it asks about `0.0.0.0:8080`, which `8080`
-/// covers.
+/// **Matched as bound, not as meant.**
+/// `std::net::socket::listen_on("0.0.0.0", 8080)` binds every IPv4
+/// interface, so it asks about `0.0.0.0:8080`.
+///
+/// **An entry with no interface covers every address; one with an
+/// interface covers that address and no other**, compared as an address
+/// ([`interface_of`]) and never as text: `[::1]` and `[0:0::1]` are one
+/// address, and `127.0.0.1.nip.io`, `127.`, a padded ` 127.0.0.1` and
+/// `0.0.0.00` are none. **A wildcard is its own address**: a grant for
+/// `127.0.0.1` does not cover `0.0.0.0`, `0.0.0.0` and `::` do not cover each
+/// other, and `[::ffff:127.0.0.1]` is not `127.0.0.1`.
 ///
 /// **Port `0` is covered by `0` or a `*` alone.** Not by `8080`, and not by
 /// `1-65535`: the port the operating system picks can be any of them, so a
@@ -995,13 +1003,7 @@ fn empty_port(grants: &[String]) -> Option<String> {
 ///
 /// An entry that is not a port, a range, an interface and ports, or `*`
 /// covers nothing, so a list that reached this some other way than a
-/// manifest is not read more widely than it says. An interface entry is read
-/// -- `127.0.0.1:9000` covers that address -- though no manifest can hold one
-/// ([`unreadable_listen_entry`] refuses it, because `std` binds every
-/// interface); the shape stays read so that `std` and this crate agree about
-/// it for the day a program can bind one. An interface is compared as
-/// written: `[::1]` and `[0:0::1]` are the same address and different
-/// entries. **`*` covers any
+/// manifest is not read more widely than it says. **`*` covers any
 /// address, even one that is not a port on an interface** -- `0.0.0.0:70000`
 /// -- so a program with no table binds exactly what it did without one.
 ///
@@ -1019,11 +1021,11 @@ pub fn granted_listen(grants: &[String], address: &str) -> bool {
 }
 
 /// One `listen` entry, read.
-enum ListenEntry<'a> {
+enum ListenEntry {
     /// `*`: any interface, any port, port 0 included.
     Anything,
     /// A port or ports, on one interface or (`None`) on any.
-    On { interface: Option<&'a str>, ports: ListenPorts },
+    On { interface: Option<std::net::IpAddr>, ports: ListenPorts },
 }
 
 /// The ports half of a `listen` entry.
@@ -1047,18 +1049,15 @@ impl ListenPorts {
 }
 
 /// A `listen` entry read, or `None` for one that is none of the shapes.
-fn listen_entry(text: &str) -> Option<ListenEntry<'_>> {
+fn listen_entry(text: &str) -> Option<ListenEntry> {
     if text == "*" {
         return Some(ListenEntry::Anything);
     }
     let (interface, ports) = match split_interface(text) {
-        Some((interface, ports)) => (Some(interface), ports),
+        Some((interface, ports)) => (Some(interface_of(interface)?), ports),
         None if text.contains([':', '[', ']']) => return None,
         None => (None, text),
     };
-    if interface.is_some_and(|i| !is_interface(i)) {
-        return None;
-    }
     let ports = if ports == "*" && interface.is_some() {
         ListenPorts::Every
     } else if let Some((low, high)) = ports.split_once('-') {
@@ -1074,12 +1073,9 @@ fn listen_entry(text: &str) -> Option<ListenEntry<'_>> {
 }
 
 /// `address` as `(interface, port)`, if it is `<interface>:<port>`.
-fn bound_address(address: &str) -> Option<(&str, u32)> {
+fn bound_address(address: &str) -> Option<(std::net::IpAddr, u32)> {
     let (interface, port) = split_interface(address)?;
-    if !is_interface(interface) {
-        return None;
-    }
-    Some((interface, port_number(port)?))
+    Some((interface_of(interface)?, port_number(port)?))
 }
 
 /// `text` split into the interface before its port and what follows the
@@ -1094,20 +1090,20 @@ fn split_interface(text: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Whether `text` is an interface a `listen` entry may name: a dotted IPv4
-/// address, each of its four parts 0 to 255 with no leading zero, or an IPv6
-/// address in brackets. A name is not one: a listener binds an address, and
-/// what a name resolves to is a question for whoever answers it.
-fn is_interface(text: &str) -> bool {
-    if let Some(inner) = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        return inner.contains(':')
-            && inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+/// The address an interface names: an IPv4 address as written, or an IPv6
+/// address in brackets. `None` for anything else, a name included: a
+/// listener binds an address, and what a name resolves to is a question for
+/// whoever answers it.
+///
+/// Read by `std::net`'s own parsers, whose grammar `std::net::address` in
+/// the standard library copies: no leading zero in an IPv4 part, no zone,
+/// nothing trimmed. **The brackets decide the family**, so `[1.2.3.4]` is
+/// not an interface and no spelling is read as both.
+fn interface_of(text: &str) -> Option<std::net::IpAddr> {
+    match text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(std::net::IpAddr::V6),
+        None => text.parse::<std::net::Ipv4Addr>().ok().map(std::net::IpAddr::V4),
     }
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|part| {
-            part.len() <= 3 && decimal(part).is_some_and(|value| value <= 255)
-        })
 }
 
 /// A port, 0 to 65535, written in decimal with no sign and no leading zero.
@@ -1126,35 +1122,34 @@ fn decimal(text: &str) -> Option<u32> {
 }
 
 /// Why a `listen` entry cannot be accepted, if one of them is not a port, a
-/// range, `0` or `*`.
+/// range, `0` or `*`, alone or after an interface.
 ///
-/// **What it prevents: a grant that grants nothing, silently.** `8000-80` and
-/// `70000` say a port nobody has. An entry naming an interface --
-/// `127.0.0.1:9000`, `[::1]:*`, and `0.0.0.0:8080` too -- is refused as well,
-/// though [`granted_listen`] can read one: `std` binds every IPv4 interface,
-/// so every listener asks about `0.0.0.0:<port>`, and `127.0.0.1:9000` would
-/// load, pass `khora check` and match nothing the program does. `0.0.0.0:`
-/// would match, and says only what the bare port says in a shape that invites
-/// writing another address. Refusing these costs nothing a program can do
-/// today; when one interface can be bound, accepting them breaks no manifest.
+/// **What it prevents: a grant that grants nothing, silently.** `8000-80`
+/// and `70000` say a port nobody has; `localhost:8080` names an interface
+/// by a name, which no bind is ever asked about, since a listener binds an
+/// address (`listen_on("localhost", ..)` binds `127.0.0.1`); `0.0.0.00:8080`
+/// is not an address at all. Each would load, pass `khora check` and match
+/// nothing the program does.
 ///
 /// Refused when the manifest loads, under `allow` as under `deny`, naming the
 /// entry and the shapes that work, the same way a `network` grant with an
 /// empty port is.
 fn unreadable_listen_entry(grants: &[String]) -> Option<String> {
     const SHAPES: &str = "Write a port (`8080`), a range (`8000-8099`), `0` for a port the operating \
-                          system chooses, or `*` for any port. A port is 0 to 65535, and a range starts \
-                          at 1";
+                          system chooses, or `*` for any port, alone for every address or after one \
+                          address (`127.0.0.1:8080`, `[::1]:*`). A port is 0 to 65535, and a range \
+                          starts at 1";
     grants.iter().find_map(|g| {
-        if g.contains([':', '[', ']']) {
-            Some(format!(
-                "`{g}` names an interface. A listening socket binds every interface, so a grant \
-                 names a port and nothing else. {SHAPES}"
-            ))
-        } else if listen_entry(g).is_none() {
-            Some(format!("`{g}` is not a port this program may listen on. {SHAPES}"))
-        } else {
-            None
+        if listen_entry(g).is_some() {
+            return None;
+        }
+        match split_interface(g) {
+            Some((interface, _)) if interface_of(interface).is_none() => Some(format!(
+                "`{g}` does not name its interface as an address. A listening socket binds an \
+                 address, written as one: `127.0.0.1`, `0.0.0.0`, or an IPv6 address in brackets \
+                 (`[::1]`). {SHAPES}"
+            )),
+            Some(_) | None => Some(format!("`{g}` is not a port this program may listen on. {SHAPES}")),
         }
     })
 }

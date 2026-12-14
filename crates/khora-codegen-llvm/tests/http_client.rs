@@ -527,7 +527,7 @@ fn serve() -> () {{
   let router = Router::new()
     |> Router::get("/greet/:name", SharedFn::of(fn r => greet(r)))
     |> Router::post("/echo", SharedFn::of(fn r => echo(r)));
-  Router::listen(router, {port})! catch {{
+  Router::listen(router, "0.0.0.0", {port})! catch {{
     _ => print("the server stopped"),
   }}
 }}

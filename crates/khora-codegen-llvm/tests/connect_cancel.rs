@@ -31,7 +31,7 @@
 use crate::harness;
 
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -136,14 +136,20 @@ pub(crate) struct NeverAnswering {
 /// this would then pass or fail for a reason that has nothing to do with
 /// canceling a connect.
 pub(crate) fn never_answering() -> NeverAnswering {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    never_answering_on("127.0.0.1".parse().expect("an address"), 0).expect("127.0.0.1 can be bound")
+}
+
+/// [`never_answering`] on `ip` and `port` (0 for any free one), or `None`
+/// when that cannot be bound: no IPv6 on this machine, or the port taken.
+fn never_answering_on(ip: IpAddr, port: u16) -> Option<NeverAnswering> {
+    let listener = TcpListener::bind((ip, port)).ok()?;
     let address: SocketAddr = listener.local_addr().expect("an address");
     let mut filled = Vec::new();
     for _ in 0..1000 {
         match TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
             Ok(stream) => filled.push(stream),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                return NeverAnswering { port: address.port(), _listener: listener, _filled: filled };
+                return Some(NeverAnswering { port: address.port(), _listener: listener, _filled: filled });
             }
             Err(e) => panic!(
                 "a connect to a full backlog failed with {e} after {} succeeded, rather than \
@@ -153,6 +159,212 @@ pub(crate) fn never_answering() -> NeverAnswering {
         }
     }
     panic!("a thousand connects all went through, so the backlog never filled");
+}
+
+/// `::1` never answering and a live listener on `127.0.0.1`, on one port:
+/// `localhost`, which names both, then has a first family that drops
+/// packets and a second that answers. `None`, saying why, on a machine
+/// without IPv6 loopback.
+fn a_dead_first_family() -> Option<(NeverAnswering, TcpListener)> {
+    for _ in 0..20 {
+        let Some(dead) = never_answering_on("::1".parse().expect("an address"), 0) else {
+            eprintln!("skipped: this machine cannot bind ::1, so `localhost` has no IPv6 family to race");
+            return None;
+        };
+        if let Ok(live) = TcpListener::bind(("127.0.0.1", dead.port)) {
+            return Some((dead, live));
+        }
+    }
+    panic!("no port was free on both ::1 and 127.0.0.1 in twenty tries");
+}
+
+/// Answers every connection `live` gets with a one-line HTTP response once
+/// the request has arrived, on a thread of its own, until the test ends.
+fn answering_http(live: TcpListener) {
+    std::thread::spawn(move || {
+        for stream in live.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            });
+        }
+    });
+}
+
+/// **A name whose first address drops packets connects through its second
+/// in about the attempt delay**, for `connect_by` and for an HTTP call.
+///
+/// `localhost` with `::1` silent and `127.0.0.1` answering. Before the race,
+/// the addresses were tried one at a time, so both calls sat on `::1` until
+/// their 5 s deadline. Now the second address is dialed 250 ms after the
+/// first: each call must take at least most of that, which shows `::1` was
+/// tried first, and under a second, which shows the race. Both backends.
+#[test]
+fn a_name_whose_first_address_is_silent_connects_through_the_second() {
+    let Some((dead, live)) = a_dead_first_family() else { return };
+    let port = dead.port;
+    answering_http(live);
+    let source = format!(
+        r#"module main;
+import std::core::{{Result, print}};
+import std::net::http::{{Answer, Call, CallError, HttpClient}};
+import std::net::socket::{{SocketError, connect_by, shut, start}};
+
+extern fn khora_monotonic_millis() -> Int;
+
+fn timed(name: String, began: Int, worked: Bool) -> () {{
+  let took = khora_monotonic_millis() - began;
+  print("${{name}} ${{worked}} raced ${{took >= 200 && took < 1000}}");
+  if took < 200 || took >= 1000 {{ print("${{name}} took ${{took}} ms") }};
+}}
+
+pub fn main() -> Int {{
+  if start() {{}} else {{ print("no sockets") }};
+  let began = khora_monotonic_millis();
+  let handle = connect_by("localhost", {port}, khora_monotonic_millis() + 5000)! catch {{ e => {{ print("${{e}}"); -1 }} }};
+  if handle >= 0 {{ shut(handle) }};
+  timed("connect_by", began, handle >= 0);
+  let asked = khora_monotonic_millis();
+  let answered = with {{ http: HttpClient::within(5000) }} {{
+    match http.send(Call::get("http://localhost:{port}/")) {{
+      Result::Ok(answer) => Answer::ok(answer),
+      Result::Err(why) => {{ print(why.show()); false }},
+    }}
+  }};
+  timed("http", asked, answered);
+  0
+}}
+"#
+    );
+    let exe = build("connect_happy_eyeballs", &source);
+    for backend in BACKENDS {
+        let ran = run(&exe, backend, PATIENCE);
+        assert!(!ran.hung, "`{backend}`: still running after {PATIENCE:?}: {}{}", ran.stdout, ran.stderr);
+        assert_eq!(
+            ran.stdout,
+            "connect_by true raced true\nhttp true raced true\n",
+            "`{backend}`: {}",
+            ran.stderr
+        );
+        assert_eq!(ran.code, Some(0), "`{backend}`: {}", ran.stderr);
+    }
+}
+
+/// How many descriptors process `pid` has open.
+#[cfg(target_os = "linux")]
+fn descriptors(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |entries| entries.count())
+}
+
+/// **A fiber canceled in the middle of a race stops at once and closes
+/// every attempt in flight**, on both backends.
+///
+/// Both of `localhost`'s addresses drop packets, so 400 ms in there are two
+/// pending connects, one per family. The descriptors are counted from
+/// outside, in `/proc/<pid>/fd`: two more than before the race while it
+/// runs -- which shows both attempts were really in flight -- and none more
+/// once the cancel has landed. A race that closed only its newest attempt
+/// would leave one behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_mid_race_closes_every_attempt() {
+    let Some((dead6, live)) = a_dead_first_family() else { return };
+    let port = dead6.port;
+    drop(live);
+    let dead4 = never_answering_on("127.0.0.1".parse().expect("an address"), port)
+        .expect("127.0.0.1 was free on this port a moment ago");
+    let source = format!(
+        r#"module main;
+import std::core::{{Fiber, Shared, print}};
+import std::clock::{{Clock}};
+import std::net::socket::{{connect_by, connect_to, start}};
+
+extern fn khora_monotonic_millis() -> Int;
+
+fn dial(dialing: Shared<Bool>) -> () {{
+  Shared::set(dialing, true);
+  let c = connect_to("localhost", {port})! catch {{ _ => -1 }};
+  print("TAIL connect_to returned ${{c}}");
+}}
+
+fn warm() -> () {{
+  let _ = connect_by("localhost", {port}, khora_monotonic_millis() + 100)! catch {{ _ => -1 }};
+}}
+
+pub fn main() -> Int {{
+  if start() {{}} else {{ print("no sockets") }};
+  with {{ clock: Clock::real() }} {{
+    // A race that times out first, on a fiber of its own as the measured one
+    // will be, so what the runtime keeps for good -- the scheduler's
+    // reactor, the lookup threads -- exists before anything is counted.
+    let w = Fiber::spawn(fn () => warm());
+    Fiber::wait(w);
+    print("ready");
+    clock.sleep(500);
+    let dialing = Shared::of(false);
+    let f = Fiber::spawn(fn () => dial(dialing));
+    while !Shared::get(dialing) {{ clock.sleep(5) }};
+    clock.sleep(400);
+    print("racing");
+    clock.sleep(500);
+    let began = khora_monotonic_millis();
+    Fiber::cancel(f);
+    Fiber::wait(f);
+    let took = khora_monotonic_millis() - began;
+    print("stopped ${{Fiber::canceled(f)}} within a second ${{took < 1000}}");
+    print("done");
+    clock.sleep(500);
+  }};
+  0
+}}
+"#
+    );
+    let exe = build("connect_cancel_mid_race", &source);
+    for backend in BACKENDS {
+        let mut child = Command::new(&exe)
+            .env("KHORA_FIBERS", backend)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the program should run");
+        let pid = child.id();
+        let mut lines = std::io::BufReader::new(child.stdout.take().expect("piped"));
+        let mut said = Vec::new();
+        let mut counts = Vec::new();
+        let started = Instant::now();
+        loop {
+            let mut line = String::new();
+            use std::io::BufRead;
+            if lines.read_line(&mut line).unwrap_or(0) == 0 || started.elapsed() > PATIENCE {
+                break;
+            }
+            let line = line.trim_end().to_string();
+            if line == "ready" || line == "racing" || line == "done" {
+                counts.push(descriptors(pid));
+            } else {
+                said.push(line);
+            }
+        }
+        let _ = child.kill();
+        let status = child.wait().expect("reaping");
+        let _keep = &dead4;
+        assert_eq!(said, ["stopped true within a second true"], "`{backend}`: {status:?}");
+        let [before, racing, after] = counts[..] else {
+            panic!("`{backend}`: the program did not reach every count: {counts:?} {said:?}")
+        };
+        assert_eq!(racing, before + 2, "`{backend}`: two attempts should be in flight 400 ms in");
+        assert_eq!(after, before, "`{backend}`: the canceled race left attempts open");
+    }
 }
 
 /// The program both connect tests share: a dialer parked in `connect_to`, a

@@ -14,6 +14,21 @@ it will behave differently now.
 
 ### Breaking
 
+- `std::net::socket::listen_on` takes the address to bind before the port:
+  `listen_on("0.0.0.0", 8080)` for what `listen_on(8080)` did, `"127.0.0.1"`
+  or `"localhost"` for loopback only, `"::"` for every interface of both
+  families, or one interface's address; an IPv6 address goes without
+  brackets. `Router::listen`, `Router::listen_quietly`, `Router::listen_tls`
+  and `Router::bound` take the same `address` before `port`. Nothing is
+  looked up: a name other than `localhost`, or an address written any way
+  but exactly, binds nothing. `HttpError::BindFailed` carries the
+  `<address>:<port>` that failed, as a `String`, rather than the port.
+- `[permissions] listen` checks the address as bound as well as the port.
+  `SocketError::Denied` and `HttpError::Denied` from a listen name that
+  address: `127.0.0.1:8080`, `[::1]:8080`, or `0.0.0.0:8080` as before for a
+  program that binds every interface. An entry with no address covers every
+  address, so existing manifests grant what they did.
+
 - Only the package being built may make a real capability. In a package that
   is a dependency of the build, naming `Clock::real`, `SecureRandom::real`,
   `Random::real`, `Env::real`, `FsRead::real`, `FsWrite::real`,
@@ -450,6 +465,19 @@ it will behave differently now.
 
 ### Fixed
 
+- A connect to a name whose first address dropped packets waited on that
+  address until its deadline, and an `HttpClient` call through it did the
+  same, even when the next address would have answered at once: on a
+  network with broken IPv6, every call to a dual-stack name timed out. A
+  connect races the name's addresses (RFC 8305, Happy Eyeballs): IPv6 first,
+  the families alternating, the next address dialed 250 ms after the one
+  before it or as soon as that one fails, the first to connect winning and
+  every other attempt closed. A canceled or timed-out race closes every
+  attempt it opened.
+- `Router::listen` printed `listening on 0` for port `0`, a port nobody could
+  dial. It prints `listening on <address>:<port>` with the port the operating
+  system chose.
+
 - `Float::to_string` writes a double outside `0.000001` up to below `1e21`
   with an exponent -- `1e300`, `1e-7`, `5e-324` -- the shortest digits that
   read back, as JavaScript writes them. It answered `"?"` for a double whose
@@ -764,6 +792,17 @@ it will behave differently now.
   holding the build.
 
 ### Added
+
+- `[permissions] listen` entries may name an address before the port:
+  `127.0.0.1:8080`, `127.0.0.1:8000-8099`, `[::1]:*`, `[::]:9000`. An entry
+  with an address covers that address only, compared as an address, so
+  `[::1]` and `[0:0::1]` are one entry; binding `0.0.0.0` or `::` needs an
+  entry naming that wildcard or one with no address. An entry whose address
+  is a name, or not written exactly as one, is refused when the manifest
+  loads, naming it.
+- `std::net::socket::local_port(handle)`, the port a listening or connected
+  socket is bound to, for both families; the port the operating system
+  chose for a `listen_on(address, 0)`.
 
 - Sandboxed plugins, experimental. `khora build --plugin` (target
   `wasm32-khora-plugin`) builds a library as a WebAssembly module that a host

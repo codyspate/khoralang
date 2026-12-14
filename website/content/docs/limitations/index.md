@@ -43,8 +43,10 @@ language rule, a supported feature, and unfinished work.
 - [The permission table is not a sandbox](#the-permission-table-is-not-a-sandbox):
   it limits a program you trust, per program rather than per package; a
   symbolic link swapped between the check and the open is not caught, a grant
-  that names a link moves with it, a hard link is not followed, and a
-  listening socket binds every interface, so `listen` grants ports only.
+  that names a link moves with it, and a hard link is not followed.
+- [A listener binds an address, never a name](#binding-an-address-and-dialing-a-name),
+  and a connect to a name races its addresses with a fixed delay and no
+  memory of which family worked.
 
 ## Target coverage
 
@@ -351,14 +353,36 @@ has the whole model. What it leaves open:
   on every file operation.
 - **`std::net::tls::upgrade`** secures a socket the program already has, so
   it dials nothing and checks no grant; the connect that made the socket did.
-- **A listening socket binds every IPv4 interface**, and `[permissions]
-  listen` names ports only. A program cannot bind one interface -- loopback
-  alone, say -- so a grant cannot be narrowed to one either; an entry naming
-  an interface is refused when the manifest loads. Binding one interface,
-  and granting it, is planned.
 
 For code you do not trust, run it in a separate process, a container or a
 virtual machine, and give that boundary only what the code may have.
+
+## Binding an address and dialing a name
+
+- **A listener binds an address, never a name.** `listen_on` and
+  `Router::listen` take an IPv4 address, an IPv6 address without brackets,
+  `0.0.0.0` or `::` for every interface, or `localhost`, which is
+  `127.0.0.1`. Any other name binds nothing: nothing is looked up. A
+  service that should listen on "whatever `db.internal` is" resolves it
+  itself and passes the address.
+- **`::` takes IPv4 as well only where the system allows one socket both
+  families.** Linux, macOS and Windows do; a Linux kernel booted with IPv6
+  disabled binds nothing on `::`, and the bind fails.
+- **A `listen` grant compares addresses, not interfaces.** A grant for
+  `127.0.0.1:8080` does not cover `0.0.0.0:8080` or `[::ffff:127.0.0.1]:8080`,
+  even where those would answer on loopback too, and a grant cannot name an
+  interface by its name (`eth0`) or by a zone (`fe80::1%eth0`).
+- **A connect to a name races its addresses, Happy Eyeballs style, with a
+  fixed 250 ms delay.** IPv6 is tried first and the families alternate; the
+  next address is dialed 250 ms after the one before it, or at once when
+  that one fails. What is not done: there is no memory of which family
+  worked last time, so a network whose IPv6 drops packets pays the 250 ms
+  on every connect to a name with an IPv6 address (one that refuses IPv6
+  outright pays nothing); the lookup itself is the system
+  resolver's, run on a pool thread, and answers both families at once, so
+  there is no wait for one family's answer; and the addresses within a
+  family keep the resolver's order. A connect to an address written as one
+  dials only that address.
 
 ## What a signal does, and the three shapes it does not reach
 

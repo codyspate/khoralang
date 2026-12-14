@@ -463,7 +463,8 @@ The grants are compiled into the binary rather than read at run time. A file the
 `HttpClient::send` once the URL is parsed, `std::net::socket`'s `connect_to`
 and `connect_by`, and `std::net::tls`'s `connect` and `connect_by`.
 
-**`listen` is the other direction: the ports the program may listen on.**
+**`listen` is the other direction: the addresses and ports the program may
+listen on.**
 `std::net::socket::listen_on` checks it before a socket is made, and
 `Router::listen`, `Router::listen_quietly`, `Router::listen_tls` and
 `Router::bound` all bind through `listen_on`, so all of them are refused the
@@ -473,30 +474,44 @@ same way and nothing is bound. The two keys do not cover each other: a host in
 ```toml
 [permissions]
 default = "deny"
-listen = ["8080"]                    # this port
+listen = ["8080"]                    # this port, on any address
+# listen = ["127.0.0.1:9090"]        # this port, on loopback only
+# listen = ["[::1]:*"]               # any port, on IPv6 loopback only
 # listen = ["8000-8099"]             # a range
 # listen = ["1024-65535"]            # any port an unprivileged process can bind
 # listen = ["0"]                     # a port the operating system chooses
 ```
 
-A listening socket binds every IPv4 interface, so a grant names a port and
-nothing else. An entry that names an interface -- `127.0.0.1:9000`,
-`[::1]:9000`, `0.0.0.0:8080` -- is refused when the manifest loads, as is
-`localhost:8080`, and so is anything else that is not a port, a range, `0`
-or `*`; the refusal names the entry and the shapes that work. **Port `0`**
+A listener binds the address it is given -- `listen_on("127.0.0.1", 9090)`,
+`Router::listen(router, "0.0.0.0", 8080)` -- and the grant is checked against
+that address and port. **An entry with no address covers every address; one
+with an address covers that address only**, compared as an address rather
+than as text: `[::1]` and `[0:0::1]` are one entry, and an entry whose address
+is not exactly one -- `localhost:8080`, `127.0.0.1.nip.io:8080`,
+`0.0.0.00:8080` -- is refused when the manifest loads, as is anything else
+that is not a port, a range, `0` or `*`, alone or after an address; the
+refusal names the entry and the shapes that work. `listen_on("localhost", ..)`
+binds `127.0.0.1`, so `127.0.0.1:8080` is its grant.
+
+**Answering on every interface takes a grant that says so.** Binding
+`0.0.0.0` or `::` is covered by an entry naming that wildcard or by one with
+no address, never by a grant for one address: `127.0.0.1:8080` does not let a
+program answer on `0.0.0.0:8080`. `0.0.0.0` and `::` do not cover each other,
+and `[::ffff:127.0.0.1]` is not `127.0.0.1`. **Port `0`**
 asks the operating system to choose one, which can be any port, so it is
 granted by `0` or by `*` and never by a specific port or a range. A range
 starts at 1. Under `default = "deny"` a table with no `listen` key grants no
-port; with `default = "allow"`, or no table, any port may be bound.
+port; with `default = "allow"`, or no table, any address and port may be
+bound.
 
 **A program whose port is the operator's choice** -- read from `PORT`, say
 -- grants the range the operator may choose from, often `1024-65535`, and
 catches the refusal to say which port and which key:
 
 ```khora
-Router::listen(router, port)! catch {
+Router::listen(router, "0.0.0.0", port)! catch {
   HttpError::Denied(_) => eprint("port ${Int::to_string(port)} is not in [permissions] listen in khora.toml"),
-  HttpError::BindFailed(p) => raise HttpError::BindFailed(p),
+  HttpError::BindFailed(address) => raise HttpError::BindFailed(address),
   HttpError::MalformedRequest(why) => raise HttpError::MalformedRequest(why),
 }
 ```
@@ -546,7 +561,7 @@ A denial is its own error case, separate from the ordinary failure, because the 
 | a host over HTTP | `CallError::Denied(host)` | `[permissions] network` |
 | a host over TLS | `TlsError::Denied(host)` | `[permissions] network` |
 | a host over a raw socket | `SocketError::Denied(host)` | `[permissions] network` |
-| a port to listen on | `SocketError::Denied(address)`, or `HttpError::Denied(address)` from a `Router` | `[permissions] listen` |
+| an address and port to listen on | `SocketError::Denied(address)`, or `HttpError::Denied(address)` from a `Router` | `[permissions] listen` |
 | a path on disk | `IoError::Denied(path)` | `[permissions.fs]` |
 | a program | `ProcessError::Denied(program)` | `[permissions] process` |
 
@@ -554,9 +569,10 @@ A denial is its own error case, separate from the ordinary failure, because the 
 refused host cannot be mistaken for a connection: `Denied` for a host the
 manifest does not grant, `Unreachable` for one that could not be reached, and
 `TimedOut` for a `connect_by` whose deadline passed. The handle they answer is
-always a connected socket. `listen_on` raises `SocketError::Denied` for a port
-the manifest does not grant; a port the operating system will not bind, or
-one outside 0 to 65535, is answered with `invalid_handle()`.
+always a connected socket. `listen_on` raises `SocketError::Denied` for an
+address and port the manifest does not grant; an address and port the
+operating system will not bind, a port outside 0 to 65535, or an address that
+is not one, is answered with `invalid_handle()`.
 
 **`SocketError::Denied` prints the same from a connect and a listen**:
 `Denied(0.0.0.0:8080)` does not say which key refused it. The call does --

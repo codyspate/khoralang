@@ -57,10 +57,32 @@ fn listen_manifest(entries: &str, default: &str) -> Result<Manifest, String> {
 
 /// **Every shape a `listen` entry may take loads**, and each is kept as
 /// written: a port, a range, `0` for a port the operating system chooses,
-/// and `*`.
+/// and `*`, alone or after an address -- IPv4, or IPv6 in brackets, in any
+/// spelling of it.
 #[test]
 fn every_listen_entry_shape_loads() {
-    for entry in ["8080", "8000-8099", "0", "*", "65535", "1-65535", "1024-65535"] {
+    for entry in [
+        "8080",
+        "8000-8099",
+        "0",
+        "*",
+        "65535",
+        "1-65535",
+        "1024-65535",
+        "127.0.0.1:9000",
+        "127.0.0.1:*",
+        "127.0.0.1:0",
+        "127.0.0.1:8000-8099",
+        "0.0.0.0:8080",
+        "0.0.0.0:*",
+        "[::1]:9000",
+        "[::1]:*",
+        "[::]:*",
+        "[::1]:80-90",
+        "[0:0:0:0:0:0:0:1]:9000",
+        "[::ffff:127.0.0.1]:80",
+        "[FD00::1]:80",
+    ] {
         let manifest = listen_manifest(&format!("\"{entry}\""), "default = \"deny\"\n")
             .unwrap_or_else(|why| panic!("`{entry}` should load: {why}"));
         assert_eq!(
@@ -71,41 +93,45 @@ fn every_listen_entry_shape_loads() {
     }
 }
 
-/// The shapes a refusal offers, and the interface shapes it must not: an
-/// entry naming an interface loads nowhere, so advice to write one would
-/// send the reader from one refusal to the next.
-fn assert_offers_only_ports(entry: &str, why: &str) {
+/// The shapes a refusal offers: every one of them loads, so the advice
+/// sends the reader to an entry that works.
+fn assert_offers_the_shapes(entry: &str, why: &str) {
     let advice = why.replacen(&format!("`{entry}`"), "", 1);
-    for shape in ["`8080`", "`8000-8099`", "`0`", "`*`"] {
+    for shape in ["`8080`", "`8000-8099`", "`0`", "`*`", "`127.0.0.1:8080`", "`[::1]:*`"] {
         assert!(advice.contains(shape), "`{entry}`: offers {shape}: {why}");
-    }
-    for shape in ["`127.0.0.1:9000`", "`[::1]:9000`", "`0.0.0.0:*`"] {
-        assert!(!advice.contains(shape), "`{entry}`: does not offer {shape}: {why}");
     }
 }
 
-/// **An entry naming an interface is refused when the manifest loads**,
-/// `0.0.0.0` included, under `allow` as under `deny`.
+/// **An entry whose interface is not exactly an address is refused when the
+/// manifest loads**, under `allow` as under `deny`, and says the interface
+/// is the problem.
 ///
-/// What it prevents: a grant that loads, passes `khora check`, and can never
-/// grant anything. `std` binds every interface, so a listener asks about
-/// `0.0.0.0:<port>` whatever the program meant, and `127.0.0.1:9000` would
-/// match nothing it does. `0.0.0.0:9000` would match, and is refused too: it
-/// says the same as `9000` in a shape that invites writing another address.
+/// What it prevents: a grant that loads, passes `khora check`, and grants
+/// nothing -- or, read by prefix or as text, grants the wrong thing. A
+/// listener binds an address, so `localhost:8080` is a name no bind is asked
+/// about; the rest are look-alikes of a loopback or wildcard grant that are
+/// not addresses at all: a public wildcard-DNS name, a truncated address,
+/// padding, a leading zero (which `inet_aton` reads as octal), an IPv4
+/// address in IPv6 brackets, a zone.
 #[test]
-fn an_interface_entry_is_refused_at_load() {
+fn an_interface_that_is_not_an_address_is_refused_at_load() {
     for entry in [
-        "127.0.0.1:9000",
-        "127.0.0.1:*",
-        "127.0.0.1:0",
-        "127.0.0.1:8000-8099",
-        "0.0.0.0:8080",
-        "0.0.0.0:*",
-        "0.0.0.0:0",
-        "[::1]:9000",
-        "[::1]:*",
-        "[::]:*",
-        "[::1]:80-90",
+        "localhost:8080",
+        "127.0.0.1.nip.io:8080",
+        "127.:8080",
+        " 127.0.0.1:8080",
+        "127.0.0.1 :8080",
+        "0.0.0.00:8080",
+        "00.0.0.0:8080",
+        "127.1:8080",
+        "[127.0.0.1]:8080",
+        "[fe80::1%eth0]:80",
+        "[ ::1]:80",
+        "1.2.3:80",
+        "256.0.0.1:80",
+        "01.2.3.4:80",
+        "[]:80",
+        "*:8080",
     ] {
         for default in ["default = \"deny\"\n", "default = \"allow\"\n", ""] {
             let why = listen_manifest(&format!("\"8080\", \"{entry}\""), default)
@@ -113,8 +139,8 @@ fn an_interface_entry_is_refused_at_load() {
                 .unwrap_or_else(|| panic!("`{entry}` should be refused under `{default}`"));
             assert!(why.contains("permissions.listen"), "`{entry}`: {why}");
             assert!(why.contains(&format!("`{entry}`")), "`{entry}`: names the entry: {why}");
-            assert!(why.contains("every interface"), "`{entry}`: says why: {why}");
-            assert_offers_only_ports(entry, &why);
+            assert!(why.contains("as an address"), "`{entry}`: says the interface is the problem: {why}");
+            assert_offers_the_shapes(entry, &why);
         }
     }
 }
@@ -123,15 +149,14 @@ fn an_interface_entry_is_refused_at_load() {
 /// naming the entry and the shapes that work. Under `allow` as under
 /// `deny`: an entry nobody can read is a mistake whatever the default is.
 ///
-/// Each of these is a different way to be wrong: a host name where an
-/// interface goes, a port past 65535, a range written backwards or one that
-/// takes in port 0 (which is the operating system's choice, not a port), a
-/// sign, an IPv6 address without its brackets, a `:` with nothing after it,
-/// and `*` standing in for an interface.
+/// Each of these is a different way to be wrong: a host name with no port,
+/// a port past 65535, a range written backwards or one that takes in port 0
+/// (which is the operating system's choice, not a port), a sign, an IPv6
+/// address without its brackets or with no port, a `:` with nothing after
+/// it, and something after the brackets that is not a port.
 #[test]
 fn a_malformed_listen_entry_is_refused_at_load() {
     for entry in [
-        "localhost:8080",
         "example.com",
         "65536",
         "99999",
@@ -142,13 +167,8 @@ fn a_malformed_listen_entry_is_refused_at_load() {
         "::1:9000",
         "[::1]",
         "127.0.0.1:",
-        "*:8080",
         "",
         "8080-",
-        "1.2.3:80",
-        "256.0.0.1:80",
-        "01.2.3.4:80",
-        "[]:80",
         "[::1]x:80",
         "80 ",
     ] {
@@ -158,7 +178,7 @@ fn a_malformed_listen_entry_is_refused_at_load() {
                 .unwrap_or_else(|| panic!("`{entry}` should be refused"));
             assert!(why.contains("permissions.listen"), "`{entry}`: {why}");
             assert!(why.contains(&format!("`{entry}`")), "`{entry}`: names the entry: {why}");
-            assert_offers_only_ports(entry, &why);
+            assert_offers_the_shapes(entry, &why);
         }
     }
 }
@@ -190,20 +210,21 @@ fn binds(patterns: &[&str], address: &str) -> bool {
     granted_listen(&owned(patterns), address)
 }
 
-/// **Matched as bound.** `listen_on(port)` binds every IPv4 interface, so
-/// the address asked about is `0.0.0.0:<port>`: a bare port covers it, an
-/// interface entry covers only its own interface, and port 0 -- a port the
-/// operating system chooses -- is covered by `0` or a `*` and never by a
-/// specific port or a range.
+/// **Matched as bound.** A listener asks about the address it binds: a bare
+/// port covers it on any address, an interface entry covers only its own
+/// address, and port 0 -- a port the operating system chooses -- is covered
+/// by `0` or a `*` and never by a specific port or a range.
 #[test]
 fn a_listen_grant_is_matched_against_the_address_as_bound() {
     assert!(binds(&["8080"], "0.0.0.0:8080"));
+    assert!(binds(&["8080"], "127.0.0.1:8080"));
+    assert!(binds(&["8080"], "[::1]:8080"), "a bare port covers IPv6 addresses too");
     assert!(!binds(&["8080"], "0.0.0.0:8081"));
     assert!(binds(&["8000-8099"], "0.0.0.0:8000"));
     assert!(binds(&["8000-8099"], "0.0.0.0:8099"));
     assert!(!binds(&["8000-8099"], "0.0.0.0:8100"));
     assert!(binds(&["0.0.0.0:*"], "0.0.0.0:443"));
-    assert!(!binds(&["127.0.0.1:9000"], "0.0.0.0:9000"), "another interface");
+    assert!(!binds(&["127.0.0.1:9000"], "0.0.0.0:9000"), "a specific address does not cover the wildcard");
     assert!(binds(&["127.0.0.1:9000"], "127.0.0.1:9000"));
     assert!(binds(&["0"], "0.0.0.0:0"));
     assert!(!binds(&["0"], "0.0.0.0:8080"), "`0` is the OS's choice, not every port");
@@ -212,6 +233,29 @@ fn a_listen_grant_is_matched_against_the_address_as_bound() {
     assert!(binds(&["*"], "0.0.0.0:0"));
     assert!(binds(&["*"], "[::1]:9000"));
     assert!(!binds(&[], "0.0.0.0:8080"));
+}
+
+/// **An interface is compared as an address, never as text.** Two
+/// spellings of one address are one grant; an address that only looks like
+/// the granted one -- a name, padding, a leading zero, the IPv4-mapped form
+/// -- is refused, and so is the wildcard under a grant for one address.
+#[test]
+fn a_listen_interface_is_compared_as_an_address() {
+    assert!(binds(&["[::1]:9000"], "[0:0::1]:9000"), "two spellings of ::1");
+    assert!(binds(&["[0:0:0:0:0:0:0:1]:9000"], "[::1]:9000"));
+    assert!(binds(&["[FD00::1]:80"], "[fd00::1]:80"), "hexadecimal in either case");
+    assert!(binds(&["[::1.2.3.4]:80"], "[::102:304]:80"), "a dotted tail is two groups");
+    assert!(!binds(&["127.0.0.1:8080"], "127.0.0.1.nip.io:8080"), "a name that starts like the address");
+    assert!(!binds(&["127.0.0.1:8080"], "127.:8080"));
+    assert!(!binds(&["127.0.0.1:8080"], " 127.0.0.1:8080"), "padding");
+    assert!(!binds(&["0.0.0.0:8080"], "0.0.0.00:8080"), "a leading zero");
+    assert!(!binds(&["127.0.0.1:8080"], "[::ffff:127.0.0.1]:8080"), "the IPv4-mapped form");
+    assert!(!binds(&["[::ffff:127.0.0.1]:8080"], "127.0.0.1:8080"), "and the other way");
+    assert!(!binds(&["127.0.0.1:8080"], "0.0.0.0:8080"), "the wildcard needs a wildcard grant");
+    assert!(!binds(&["[::1]:8080"], "[::]:8080"));
+    assert!(!binds(&["0.0.0.0:8080"], "[::]:8080"), "the two wildcards are two addresses");
+    assert!(!binds(&["[::]:8080"], "0.0.0.0:8080"));
+    assert!(binds(&["[::]:8080"], "[::]:8080"));
 }
 
 fn host(patterns: &[&str], value: &str) -> bool {

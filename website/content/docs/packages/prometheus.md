@@ -75,7 +75,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
       |> Router::get("/orders", SharedFn::of(fn request => orders(meters, request)!))
       |> Router::post("/refunds", SharedFn::of(fn request => refunds(meters, request)!))
       |> mount(registry)!
-      |> Router::listen(8080)!
+      |> Router::listen("0.0.0.0", 8080)!
   }
 }
 ```

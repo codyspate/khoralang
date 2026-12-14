@@ -100,7 +100,7 @@ fn every_std_error_can_say_what_it_is() {
         "errors_show",
         r#"  print(CallError::TooLarge(4096).show());
   print(CallError::Denied("db.internal:5432").show());
-  print(HttpError::BindFailed(8080).show());
+  print(HttpError::BindFailed("0.0.0.0:8080").show());
   print(HttpError::MalformedRequest("no request line").show());
   print(EnvError::Denied("DATABASE_URL").show());
   print(IoError::NotFound("data/rates.csv").show());
@@ -113,7 +113,7 @@ fn every_std_error_can_say_what_it_is() {
         out,
         "CallError::TooLarge(4096)\n\
          CallError::Denied(db.internal:5432)\n\
-         HttpError::BindFailed(8080)\n\
+         HttpError::BindFailed(0.0.0.0:8080)\n\
          HttpError::MalformedRequest(no request line)\n\
          EnvError::Denied(DATABASE_URL)\n\
          IoError::NotFound(data/rates.csv)\n\
@@ -189,7 +189,7 @@ fn two_errors_can_be_compared() {
   print(same(IoError::NotFound("a") == IoError::NotFound("a")));
   print(same(IoError::NotFound("a") == IoError::Denied("a")));
   print(same(EnvError::Denied("A") == EnvError::Denied("A")));
-  print(same(HttpError::BindFailed(80) == HttpError::BindFailed(80)));
+  print(same(HttpError::BindFailed("0.0.0.0:80") == HttpError::BindFailed("0.0.0.0:80")));
   print(same(DbError::Rejected("x") == DbError::Rejected("x")));
   print(same(DbError::Rejected("x") == DbError::RolledBack("x")));"#,
     );

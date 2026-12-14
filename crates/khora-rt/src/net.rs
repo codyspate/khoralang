@@ -312,9 +312,11 @@ pub extern "C" fn khora_net_timed_out(socket: Socket) -> i32 {
 /// answer is dropped there. An address written as one (`127.0.0.1`, `::1`)
 /// is not looked up at all.
 ///
-/// Every resolved address is tried in the order the resolver gave, and the
-/// first that connects wins, as `TcpStream::connect` does. A cancel or the
-/// deadline ends the whole attempt, not just the address in hand.
+/// The addresses are raced, Happy Eyeballs style (RFC 8305; see [`race`]):
+/// IPv6 first and the families taking turns, the next address dialed 250 ms
+/// after the one before it unless that one has answered, and the first that
+/// connects wins; the rest are closed. A cancel or the deadline ends every
+/// attempt in flight, not just the newest.
 ///
 /// `at` is a reading of `khora_monotonic_millis`, or negative for no deadline.
 /// The deadline bounds connecting only: the socket that comes back carries
@@ -408,25 +410,179 @@ pub(crate) fn connect_by(
     port: u16,
     deadline: Option<std::time::Instant>,
 ) -> Result<Socket, Gave> {
-    let addresses = resolve(name, port, deadline)?;
-    for address in &addresses {
-        match connect_one(address, deadline) {
-            // **A connection made for a fiber that was canceled meanwhile is
-            // closed here.** Its caller will stop at its next cancellation
-            // point holding a plain handle nothing has registered, and the
-            // socket leaks: a loopback connect completes without waiting, so
-            // no wait was there to see the cancel.
-            Ok(socket) if crate::current::current(|f| f.gives_up_waiting()) => {
-                raw_close(socket);
-                return Err(Gave::Stopped);
-            }
-            Ok(socket) => return Ok(socket),
-            // The next address, as `TcpStream::connect` would.
-            Err(Gave::Up) => continue,
-            Err(stopped @ (Gave::Stopped | Gave::TimedOut)) => return Err(stopped),
+    let addresses = interleaved(resolve(name, port, deadline)?);
+    match race(&addresses, ATTEMPT_DELAY, deadline) {
+        // **A connection made for a fiber that was canceled meanwhile is
+        // closed here.** Its caller will stop at its next cancellation
+        // point holding a plain handle nothing has registered, and the
+        // socket leaks: a loopback connect completes without waiting, so
+        // no wait was there to see the cancel.
+        Ok(socket) if crate::current::current(|f| f.gives_up_waiting()) => {
+            raw_close(socket);
+            Err(Gave::Stopped)
+        }
+        answer => answer,
+    }
+}
+
+/// How long one connect attempt has before the next address is tried beside
+/// it: RFC 8305's "Connection Attempt Delay", at the value it recommends.
+///
+/// **What it bounds: the cost of an address that never answers.** One tried
+/// alone holds its caller until the kernel gives up, about two minutes on
+/// Linux; raced, it costs this and the next address is already dialing. On
+/// Windows it is also the cost of a refused loopback connect, which Winsock
+/// retries for about two seconds before saying so.
+pub(crate) const ATTEMPT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `addresses` in the order to try them: IPv6 first, then the two families
+/// taking turns, each family in the resolver's own order (RFC 8305 section
+/// 4, with a first-address-family count of one).
+///
+/// **What it prevents: one dead family costing a delay per address.** A
+/// resolver may list every IPv6 address before any IPv4 one; tried in that
+/// order, a network with no working IPv6 waits out every one of them before
+/// the first IPv4 address is dialed.
+fn interleaved(addresses: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let (v6, v4): (Vec<_>, Vec<_>) = addresses.into_iter().partition(std::net::SocketAddr::is_ipv6);
+    let mut v6 = v6.into_iter();
+    let mut v4 = v4.into_iter();
+    let mut out = Vec::new();
+    loop {
+        match (v6.next(), v4.next()) {
+            (None, None) => return out,
+            (first, second) => out.extend(first.into_iter().chain(second)),
         }
     }
-    Err(Gave::Up)
+}
+
+/// Connects to whichever of `addresses` answers first, Happy Eyeballs style
+/// (RFC 8305): the first attempt at once, each next one `delay` after the
+/// one before it or at once when an attempt fails, and every attempt left
+/// running beside the newer ones.
+///
+/// **What it prevents: an address that drops packets holding the whole
+/// connect.** Tried one after another, a name whose first address never
+/// answers waited for the kernel to give up on it -- minutes -- before its
+/// second, live address was dialed; `localhost` with a server listening on
+/// IPv4 only and `::1` filtered is that case. Raced, it costs `delay`.
+///
+/// Every attempt that does not win is closed, on every path out: a winner
+/// found, every attempt failed, the fiber canceled, the deadline passed. A
+/// cancel or the deadline ends all of them at once, not only the newest.
+///
+/// What it costs: up to one socket per address at once, and a wait that
+/// registers each pending socket with the reactor.
+fn race(
+    addresses: &[std::net::SocketAddr],
+    delay: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> Result<Socket, Gave> {
+    let mut pending: Vec<Socket> = Vec::new();
+    let answer = racing(addresses, delay, deadline, &mut pending);
+    for socket in pending {
+        raw_close(socket);
+    }
+    answer
+}
+
+/// [`race`]'s loop. Every socket it opens and does not return is in
+/// `pending` when it returns, for [`race`] to close.
+fn racing(
+    addresses: &[std::net::SocketAddr],
+    delay: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    pending: &mut Vec<Socket>,
+) -> Result<Socket, Gave> {
+    let mut next = 0;
+    let mut next_at = std::time::Instant::now();
+    loop {
+        // Start whatever is due: the next address once the delay has passed,
+        // or at once when nothing is left in flight.
+        while next < addresses.len() && (pending.is_empty() || std::time::Instant::now() >= next_at) {
+            let address = &addresses[next];
+            next += 1;
+            next_at = std::time::Instant::now() + delay;
+            let Some(socket) = raw_socket(address) else { continue };
+            if khora_net_prepare(socket) != 0 {
+                raw_close(socket);
+                continue;
+            }
+            match start_connect(socket, address) {
+                Started::Connected => return Ok(won(socket)),
+                Started::Failed => raw_close(socket),
+                Started::Pending => pending.push(socket),
+            }
+        }
+        if pending.is_empty() {
+            return Err(Gave::Up);
+        }
+        let until = if next < addresses.len() {
+            Some(deadline.map_or(next_at, |at| at.min(next_at)))
+        } else {
+            deadline
+        };
+        let woke = wait_any(pending, Interest::Writable, slice_until(until));
+        // Writable is the hint; `SO_ERROR` is the answer. Every attempt's own
+        // answer is read first, however the wait ended, so a refusal is never
+        // a timeout and a connection that is there wins over a cancel or a
+        // deadline that arrived with it -- `connect_by` then closes it for a
+        // canceled fiber.
+        let mut index = 0;
+        while index < pending.len() {
+            match connect_state(pending[index]) {
+                Started::Connected => return Ok(won(pending.swap_remove(index))),
+                Started::Failed => {
+                    raw_close(pending.swap_remove(index));
+                    // The next address at once: a refusal is an answer.
+                    next_at = std::time::Instant::now();
+                }
+                Started::Pending => index += 1,
+            }
+        }
+        match woke {
+            Woke::Stopped => return Err(Gave::Stopped),
+            Woke::Ready | Woke::TimedOut => {
+                // Every address answered, and none took: that is a refusal
+                // even when the deadline passed meanwhile, so the loop's top
+                // gives up. Only something still unanswered times out.
+                let unanswered = !pending.is_empty() || next < addresses.len();
+                if unanswered && deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                    return Err(Gave::TimedOut);
+                }
+            }
+        }
+    }
+}
+
+/// A connected socket made ready to hand back. Nagle off: a wire protocol
+/// writes a small message and waits for the answer, which is the exact shape
+/// Nagle delays for no gain.
+fn won(socket: Socket) -> Socket {
+    no_delay(socket);
+    socket
+}
+
+/// [`wait`] for several sockets: any of them ready, the deadline, or a stop.
+fn wait_any(sockets: &[Socket], interest: Interest, deadline: Option<std::time::Instant>) -> Woke {
+    let stopped = || crate::current::current(|f| f.gives_up_waiting());
+    match crate::scheduler::wait_until_any_ready_by(sockets, interest, deadline) {
+        crate::scheduler::Waited::Ready if stopped() => Woke::Stopped,
+        crate::scheduler::Waited::Ready => Woke::Ready,
+        crate::scheduler::Waited::TimedOut if stopped() => Woke::Stopped,
+        crate::scheduler::Waited::TimedOut => Woke::TimedOut,
+        // As in `wait`: no worker, so this thread waits, and a cancel and
+        // the deadline both answer false, the cancel checked first.
+        crate::scheduler::Waited::Unscheduled => {
+            if crate::reactor::block_until_any_ready(sockets, interest, deadline) {
+                Woke::Ready
+            } else if stopped() {
+                Woke::Stopped
+            } else {
+                Woke::TimedOut
+            }
+        }
+    }
 }
 
 /// The addresses `name` stands for, in the resolver's order.
@@ -457,54 +613,7 @@ fn resolve(
     }
 }
 
-/// One address: a non-blocking socket, `connect`, and a wait for the answer.
-///
-/// The socket is closed on every path that does not return it.
-fn connect_one(address: &std::net::SocketAddr, deadline: Option<std::time::Instant>) -> Result<Socket, Gave> {
-    let Some(socket) = raw_socket(address) else { return Err(Gave::Up) };
-    match connecting(socket, address, deadline) {
-        Ok(()) => {
-            // Nagle off: a wire protocol writes a small message and waits for
-            // the answer, which is the exact shape Nagle delays for no gain.
-            no_delay(socket);
-            Ok(socket)
-        }
-        Err(why) => {
-            raw_close(socket);
-            Err(why)
-        }
-    }
-}
-
-/// Drives `connect` on a prepared socket to an answer.
-fn connecting(socket: Socket, address: &std::net::SocketAddr, deadline: Option<std::time::Instant>) -> Result<(), Gave> {
-    if khora_net_prepare(socket) != 0 {
-        return Err(Gave::Up);
-    }
-    match start_connect(socket, address) {
-        Started::Connected => return Ok(()),
-        Started::Failed => return Err(Gave::Up),
-        Started::Pending => {}
-    }
-    loop {
-        let woke = wait(socket, Interest::Writable, slice_until(deadline));
-        // Writable is the hint; `SO_ERROR` is the answer. It is asked however
-        // the wait ended, so an answer that arrived with the deadline or a
-        // slice's end is the answer, and a refusal is never a timeout.
-        match (connect_state(socket), woke) {
-            (Started::Connected, _) => return Ok(()),
-            (Started::Failed, _) => return Err(Gave::Up),
-            (Started::Pending, Woke::Stopped) => return Err(Gave::Stopped),
-            (Started::Pending, Woke::Ready | Woke::TimedOut) => {
-                if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
-                    return Err(Gave::TimedOut);
-                }
-            }
-        }
-    }
-}
-
-/// How long one wait in [`connecting`] may last.
+/// How long one wait in [`racing`] may last.
 ///
 /// **On Windows, a tenth of a second at most, because `WSAPoll` may never
 /// report a failed connect.** Before Windows 10 2004 (Server 2019 and
@@ -955,49 +1064,24 @@ pub extern "C" fn khora_net_accepted_open() -> i64 {
 
 /// The port `socket` is bound to, or -1 if it is not bound or not a socket.
 ///
-/// **For a test that needs a port no earlier round has used.** A server
-/// that closes connections it accepted leaves them in `TIME_WAIT` on its own
-/// port, and a system that refuses a listener over such a port -- Linux and
-/// macOS without `SO_REUSEADDR`, and a Windows CI runner, where `std` does
-/// not set it -- fails a test that rebinds one port every round on the
-/// second round, before it has counted anything. Bound to port 0, a
-/// listener gets a port the system picked as free, and this says which.
+/// **For a program that bound port 0 and has to say where it is.** A
+/// listener bound to port 0 gets a port the system picked as free, and this
+/// is how anything learns which: a server announcing itself, and a test that
+/// needs a port no earlier round has used. A server that closes connections
+/// it accepted leaves them in `TIME_WAIT` on its own port, and a system that
+/// refuses a listener over such a port -- Linux and macOS without
+/// `SO_REUSEADDR`, and a Windows CI runner, where `std` does not set it --
+/// fails a test that rebinds one port every round on the second round.
+///
+/// IPv4 and IPv6 alike. It answered -1 for every IPv6 socket, so a listener
+/// bound to port 0 on `::1` could not say which port it had.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_net_local_port(socket: Socket) -> i64 {
-    #[cfg(not(windows))]
-    {
-        // SAFETY: an all-zero `sockaddr_in` is a valid value of the type.
-        let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        // SAFETY: `address` is writable for `length` bytes, and `length` says
-        // so; a number that is not an open socket fails with `EBADF` or
-        // `ENOTSOCK` and writes nothing.
-        let got = unsafe { libc::getsockname(socket, (&raw mut address).cast(), &mut length) };
-        if got == 0 && i32::from(address.sin_family) == libc::AF_INET {
-            i64::from(u16::from_be(address.sin_port))
-        } else {
-            -1
-        }
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Networking::WinSock::{getsockname, AF_INET, SOCKADDR_IN};
-        // SAFETY: an all-zero `SOCKADDR_IN` is a valid value of the type.
-        let mut address: SOCKADDR_IN = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of::<SOCKADDR_IN>() as i32;
-        // SAFETY: as above: `address` is writable for `length` bytes, and a
-        // handle that is not a socket fails with `WSAENOTSOCK`.
-        let got = unsafe { getsockname(socket, (&raw mut address).cast(), &mut length) };
-        if got == 0 && address.sin_family == AF_INET {
-            i64::from(u16::from_be(address.sin_port))
-        } else {
-            -1
-        }
-    }
+    named(socket, Name::Own)
 }
 
 /// The port of the peer `socket` is connected to, or -1 if it is not a
-/// connected IPv4 socket.
+/// connected socket.
 ///
 /// **For telling one's own client from somebody else's.** A program that
 /// listens and then dials its own listener -- a test wiring both ends of a
@@ -1005,39 +1089,84 @@ pub extern "C" fn khora_net_local_port(socket: Socket) -> i64 {
 /// listener shares the port, which macOS and Windows allow beside a wildcard
 /// bind. The accepted socket's peer port is the dialing socket's
 /// [`khora_net_local_port`] exactly when the two are the two ends of one
-/// connection. Costs one `getpeername`.
+/// connection. Costs one `getpeername`. IPv4 and IPv6 alike.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_net_peer_port(socket: Socket) -> i64 {
-    #[cfg(not(windows))]
-    {
-        // SAFETY: an all-zero `sockaddr_in` is a valid value of the type.
-        let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    named(socket, Name::Peer)
+}
+
+/// Which end of a socket [`named`] asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// `getsockname`: the address this socket is bound to.
+    Own,
+    /// `getpeername`: the address it is connected to.
+    Peer,
+}
+
+/// The port of one end of `socket`, or -1 if that end has no address or
+/// `socket` is not a socket.
+#[cfg(not(windows))]
+fn named(socket: Socket, end: Name) -> i64 {
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value of the type.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let got = match end {
         // SAFETY: `address` is writable for `length` bytes, and `length` says
-        // so; a number that is not a connected socket fails with `EBADF`,
-        // `ENOTSOCK` or `ENOTCONN` and writes nothing.
-        let got = unsafe { libc::getpeername(socket, (&raw mut address).cast(), &mut length) };
-        if got == 0 && i32::from(address.sin_family) == libc::AF_INET {
-            i64::from(u16::from_be(address.sin_port))
-        } else {
-            -1
-        }
+        // so; a number that is not an open socket fails with `EBADF` or
+        // `ENOTSOCK` and writes nothing.
+        Name::Own => unsafe { libc::getsockname(socket, (&raw mut address).cast(), &mut length) },
+        // SAFETY: as above; a socket with no peer fails with `ENOTCONN`.
+        Name::Peer => unsafe { libc::getpeername(socket, (&raw mut address).cast(), &mut length) },
+    };
+    if got != 0 {
+        return -1;
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Networking::WinSock::{getpeername, AF_INET, SOCKADDR_IN};
-        // SAFETY: an all-zero `SOCKADDR_IN` is a valid value of the type.
-        let mut address: SOCKADDR_IN = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of::<SOCKADDR_IN>() as i32;
-        // SAFETY: as above: `address` is writable for `length` bytes, and a
-        // handle that is not a connected socket fails with `WSAENOTSOCK` or
-        // `WSAENOTCONN`.
-        let got = unsafe { getpeername(socket, (&raw mut address).cast(), &mut length) };
-        if got == 0 && address.sin_family == AF_INET {
-            i64::from(u16::from_be(address.sin_port))
-        } else {
-            -1
+    match i32::from(address.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says the storage holds a `sockaddr_in`, and
+            // `sockaddr_storage` is larger than and aligned for it.
+            let v4 = unsafe { &*(&raw const address).cast::<libc::sockaddr_in>() };
+            i64::from(u16::from_be(v4.sin_port))
         }
+        libc::AF_INET6 => {
+            // SAFETY: as above, for a `sockaddr_in6`.
+            let v6 = unsafe { &*(&raw const address).cast::<libc::sockaddr_in6>() };
+            i64::from(u16::from_be(v6.sin6_port))
+        }
+        _ => -1,
+    }
+}
+
+#[cfg(windows)]
+fn named(socket: Socket, end: Name) -> i64 {
+    use windows_sys::Win32::Networking::WinSock::{
+        getpeername, getsockname, AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_STORAGE,
+    };
+    // SAFETY: an all-zero `SOCKADDR_STORAGE` is a valid value of the type.
+    let mut address: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<SOCKADDR_STORAGE>() as i32;
+    let got = match end {
+        // SAFETY: `address` is writable for `length` bytes, and a handle
+        // that is not a socket fails with `WSAENOTSOCK`.
+        Name::Own => unsafe { getsockname(socket, (&raw mut address).cast(), &mut length) },
+        // SAFETY: as above; a socket with no peer fails with `WSAENOTCONN`.
+        Name::Peer => unsafe { getpeername(socket, (&raw mut address).cast(), &mut length) },
+    };
+    if got != 0 {
+        return -1;
+    }
+    if address.ss_family == AF_INET {
+        // SAFETY: the family says the storage holds a `SOCKADDR_IN`, and
+        // `SOCKADDR_STORAGE` is larger than and aligned for it.
+        let v4 = unsafe { &*(&raw const address).cast::<SOCKADDR_IN>() };
+        i64::from(u16::from_be(v4.sin_port))
+    } else if address.ss_family == AF_INET6 {
+        // SAFETY: as above, for a `SOCKADDR_IN6`.
+        let v6 = unsafe { &*(&raw const address).cast::<SOCKADDR_IN6>() };
+        i64::from(u16::from_be(v6.sin6_port))
+    } else {
+        -1
     }
 }
 
@@ -2399,5 +2528,335 @@ mod tests {
         khora_net_set_timeout(socket, 50);
         assert_eq!(khora_net_timed_out(socket), 0, "a new limit starts a new account");
         khora_net_forget(socket);
+    }
+
+    /// A listener whose backlog is full, the connects that filled it, and
+    /// its address: a connect to it hangs until the listener is dropped.
+    #[cfg(not(windows))]
+    type Silent = (std::net::TcpListener, Vec<std::net::TcpStream>, std::net::SocketAddr);
+
+    /// A listener on `ip` whose next connect hangs, as [`never_answering`]
+    /// makes one, on port `port` (0 for any). `None` if `ip` cannot be bound
+    /// here -- no IPv6 on this machine, or the port is taken.
+    #[cfg(not(windows))]
+    fn never_answering_on(ip: std::net::IpAddr, port: u16) -> Option<Silent> {
+        let listener = std::net::TcpListener::bind((ip, port)).ok()?;
+        let address = listener.local_addr().expect("an address");
+        let mut filled = Vec::new();
+        for _ in 0..1000 {
+            match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300)) {
+                Ok(stream) => filled.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Some((listener, filled, address)),
+                Err(e) => panic!("a full backlog on {ip} answered {e}, so nothing here can hang"),
+            }
+        }
+        panic!("the backlog on {ip} never filled");
+    }
+
+    /// `::1` dropping packets and `127.0.0.1` answering, on one port, so that
+    /// `localhost` -- which names both -- has a first family that never
+    /// answers and a second that does. `None`, with the reason printed, on a
+    /// machine without IPv6 loopback.
+    #[cfg(not(windows))]
+    fn a_dead_first_family() -> Option<(Silent, std::net::TcpListener)> {
+        let v6: std::net::IpAddr = "::1".parse().expect("an address");
+        for _ in 0..20 {
+            let Some(dead) = never_answering_on(v6, 0) else {
+                eprintln!("skipped: this machine cannot bind ::1, so it has no IPv6 family to race");
+                return None;
+            };
+            if let Ok(live) = std::net::TcpListener::bind(("127.0.0.1", dead.2.port())) {
+                return Some((dead, live));
+            }
+        }
+        panic!("no port was free on both ::1 and 127.0.0.1 in twenty tries");
+    }
+
+    /// How many descriptors this process has open. Exact only in a process
+    /// of its own, which is how `cargo nextest` runs every test.
+    #[cfg(target_os = "linux")]
+    fn open_descriptors() -> usize {
+        std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count()
+    }
+
+    /// Accepts and drops every connection `live` gets, on a thread of its
+    /// own, until the test ends.
+    fn accepting(live: std::net::TcpListener) {
+        std::thread::spawn(move || {
+            for stream in live.incoming() {
+                drop(stream);
+            }
+        });
+    }
+
+    /// **A name's addresses are tried IPv6 first, then the families take
+    /// turns**, RFC 8305 section 4's order with a first-family count of one.
+    /// What it prevents: a resolver that lists every address of one family
+    /// first puts every address of the other behind all of them, so one
+    /// dead family costs a delay per address before the live one is tried.
+    #[test]
+    fn a_names_addresses_are_tried_ipv6_first_and_alternating() {
+        let at = |text: &str| text.parse::<std::net::SocketAddr>().expect("an address");
+        let resolved =
+            vec![at("10.0.0.1:1"), at("10.0.0.2:1"), at("[fd00::1]:1"), at("[fd00::2]:1"), at("[fd00::3]:1")];
+        assert_eq!(
+            interleaved(resolved),
+            vec![at("[fd00::1]:1"), at("10.0.0.1:1"), at("[fd00::2]:1"), at("10.0.0.2:1"), at("[fd00::3]:1")]
+        );
+        assert_eq!(interleaved(vec![at("10.0.0.1:1"), at("10.0.0.2:1")]), vec![at("10.0.0.1:1"), at("10.0.0.2:1")]);
+    }
+
+    /// **A name whose first address drops packets connects through its
+    /// second in about the attempt delay, not the kernel's two minutes.**
+    /// `localhost` with `::1` silent and `127.0.0.1` answering, off a
+    /// scheduler and on one. At least most of the delay must pass, which is
+    /// what shows the silent address really was tried first; well under a
+    /// second must, which is what shows the race.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_dead_first_address_costs_the_attempt_delay_and_no_more() {
+        use crate::coro::Task;
+        use crate::scheduler::Scheduler;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let Some((dead, live)) = a_dead_first_family() else { return };
+        let port = dead.2.port();
+        accepting(live);
+        let dial = move || {
+            let began = Instant::now();
+            let answer = connect_by("localhost", port, Some(Instant::now() + Duration::from_secs(5)));
+            (answer.map(raw_close), began.elapsed())
+        };
+
+        let (off, took) = within_ten_seconds("a race off a scheduler", dial);
+        assert_eq!(off, Ok(()), "off a scheduler, after {took:?}");
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(1000), "off a scheduler: {took:?}");
+
+        let seen = Arc::new(Mutex::new(None));
+        let said = seen.clone();
+        within_ten_seconds("a race on a worker", move || {
+            let pool = Scheduler::new(2);
+            pool.spawn(Task::new(move || *said.lock().expect("the outcome") = Some(dial())));
+            pool.drain();
+        });
+        let (on, took) = seen.lock().expect("the outcome").expect("it ran");
+        assert_eq!(on, Ok(()), "on a worker, after {took:?}");
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(1000), "on a worker: {took:?}");
+    }
+
+    /// **A thousand races against a dead first family leave no descriptor
+    /// open.** Each one leaves a connect pending to the silent address when
+    /// the live one wins, and that loser is closed; so is everything when the
+    /// winner is handed back. The delay is cut to 2 ms so that a thousand
+    /// take seconds rather than four minutes; the race is the same code.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thousand_races_leave_no_descriptor_open() {
+        use crate::coro::Task;
+        use crate::scheduler::Scheduler;
+        use std::time::Duration;
+
+        let Some((dead, live)) = a_dead_first_family() else { return };
+        let live_at = live.local_addr().expect("an address");
+        accepting(live);
+        let both = interleaved(vec![live_at, dead.2]);
+        assert_eq!(both[0], dead.2, "the dead IPv6 address goes first");
+        let race_once = move || {
+            let socket = race(&both, Duration::from_millis(2), None).expect("the live address answers");
+            raw_close(socket);
+        };
+        // The first race opens what the runtime keeps for the life of the
+        // process (the reactor's waker), so the count starts after it.
+        within_ten_seconds("a first race", race_once.clone());
+        let before = open_descriptors();
+        let runs = race_once.clone();
+        within_ten_seconds("a thousand races off a scheduler", move || {
+            for _ in 0..1000 {
+                runs();
+            }
+        });
+        assert_eq!(open_descriptors(), before, "off a scheduler, races left descriptors open");
+
+        let pool = Scheduler::new(2);
+        let first = race_once.clone();
+        pool.spawn(Task::new(first));
+        pool.drain();
+        let before = open_descriptors();
+        pool.spawn(Task::new(move || {
+            for _ in 0..1000 {
+                race_once();
+            }
+        }));
+        pool.drain();
+        assert_eq!(open_descriptors(), before, "on a worker, races left descriptors open");
+    }
+
+    /// **A cancel or a deadline stops every attempt in flight**, not only the
+    /// newest: with both families silent, 400 ms in there are two pending
+    /// connects, and either ending leaves none. On a worker and off one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancel_or_deadline_mid_race_closes_every_attempt() {
+        use crate::coro::Task;
+        use crate::current::{enter, Fiber};
+        use crate::scheduler::Scheduler;
+        use std::time::{Duration, Instant};
+
+        let Some((dead6, _live)) = a_dead_first_family() else { return };
+        let port = dead6.2.port();
+        drop(_live);
+        let Some(dead4) = never_answering_on("127.0.0.1".parse().expect("an address"), port) else {
+            panic!("127.0.0.1:{port} was free a moment ago and cannot be bound now");
+        };
+        let _keep = (&dead6, &dead4);
+        // Warm the reactor and the lookup pool, which stay open for good.
+        let _ = within_ten_seconds("a warming race", move || {
+            connect_by("localhost", port, Some(Instant::now() + Duration::from_millis(10)))
+        });
+        let before = open_descriptors();
+        let mid_race = || {
+            std::thread::sleep(Duration::from_millis(400));
+            open_descriptors()
+        };
+
+        // Off a scheduler: canceled.
+        let fiber = Fiber::spawned();
+        let dialer = {
+            let fiber = std::sync::Arc::clone(&fiber);
+            std::thread::spawn(move || {
+                let _in = enter(fiber);
+                connect_by("localhost", port, None)
+            })
+        };
+        let during = mid_race();
+        fiber.cancel();
+        let answer = within_ten_seconds("a canceled race", move || dialer.join().expect("the dialer"));
+        assert_eq!(answer, Err(Gave::Stopped));
+        assert_eq!(during, before + 2, "off a scheduler, two attempts should be in flight at 400 ms");
+        assert_eq!(open_descriptors(), before, "off a scheduler, a canceled race left attempts open");
+
+        // Off a scheduler: a deadline.
+        let answer = within_ten_seconds("a race past its deadline", move || {
+            connect_by("localhost", port, Some(Instant::now() + Duration::from_millis(400)))
+        });
+        assert_eq!(answer, Err(Gave::TimedOut));
+        assert_eq!(open_descriptors(), before, "off a scheduler, a timed-out race left attempts open");
+
+        // On a worker: canceled. The pool's reactor opens its own
+        // descriptors on its first wait, so it is warmed and counted afresh.
+        let pool = Scheduler::new(2);
+        pool.spawn(Task::new(move || {
+            let _ = connect_by("localhost", port, Some(Instant::now() + Duration::from_millis(10)));
+        }));
+        pool.drain();
+        let before = open_descriptors();
+        let (told, outcome) = std::sync::mpsc::channel();
+        let task = Task::new(move || {
+            let _ = told.send(connect_by("localhost", port, None));
+        });
+        let id = task.fiber().id();
+        pool.spawn(task);
+        let during = mid_race();
+        pool.cancel_fiber(id);
+        let answer = outcome.recv_timeout(Duration::from_secs(10)).expect("the canceled race ended");
+        pool.drain();
+        assert_eq!(answer, Err(Gave::Stopped));
+        assert_eq!(during, before + 2, "on a worker, two attempts should be in flight at 400 ms");
+        assert_eq!(open_descriptors(), before, "on a worker, a canceled race left attempts open");
+    }
+
+    /// **An older attempt that answers late still wins**, while a newer one
+    /// is still waiting. Both families drop packets; 400 ms in, the `::1`
+    /// listener's queue is emptied, so the first attempt's next SYN -- the
+    /// kernel resends one about a second in -- is answered. A race that
+    /// listened only to its newest attempt heard nothing until its deadline.
+    /// Off a scheduler and on one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_older_attempt_that_answers_late_still_wins() {
+        use crate::coro::Task;
+        use crate::scheduler::Scheduler;
+        use std::time::{Duration, Instant};
+
+        let run = |on_a_worker: bool| {
+            let Some((dead6, live)) = a_dead_first_family() else { return };
+            let port = dead6.2.port();
+            drop(live);
+            let Some(dead4) = never_answering_on("127.0.0.1".parse().expect("an address"), port) else {
+                panic!("127.0.0.1:{port} was free a moment ago and cannot be bound now");
+            };
+            let (listener6, filled6, _) = dead6;
+            let opener = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                listener6.set_nonblocking(true).expect("non-blocking");
+                let mut taken = Vec::new();
+                let until = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < until {
+                    match listener6.accept() {
+                        Ok((stream, _)) => taken.push(stream),
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                (listener6, filled6, taken)
+            });
+            let dial = move || {
+                let began = Instant::now();
+                let answer = connect_by("localhost", port, Some(Instant::now() + Duration::from_secs(6)));
+                (answer.map(raw_close), began.elapsed())
+            };
+            let (answer, took) = if on_a_worker {
+                let (told, outcome) = std::sync::mpsc::channel();
+                let pool = Scheduler::new(2);
+                pool.spawn(Task::new(move || {
+                    let _ = told.send(dial());
+                }));
+                let said = outcome.recv_timeout(Duration::from_secs(10)).expect("the race ended");
+                pool.drain();
+                said
+            } else {
+                within_ten_seconds("a race whose first attempt answers late", dial)
+            };
+            drop(dead4);
+            let _kept = opener.join().expect("the opener");
+            assert_eq!(answer, Ok(()), "on a worker {on_a_worker}, after {took:?}");
+            assert!(took < Duration::from_secs(4), "on a worker {on_a_worker}: {took:?}");
+        };
+        run(false);
+        run(true);
+    }
+
+    /// **The port of a socket bound to an IPv6 address can be read.** A
+    /// listener bound to port 0 on `::1` is the only way a program learns
+    /// which port it got, and the answer was -1 for every IPv6 socket.
+    #[test]
+    fn the_local_port_of_an_ipv6_socket_is_read() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            eprintln!("skipped: this machine cannot bind ::1");
+            return;
+        };
+        let port = listener.local_addr().expect("an address").port();
+        assert_eq!(khora_net_local_port(socket_of_listener(&listener)), i64::from(port));
+        let dialed = std::net::TcpStream::connect(("::1", port)).expect("a connect to ::1");
+        let (accepted, _) = listener.accept().expect("the accept");
+        assert_eq!(
+            khora_net_peer_port(socket_of(&accepted)),
+            khora_net_local_port(socket_of(&dialed)),
+            "the two ends of one IPv6 connection"
+        );
+    }
+
+    /// The platform's handle for a listener.
+    fn socket_of_listener(listener: &std::net::TcpListener) -> Socket {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            listener.as_raw_socket() as Socket
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::fd::AsRawFd;
+            listener.as_raw_fd()
+        }
     }
 }

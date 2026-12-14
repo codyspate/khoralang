@@ -184,7 +184,7 @@ map would silently keep only the last.
 derive(Show, Eq)
 pub type HttpError =
   | Denied(address: String)
-  | BindFailed(port: Int)
+  | BindFailed(address: String)
   | MalformedRequest(details: String);
 ```
 
@@ -209,6 +209,17 @@ client's refusal is `CallError::Denied`, and `[permissions] network`.
 **Its own case rather than `BindFailed`**, as `CallError::Denied` is
 for a client: `BindFailed` sends the reader to whatever else holds the
 port, and this one is a line in `khora.toml`.
+
+#### BindFailed
+
+```khora
+| BindFailed(address: String)
+```
+
+The operating system would not bind `address`, the `<interface>:<port>`
+the server asked for -- something else holds the port, the address is
+not one of this machine's, or the port needs privileges -- or
+`address` is not an address at all.
 
 ### RequestLine
 
@@ -1233,13 +1244,14 @@ responsible for the `Allow` header the default would have sent.
 #### listen
 
 ```khora
-pub fn listen<'er>(router: Router<'er>, port: Int) ->() raises 'er + HttpError + ChildFailed
+pub fn listen<'er>(router: Router<'er>, address: String, port: Int) ->() raises 'er + HttpError + ChildFailed
 ```
 
 Serves until the process stops, on a fiber per connection.
 
-**This writes one line to standard output** — `listening on <port>` — once
-the port is open. It is a readiness signal: something started this process
+**This writes one line to standard output** — `listening on
+<address>:<port>`, with the port the server got, so port `0` announces
+the one the operating system chose — once the port is open. It is a readiness signal: something started this process
 and wants to know when it can connect, and a line on stdout is what every
 supervisor and test harness can already read without being taught a
 protocol.
@@ -1249,14 +1261,20 @@ arrives on the same stream in a different format and everything parsing
 that stream has to be taught about it. `listen_quietly` is this without
 the line.
 
-**`[permissions] listen` governs the port**: one it does not grant is
-`HttpError::Denied`, raised before anything is bound. A port outside 0
-to 65535 is `HttpError::BindFailed`.
+`address` is what to bind, as `std::net::socket::listen_on` takes it:
+`"127.0.0.1"` or `"localhost"` for this machine only, `"0.0.0.0"` for
+every IPv4 interface, `"::"` for every interface of both families, or
+one interface's own address.
+
+**`[permissions] listen` governs the address and port**: one it does
+not grant is `HttpError::Denied`, raised before anything is bound. A
+port outside 0 to 65535, or an address that is not one, is
+`HttpError::BindFailed`.
 
 #### listen_quietly
 
 ```khora
-pub fn listen_quietly<'er>(router: Router<'er>, port: Int) ->() raises 'er + HttpError + ChildFailed
+pub fn listen_quietly<'er>(router: Router<'er>, address: String, port: Int) ->() raises 'er + HttpError + ChildFailed
 ```
 
 `listen`, without the line on standard output.
@@ -1267,12 +1285,12 @@ A caller here announces readiness however the rest of its output does — or
 not at all, for a service behind a health check that answers the question
 better anyway.
 
-`[permissions] listen` governs the port, as it does [`Router::listen`](#listen).
+`address` and `[permissions] listen` are as for [`Router::listen`](#listen).
 
 #### listen_tls
 
 ```khora
-pub fn listen_tls<'er>(router: Router<'er>, port: Int, certificate: String, key: String) ->() with { scope: Scope } raises 'er + HttpError + TlsError + ChildFailed
+pub fn listen_tls<'er>(router: Router<'er>, address: String, port: Int, certificate: String, key: String) ->() with { scope: Scope } raises 'er + HttpError + TlsError + ChildFailed
 ```
 
 The same, over TLS.
@@ -1298,7 +1316,7 @@ pub fn main() -> Int raises IoError + HttpError + TlsError + ChildFailed {
     scoped(fn () =>
       Router::new()
         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-        |> Router::listen_tls(8443, read_text("cert.pem")!, read_text("key.pem")!)!)!
+        |> Router::listen_tls("0.0.0.0", 8443, read_text("cert.pem")!, read_text("key.pem")!)!)!
   };
   0
 }
@@ -1307,23 +1325,26 @@ pub fn main() -> Int raises IoError + HttpError + TlsError + ChildFailed {
 PEM text rather than paths, because a certificate arrives from a file, a
 secret store or an ACME client, and only one of those is a path.
 
-`[permissions] listen` governs the port, as it does [`Router::listen`](#listen).
+`address` and `[permissions] listen` are as for [`Router::listen`](#listen).
 
 #### bound
 
 ```khora
-pub fn bound<'ef>(port: Int) -> Int with { scope: Scope } raises HttpError
+pub fn bound<'ef>(address: String, port: Int) -> Int with { scope: Scope } raises HttpError
 ```
 
-A socket listening on `port`, closed when the caller's scope ends.
+A socket listening on `port` at `address`, closed when the caller's
+scope ends. `address` is as for [`Router::listen`](#listen); port `0` takes one
+the operating system chooses, which `std::net::socket::local_port` reads.
 
 For a caller that binds the port itself and serves it with
 [`Router::serve_forever`](#serve_forever) or [`Router::serve_secured`](#serve_secured): a nursery of
 its own, a backlog of connections it wants open before it serves.
 
 Raises `HttpError::Denied` when `[permissions] listen` does not grant
-the port, before anything is bound, and `HttpError::BindFailed` when
-the operating system refuses the bind. [`Router::listen`](#listen),
+the address and port, before anything is bound, and
+`HttpError::BindFailed` when the operating system refuses the bind or
+`address` is not an address. [`Router::listen`](#listen),
 [`Router::listen_quietly`](#listen_quietly) and [`Router::listen_tls`](#listen_tls) all bind through
 here, so all of them are refused the same way.
 
@@ -1340,7 +1361,7 @@ import std::net::http::{HttpError, Response, Router};
 
 pub fn main() -> Int raises HttpError + ChildFailed {
   scoped(fn () => {
-    let server = Router::bound(8080)!;
+    let server = Router::bound("0.0.0.0", 8080)!;
     nursery(fn () =>
       Router::new()
         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -1370,7 +1391,7 @@ fn serve<'er>(router: Router<'er>, certificate: String, key: String) -> ()
   raises 'er + TlsError + HttpError
 {
   let settings = server(certificate, key)!;
-  Router::serve_secured(router, Router::bound(8443)!, settings)!
+  Router::serve_secured(router, Router::bound("0.0.0.0", 8443)!, settings)!
 }
 ```
 
@@ -1404,7 +1425,7 @@ pub fn main() -> Int raises HttpError + SocketError + ChildFailed {
   nursery(fn () =>
     Router::new()
       |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-      |> Router::serve_forever(listen_on(8080)!)!)!;
+      |> Router::serve_forever(listen_on("0.0.0.0", 8080)!)!)!;
   0
 }
 ```

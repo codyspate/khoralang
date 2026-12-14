@@ -139,6 +139,24 @@ A port the grant does not cover is refused before anything is bound, with
 `HttpError::Denied` naming the address, rather than served. `network` is what
 the service dials; it grants no port to listen on.
 
+**Behind a reverse proxy on the same machine, bind loopback.** A service that
+only nginx or Caddy should reach listens on `127.0.0.1` and grants that
+address alone, so neither a typo in the program nor a firewall rule left open
+puts it on the network:
+
+```toml
+[permissions]
+default = "deny"
+listen = ["127.0.0.1:8080"]   # binding 0.0.0.0:8080 is refused
+```
+
+```khora
+Router::listen(router, "127.0.0.1", 8080)!
+```
+
+A service that answers the network itself binds `"0.0.0.0"`, or `"::"` for
+IPv6 as well, under a grant with no address or one naming that wildcard.
+
 `std::log` writes one JSON object per line to standard error, which is where
 `journalctl` and every container log collector already look; there is no log
 file to rotate unless you make one.

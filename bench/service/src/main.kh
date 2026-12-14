@@ -10,5 +10,5 @@ import std::net::http::{HttpError, Response, Router};
 pub fn main() raises HttpError + ChildFailed {
   Router::new()
     |> Router::get("/health", SharedFn::of(fn _request => Response::json(200, "{\"status\":\"ok\"}")))
-    |> Router::listen(18952)!
+    |> Router::listen("0.0.0.0", 18952)!
 }

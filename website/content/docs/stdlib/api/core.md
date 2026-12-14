@@ -2564,7 +2564,7 @@ turning over a fiber that died before the first pass — no error, no exit,
 and a process that looks healthy to anything watching it.
 
 ```khora
-let server = Fiber::spawn(fn () => Router::listen_quietly(router, port)!);
+let server = Fiber::spawn(fn () => Router::listen_quietly(router, "0.0.0.0", port)!);
 loop {
   clock.sleep(50);
   if Fiber::finished(server) {
@@ -2597,7 +2597,7 @@ returned from one somebody canceled, and those are the two cases it
 would act on differently.
 
 ```khora
-let server = Fiber::spawn(fn () => Router::listen_quietly(router, port)!);
+let server = Fiber::spawn(fn () => Router::listen_quietly(router, "0.0.0.0", port)!);
 loop {
   clock.sleep(50);
   if Fiber::finished(server) {
@@ -7816,7 +7816,7 @@ import std::core::{Scope, acquire, scoped};
 import std::net::socket::{SocketError, listen_on, shut};
 
 fn serve() -> () with { scope: Scope } raises SocketError {
-  let server = acquire(listen_on(8080)!, fn s => shut(s));
+  let server = acquire(listen_on("0.0.0.0", 8080)!, fn s => shut(s));
   answer(server)
 }
 
