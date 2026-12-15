@@ -410,6 +410,9 @@ fn object_layout(field_bytes: u32) -> Layout {
 fn fatal(message: &str) -> ! {
     let _ = writeln!(crate::print::stderr_locked(), "khora runtime: {message}");
     let _ = std::io::stderr().flush();
+    // Under `khora test --format json`, the report's last event says so.
+    #[cfg(not(target_family = "wasm"))]
+    crate::testing::run_ended(message);
     // **134, and not `abort()`.** `abort()` leaves the status to the platform,
     // and on Windows what a POSIX shell then reports is 127 -- which is also
     // what it reports for a stack overflow, the one failure that genuinely

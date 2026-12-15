@@ -205,14 +205,10 @@ pub unsafe extern "C" fn khora_overflow(what: *const u8, len: u64) -> ! {
         // out of a process that is about to die.
         let _ = std::io::stdout().flush();
         let mut err = crate::print::stderr_locked();
-        let _ = writeln!(
-            err,
-            "khora: {}{}",
-            String::from_utf8_lossy(bytes),
-            on_which_fiber()
-        );
+        let sentence = String::from_utf8_lossy(bytes);
+        let _ = writeln!(err, "khora: {sentence}{}", on_which_fiber());
         where_from(&mut err);
-        say_what_happens_next(&mut err)
+        say_what_happens_next(&mut err, &sentence)
     };
     stop(contained)
 }
@@ -240,7 +236,7 @@ pub extern "C" fn khora_todo() -> ! {
         let mut err = crate::print::stderr_locked();
         let _ = writeln!(err, "khora: this is not written yet{}", on_which_fiber());
         where_from(&mut err);
-        say_what_happens_next(&mut err)
+        say_what_happens_next(&mut err, "this is not written yet")
     };
     stop(contained)
 }
@@ -258,13 +254,10 @@ pub extern "C" fn khora_race_empty() -> ! {
     let contained = {
         let _ = std::io::stdout().flush();
         let mut err = crate::print::stderr_locked();
-        let _ = writeln!(
-            err,
-            "khora: `race` was given no branches, so there is nothing to wait for{}",
-            on_which_fiber()
-        );
+        let sentence = "`race` was given no branches, so there is nothing to wait for";
+        let _ = writeln!(err, "khora: {sentence}{}", on_which_fiber());
         where_from(&mut err);
-        say_what_happens_next(&mut err)
+        say_what_happens_next(&mut err, sentence)
     };
     stop(contained)
 }
@@ -280,14 +273,13 @@ pub(crate) fn nursery_limit_fail(limit: i64) -> ! {
     let contained = {
         let _ = std::io::stdout().flush();
         let mut err = crate::print::stderr_locked();
-        let _ = writeln!(
-            err,
-            "khora: `bounded_nursery` needs a limit of at least 1, and this one is {limit}. \
-             `nursery` is the one without a limit{}",
-            on_which_fiber()
+        let sentence = format!(
+            "`bounded_nursery` needs a limit of at least 1, and this one is {limit}. \
+             `nursery` is the one without a limit"
         );
+        let _ = writeln!(err, "khora: {sentence}{}", on_which_fiber());
         where_from(&mut err);
-        say_what_happens_next(&mut err)
+        say_what_happens_next(&mut err, &sentence)
     };
     stop(contained)
 }
@@ -310,13 +302,10 @@ pub extern "C" fn khora_bounds_fail(index: i64, len: i64) -> ! {
         // out of a process that is about to die.
         let _ = std::io::stdout().flush();
         let mut err = crate::print::stderr_locked();
-        let _ = writeln!(
-            err,
-            "khora: index {index} is outside an array of {len}{}",
-            on_which_fiber()
-        );
+        let sentence = format!("index {index} is outside an array of {len}");
+        let _ = writeln!(err, "khora: {sentence}{}", on_which_fiber());
         where_from(&mut err);
-        say_what_happens_next(&mut err)
+        say_what_happens_next(&mut err, &sentence)
     };
     stop(contained)
 }
@@ -335,7 +324,9 @@ pub extern "C" fn khora_bounds_fail(index: i64, len: i64) -> ! {
 ///
 /// The message is printed either way. A contained trap is still a bug, and a
 /// library that swallowed one in silence would be worse than one that died.
-fn say_what_happens_next(err: &mut impl Write) -> bool {
+/// `sentence` is the trap's own words, without the fiber clause, for the
+/// `run_ended` event of a `khora test --format json` run.
+fn say_what_happens_next(err: &mut impl Write, sentence: &str) -> bool {
     if !crate::contain::can_contain() {
         // **Nothing is contained here, and the reader is told what that cost.**
         // Under `khora test` this is the difference between a run that reports
@@ -344,7 +335,12 @@ fn say_what_happens_next(err: &mut impl Write) -> bool {
         // list. Empty outside a test run, where there is no list to give, and
         // on wasm, where `khora test` does not run.
         #[cfg(not(target_family = "wasm"))]
-        let _ = err.write_all(crate::testing::trap_context().as_bytes());
+        {
+            let _ = err.write_all(crate::testing::trap_context().as_bytes());
+            crate::testing::run_ended(sentence);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = sentence;
         return false;
     }
     let freed = crate::contain::discard();
@@ -426,14 +422,18 @@ fn on_which_fiber() -> String {
 /// backtrace is addresses, which is worth printing anyway: an address plus the
 /// binary is still something a symbolizer can be pointed at later.
 fn where_from(err: &mut impl Write) {
-    let asked = std::env::var_os("KHORA_BACKTRACE").is_some()
-        || std::env::var_os("RUST_BACKTRACE").is_some();
-    if !asked {
+    if !backtrace_asked() {
         let _ = writeln!(err, "note: re-run with KHORA_BACKTRACE=1 to see where");
         return;
     }
     let captured = std::backtrace::Backtrace::force_capture().to_string();
     let _ = writeln!(err, "{}", from_khora_down(&captured));
+}
+
+/// Whether the reader asked for a backtrace: `KHORA_BACKTRACE` or
+/// `RUST_BACKTRACE`, for the reasons [`where_from`] gives.
+pub(crate) fn backtrace_asked() -> bool {
+    std::env::var_os("KHORA_BACKTRACE").is_some() || std::env::var_os("RUST_BACKTRACE").is_some()
 }
 
 /// Drops the runtime's own frames from the top of a captured backtrace.
@@ -468,7 +468,7 @@ fn where_from(err: &mut impl Write) {
 /// `a_trap_on_a_fiber_says_which_fiber` said so. These four are this module's
 /// whole `#[unsafe(no_mangle)]` surface; a fifth belongs here the day it is
 /// added, which is why they sit next to each other rather than being derived.
-fn from_khora_down(captured: &str) -> &str {
+pub(crate) fn from_khora_down(captured: &str) -> &str {
     // `khora_overflow` and `khora_todo` also match their `_contain` forms,
     // which sit one frame below them when a site compiled to leave was not
     // inside a `contain`; `khora_bounds_contain` does not, so it is named.

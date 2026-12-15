@@ -232,6 +232,8 @@ KHORA_TRAP_BUDGET=100/10 ./build/myapp
 
 Past the budget, a trap that a [`contain`](/docs/reference/traps/#containing-a-trap-with-contain) would have taken ends the program with status 134 instead, after saying that the budget was spent. This includes a trap in a `Router` handler. A bug a client can reach over and over is a bug a supervisor should see, and without the budget it would be a stream of 500s instead.
 
+Under `khora test`, a trap in a test's body that fails the test is not counted and is never refused: a test run is finite, and each such trap ends one test. A `contain` the test writes itself counts as in a program, against a budget of the test's own: one test past the budget ends the run, and no test spends another's. See [Testing](/docs/reference/testing/#a-trap-fails-its-test).
+
 ### `KHORA_FIBERS`
 
 Which fiber backend the program runs on.

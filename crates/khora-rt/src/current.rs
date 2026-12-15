@@ -188,6 +188,18 @@ pub(crate) struct Fiber {
     /// running fiber touches its own slot, and a canceler does not read it --
     /// and a span begins far less often than a cancellation point is checked.
     span: Mutex<SpanContext>,
+    /// The test this fiber is running for, under `khora test`: the test's
+    /// own fiber, and every fiber spawned from it, inherited at the spawn as
+    /// the span is.
+    ///
+    /// **What this prevents: a child's `print` landing in the middle of a
+    /// machine-readable report.** `khora test --format json` captures each
+    /// test's output into its own event, and a test that fans out prints from
+    /// fibers the runner never started. On the fiber rather than the thread
+    /// for the reason at the top of this module.
+    ///
+    /// `None` outside a test run, which costs a spawn nothing but copying it.
+    test: Option<Arc<crate::testing::TestRecord>>,
 }
 
 /// The bit of [`Fiber`]'s state that says it has been asked to stop.
@@ -298,6 +310,7 @@ impl Fiber {
             #[cfg(test)]
             stop_wakes: Mutex::new(Vec::new()),
             span: Mutex::new(SpanContext::default()),
+            test: None,
         }
     }
 
@@ -318,8 +331,28 @@ impl Fiber {
         Fiber::spawned_counting_in(&crate::poll::khora_poll)
     }
 
+    /// The fiber a test runs on, which every fiber it spawns inherits
+    /// `record` from. [`Fiber::spawned`] otherwise.
+    pub(crate) fn for_test(record: Arc<crate::testing::TestRecord>) -> Arc<Fiber> {
+        Fiber::spawned_for(&crate::poll::khora_poll, Some(record))
+    }
+
+    /// The test this fiber runs for, if any. See the field.
+    pub(crate) fn test(&self) -> Option<&Arc<crate::testing::TestRecord>> {
+        self.test.as_ref()
+    }
+
     /// [`Fiber::spawned`], counted in `poll` rather than the process's word.
     fn spawned_counting_in(poll: &'static AtomicU64) -> Arc<Fiber> {
+        let test = current(|spawner| spawner.test.clone());
+        Fiber::spawned_for(poll, test)
+    }
+
+    /// A spawned fiber running for `test`.
+    fn spawned_for(
+        poll: &'static AtomicU64,
+        test: Option<Arc<crate::testing::TestRecord>>,
+    ) -> Arc<Fiber> {
         let inherited = current(|spawner| spawner.span());
         Arc::new(Fiber {
             id: next_id(),
@@ -344,6 +377,7 @@ impl Fiber {
             #[cfg(test)]
             stop_wakes: Mutex::new(Vec::new()),
             span: Mutex::new(inherited),
+            test,
         })
     }
 
@@ -1082,6 +1116,24 @@ fn swap_running(fiber: *const Fiber) -> *const Fiber {
 #[inline(never)]
 fn root_fiber() -> Arc<Fiber> {
     ROOT.with(Arc::clone)
+}
+
+/// The test the fiber running on this thread belongs to, or null: without
+/// installing a root fiber, taking a lock or allocating.
+///
+/// **For a signal handler.** [`current`] installs this thread's root fiber
+/// when none is running, which allocates; a stack-overflow handler that asks
+/// which test ended the run must not. Reads one thread-local `Cell` and one
+/// field.
+pub(crate) fn running_test() -> *const crate::testing::TestRecord {
+    let pointer = running();
+    if pointer.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: a non-null `CURRENT` was installed by `enter`, whose guard
+    // restores the previous value before the `Arc` it holds can be dropped.
+    let fiber = unsafe { &*pointer };
+    fiber.test.as_ref().map_or(std::ptr::null(), Arc::as_ptr)
 }
 
 /// This thread's root fiber, as something that can be held.

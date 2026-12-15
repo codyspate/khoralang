@@ -271,6 +271,10 @@ fn install() {
     /// running out. So the message names both.
     unsafe extern "C" fn handler(signal: i32) {
         report();
+        // Under `khora test --format json`, the report's last events: what
+        // the test that ran out had printed, and the tests never reached.
+        // Allocation-free and lock-free, on the alternate stack.
+        crate::testing::run_ended(crate::testing::STACK_SENTENCE);
         // SAFETY: `signal` with `SIG_DFL` is async-signal-safe and is what
         // restores the behavior the process had before this was installed.
         unsafe {
