@@ -1024,3 +1024,192 @@ fn defining(units: &[Unit<'_>], from: usize, name: &str) -> Option<(usize, Strin
         .find(|(index, unit)| *index != from && unit.body(name).is_some())
         .map(|(index, _)| (index, name.to_string()))
 }
+
+/// The element types each generic `Array::with_data` is asked to lend, by the
+/// specializations the program's concrete functions make of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LendReach {
+    /// `(file, body, call site, element)`: the lend in `body` of `file`, at
+    /// `site`, is reached with elements of this settled type.
+    pub lends: Vec<(SourceFile, String, khora_hir::body::ExprId, Type)>,
+}
+
+/// How many element types one generic function is followed with before the
+/// rest are dropped, and how deeply nested one may be.
+///
+/// **What these prevent: `khora check` hanging where it did not before.**
+/// A function that calls itself at `Option<A>` and at `(A, Int)` has as many
+/// element types as the nesting allows, and a walk that followed them all
+/// would run as long as monomorphizing that program does -- which does not
+/// finish, so neither does its build. What it costs: a lend reached only
+/// past these bounds is not refused by `khora check`, in a program no build
+/// completes.
+const MAX_LEND_TEMPLATES: usize = 64;
+const MAX_LEND_DEPTH: usize = 16;
+
+/// Which element types each generic lend is reached with.
+///
+/// **What this prevents: a check that hangs on polymorphic recursion.**
+/// Asking each lend at every specialization the program makes means
+/// monomorphizing it, and a function that recurses at `Option<A>` and at
+/// `(A, Int)` makes 2^depth of them: `khora build` never finishes such a
+/// program, and `khora check` did, before it asked. So this follows only the
+/// type parameters that reach a lend, the way [`handoff_reach`] follows the
+/// ones that reach a send, carrying the element types as types in each
+/// function's own parameters:
+///
+/// - a generic body lends its parameters' arrays (`count<A>` lends `A`);
+/// - a call to a generic function that lends `T` lends `T` with the call's
+///   type arguments put in (`wrapped<A>` calling `count<Option<A>>` lends
+///   `Option<A>`);
+/// - a call from a function with no type parameters settles them, and that is
+///   what the lend is asked at.
+///
+/// Every concrete function is a root, not only what `main` reaches: like the
+/// checker's other rules, a lend that only dead code asks for is refused too.
+/// A call through a trait method is not followed.
+#[salsa::tracked(returns(ref))]
+pub fn lend_reach(db: &dyn Db, root: SourceRoot) -> LendReach {
+    let units: Vec<Unit<'_>> = root
+        .files(db)
+        .iter()
+        .map(|f| Unit {
+            module: khora_hir::item_map(db, *f)
+                .module
+                .clone()
+                .unwrap_or_else(|| ModulePath::new(Vec::new())),
+            file: *f,
+            types: crate::type_map(db, *f),
+            checked: crate::checked(db, *f),
+            scope: khora_hir::file_scope(db, *f),
+        })
+        .collect();
+
+    // Where a lend is, and the element it lends there.
+    type Origin = (usize, String, khora_hir::body::ExprId);
+    let mut generics_of: HashMap<(usize, String), Vec<String>> = HashMap::new();
+    let mut templates: HashMap<(usize, String), Vec<(Origin, Type)>> = HashMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        let hir = khora_hir::body::bodies(db, unit.file);
+        for (name, types) in &unit.checked.bodies {
+            let generics =
+                unit.types.signatures.get(name.as_str()).map(|s| s.generics.clone()).unwrap_or_default();
+            if generics.is_empty() {
+                continue;
+            }
+            let mut own = Vec::new();
+            if let Some((_, body)) = hir.iter().find(|(n, _)| n == name) {
+                for (site, subject) in crate::lending::sites(body) {
+                    if let Some(element) = crate::lending::element(types, subject) {
+                        if !crate::lending::settled(&element) {
+                            own.push(((index, name.clone(), site), element));
+                        }
+                    }
+                }
+            }
+            templates.insert((index, name.clone()), own);
+            generics_of.insert((index, name.clone()), generics);
+        }
+    }
+
+    // Each generic body's calls into other generic bodies.
+    type Call<'a> = ((usize, String), &'a [Type]);
+    let mut calls: HashMap<(usize, String), Vec<Call<'_>>> = HashMap::new();
+    for key in generics_of.keys() {
+        let (index, name) = key;
+        let Some(body) = units[*index].body(name) else { continue };
+        let mut out = Vec::new();
+        for (_, (callee, args)) in body.instantiations() {
+            if let Some(target) = defining(&units, *index, callee) {
+                if generics_of.contains_key(&target) {
+                    out.push((target, args.as_slice()));
+                }
+            }
+        }
+        calls.insert(key.clone(), out);
+    }
+
+    let put_in = |template: &Type, target: &(usize, String), args: &[Type]| {
+        let mapping: HashMap<&str, Type> =
+            generics_of[target].iter().map(String::as_str).zip(args.iter().cloned()).collect();
+        unify::substitute(template, &mapping)
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (key, out) in &calls {
+            for (target, args) in out {
+                let found: Vec<(Origin, Type)> = templates[target]
+                    .iter()
+                    .map(|(origin, t)| (origin.clone(), put_in(t, target, args)))
+                    .collect();
+                let mine = templates.get_mut(key).expect("a generic body");
+                for (origin, t) in found {
+                    if mine.len() >= MAX_LEND_TEMPLATES || depth(&t) > MAX_LEND_DEPTH {
+                        continue;
+                    }
+                    if !mine.iter().any(|(o, u)| *o == origin && *u == t) {
+                        mine.push((origin, t));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Settled where a function with no type parameters of its own calls in.
+    let mut out = LendReach::default();
+    for (index, unit) in units.iter().enumerate() {
+        for (name, body) in &unit.checked.bodies {
+            if generics_of.contains_key(&(index, name.clone())) {
+                continue;
+            }
+            for (_, (callee, args)) in body.instantiations() {
+                let Some(target) = defining(&units, index, callee) else { continue };
+                let Some(reached) = templates.get(&target) else { continue };
+                for ((at, owner, site), t) in reached {
+                    let element = put_in(t, &target, args);
+                    if !crate::lending::settled(&element) {
+                        continue;
+                    }
+                    let entry = (units[*at].file, owner.clone(), *site, element);
+                    if !out.lends.contains(&entry) {
+                        out.lends.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How deeply `ty` nests.
+fn depth(ty: &Type) -> usize {
+    let inner = |items: &[Type]| items.iter().map(depth).max().unwrap_or(0);
+    match ty {
+        Type::Adt { args, .. } | Type::Tuple(args) => 1 + inner(args),
+        Type::Applied { head, args } => 1 + depth(head).max(inner(args)),
+        Type::Fn { params, ret, requires, raises } => {
+            1 + inner(params).max(depth(ret)).max(depth(requires)).max(depth(raises))
+        }
+        Type::Row { fields, tail } => {
+            let fields = fields.iter().map(|(_, t)| depth(t)).max().unwrap_or(0);
+            1 + fields.max(tail.as_deref().map_or(0, depth))
+        }
+        Type::Assoc { owner, .. } => 1 + depth(owner),
+        Type::Int
+        | Type::Fixed(_)
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Unit
+        | Type::Ptr
+        | Type::Char
+        | Type::Var(_)
+        | Type::Param(_)
+        | Type::Const(_)
+        | Type::Never
+        | Type::Unknown => 0,
+    }
+}

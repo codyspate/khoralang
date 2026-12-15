@@ -50,7 +50,8 @@ enum Command {
         /// rather than heuristic: the resolver already knows which packages
         /// each member compiles. A changed file that belongs to no member and
         /// to nothing a member depends on selects *everything*, and says which
-        /// file did it. Only at a workspace root. `docs/roadmap.md` 14.16.
+        /// file did it. Only at a workspace root.
+        /// https://khoralang.com/docs/reference/manifest/#--since--building-only-what-changed
         #[arg(long, value_name = "REV")]
         since: Option<String>,
         /// Rewrite each finding that carries a fix, then check again.
@@ -83,7 +84,8 @@ enum Command {
         /// rather than heuristic: the resolver already knows which packages
         /// each member compiles. A changed file that belongs to no member and
         /// to nothing a member depends on selects *everything*, and says which
-        /// file did it. Only at a workspace root. `docs/roadmap.md` 14.16.
+        /// file did it. Only at a workspace root.
+        /// https://khoralang.com/docs/reference/manifest/#--since--building-only-what-changed
         #[arg(long, value_name = "REV")]
         since: Option<String>,
     },
@@ -126,8 +128,9 @@ enum Command {
         /// Compile even if the cache already has this exact build.
         ///
         /// The output still goes into the cache. For measuring how long a
-        /// build takes, and for doubting the cache -- `docs/design/cache.md`
-        /// says why doubting it should be answerable by rebuilding.
+        /// build takes, and for doubting the cache: a cached answer is one a
+        /// rebuild can check.
+        /// https://khoralang.com/docs/internals/build/#the-build-cache
         #[arg(long)]
         no_cache: bool,
     },
@@ -142,8 +145,9 @@ enum Command {
         /// Compile even if the cache already has this exact build.
         ///
         /// The output still goes into the cache. For measuring how long a
-        /// build takes, and for doubting the cache -- `docs/design/cache.md`
-        /// says why doubting it should be answerable by rebuilding.
+        /// build takes, and for doubting the cache: a cached answer is one a
+        /// rebuild can check.
+        /// https://khoralang.com/docs/internals/build/#the-build-cache
         #[arg(long)]
         no_cache: bool,
     },
@@ -158,7 +162,8 @@ enum Command {
         /// Build a shared library instead of an executable.
         ///
         /// Its interface is the `pub extern fn`s, and a C header is written
-        /// beside it. `docs/design/c-export.md`.
+        /// beside it.
+        /// https://khoralang.com/docs/reference/ffi/#export-a-khora-function-to-c
         #[arg(long)]
         lib: bool,
         /// Optimize, drop debug information, and be reproducible.
@@ -166,14 +171,16 @@ enum Command {
         /// The default profile is `debug`: unoptimized, with debug information,
         /// which is what a crash you are about to read wants. `KHORA_PROFILE`
         /// says the same thing to `khora test` and `khora bench`, which have no
-        /// flag of their own. `docs/design/profiles.md`.
+        /// flag of their own.
+        /// https://khoralang.com/docs/internals/build/#two-profiles
         #[arg(long)]
         release: bool,
         /// Compile even if the cache already has this exact build.
         ///
         /// The output still goes into the cache. For measuring how long a
-        /// build takes, and for doubting the cache -- `docs/design/cache.md`
-        /// says why doubting it should be answerable by rebuilding.
+        /// build takes, and for doubting the cache: a cached answer is one a
+        /// rebuild can check.
+        /// https://khoralang.com/docs/internals/build/#the-build-cache
         #[arg(long)]
         no_cache: bool,
         /// The target triple to build for, such as `x86_64-unknown-linux-musl`.
@@ -211,9 +218,6 @@ enum Command {
         /// The document is rendered from the resolution rather than from the
         /// lockfile, so a stale lockfile is absorbed rather than reported --
         /// which is the one case an audit most wants not to be misled about.
-        /// `getting-started/installation.md` documents this flag; it was read
-        /// by `locked_requested` and rejected by the parser, so the documented
-        /// command did not run at all.
         #[arg(long)]
         locked: bool,
     },
@@ -306,7 +310,7 @@ enum Command {
     /// A task's `run` line goes to the platform shell. That is not build-time
     /// code execution coming back: nothing reaches a task except somebody
     /// typing its name, and a dependency's `[tasks]` table is never read.
-    /// `docs/design/tasks.md`.
+    /// https://khoralang.com/docs/reference/manifest/#tasks--project-commands
     Task {
         /// The task to run. Omitted, lists them.
         name: Option<String>,
@@ -356,10 +360,9 @@ enum Command {
     },
     /// Report what a release would contain, and what to call it.
     ///
-    /// **It never tags and never pushes.** `.github/workflows/release.yml`
-    /// puts a person between "built" and "visible" on purpose; this reports,
-    /// and with `--major`, `--minor` or `--patch` writes one number into the
-    /// root manifest. `docs/design/releasing.md`.
+    /// **It never tags and never pushes.** A person stands between "built"
+    /// and "visible" on purpose; this reports, and with `--major`, `--minor`
+    /// or `--patch` writes one number into the root manifest.
     Release {
         /// The revision to compare against, usually the last release's tag.
         #[arg(long, value_name = "REV")]
@@ -388,7 +391,7 @@ enum Command {
     /// Show what the build cache holds, or empty it.
     ///
     /// One entry per (sources, compiler, linker, runtime, target, profile).
-    /// `docs/design/cache.md`.
+    /// https://khoralang.com/docs/internals/build/#the-build-cache
     Cache {
         /// Delete every entry.
         #[arg(long)]
@@ -2064,7 +2067,7 @@ fn dependency_files(root: &Path) -> Vec<PathBuf> {
 fn test_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<bool> {
     anyhow::bail!(
         "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see docs/llvm-setup.md."
+         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
     )
 }
 
@@ -2072,7 +2075,7 @@ fn test_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<bool
 fn bench_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<bool> {
     anyhow::bail!(
         "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see docs/llvm-setup.md."
+         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
     )
 }
 
@@ -2797,7 +2800,7 @@ fn run_program(
 ) -> Result<ExitCode> {
     anyhow::bail!(
         "this `khora` was built without the LLVM backend, so there is nothing to run. \
-         Rebuild with `--features llvm`; see docs/llvm-setup.md."
+         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
     )
 }
 
@@ -3192,7 +3195,7 @@ fn build(
 ) -> Result<bool> {
     anyhow::bail!(
         "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see docs/llvm-setup.md."
+         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
     )
 }
 
@@ -3201,7 +3204,7 @@ fn build(
 fn cache_command(_clear: bool) -> Result<()> {
     anyhow::bail!(
         "this `khora` was built without the LLVM backend, so it has never built anything \
-         to cache. Rebuild with `--features llvm`; see docs/llvm-setup.md."
+         to cache. Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
     )
 }
 

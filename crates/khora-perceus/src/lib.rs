@@ -245,18 +245,11 @@ impl Defined {
 
 /// Whether values of this type carry a reference count.
 ///
-/// `Unknown` counts as unboxed: it only appears downstream of an error, and a
-/// spurious `drop` on a machine word is a wild free.
+/// [`khora_types::unboxed::Unboxed::is_boxed`], which the checker asks too:
+/// one definition, so a refusal `khora check` makes on it is the one the
+/// build would.
 pub fn is_boxed(ty: &Type, unboxed: &khora_types::unboxed::Unboxed) -> bool {
-    // **An unboxed ADT carries no count**: it is held inline, so there is no
-    // header to hold one and nothing to release. Its *fields* may still be
-    // counted, and the drop glue for the value it sits in is what does that.
-    if unboxed.holds(ty) {
-        return false;
-    }
-    // A closure is an ordinary heap object — a function pointer and its
-    // captures under the usual header — and so is a tuple.
-    matches!(ty, Type::Str | Type::Adt { .. } | Type::Fn { .. } | Type::Tuple(_))
+    unboxed.is_boxed(ty)
 }
 
 /// Whether a value of this type owns a reference somebody has to release.
@@ -270,18 +263,10 @@ pub fn is_boxed(ty: &Type, unboxed: &khora_types::unboxed::Unboxed) -> bool {
 /// where the copy goes, and the work moves from the value to its fields.
 ///
 /// Everything `Fields::Scalars` allowed answers no, which is why this question
-/// did not have to exist before.
+/// did not have to exist before. Defined beside the layout, in
+/// [`khora_types::unboxed::Unboxed::owns_a_reference`].
 pub fn owns_a_reference(ty: &Type, unboxed: &khora_types::unboxed::Unboxed) -> bool {
-    if is_boxed(ty, unboxed) {
-        return true;
-    }
-    // **Every carrying variant, not the first one.** `Validated` is `Valid(A)`
-    // and `Invalid(List<E>)`; asking about the first says a value of it owns
-    // nothing, so a copy took no reference and both copies released -- a
-    // double free three layers from anything about layout.
-    unboxed.payloads(ty).is_some_and(|cases| {
-        cases.iter().any(|(_, fields)| fields.iter().any(|f| owns_a_reference(f, unboxed)))
-    })
+    unboxed.owns_a_reference(ty)
 }
 
 /// Plans reference counting for one body at one set of types.

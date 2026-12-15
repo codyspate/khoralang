@@ -2573,3 +2573,98 @@ fn a_missing_import_is_reported_once() {
     assert!(output.contains("cannot find module `std.nothere`"), "{output}");
     assert!(output.contains("1 error(s)"), "{output}");
 }
+
+/// A generic function lending its array's elements, called at the types
+/// `uses` names. `Small` is two numbers, held inline, and owns nothing;
+/// `Named` holds a `String`.
+fn lending_program(uses: &str) -> String {
+    format!(
+        "module m;\n\
+         import std::core::{{Array}};\n\
+         type Small = {{ a: Int, b: Int }};\n\
+         type Named = {{ name: String }};\n\
+         fn count<A>(xs: Array<A>) -> Int {{\n  Array::with_data(xs, fn (_at, n) => n)\n}}\n\
+         pub fn main() -> Int {{\n{uses}  0\n}}\n"
+    )
+}
+
+/// **`khora check` passed an array of counted objects lent across the C ABI,
+/// and `khora build` refused it.** The pointer handed to C would be to
+/// reference-counted objects nothing on the far side counts.
+#[test]
+fn lending_an_array_of_counted_objects_is_refused_by_check() {
+    let (ok, output) = check(
+        "lend_strings",
+        "module m;\nimport std::core::{Array};\n\
+         pub fn main() -> Int {\n  let names: Array<String> = Array::new(2, \"a\");\n  \
+         Array::with_data(names, fn (_at, n) => n)\n}\n",
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("an `Array<String>` holds reference-counted objects"), "{output}");
+    assert!(output.contains("lend_strings.kh:5"), "{output}");
+}
+
+/// The element is a type parameter at the lend: what is refused is the
+/// instantiation with counted elements, and only that one, as a build
+/// refuses only the specialization it is asked to compile.
+#[test]
+fn a_generic_lend_is_refused_only_at_counted_elements() {
+    let (ok, output) = check(
+        "lend_generic_both",
+        &lending_program(
+            "  let ints: Array<Int> = Array::new(3, 0);\n  \
+             let names: Array<String> = Array::new(2, \"s\");\n  \
+             let a = count(ints);\n  let b = count(names);\n",
+        ),
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("an `Array<String>` holds reference-counted objects"), "{output}");
+    assert!(!output.contains("Array<Int>"), "{output}");
+    assert!(output.contains("1 error(s)"), "{output}");
+
+    let (ok, output) = check(
+        "lend_generic_named",
+        &lending_program("  let named: Array<Named> = Array::new(1, { name: \"n\" });\n  let c = count(named);\n"),
+    );
+    assert!(!ok, "a record held inline that holds a `String` owns a reference:\n{output}");
+    assert!(output.contains("an `Array<Named>` holds reference-counted objects"), "{output}");
+}
+
+/// **And not what a build allows**: numbers, and a record of numbers held
+/// inline, lend as a pointer and a count.
+#[test]
+fn a_generic_lend_of_numbers_and_small_records_checks() {
+    let (ok, output) = check(
+        "lend_generic_numbers",
+        &lending_program(
+            "  let ints: Array<Int> = Array::new(3, 0);\n  \
+             let smalls: Array<Small> = Array::new(2, { a: 1, b: 2 });\n  \
+             let a = count(ints);\n  let b = count(smalls);\n",
+        ),
+    );
+    assert!(ok, "{output}");
+}
+
+/// **A generic lend beside polymorphic recursion that branches is still
+/// checked, and in bounded time.** Asking each lend at every specialization
+/// the program makes is monomorphizing it, and `grow` -- calling itself at
+/// `Option<A>` and at `(A, Int)` -- has no end of them: a build of this
+/// program does not finish. The check follows only what reaches a lend, so
+/// it finishes, and still refuses the `String` lend `main` makes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_generic_lend_beside_branching_polymorphic_recursion_is_checked() {
+    let run = check_capped(
+        "lend_beside_polyrec",
+        "module polygrow;\nimport std::core::{Array, Option};\n\
+         fn count<A>(xs: Array<A>) -> Int {\n  Array::with_data(xs, fn (_at, n) => n)\n}\n\
+         fn grow<A>(v: A, n: Int) -> Int {\n  if n <= 0 { 1 } else {\n    \
+         grow(Option::Some(v), n - 1) + grow((v, 1), n - 1)\n  }\n}\n\
+         pub fn main() -> Int {\n  let xs: Array<String> = Array::new(2, \"s\");\n  \
+         grow(0, 3) + count(xs)\n}\n",
+        ADDRESS_CAP_KB,
+        60,
+    );
+    assert!(run.code.is_some(), "killed after {:.1}s:\n{}", run.secs, run.output);
+    assert!(run.output.contains("an `Array<String>` holds reference-counted objects"), "{}", run.output);
+}

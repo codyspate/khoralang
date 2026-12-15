@@ -510,3 +510,87 @@ fn the_builtin_assert_outside_a_test_is_refused_by_a_build() {
         assert!(messages.iter().any(|m| m.contains(&refusal)), "{name}: {messages:?}");
     }
 }
+
+/// **A module's own trait of `std`'s shape answers for the module's own
+/// type, on both fiber backends.** `==`, `<`, `>=` and a `${..}` hole call
+/// `Eq::eq`, `Ord::cmp` and `Show::show` by those names; here those are the
+/// module's traits and the only ones `P` implements, so the module's methods
+/// run -- as they do with no `std` compiled. `Int::cmp` still reaches
+/// `std`'s `impl Ord for Int`: it names the type, not the trait.
+#[test]
+fn an_own_std_shaped_trait_answers_for_the_module_s_type() {
+    let main = "module main;
+import std::core::{print, Bool, String, Ordering, Int};
+pub trait Eq { fn eq(self, other: Self) -> Bool; }
+pub trait Ord { fn cmp(self, other: Self) -> Ordering; }
+pub trait Show { fn show(self) -> String; }
+pub type P = { x: Int };
+impl Eq for P { fn eq(self, other: P) -> Bool { self.x == other.x } }
+impl Ord for P { fn cmp(self, other: P) -> Ordering { Int::cmp(self.x, other.x) } }
+impl Show for P { fn show(self) -> String { \"P!\" } }
+pub fn main() -> Int {
+  let p: P = { x: 1 };
+  let q: P = { x: 2 };
+  print(if p == q { \"eq\" } else { \"ne\" });
+  print(if p < q { \"lt\" } else { \"ge\" });
+  print(if p >= q { \"ge\" } else { \"lt\" });
+  print(\"${p}\");
+  0
+}
+";
+    check("own_std_shaped_traits", &[("main.kh", main)], "ne\nlt\nlt\nP!\n");
+}
+
+/// `zz`'s `Pair<V, K>`, with the parameters the other way round from the
+/// namesakes beside it.
+const ZZ_PAIR: &str = "module zz;
+pub type Pair<V, K> = { pub first: K, pub second: V };
+pub fn mk<V, K>(k: K, v: V) -> Pair<V, K> { { first: k, second: v } }
+";
+
+/// **An aliased generic type reads its fields at its own parameters, not a
+/// namesake's.** `import zz::{Pair as ZPair}` beside `import aa::{Pair}`: a
+/// `zz::Pair` value carries its declared name, `Pair`, and its fields were
+/// substituted by `aa`'s `Pair<K, V>`. `ZPair<String, Int>`'s `first`
+/// checked as a `String` and was an `Int`: the binary crashed.
+#[test]
+fn an_aliased_generic_type_reads_its_own_fields_beside_a_namesake() {
+    let aa = "module aa;\npub type Pair<K, V> = { pub first: K, pub second: V };\n";
+    let main = "module main;
+import std::core::{print, Int, String, Float};
+import aa::{Pair};
+import zz::{Pair as ZPair, mk};
+pub fn main() -> Int {
+  let z: ZPair<String, Int> = mk(5, \"five\");
+  let k: Int = z.first;
+  let v: String = z.second;
+  let w: ZPair<String, Int> = { first: 6, second: \"six\" };
+  let a: Pair<Int, Float> = { first: 1, second: 0.5 };
+  print(\"${k} ${v} ${w.first} ${w.second} ${a.first} ${a.second}\");
+  0
+}
+";
+    check(
+        "aliased_generic_beside_namesake",
+        &[("aa.kh", aa), ("zz.kh", ZZ_PAIR), ("main.kh", main)],
+        "5 five 6 six 1 0.5\n",
+    );
+}
+
+/// The same with `std::core`'s `Pair<K, V>` as the namesake: the correct
+/// program was refused, its field types read swapped.
+#[test]
+fn an_aliased_generic_type_reads_its_own_fields_beside_std_s_pair() {
+    let main = "module main;
+import std::core::{print, Int, Pair};
+import zz::{Pair as ZPair, mk};
+pub fn main() -> Int {
+  let z: ZPair<String, Int> = mk(5, \"five\");
+  let k: Int = z.first;
+  let v: String = z.second;
+  print(\"${k} ${v}\");
+  0
+}
+";
+    check("aliased_generic_beside_std_pair", &[("zz.kh", ZZ_PAIR), ("main.kh", main)], "5 five\n");
+}

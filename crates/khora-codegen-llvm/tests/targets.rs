@@ -139,8 +139,8 @@ fn an_unknown_triple_is_refused() {
     let errors = outcome.expect_err("a target with no backend should be refused");
     let said = errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
     assert!(
-        said.contains("nonesuch") && said.contains("inkwell"),
-        "the refusal should name the triple and where the target list comes from: {said}"
+        said.contains("nonesuch") && said.contains("targets it was compiled with"),
+        "the refusal should name the triple and say the target list is fixed at build: {said}"
     );
 }
 

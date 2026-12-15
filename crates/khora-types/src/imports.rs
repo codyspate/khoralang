@@ -124,6 +124,23 @@ pub(crate) fn foreign_import_errors(db: &dyn Db, file: SourceFile) -> Vec<HirErr
             continue;
         }
 
+        // **The rest of the runtime's names, likewise**, except the few a
+        // program may declare with the runtime's own signature; see
+        // `runtime_externs`. Asked of the resolver, and only when one was
+        // declared: a harness that wrote every file is trusted as forging
+        // trusts it.
+        if name.starts_with("khora_")
+            && khora_db::dependency_files(db).is_some()
+            && !crate::standard_library::is_std_file(db, file)
+        {
+            if let Some(message) =
+                crate::runtime_externs::refusal(&name, signature, f.body().is_some())
+            {
+                found.push(HirError { message, range });
+                continue;
+            }
+        }
+
         // An export's own shape is `exports.rs`'s, which says it in the
         // export's terms; this is the import's.
         if f.body().is_none() {

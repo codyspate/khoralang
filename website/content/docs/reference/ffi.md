@@ -23,6 +23,26 @@ let now = monotonic_ticks();
 
 Foreign declarations are subject to the package's extern permissions. That permission controls whether the package may declare the boundary; it is not process sandboxing.
 
+### Names starting `khora_` belong to the runtime
+
+The runtime's own C symbols all start `khora_`, and a C symbol has no module,
+so a declaration with that prefix binds the runtime's function. A program may
+declare only these, and only with these signatures:
+
+```khora
+extern fn khora_live_count() -> Int;
+extern fn khora_alloc_count() -> Int;
+extern fn khora_monotonic_millis() -> Int;
+```
+
+The first two are the allocation counters a leak check reads (see
+[Making your program faster](/docs/performance/your-program/)); the third is a
+monotonic clock in milliseconds. Any other `extern fn khora_*`, one of these
+with another signature, and any `pub extern fn` exported under the prefix are
+compile errors: a declaration whose signature differs from the runtime's would
+call it with arguments it does not read. A C function of your own needs
+another name.
+
 ### Link against a native library
 
 An `extern fn` with no body needs its symbol to arrive from somewhere. The root

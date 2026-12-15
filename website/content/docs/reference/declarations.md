@@ -235,7 +235,7 @@ extern fn strlen(text: Ptr) -> Int;
 A public external function can form part of a generated C-compatible library surface:
 
 ```khora
-pub extern fn khora_add(left: Int, right: Int) -> Int;
+pub extern fn mylib_add(left: Int, right: Int) -> Int;
 ```
 
 See [FFI](./ffi/) for ABI rules and supported boundary types.

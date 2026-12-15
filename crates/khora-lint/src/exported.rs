@@ -181,7 +181,7 @@ pub fn misnamed_constructors(tree: &SyntaxNode) -> Vec<Misnamed> {
             out.push(Misnamed {
                 range: heading(&node),
                 message: format!(
-                    "`{name}` names a conversion and takes nothing to convert. `docs/design/naming.md`"
+                    "`{name}` names a conversion and takes nothing to convert"
                 ),
             });
             continue;
@@ -193,7 +193,7 @@ pub fn misnamed_constructors(tree: &SyntaxNode) -> Vec<Misnamed> {
             out.push(Misnamed {
                 range: heading(&node),
                 message: format!(
-                    "`{name}` names an empty or outermost one and takes {takes} argument(s). `docs/design/naming.md`"
+                    "`{name}` names an empty or outermost one and takes {takes} argument(s)"
                 ),
             });
         }

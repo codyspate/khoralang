@@ -1078,16 +1078,18 @@ impl<'a> Checker<'a> {
         // falls through to the trait lookup below, which is what `Show::show`
         // and a bounded type parameter both need.
         {
-            let found: Vec<&traits::ImplDef> = self
-                .types
-                .traits
-                .impls
-                .iter()
-                .filter(|i| {
-                    traits::head_of(&i.self_type).as_deref() == Some(owner)
-                        && i.methods.iter().any(|m| m == name)
-                })
-                .collect();
+            let names_it = |i: &&traits::ImplDef| {
+                traits::head_of(&i.self_type).as_deref() == Some(owner)
+                    && i.methods.iter().any(|m| m == name)
+            };
+            let mut found: Vec<&traits::ImplDef> =
+                self.types.traits.impls.iter().filter(names_it).collect();
+            // `std::core`'s impl of a trait this module has a namesake of
+            // still answers for the type it is written for: `Int::cmp` in a
+            // module with its own `Ord`. See `TypeMap::shadowed_core_impls`.
+            if found.is_empty() {
+                found = self.types.shadowed_core_impls.iter().filter(names_it).collect();
+            }
 
             // **A type may implement one generic trait several times.** This
             // search is by the type and the method name only, so

@@ -14,6 +14,42 @@ it will behave differently now.
 
 ### Breaking
 
+- An `extern fn` whose name starts `khora_` names the runtime's own C
+  symbol, and outside the standard library only three may be declared, each
+  with the runtime's signature: `extern fn khora_live_count() -> Int;`,
+  `extern fn khora_alloc_count() -> Int;` and
+  `extern fn khora_monotonic_millis() -> Int;`. Any other `extern fn khora_*`
+  is an error naming the three; one of them with another signature is an
+  error showing the runtime's; a `pub extern fn` exported under the prefix is
+  an error. A declaration at another signature compiled and called the
+  runtime's function with arguments it does not read.
+- In a module whose `Show`, `Eq`, `Ord` or `Hash` is a trait of its own,
+  declared there or imported from another module, `std::core`'s impls of
+  that trait on the builtin types (`impl Show for Int`, ...) do not answer
+  for the module's trait. A `${..}` hole over anything but a `String`, a
+  comparison (`==`, `!=`, `<`, `>`, `<=`, `>=`) on anything but a number,
+  `Bool` or `String`, and a call whose signature requires `std::core`'s
+  trait of that name (a `Map` key's `Hash`, a library's `A: Show`) call the
+  module's trait instead, and are errors in two cases: the value's type
+  also implements `std::core`'s trait, or implements neither, so the
+  program could mean either (`"${1}"` in a module with its own `Show`); or
+  the module's trait declares the method differently from `std::core`'s
+  (`show(self) -> String`, `eq(self, other: Self) -> Bool`,
+  `cmp(self, other: Self) -> Ordering`, `hash(self) -> Int`). The second
+  holds whether or not `std` is compiled. `std::core`'s impls had answered
+  for the module's trait, so `"${1}"` checked; a module whose trait had
+  another method shape was refused with one error per `std` impl.
+
+- A generic type imported under an alias, beside another type of the same
+  declared name (`import zz::{Pair as ZPair}` with `import aa::{Pair}`, or
+  `std::core`'s `Pair`), has its fields and record literals read at its own
+  type parameters and checked against its own fields. They were read at
+  the namesake's: `ZPair<String, Int>`'s `first` checked as a `String` and
+  was an `Int`, and the program crashed or failed to build; with the
+  parameters in the same order, a literal of the aliased type was checked
+  against the namesake's fields, so a type whose fields are private to its
+  module could be built outside it. Such a literal is refused.
+
 - Only the package being built may make a real capability. In a package that
   is a dependency of the build, naming `Clock::real`, `SecureRandom::real`,
   `Random::real`, `Env::real`, `FsRead::real`, `FsWrite::real`,
@@ -450,6 +486,20 @@ it will behave differently now.
 
 ### Fixed
 
+- A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
+  with methods of its own shape. Each of `std::core`'s impls of the trait of
+  that name on a builtin type was checked against the program's trait: ten
+  to twelve errors, all at the end of a file whose own impls were correct.
+  The same happened to an impl of another module's own `Show` that arrived
+  with its type in a module that interpolates: it was checked against
+  `std::core`'s `Show`, and it is not.
+- `khora check` refuses `Array::with_data` on an array whose elements own a
+  reference -- a `String`, a boxed record, a record holding a `String` -- as
+  `khora build` does, with the build's message. `check` passed such a program
+  and the build refused it. A generic function that lends an `Array<A>` is
+  refused at the lend for each element type the program instantiates it
+  with, and accepted for the rest: `Array<Int>` and a record of numbers
+  held inline lend; `Array<String>` does not.
 - `Float::to_string` writes a double outside `0.000001` up to below `1e21`
   with an exponent -- `1e300`, `1e-7`, `5e-324` -- the shortest digits that
   read back, as JavaScript writes them. It answered `"?"` for a double whose
@@ -1080,6 +1130,10 @@ it will behave differently now.
 
 ### Changed
 
+- Compiler messages, `--help` pages and the C header `khora build --lib`
+  writes cite pages on khoralang.com, or nothing, and name no file in the
+  Khora repository. They cited design notes and setup notes by their path in
+  the repository, which an installed toolchain does not have.
 - An error that reaches `main` uncaught is named, and when its type has
   `Show`, its value follows on a line of its own:
   `` khora: `SocketError` reached the entry point and nothing handled it ``,
@@ -1220,6 +1274,13 @@ it will behave differently now.
   `refs/heads/main`, and `raw.githubusercontent.com`, in `.md` and `.mdx`
   pages), a `cutFrom` naming a pre-release tag, and a pinned link to a path
   the tag doesn't have.
+
+### Editor
+
+- The language server, started with no folder, refuses in a file that
+  calls itself `std::..` what `khora check` refuses there: a bodiless
+  `attempt` is reported. It reported nothing, because with no folder a file
+  was taken for the standard library's by its `module` line.
 
 ## 0.4.0 — 2026-10-09
 

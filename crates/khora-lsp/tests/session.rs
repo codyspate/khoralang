@@ -931,6 +931,29 @@ fn a_package_opened_on_its_own_may_make_a_clock_in_the_editor() {
     assert!(!refuses_the_clock(&replies, &dep), "{replies:#?}");
 }
 
+/// **A file opened with no folder is not `std`'s for saying so.** With no
+/// folder the server resolved nothing, and the checker's fallback for that
+/// case reads the `module` line: a file calling itself `std::evil` was let
+/// declare a bodiless `attempt`, and the editor showed nothing where
+/// `khora check` on the same file refuses it.
+#[test]
+fn a_file_opened_with_no_folder_gets_no_standard_library_exemption() {
+    let tmp = tempfile::tempdir().expect("a scratch directory");
+    let file = tmp.path().join("own.kh");
+    let text = "module std::evil;\n\nfn attempt(x: Int) -> Int;\n\npub fn poke() -> Int {\n  attempt(3)\n}\n";
+    std::fs::write(&file, text).expect("writing");
+    let no_folder = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "capabilities": {} }
+    });
+    let replies = session(&[no_folder, did_open(&file, text), exit()]);
+    let found = last_diagnostics(&replies);
+    assert!(
+        found.iter().any(|d| d["message"].as_str().is_some_and(|m| m.contains("`attempt` has no body"))),
+        "{found:#?}"
+    );
+}
+
 #[test]
 fn a_bad_lockfile_shows_a_notice_without_losing_other_diagnostics() {
     let (w, store, _) = git_project();

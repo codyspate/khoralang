@@ -326,8 +326,10 @@ fn an_opaque_type_without_an_impl_is_still_refused_through_a_field() {
 #[test]
 fn a_mismatch_between_two_same_named_types_qualifies_both() {
     let found = errors_in_user(
+        // `pub key`: building a `library::Entry` here is allowed only with
+        // every field public, and the mismatch is what this test is about.
         "module library;\n\
-         pub type Entry = { key: String };\n",
+         pub type Entry = { pub key: String };\n",
         "module user;\n\
          import library::{Entry as Theirs};\n\
          pub type Entry = { key: String };\n\
@@ -339,6 +341,25 @@ fn a_mismatch_between_two_same_named_types_qualifies_both() {
         found[0].contains("expected `user::Entry`, found `library::Entry`"),
         "both sides named apart, with `::` and not `ModulePath`'s dots: {found:?}"
     );
+}
+
+/// **A record literal of an aliased type is checked against that type's
+/// fields, private ones included.** With a namesake of its own beside the
+/// alias, the literal was matched against the module's own `Entry`, so a
+/// `library::Entry` whose field is private to `library` was built from
+/// `user` with nothing said.
+#[test]
+fn a_literal_of_an_aliased_type_beside_a_namesake_is_checked_against_its_own_fields() {
+    let found = errors_in_user(
+        "module library;\n\
+         pub type Entry = { key: String };\n",
+        "module user;\n\
+         import library::{Entry as Theirs};\n\
+         pub type Entry = { key: String };\n\
+         pub fn make() -> Theirs { let made: Theirs = { key: \"a\" }; made }\n",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("cannot build `Entry` here: `key` is private to `library`"), "{found:?}");
 }
 
 /// And an ordinary mismatch is left alone.

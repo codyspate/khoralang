@@ -56,9 +56,10 @@ mod timings;
 /// `docs/errata.md` 85 is the cost of.
 ///
 /// Anything but `0` is on, including the `1` that used to be how it was turned
-/// on, so a script that sets it keeps working.
+/// on, so a script that sets it keeps working. Read in
+/// [`khora_types::unboxed::enabled`], which the checker asks too.
 pub fn unboxing_enabled() -> bool {
-    !matches!(std::env::var("KHORA_UNBOXED").as_deref(), Ok("0"))
+    khora_types::unboxed::enabled()
 }
 
 /// Whether a spawning program counts a local object with plain arithmetic.

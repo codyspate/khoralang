@@ -88,8 +88,8 @@ pub fn release(
         .with_context(|| {
             format!(
                 "{} has no `[workspace.package] version`, so there is one version per member \
-                 and nothing for this to move. `docs/design/releasing.md` says why the \
-                 lockstep shape is the one supported",
+                 and nothing for this to move. `khora release` moves every member together, \
+                 which needs the one version they all inherit",
                 manifest.display()
             )
         })?;
@@ -135,15 +135,16 @@ pub fn release(
         None => {
             println!("  next      you choose: --major, --minor or --patch");
             println!();
-            // Not a default, and not inferred. `docs/design/compatibility.md`
-            // is explicit that a bug fix is not automatically a patch release:
-            // if a program could reasonably have been written against the old
-            // behavior, correcting it is major however wrong it was. That is
-            // a judgment about observable behavior, and a tool that guessed
-            // would be guessing about the one thing it cannot see.
+            // Not a default, and not inferred. A bug fix is not automatically
+            // a patch release: if a program could reasonably have been
+            // written against the old behavior, correcting it is major however
+            // wrong it was. That is a judgment about observable behavior, and
+            // a tool that guessed would be guessing about the one thing it
+            // cannot see.
             println!("  Which one is a judgment about observable behavior, so this does not");
-            println!("  guess. `docs/design/compatibility.md` has the rule, including that a");
-            println!("  bug fix is not automatically a patch.");
+            println!("  guess. A bug fix is not automatically a patch: if a program could");
+            println!("  reasonably have been written against the old behavior, correcting it");
+            println!("  is a major change.");
         }
         Some(step) => {
             let next = step.applied(&version);
@@ -251,7 +252,7 @@ fn write_notes(
     let mut text = format!("# {version}\n\n## Behavior changes\n\n");
     text.push_str(
         "<!-- Required before 1.0: every change that alters what a valid program does,\n\
-         \x20    with the old behavior and the new one. `docs/design/compatibility.md`.\n\
+         \x20    with the old behavior and the new one.\n\
          \x20    An empty section here means the release is not ready, not that there\n\
          \x20    were none -- say \"none\" if there were none. -->\n\n",
     );

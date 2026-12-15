@@ -199,16 +199,18 @@ impl<'ctx> Backend<'ctx> {
         }
         let Type::Adt { name, args, home } = ty else { return Vec::new() };
         let declared = self.variants_for(ty);
-        // **By module first.** `adts` is keyed by name alone and the
-        // whole-program merge keeps whichever declaration it met first, so a
-        // program with a `Pair` of its own left `std`'s `Pair<K, V>` with no
-        // parameters -- and a field declared `K` was laid out as the machine
-        // word an unsubstituted variable gets, then read as a `String`.
+        // **By module, and only by module.** `adts` is keyed by name alone
+        // and the whole-program merge keeps whichever declaration it met
+        // first, so a program with a `Pair` of its own left `std`'s
+        // `Pair<K, V>` with no parameters -- and a field declared `K` was laid
+        // out as the machine word an unsubstituted variable gets, then read
+        // as a `String`. Every declaration is in `adts_in` under the key its
+        // variants carry; a type with no recorded home failed to resolve,
+        // was reported, and gets no namesake's parameters.
         let generics = self
             .types
             .adts_in
             .get(&(name.clone(), home.clone()))
-            .or_else(|| self.types.adts.get(name))
             .cloned()
             .unwrap_or_default();
         if args.is_empty() || generics.is_empty() {

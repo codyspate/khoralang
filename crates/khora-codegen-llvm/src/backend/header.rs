@@ -43,13 +43,14 @@ pub(crate) fn render(guard: &str, exports: &[(String, Signature)]) -> String {
     // `docs/design/c-export.md` §8.
     let _ = writeln!(out, "/* Trap containment. Off by default: without the call below a trap");
     let _ = writeln!(out, "   ends the process, which is what a program wants and a library");
-    let _ = writeln!(out, "   does not. See docs/design/traps.md. */");
+    let _ = writeln!(out, "   does not. See");
+    let _ = writeln!(out, "   https://khoralang.com/docs/reference/traps/#containment-for-exported-c-calls */");
     let _ = writeln!(out, "void khora_set_trap_policy(int contain);");
     let _ = writeln!(out, "int khora_trapped(void);");
     let _ = writeln!(out, "void khora_clear_trap(void);");
     out.push('\n');
-    let _ = writeln!(out, "/* Diagnostic, not a contract: docs/design/compatibility.md says");
-    let _ = writeln!(out, "   allocation behavior is not part of the language's promise. Here");
+    let _ = writeln!(out, "/* Diagnostic, not a contract: allocation behavior is not part of");
+    let _ = writeln!(out, "   the language's promise. Here");
     let _ = writeln!(out, "   because a host just told a trap was contained is entitled to");
     let _ = writeln!(out, "   check that the memory came back. */");
     // Counting is off until something asks, and a library has no `main` for

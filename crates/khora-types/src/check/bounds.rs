@@ -13,11 +13,13 @@ impl<'a> Checker<'a> {
     /// ADT — usually downstream of another error, where inventing a variable
     /// keeps one mistake from becoming several.
     pub(super) fn substitution_for(&mut self, type_name: &str, ty: &Type) -> HashMap<String, Type> {
-        let generics = self.types.adts.get(type_name).cloned().unwrap_or_default();
-        let args = match self.unifier.zonk(ty) {
-            Type::Adt { name, args, .. } if name == type_name => args,
-            _ => Vec::new(),
+        let (args, home) = match self.unifier.zonk(ty) {
+            Type::Adt { name, args, home } if name == type_name => (args, home),
+            _ => (Vec::new(), None),
         };
+        // By the value's own declaration: `type_name` is the declared name,
+        // which a namesake in this file may also hold under `adts`.
+        let generics = self.types.params_of_public(type_name, &home);
         generics
             .iter()
             .enumerate()
@@ -146,13 +148,21 @@ impl<'a> Checker<'a> {
                         .iter()
                         .map(|a| self.unifier.zonk(&crate::unify::substitute(a, &mapping)))
                         .collect();
+                    // **Another trait under the bound's name, here.** Its
+                    // impls would answer for the one the signature means, and
+                    // the build would call them as that trait's methods.
+                    if let Some(message) = self.namesake_bound(&name, wanted, &arg) {
+                        self.error(message, range);
+                        continue;
+                    }
                     if !self.satisfies_at(&wanted.name, &at, &arg) {
                         let called = traits::readable_key(&name);
                         // The bound *as the instantiation makes it*, not as it
                         // was written: `Convert<U>` names no type the reader
                         // can go and look at, and `Convert<Bool>` is the whole
                         // of what is wrong here.
-                        let wanted = Bound { name: wanted.name.clone(), args: at };
+                        let wanted =
+                            Bound { name: wanted.name.clone(), args: at, home: wanted.home.clone() };
                         // A region is refused `Share` on purpose, and the bare
                         // "does not implement" reads as a missing impl to add.
                         let why = match self.types.fiber_bound_inside(&arg) {
@@ -172,6 +182,49 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Why `called`'s bound `wanted` on `arg` cannot be asked here: the
+    /// trait the signature names and the trait the name means in this file
+    /// are two, by their declaring modules. `None` when they are one, or when
+    /// either side resolved nothing.
+    fn namesake_bound(&self, called: &str, wanted: &Bound, arg: &Type) -> Option<String> {
+        let theirs = wanted.home.as_ref()?;
+        let here = match self.types.homes.of(&wanted.name) {
+            Some((module, _)) => module,
+            None => self.types.traits.traits.get(&wanted.name)?.home.clone()?,
+        };
+        if &here == theirs {
+            return None;
+        }
+        // **`std::core`'s `Show`, `Eq`, `Ord` or `Hash`, met by the module's
+        // own trait of `std`'s shape** where only that trait answers for
+        // `arg`: what `std` calls by the name is then the module's method,
+        // at the signature it has, as with no `std` compiled. Refused when
+        // `std`'s trait answers for `arg` too, or the shapes differ; see
+        // `operand_trait_refusal`.
+        let method = match wanted.name.as_str() {
+            "Eq" => Some("eq"),
+            "Ord" => Some("cmp"),
+            "Show" => Some("show"),
+            "Hash" => Some("hash"),
+            _ => None,
+        };
+        if let Some(method) = method.filter(|_| theirs.segments() == ["std", "core"]) {
+            let answered = self.satisfies(&wanted.name, arg);
+            let lead = format!("`{}` requires `{arg}`", traits::readable_key(called));
+            // Allowed when nothing refuses it; refused with the sentence
+            // below, which names both traits, when something does.
+            self.operand_trait_refusal(&wanted.name, method, &lead, arg, answered)?;
+        }
+        let name = &wanted.name;
+        let called = traits::readable_key(called);
+        let (theirs, here) = (theirs.segments().join("::"), here.segments().join("::"));
+        Some(format!(
+            "`{called}` requires `{arg}` to implement `{theirs}`'s `{name}`, and `{name}` here is \
+             another trait, from `{here}`, whose impls cannot answer for it. Rename the `{name}` \
+             this file sees, or make this call from a module where `{name}` is `{theirs}`'s"
+        ))
     }
 
     /// Whether `ty` implements `wanted`, here in this body.

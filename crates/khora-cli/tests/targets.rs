@@ -150,7 +150,7 @@ fn a_musl_hosted_library_opens_with_dlopen() {
     let (_tmp, project) = project();
     std::fs::write(
         project.join("src").join("main.kh"),
-        "module app::main;\npub extern fn khora_answer() -> Int { 42 }\n",
+        "module app::main;\npub extern fn app_answer() -> Int { 42 }\n",
     )
     .unwrap();
     let lib = project.join("libapp.so");
@@ -163,7 +163,7 @@ fn a_musl_hosted_library_opens_with_dlopen() {
          int main(int argc, char **argv) { (void)argc;\n\
            void *h = dlopen(argv[1], RTLD_NOW);\n\
            if (!h) { printf(\"dlopen: %s\\n\", dlerror()); return 1; }\n\
-           int64_t (*f)(void) = (int64_t (*)(void))dlsym(h, \"khora_answer\");\n\
+           int64_t (*f)(void) = (int64_t (*)(void))dlsym(h, \"app_answer\");\n\
            printf(\"%lld\\n\", (long long)f()); return 0; }\n",
     )
     .unwrap();

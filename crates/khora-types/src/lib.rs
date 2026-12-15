@@ -395,12 +395,22 @@ pub struct Bound {
     /// `fn f<T: Convert<U>, U>` does, so these are substituted against the
     /// instantiation before the question is asked.
     pub args: Vec<Type>,
+    /// The module that declares the trait, as the file that wrote the bound
+    /// resolves its name; `None` for a bound nothing resolved.
+    ///
+    /// **What this prevents: a bound met by a namesake.** `fn label<A: Show>`
+    /// in a library means `std::core`'s `Show`, and a caller with a `Show` of
+    /// its own met it with that trait's impl: the check passed, and the
+    /// build called the caller's `show(self, k: Int)` with one argument.
+    ///
+    /// A caller compares this with what the name means where it stands.
+    pub home: Option<khora_hir::ModulePath>,
 }
 
 impl Bound {
     /// A bound written as a bare trait name.
     pub fn bare(name: impl Into<String>) -> Bound {
-        Bound { name: name.into(), args: Vec::new() }
+        Bound { name: name.into(), args: Vec::new(), home: None }
     }
 }
 
@@ -974,8 +984,10 @@ mod check;
 mod exports;
 mod forging;
 mod imports;
+mod lending;
 mod unimplemented;
 mod reporting;
+pub mod runtime_externs;
 mod map;
 mod queries;
 mod standard_library;

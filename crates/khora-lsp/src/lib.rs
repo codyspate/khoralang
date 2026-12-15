@@ -445,6 +445,13 @@ impl Server {
             // it is still right.
             self.notice = pin_notice(&root).map(|message| (2, message));
             self.load(&root);
+        } else {
+            // **Declared, and empty: with no folder there is no dependency,
+            // and `std` is found by where it is.** Left undeclared, the
+            // checker falls back on `module` lines, and a file calling itself
+            // `std::..` was let declare its own bodiless `attempt` with nothing
+            // shown, where `khora check` on the same file refuses it.
+            khora_db::DependencyFiles::new(&self.db, Vec::new());
         }
 
         let result = InitializeResult {

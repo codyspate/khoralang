@@ -712,76 +712,12 @@ fn register_signatures(
     Ok(())
 }
 
-/// One view of every type in the program.
+/// One view of every type in the program: [`khora_types::merged_types`].
 ///
-/// **Not its signatures.** Keyed by bare name, two modules' functions of one
-/// name collapse to whichever file comes first, and every reader of such a
-/// map has been a namesake bug waiting for a program to name a function
-/// `bind`. [`register_signatures`] keys them by what they name instead, so
-/// `signatures` here is empty, and stays that way for nobody to read.
-///
-/// Each file's own map already carries what it imported, so the union repeats
-/// itself. Variants are deduplicated by type and case because a *tag is an
-/// index into its type's variant list* — counting `Option::Some` twice would
-/// renumber `None`.
+/// Its `signatures` are empty; [`register_signatures`] keys them by what
+/// they name instead.
 fn merged_types(db: &dyn Db, files: &[SourceFile]) -> TypeMap {
-    let mut out = TypeMap::default();
-    for file in files {
-        let map = khora_types::type_map(db, *file);
-        for variant in &map.variants {
-            // Keyed by the *declaration*, not by the spelling. Deduplicating on
-            // `(type_name, name)` alone kept whichever module was merged first
-            // and silently dropped the other, so a program with two `Point`s
-            // compiled one of them twice. Errata 46.
-            if !out.variants.iter().any(|v| {
-                v.type_name == variant.type_name
-                    && v.name == variant.name
-                    && v.home == variant.home
-            }) {
-                out.variants.push(variant.clone());
-            }
-        }
-        for (name, generics) in &map.adts {
-            out.adts.entry(name.clone()).or_insert_with(|| generics.clone());
-        }
-        // **First file wins in `adts`, which is why `adts_in` exists.** Two
-        // modules declaring the same type name have one entry between them
-        // there; keyed by module as well, they each keep their own.
-        for (key, generics) in &map.adts_in {
-            out.adts_in.entry(key.clone()).or_insert_with(|| generics.clone());
-        }
-        for (name, kind) in &map.kinds {
-            out.kinds.entry(name.clone()).or_insert_with(|| kind.clone());
-        }
-        for (name, def) in &map.traits.traits {
-            out.traits.traits.entry(name.clone()).or_insert_with(|| def.clone());
-        }
-        for imp in &map.traits.impls {
-            // By the *type*, not by its name. Two modules may each declare an
-            // `Entry`, and deduplicating on the name kept one impl and dropped
-            // the other -- so the call that needed the dropped one resolved to
-            // the trait's bodyless method. Errata 62, and the same shape as
-            // the variant rule above it.
-            //
-            // And by the trait's arguments, for the same reason on the other
-            // side: `Convert<String>` and `Convert<Bool>` for one type are two
-            // impls, and merging them by the trait's name kept one.
-            if !out
-                .traits
-                .impls
-                .iter()
-                .any(|o| o.trait_key == imp.trait_key && o.target() == imp.target())
-            {
-                out.traits.impls.push(imp.clone());
-            }
-        }
-        for own in &map.traits.inherent {
-            if !out.traits.inherent.iter().any(|o| o.head == own.head && o.methods == own.methods) {
-                out.traits.inherent.push(own.clone());
-            }
-        }
-    }
-    out
+    khora_types::merged_types(db, files)
 }
 
 /// Declares the lifted function for every lambda in one emitted body.
@@ -918,8 +854,8 @@ fn target_machine(profile: Profile) -> Result<TargetMachine, Vec<HirError>> {
     };
     let target = Target::from_triple(&triple).map_err(|e| {
         vec![backend_error(format!(
-            "resolving target {}: {e}. This build can emit for the targets \
-             `crates/khora-codegen-llvm/Cargo.toml` enables on inkwell",
+            "resolving target {}: {e}. This build of `khora` can emit only for the \
+             targets it was compiled with",
             triple.as_str().to_string_lossy()
         ))]
     })?;

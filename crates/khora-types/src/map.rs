@@ -96,6 +96,27 @@ pub struct TypeMap {
     /// imported. Here they are matched by the type's declaring module, in
     /// [`crate::check`]'s `walked`, and are invisible to every other lookup.
     pub(crate) core_iterables: Vec<(traits::ImplDef, Signature)>,
+    /// The traits `std::core` declares whose names mean another trait here:
+    /// `Show` in a module that declares or imports a `Show` of its own.
+    ///
+    /// **What it lets the checker tell apart: a program without `std`, and a
+    /// program that hides part of it.** A `${..}` hole, `==` and `<` call
+    /// `Show::show`, `Eq::eq` and `Ord::cmp` by those names, so in a module
+    /// whose `Show` is its own they would call its trait instead of
+    /// `std::core`'s -- with its signature, whatever that is. Where `std::core`
+    /// is not compiled at all (a test's stand-in library declaring its own
+    /// `Eq`), the module's trait is the only one, and is what they call.
+    pub(crate) shadowed_core_traits: Vec<String>,
+    /// `std::core`'s impls of a trait in [`Self::shadowed_core_traits`] that
+    /// reached this file and were kept out of [`Self::traits`]: `impl Show
+    /// for Int`, or a `derive(Show)` arriving with an imported type.
+    ///
+    /// **What it lets the checker tell apart: a value only the module's own
+    /// trait answers for, and one `std::core`'s trait answers for too.** The
+    /// first is what a `${..}` hole or `==` calls, as it would with no
+    /// `std` compiled; the second is ambiguous and refused, because the
+    /// program meant one of the two and nothing says which.
+    pub(crate) shadowed_core_impls: Vec<traits::ImplDef>,
 }
 
 impl TypeMap {
@@ -197,8 +218,8 @@ impl TypeMap {
             // name as *visible* would refuse `impl Share for Fibers` in every
             // file but the declaring one. A name that exists nowhere is
             // reported as unknown by resolution instead.
-            Type::Adt { name, .. } => {
-                self.bodies_of(name).next().is_none() && !self.effects.contains(name)
+            Type::Adt { name, home, .. } => {
+                self.bodies_of_type(name, home).next().is_none() && !self.effects.contains(name)
             }
             _ => false,
         }
@@ -277,7 +298,7 @@ impl TypeMap {
             );
         }
         if let Type::Adt { name, home, .. } = ty {
-            if self.bodies_of(name).next().is_none() && !self.effects.contains(name) {
+            if self.bodies_of_type(name, home).next().is_none() && !self.effects.contains(name) {
                 // **Advice only the declaring module can take is no advice
                 // anywhere else.** `impl Share` is refused outside the module
                 // that declares the type, so telling a program to write
@@ -406,7 +427,7 @@ impl TypeMap {
                     return None;
                 }
                 visiting.push(name.clone());
-                let found = self.bodies_of(name).find_map(|v| {
+                let found = self.bodies_of_type(name, home).find_map(|v| {
                     v.fields.iter().enumerate().find_map(|(i, t)| {
                         let field = match v.labels.get(i).filter(|l| !l.is_empty()) {
                             Some(label) => format!("`{name}`'s field `{label}`"),
@@ -433,7 +454,7 @@ impl TypeMap {
                 self.holds_a_closure(head, visiting)
                     || args.iter().any(|t| self.holds_a_closure(t, visiting))
             }
-            Type::Adt { name, args, .. } => {
+            Type::Adt { name, args, home } => {
                 if args.iter().any(|t| self.holds_a_closure(t, visiting)) {
                     return true;
                 }
@@ -445,7 +466,7 @@ impl TypeMap {
                 }
                 visiting.push(name.clone());
                 let found = self
-                    .bodies_of(name)
+                    .bodies_of_type(name, home)
                     .any(|v| v.fields.iter().any(|t| self.holds_a_closure(t, visiting)));
                 visiting.pop();
                 found
@@ -470,12 +491,45 @@ impl TypeMap {
         self.variants.iter().chain(self.reachable.iter()).filter(move |v| v.type_name == name)
     }
 
-    /// The type parameters of `name`, in scope or merely reachable.
+    /// The bodies of the type `name` declared in `home`: [`Self::bodies_of`],
+    /// narrowed to that declaration when this map holds it.
     ///
-    /// `params_of_public` is the same thing for the checker, which needs it
-    /// where a record literal takes its type from what was expected of it.
-    pub(crate) fn params_of_public(&self, name: &str) -> Vec<String> {
-        self.params_of(name)
+    /// **What this prevents: one type judged by its namesake's fields.** A
+    /// module that imports `b::Cell` and reaches `a::Cell` through a function
+    /// it calls holds both bodies under `Cell`, and a spawn capturing a
+    /// `b::Cell` was refused because `a::Cell` has a `mut` field. With no
+    /// home, or none of the bodies from it, every namesake's body is asked,
+    /// as before: an answer from all of them errs toward refusing.
+    pub(crate) fn bodies_of_type<'a>(
+        &'a self,
+        name: &'a str,
+        home: &'a Option<khora_hir::ModulePath>,
+    ) -> impl Iterator<Item = &'a VariantInfo> + 'a {
+        let exact = home.is_some() && self.bodies_of(name).any(|v| &v.home == home);
+        self.bodies_of(name).filter(move |v| !exact || &v.home == home)
+    }
+
+    /// The type parameters of the type `name` declared in `home`, by its
+    /// declaration when this map recorded it there; [`Self::params_of`]
+    /// otherwise.
+    fn params_of_type(&self, name: &str, home: &Option<khora_hir::ModulePath>) -> Vec<String> {
+        match self.adts_in.get(&(name.to_string(), home.clone())) {
+            Some(found) => found.clone(),
+            None => self.params_of(name),
+        }
+    }
+
+    /// The type parameters of the type `name` declared in `home`.
+    ///
+    /// For the checker, wherever a value's own type is in hand: a field read,
+    /// a record literal. By identity first, because the bare name may be a
+    /// namesake's -- see [`Self::params_of_type`].
+    pub(crate) fn params_of_public(
+        &self,
+        name: &str,
+        home: &Option<khora_hir::ModulePath>,
+    ) -> Vec<String> {
+        self.params_of_type(name, home)
     }
 
     /// The type parameters of `name`, in scope or merely reachable.
@@ -516,12 +570,12 @@ impl TypeMap {
 
     /// Whether `ty`'s *contents* allow sharing, ignoring any assertion on `ty`.
     fn structurally_shareable(&self, ty: &Type, pointers_ok: bool) -> bool {
-        let Type::Adt { name, args, .. } = ty else { return false };
-        let parameters = self.params_of(name);
+        let Type::Adt { name, args, home } = ty else { return false };
+        let parameters = self.params_of_type(name, home);
         let mapping: HashMap<&str, Type> =
             parameters.iter().map(String::as_str).zip(args.iter().cloned()).collect();
         let mut visiting = vec![name.clone()];
-        self.bodies_of(name).all(|v| {
+        self.bodies_of_type(name, home).all(|v| {
             !v.has_mutable_field()
                 && v.fields.iter().all(|t| {
                     let t = unify::substitute(t, &mapping);
@@ -553,7 +607,7 @@ impl TypeMap {
                         .iter()
                         .all(|t| self.shareable_with(t, visiting, bounded, pointers_ok))
             }
-            Type::Adt { name, args, .. } => {
+            Type::Adt { name, args, home } => {
                 // Arguments included, because a type with no body does not
                 // necessarily *hold* its parameters: `SharedFn<Request,
                 // Response, 'e>` describes a call, and its `Request` is built
@@ -610,7 +664,7 @@ impl TypeMap {
                 // have to be substituted before anything is asked of them.
                 // Reading `A` as a rigid parameter of the caller makes every
                 // generic container unshareable, `List` included.
-                let parameters = self.params_of(name);
+                let parameters = self.params_of_type(name, home);
                 let mapping: HashMap<&str, Type> = parameters
                     .iter()
                     .map(String::as_str)
@@ -618,7 +672,7 @@ impl TypeMap {
                     .collect();
                 visiting.push(name.clone());
                 let ok = self
-                    .bodies_of(name)
+                    .bodies_of_type(name, home)
                     .all(|v| {
                         !v.has_mutable_field()
                             && v.fields.iter().all(|t| {
@@ -682,6 +736,84 @@ pub fn stays_on_its_fiber_because(bound: crate::FiberBound, subject: &str) -> St
              `String`), or its error, `Raised::only(failure)`, when that error type is `Share`"
         ),
     }
+}
+
+/// One view of every type in the program in `files`.
+///
+/// **Not its signatures.** Keyed by bare name, two modules' functions of one
+/// name collapse to whichever file comes first, and every reader of such a
+/// map has been a namesake bug waiting for a program to name a function
+/// `bind`. Code generation keys them by what they name instead, so
+/// `signatures` here is empty, and stays that way for nobody to read.
+///
+/// Each file's own map already carries what it imported, so the union repeats
+/// itself. Variants are deduplicated by type and case because a *tag is an
+/// index into its type's variant list* — counting `Option::Some` twice would
+/// renumber `None`.
+///
+/// Here rather than in code generation because layout is decided from it
+/// ([`crate::unboxed::of_program`]), and the checker asks layout questions a
+/// build would otherwise be the first to answer.
+pub fn merged_types(db: &dyn Db, files: &[SourceFile]) -> TypeMap {
+    let mut out = TypeMap::default();
+    for file in files {
+        let map = type_map(db, *file);
+        for variant in &map.variants {
+            // Keyed by the *declaration*, not by the spelling. Deduplicating on
+            // `(type_name, name)` alone kept whichever module was merged first
+            // and silently dropped the other, so a program with two `Point`s
+            // compiled one of them twice. Errata 46.
+            if !out.variants.iter().any(|v| {
+                v.type_name == variant.type_name
+                    && v.name == variant.name
+                    && v.home == variant.home
+            }) {
+                out.variants.push(variant.clone());
+            }
+        }
+        // **Keyed by module as well as name, and nothing keyed by name
+        // alone.** Two modules declaring one type name each keep their own
+        // parameters here. `adts`, `kinds` and `traits.traits` are left empty
+        // on purpose: merged by bare name they hold whichever namesake's file
+        // came first, so a reader of them gets a declaration chosen by file
+        // order. Nothing that reads this map needs them -- layout and drop
+        // glue ask `adts_in`, shareability asks the type's home, and impl
+        // selection builds its own view (`mono`).
+        for (key, generics) in &map.adts_in {
+            out.adts_in.entry(key.clone()).or_insert_with(|| generics.clone());
+        }
+        for imp in &map.traits.impls {
+            // By the *type*, not by its name. Two modules may each declare an
+            // `Entry`, and deduplicating on the name kept one impl and dropped
+            // the other -- so the call that needed the dropped one resolved to
+            // the trait's bodyless method. Errata 62, and the same shape as
+            // the variant rule above it.
+            //
+            // And by the trait's arguments, for the same reason on the other
+            // side: `Convert<String>` and `Convert<Bool>` for one type are two
+            // impls, and merging them by the trait's name kept one.
+            if !out
+                .traits
+                .impls
+                .iter()
+                .any(|o| o.trait_key == imp.trait_key && o.target() == imp.target())
+            {
+                out.traits.impls.push(imp.clone());
+            }
+        }
+        for own in &map.traits.inherent {
+            if !out.traits.inherent.iter().any(|o| o.head == own.head && o.methods == own.methods) {
+                out.traits.inherent.push(own.clone());
+            }
+        }
+    }
+    out
+}
+
+/// [`merged_types`] over the program in `root`, once per change to it.
+#[salsa::tracked(returns(ref))]
+pub fn program_types(db: &dyn Db, root: khora_db::SourceRoot) -> TypeMap {
+    merged_types(db, root.files(db))
 }
 
 #[salsa::tracked(returns(ref))]
@@ -1025,7 +1157,18 @@ fn belongs_here(map: &TypeMap, imp: &traits::ImplDef) -> bool {
             (Some((here, _)), Some(theirs)) => &here != theirs,
             _ => false,
         };
-    !head_is_another && !trait_is_another
+    // **A trait this file holds without writing its name.** `std::core`'s
+    // `Show` arrives with its impls on the builtins, so a `${..}` hole can
+    // reach it, and a module's own `impl Show for Sq` -- of its own `Show`
+    // -- then rode in with `Sq` and was judged against `std`'s: "`show`
+    // takes 1 parameter(s) in `Show`, but this impl declares 2", in a file
+    // that never wrote `Show`. Past the error, a hole over an `Sq` would
+    // have called the module's two-parameter `show` with one argument.
+    let held_is_another = match (map.traits.traits.get(&imp.trait_name), &imp.trait_home) {
+        (Some(held), Some(theirs)) => held.home.as_ref().is_some_and(|home| home != theirs),
+        _ => false,
+    };
+    !head_is_another && !trait_is_another && !held_is_another
 }
 
 /// Copies `std::core`'s trait impls **on builtin types** into `map`.
@@ -1052,10 +1195,41 @@ fn belongs_here(map: &TypeMap, imp: &traits::ImplDef) -> bool {
 /// Only builtin heads, and only from `std::core`. Bringing every impl across
 /// would put methods within reach of a file that cannot name the type, which
 /// is what the import rule is for everywhere else.
+///
+/// **And only where the trait's name means `std::core`'s trait.** A program
+/// may declare its own `trait Show`, and these arrived by the bare name: each
+/// of `std`'s twelve `impl Show` on a builtin was then judged against the
+/// program's trait -- twelve errors at the end of a file whose own impl was
+/// correct -- and, past that, answered for it, so `Show::show(n, 1, 2)` on an
+/// `Int` would have called `std`'s one-parameter `show` with three arguments.
+/// What it costs: in such a file the builtins have none of `std`'s impls of
+/// that trait, which is what the file's own name for it says.
 pub(crate) fn import_builtin_impls(exported: &TypeMap, map: &mut TypeMap) {
-    for imp in exported.traits.impls.iter().filter(|i| {
-        i.head().is_some_and(|head| is_builtin_head(&head))
-    }) {
+    let (arriving, kept_out): (Vec<traits::ImplDef>, Vec<traits::ImplDef>) = exported
+        .traits
+        .impls
+        .iter()
+        .filter(|i| i.head().is_some_and(|head| is_builtin_head(&head)))
+        .cloned()
+        .partition(|i| belongs_here(map, i));
+    for imp in kept_out {
+        // **Kept out of the trait, not out of the type.** `Int::cmp(a, b)`
+        // names `Int`, and `std`'s `impl Ord for Int` is what answers it in a
+        // module with an `Ord` of its own, as everywhere else; only a call
+        // through the trait's name is the module's. So the impl's own method
+        // signatures (`Ord#Int::cmp`) come across, never the trait's
+        // (`Ord::cmp`, which here is the module's).
+        if let Some(head) = imp.head() {
+            let impl_prefix = format!("{}#{head}::", imp.trait_key);
+            for (key, signature) in &exported.signatures {
+                if key.starts_with(&impl_prefix) {
+                    map.signatures.entry(key.clone()).or_insert_with(|| signature.clone());
+                }
+            }
+        }
+        note_kept_out(map, &imp);
+    }
+    for imp in arriving {
         let known = map
             .traits
             .impls
@@ -1064,7 +1238,7 @@ pub(crate) fn import_builtin_impls(exported: &TypeMap, map: &mut TypeMap) {
         if known {
             continue;
         }
-        let mut imp = imp.clone();
+        let mut imp = imp;
         imp.local = false;
         map.traits.impls.push(imp);
     }
@@ -1097,6 +1271,37 @@ pub(crate) fn import_builtin_impls(exported: &TypeMap, map: &mut TypeMap) {
             }
         }
     }
+}
+
+/// Records `imp`, an impl kept out of `map` by [`belongs_here`], when it is
+/// one of `std::core`'s traits; see [`TypeMap::shadowed_core_impls`].
+fn note_kept_out(map: &mut TypeMap, imp: &traits::ImplDef) {
+    let from_core = imp.trait_home.as_ref().is_some_and(|h| h.segments() == ["std", "core"]);
+    let known = map
+        .shadowed_core_impls
+        .iter()
+        .any(|i| i.trait_key == imp.trait_key && i.target() == imp.target());
+    if from_core && !known {
+        map.shadowed_core_impls.push(imp.clone());
+    }
+}
+
+/// The traits `core` declares that `map`'s names resolve elsewhere; see
+/// [`TypeMap::shadowed_core_traits`].
+fn shadowed_core_traits(core: &TypeMap, map: &TypeMap) -> Vec<String> {
+    let mut out: Vec<String> = core
+        .traits
+        .traits
+        .iter()
+        .filter(|(_, def)| def.home.as_ref() == core.module.as_ref())
+        .filter(|(name, _)| {
+            map.homes.is_trait(name)
+                && map.homes.of(name).is_some_and(|(home, _)| Some(&home) != core.module.as_ref())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    out.sort();
+    out
 }
 
 /// Whether `imp` is one of `std::core`'s own `Iterable` impls: `std::core`'s
@@ -1209,6 +1414,9 @@ pub(crate) fn import_types(
             // written on the function: `impl Ord for String` has no import
             // line that could bring it, because `String` has none.
             import_builtin_impls(core, map);
+            // Before `core`'s impls are judged here, which names here mean
+            // one of its traits and which another.
+            map.shadowed_core_traits = shadowed_core_traits(core, map);
             // And the `Iterable` impls, for a `for` alone, so a loop over a
             // `Vector` that a call handed this file walks it. See
             // `TypeMap::core_iterables`.
@@ -1225,6 +1433,16 @@ pub(crate) fn import_types(
         }
         let exported = type_map(db, source);
         import_inherent(exported, map);
+        // **Every declaration's parameters, by identity.** `adts` is keyed by
+        // the name this file writes, so `import zz::{Pair as ZPair}` beside
+        // `import aa::{Pair}` files `zz`'s `Pair<V, K>` under `ZPair` and
+        // `aa`'s `Pair<K, V>` under `Pair` -- and a value of `zz::Pair`
+        // carries its declared name, `Pair`. Its fields were read at `aa`'s
+        // parameter order: `ZPair<String, Int>`'s `first` checked as a
+        // `String`, compiled as an `Int`, and the binary crashed.
+        for (key, generics) in &exported.adts_in {
+            map.adts_in.entry(key.clone()).or_insert_with(|| generics.clone());
+        }
 
         match kind {
             khora_hir::ItemKind::Function => {
@@ -1301,6 +1519,9 @@ pub(crate) fn import_types(
                         .impls
                         .iter()
                         .any(|i| i.trait_name == extra.trait_name && i.head() == extra.head());
+                    if !known && !belongs_here(map, extra) {
+                        note_kept_out(map, extra);
+                    }
                     if known || !belongs_here(map, extra) {
                         // Imported twice — under two names, or from both sides
                         // at once — is still one impl, and the coherence check

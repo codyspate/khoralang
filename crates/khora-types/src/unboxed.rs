@@ -86,15 +86,74 @@ pub fn decide(map: &TypeMap, fields: Fields) -> Unboxed {
     let mut declarations: HashMap<TypeId, (Vec<String>, Vec<VariantInfo>)> = HashMap::new();
     for v in &map.variants {
         let id = (v.type_name.clone(), v.home.clone());
-        let params = map
-            .adts_in
-            .get(&id)
-            .or_else(|| map.adts.get(&v.type_name))
-            .cloned()
-            .unwrap_or_default();
+        // By the declaration, never the bare name: every declaring file
+        // records its type in `adts_in` under the key its variants carry, and
+        // the bare `adts` of a merged map is whichever namesake came first.
+        let params = map.adts_in.get(&id).cloned().unwrap_or_default();
         declarations.entry(id).or_insert_with(|| (params, Vec::new())).1.push(v.clone());
     }
     Unboxed { declarations, fields }
+}
+
+/// Whether a build lays values out inline at all.
+///
+/// **On, and `KHORA_UNBOXED=0` turns it off**, for every build and for the
+/// checker's questions about layout alike: a refusal that depends on whether
+/// a value owns a reference has to be asked of the layout the build will use,
+/// or `khora check` and `khora build` answer one program two ways.
+pub fn enabled() -> bool {
+    !matches!(std::env::var("KHORA_UNBOXED").as_deref(), Ok("0"))
+}
+
+/// The layout a build of the program in `root` decides, from every file's
+/// types at once ([`crate::program_types`]).
+///
+/// Off when [`enabled`] says so, which leaves every value boxed.
+pub fn of_program(db: &dyn khora_db::Db, root: khora_db::SourceRoot) -> Unboxed {
+    if enabled() {
+        decide(crate::program_types(db, root), Fields::Any)
+    } else {
+        Unboxed::default()
+    }
+}
+
+impl Unboxed {
+    /// Whether values of this type carry a reference count.
+    ///
+    /// `Unknown` counts as unboxed: it only appears downstream of an error, and
+    /// a spurious `drop` on a machine word is a wild free.
+    pub fn is_boxed(&self, ty: &Type) -> bool {
+        // **An unboxed ADT carries no count**: it is held inline, so there is
+        // no header to hold one and nothing to release. Its *fields* may still
+        // be counted, and the drop glue for the value it sits in is what does
+        // that.
+        if self.holds(ty) {
+            return false;
+        }
+        // A closure is an ordinary heap object — a function pointer and its
+        // captures under the usual header — and so is a tuple.
+        matches!(ty, Type::Str | Type::Adt { .. } | Type::Fn { .. } | Type::Tuple(_))
+    }
+
+    /// Whether a value of this type owns a reference somebody has to release.
+    ///
+    /// **Not the same question as [`Self::is_boxed`].** A boxed value owns
+    /// itself: one header, one count, released once. An inline value owns
+    /// nothing of its own but *holds* whatever its fields hold, and a copy of
+    /// it is a copy of every pointer in it.
+    ///
+    /// **Every carrying variant, not the first one.** `Validated` is
+    /// `Valid(A)` and `Invalid(List<E>)`; asking about the first says a value
+    /// of it owns nothing, so a copy took no reference and both copies
+    /// released -- a double free three layers from anything about layout.
+    pub fn owns_a_reference(&self, ty: &Type) -> bool {
+        if self.is_boxed(ty) {
+            return true;
+        }
+        self.payloads(ty).is_some_and(|cases| {
+            cases.iter().any(|(_, fields)| fields.iter().any(|f| self.owns_a_reference(f)))
+        })
+    }
 }
 
 impl Unboxed {

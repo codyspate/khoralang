@@ -711,15 +711,23 @@ impl<'a> Checker<'a> {
                 };
                 if asks {
                     let range = self.body.range(site);
+                    let written = match op {
+                        BinOp::Eq => "==",
+                        BinOp::Ne => "!=",
+                        BinOp::Lt => "<",
+                        BinOp::Gt => ">",
+                        BinOp::Le => "<=",
+                        _ => ">=",
+                    };
                     match op {
                         BinOp::Eq | BinOp::Ne => {
-                            self.require_comparison(site, "Eq", "eq", &zonked, range)
+                            self.require_comparison(site, "Eq", "eq", written, &zonked, range)
                         }
                         // Ordering is `Ord::cmp`, for the same reason equality
                         // is `Eq::eq`: what "less than" means for a type is the
                         // type's answer, and `Ord: Eq` is the trait saying the
                         // two have to agree.
-                        _ => self.require_comparison(site, "Ord", "cmp", &zonked, range),
+                        _ => self.require_comparison(site, "Ord", "cmp", written, &zonked, range),
                     }
                 }
                 Type::Bool
@@ -829,16 +837,31 @@ impl<'a> Checker<'a> {
     ///
     /// Recorded as an instantiation, so monomorphization emits the impl and the
     /// code generator can find it, exactly as a written `a.eq(b)` would.
+    /// `written` is the operator as the source spells it, for the refusal.
     pub(super) fn require_comparison(
         &mut self,
         site: ExprId,
         trait_name: &str,
         method: &str,
+        written: &str,
         ty: &Type,
         range: TextRange,
     ) {
         let key = format!("{trait_name}::{method}");
 
+        // **The operator calls `Eq::eq` or `Ord::cmp` by that name**, so in a
+        // file whose `Eq` is its own it calls that trait: see
+        // `operand_trait_refusal`.
+        let answered = match ty {
+            Type::Param(param) => self.bounds_on(param).iter().any(|b| b.name == trait_name),
+            other => self.types.traits.find(trait_name, other).is_some(),
+        };
+        let lead = format!("`{written}` compares `{ty}`");
+        if let Some(message) = self.operand_trait_refusal(trait_name, method, &lead, ty, answered)
+        {
+            self.error(message, range);
+            return;
+        }
         // Inside a generic function the operand is *rigid*, and the only
         // comparison it has is the one its bounds promise. Which impl runs is
         // decided when the function is specialized, exactly as it is for a
@@ -1081,7 +1104,15 @@ impl<'a> Checker<'a> {
         if owner.is_none() {
             if let Some(expected) = hint.as_ref().map(|h| self.unifier.zonk(h)) {
                 if let Some(name) = traits::head_of(&expected) {
-                    let known = self.types.bodies_of(&name).find(|v| v.name == name).cloned();
+                    // By the expected type's declaration: `ZPair<String, Int>`
+                    // is `zz`'s `Pair`, and a namesake's `Pair` here has its
+                    // own fields and parameter order.
+                    let home = match &expected {
+                        Type::Adt { home, .. } => home.clone(),
+                        _ => None,
+                    };
+                    let known =
+                        self.types.bodies_of_type(&name, &home).find(|v| v.name == name).cloned();
                     if let Some(record) = known {
                         return self.check_record_fields(&record, &expected, fields, range);
                     }
@@ -1251,7 +1282,7 @@ impl<'a> Checker<'a> {
             Type::Adt { args, .. } => args.clone(),
             _ => Vec::new(),
         };
-        let parameters = self.types.params_of_public(&record.type_name);
+        let parameters = self.types.params_of_public(&record.type_name, &record.home);
         let at = fields.first().map_or(range, |(_, v)| self.body.range(*v));
         if self.refuse_hidden_construction(record, at) {
             for (_, value) in fields {
@@ -2552,6 +2583,15 @@ impl<'a> Checker<'a> {
             return Type::Str;
         }
 
+        // **The hole calls `Show::show` by that name**, so in a file whose
+        // `Show` is its own it calls that trait: see `operand_trait_refusal`.
+        let lead = format!("a `${{..}}` hole shows `{settled}`");
+        let answered = self.satisfies(SHOW, &settled);
+        if let Some(message) = self.operand_trait_refusal(SHOW, "show", &lead, &settled, answered) {
+            self.error(message, range);
+            return Type::Str;
+        }
+
         if !self.satisfies(SHOW, &settled) {
             // **A type this file never imported has no impls here either**,
             // and "no `Show`" is then a sentence about the wrong thing. A
@@ -2752,6 +2792,13 @@ impl<'a> Checker<'a> {
         self.types.homes.of(ITERABLE).is_some_and(|(home, _)| home != core)
     }
 
+    /// Whether `name` here is a trait other than the `std::core` trait of
+    /// that name, in a program that compiles `std::core`; see
+    /// [`crate::TypeMap::shadowed_core_traits`].
+    fn names_another_trait(&self, name: &str) -> bool {
+        self.types.shadowed_core_traits.iter().any(|t| t == name)
+    }
+
     /// Why a loop over one of `std`'s collections is refused in a file whose
     /// `Iterable` is another trait.
     ///
@@ -2774,6 +2821,111 @@ impl<'a> Checker<'a> {
                 "{walks}, and this file declares an `Iterable` of its own, which the loop \
                  would call instead. Rename this file's `Iterable`, or walk `{settled}` from a \
                  module that does not declare one"
+            ),
+        }
+    }
+
+    /// Why the hole or operator `lead` describes may not call
+    /// `trait_name::method` on `ty` here, or `None` when it may.
+    ///
+    /// `answered` says whether this file's `trait_name` answers for `ty`.
+    ///
+    /// **What this prevents: a call to the wrong trait, or to the right one
+    /// at a shape it does not have.** A hole calls `Show::show`, `==` calls
+    /// `Eq::eq` and `<` calls `Ord::cmp`, by those names, so in a module with
+    /// its own `Show` they call the module's. Two refusals follow, and only
+    /// two:
+    ///
+    /// - **Ambiguous**: `std::core`'s trait answers for `ty` too (`${1}`, or a
+    ///   type that derives `std`'s `Show`), or nothing does. The program
+    ///   meant one of two traits and nothing says which.
+    /// - **Another shape**: the module's trait declares the method other than
+    ///   as `std::core`'s does, so the call would pass arguments it does not
+    ///   take. Asked whether `std` is compiled or not, so a program means the
+    ///   same with and without it.
+    ///
+    /// Otherwise the module's own trait answers alone, and is what runs, as
+    /// it is with no `std` compiled.
+    pub(super) fn operand_trait_refusal(
+        &self,
+        trait_name: &str,
+        method: &str,
+        lead: &str,
+        ty: &Type,
+        answered: bool,
+    ) -> Option<String> {
+        if self.names_another_trait(trait_name) {
+            let std_answers = !matches!(ty, Type::Param(_))
+                && crate::traits::Traits {
+                    impls: self.types.shadowed_core_impls.clone(),
+                    ..Default::default()
+                }
+                .find(trait_name, ty)
+                .is_some();
+            if std_answers || !answered {
+                let lead = format!("{lead} through `std::core`'s `{trait_name}`");
+                return Some(self.namesake_refusal(trait_name, &lead));
+            }
+        }
+        self.own_shape_refusal(trait_name, method, lead)
+    }
+
+    /// Why this file's own `trait_name` cannot stand where `lead` calls it:
+    /// its `method` is not declared as `std::core`'s is. `None` for
+    /// `std::core`'s own trait, or a matching one.
+    fn own_shape_refusal(&self, trait_name: &str, method: &str, lead: &str) -> Option<String> {
+        let def = self.types.traits.traits.get(trait_name)?;
+        let home = def.home.as_ref()?;
+        if home.segments() == ["std", "core"] {
+            return None;
+        }
+        let declared = self.types.signatures.get(format!("{trait_name}::{method}").as_str())?;
+        let me = Type::Param("Self".to_string());
+        let (params, ret, spelled): (Vec<Type>, fn(&Type) -> bool, &str) = match trait_name {
+            "Eq" => (vec![me.clone(), me], |t| *t == Type::Bool, "eq(self, other: Self) -> Bool"),
+            "Ord" => (
+                vec![me.clone(), me],
+                |t| matches!(t, Type::Adt { name, args, .. } if name == "Ordering" && args.is_empty()),
+                "cmp(self, other: Self) -> Ordering",
+            ),
+            "Show" => (vec![me], |t| *t == Type::Str, "show(self) -> String"),
+            "Hash" => (vec![me], |t| *t == Type::Int, "hash(self) -> Int"),
+            _ => return None,
+        };
+        let generics_ok = declared.generics.len() == 1;
+        if generics_ok && declared.params == params && ret(&declared.ret) {
+            return None;
+        }
+        let module = home.segments().join("::");
+        Some(format!(
+            "{lead} by calling `{trait_name}::{method}` as `{spelled}`, and the `{trait_name}` \
+             here, from `{module}`, declares `{method}` otherwise. Declare it as `{spelled}`, \
+             or rename this `{trait_name}`"
+        ))
+    }
+
+    /// Why a hole or an operator is refused in a file whose `trait_name` is
+    /// another trait than `std::core`'s; `lead` says what reaches for it.
+    ///
+    /// **From where the other trait came**, as a loop's refusal says it: a
+    /// file that imports another module's trait has no trait of its own to
+    /// rename, and the fix there is the import line.
+    fn namesake_refusal(&self, trait_name: &str, lead: &str) -> String {
+        let declared_here = match (self.types.homes.of(trait_name), &self.types.module) {
+            (Some((home, _)), Some(here)) => &home == here,
+            _ => false,
+        };
+        match self.types.homes.of(trait_name) {
+            Some((home, _)) if !declared_here => format!(
+                "{lead}, and this file imports another `{trait_name}`, from `{}`, which \
+                 would be called instead. Leave `{trait_name}` out of that import, or write \
+                 this in a module that does not import it",
+                home.segments().join("::")
+            ),
+            _ => format!(
+                "{lead}, and this file declares its own `{trait_name}`, which would be called \
+                 instead. Rename this file's `{trait_name}`, or write this in a module that \
+                 does not declare one"
             ),
         }
     }

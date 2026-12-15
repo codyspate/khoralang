@@ -786,7 +786,9 @@ pub fn bound_list(
         .map(|b| {
             b.types()
                 .filter_map(|t| {
-                    Some(Bound { name: written_head(&t)?, args: written_args(&t, scope, homes) })
+                    let name = written_head(&t)?;
+                    let home = homes.of(&name).map(|(module, _)| module);
+                    Some(Bound { args: written_args(&t, scope, homes), name, home })
                 })
                 .collect()
         })
@@ -1486,6 +1488,7 @@ fn check_assoc_types(
             let wanted = Bound {
                 name: wanted.name.clone(),
                 args: wanted.args.iter().map(|a| crate::unify::substitute(a, &mapping)).collect(),
+                home: wanted.home.clone(),
             };
             // The impl's own parameters are rigid here -- `type Item = A` in
             // `impl<A: Show> Iterable for List<A>` -- and what they satisfy is
