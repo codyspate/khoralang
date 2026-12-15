@@ -115,15 +115,16 @@ ask.
 
 1. Create a release on GitHub with a new tag and **save it as a draft** — tick
    "pre-release" for a candidate.
-2. `.github/workflows/release.yml` builds a toolchain on each platform,
-   **compiles a program with the packaged toolchain** to prove it works
-   unpacked, and attaches the archives and their checksums to that draft.
+2. Start `.github/workflows/release.yml` from the Actions tab with the tag as
+   input (`gh workflow run release.yml -f tag=vX.Y.Z`). It builds a toolchain
+   on each platform, **compiles a program with the packaged toolchain** to
+   prove it works unpacked, and attaches the archives and their checksums to
+   that draft.
 3. Look at what is in it, and press Publish.
 
 Only step 3 makes it visible to the installer, so a half-built release is never
-something a `curl | sh` can reach. If saving the draft starts no run, start it
-from the Actions tab with the tag as input; the workflow says why that path
-exists.
+something a `curl | sh` can reach. Saving a draft starts nothing (Actions
+doesn't fire release events for drafts), which is why step 2 is by hand.
 
 **A red Alpine job stops the release.** Nothing is attached until every
 archive is built, the two built in Alpine included, because `install.sh` sends

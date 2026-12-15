@@ -1740,7 +1740,12 @@ fn answer_numbers_until_hung_up(
 /// late half has arrived, asks 2 to 6 one at a time, and closes the pool.
 ///
 /// The deadline is set on every descriptor a connection could be given,
-/// before the pool opens, because the driver does not hand its socket out.
+/// because the driver does not hand its socket out -- and only once both
+/// connections are live. **Set before the pool opened, it bounded the startup
+/// exchange as well**, and on a loaded machine the scripted server's thread
+/// could take longer than the deadline to answer it: the handshake failed,
+/// the slot reconnected to a server that accepts only two connections, the
+/// server never saw a query, and the test failed on a cut it never made.
 fn run_the_cut_reply(name: &str, backend: &str) -> (Watched, Vec<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = listener.local_addr().expect("an address").port();
@@ -1774,7 +1779,7 @@ fn cut_reply_program() -> String {
 import std::core::{{Fibers, List, Result, print}};
 import std::db::{{Cell, Db, DbError, Row}};
 import postgres::db::{{Settings}};
-import postgres::pool::{{Pool, Reconnect, close, open_with, with_db}};
+import postgres::pool::{{Health, Pool, Reconnect, close, health, open_with, with_db}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
@@ -1811,23 +1816,26 @@ fn main() -> Int {{
 }}
 
 fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+  let settings: Settings = {{
+    host: \"127.0.0.1\", port: PORT, user: \"khora\", database: \"khora\", secret: \"\",
+  }};
+  let crew = Fibers::open();
+  // No handshake bound, so the driver neither sets nor clears a receive
+  // deadline and the only one on these sockets is the one set below.
+  // `open_within` bounds the handshake with a deadline of its own and clears
+  // it when the handshake is over, which also clears one set before it.
+  let usual = Reconnect::default();
+  let pool = open_with(crew, settings, 2, {{ fast: usual.fast, slow: usual.slow, handshake: 0 }});
+  // Both connections through the startup exchange before any deadline, so
+  // the deadline cuts the stalled reply and never the handshake.
+  while health(pool).live < 2 {{
+    khora_sleep(5)
+  }};
   let mut fd = 3;
   while fd < 4096 {{
     khora_net_set_timeout(I32::of(fd), {DEADLINE_MS});
     fd = fd + 1
   }};
-  let settings: Settings = {{
-    host: \"127.0.0.1\", port: PORT, user: \"khora\", database: \"khora\", secret: \"\",
-  }};
-  let crew = Fibers::open();
-  // No handshake bound. `open_within` bounds the handshake with a receive
-  // deadline on the socket and clears it once the handshake is over, which
-  // clears the deadline set above too: the stall is then waited out, every
-  // caller gets its own answer, and this program no longer cuts anything.
-  // Any harness that cuts replies by a deadline set before the pool opens
-  // needs `handshake: 0` for the same reason.
-  let usual = Reconnect::default();
-  let pool = open_with(crew, settings, 2, {{ fast: usual.fast, slow: usual.slow, handshake: 0 }});
   ask(pool, 1);
   // Past the stall, so the late half of the first reply has arrived.
   khora_sleep({STALL_MS} + 500);

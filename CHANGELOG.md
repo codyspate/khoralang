@@ -859,6 +859,13 @@ it will behave differently now.
   it under that hash. An unreachable host is given up after 10 s, and one
   that accepts and then sends less than 1 KB/s after 30 s, instead of
   holding the build.
+- The runtime's TLS library was rustls 0.23.43, which four advisories cover:
+  TLS 1.3 handshake messages accepted across encryption levels
+  (GHSA-2mjx-qc3c-rqvc), a forged ServerHello that leaves later handshakes
+  to that host offering only a classical X25519 share (GHSA-w44r-93j7-qv28),
+  session secrets in `Debug` output (GHSA-c8m5-c952-6cm4), and unbounded
+  Brotli certificate decompression (GHSA-h2v8-394m-p7vv, a feature the
+  runtime does not enable). Programs link rustls 0.23.46.
 
 ### Added
 
@@ -1365,6 +1372,21 @@ it will behave differently now.
   `refs/heads/main`, and `raw.githubusercontent.com`, in `.md` and `.mdx`
   pages), a `cutFrom` naming a pre-release tag, and a pinned link to a path
   the tag doesn't have.
+- The 0.1, 0.2 and 0.3 documentation showed the `postgres` dependency at
+  `rev = "main"` and `khora install` with no `--rev`, which follows a branch
+  that moves ahead of the reader's compiler. Each version's pages name its
+  own release tag: `rev = "v0.3.0"` and `khora install <url> --rev v0.3.0
+  --subdir <dir>` in the 0.3 documentation, and likewise for 0.1 and 0.2.
+  The packages page of the 0.4 and current documentation advised pinning a
+  tag and then showed `khora install` without one, which writes
+  `rev = "main"`; it shows `khora install <url> --rev <tag> --subdir <dir>`.
+
+### Editor
+
+- The VS Code extension bundled brace-expansion 2.1.4, through the language
+  client's glob matching, which three denial-of-service advisories cover
+  (GHSA-6j4f-fj2g-mc7p, GHSA-qhr7-859c-m2p7, GHSA-q2hr-2g5m-vwhr); the
+  patterns it expands are the extension's own. It bundles 2.1.8.
 
 ### Editor
 

@@ -30,6 +30,29 @@
 # block may opt out with `<!-- unchecked: the reason -->` on the line before
 # its fence; the run counts those and prints the count.
 #
+# # A block that imports a package
+#
+# **Without a package the checker cannot see one, and excused everything the
+# block took from it.** A whole program that imports `prometheus` failed on
+# `cannot find module`, so it had to opt out; a fragment that imports
+# `postgres` passed, because rule 1 below excuses a module that is not `std`,
+# and with it every call into the package -- a renamed function or a wrong
+# field in `Reconnect` went through.
+#
+# `<!-- package: prometheus -->` on the line before the fence, naming one or
+# more of this repository's `packages/` separated by spaces, checks the block
+# inside a scratch project that depends on each by path, so the block is held
+# to the package as it is in this checkout. The package's own exported names
+# count as known, like `std`'s, so an error about one is a fact about the
+# block, and so is a module the block imports that neither `std` nor the
+# named packages have: an annotation naming the wrong package fails the
+# block instead of excusing it. `packages:` and missing spaces are read
+# the same, so a near miss does not quietly check the block the old way.
+# Only the packages named are loaded and nothing is imported for the
+# block: it writes its own `import`s, as a reader's program would. What it
+# costs is one `khora check` of the package's sources per attempt, and that a
+# package named here that the block does not import is not noticed.
+#
 # # The wrappings, and why guessing is safe here
 #
 # A fragment is not a program and cannot be parsed as one, so it is tried in
@@ -165,6 +188,66 @@ done | sort -u | awk -F'\t' '
 ' > "$imports"
 sed 's/^import [^{]*{//; s/};$//; s/, /\n/g' "$imports" > "$names"
 
+# What `[toolchain] version` the scratch projects pin: the one this checkout
+# pins, which is the compiler under `$target`.
+pin=$(awk '
+    /^\[toolchain\]/ { inside = 1; next }
+    /^\[/ { inside = 0 }
+    inside && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
+' khora.toml)
+
+# A path TOML can hold on every platform: `C:/...` from Git Bash on Windows,
+# where `/c/...` means nothing to the compiler.
+toml_root=$(cygpath -m "$root" 2> /dev/null || printf '%s' "$root")
+
+# The scratch project for the packages in `$1`, made once per set and kept
+# for the run. It is outside the repository, in `$work`, so the workspace
+# root does not claim it as a member. Fails, saying why, on a name that is
+# not one of `packages/`.
+project_for() {
+    project="$work/projects/$(printf '%s' "$1" | tr ' ' '+')"
+    [ -d "$project" ] && return 0
+    for each in $1; do
+        if [ ! -f "packages/$each/khora.toml" ]; then
+            printf 'names the package `%s`, which is not in packages/\n' "$each" > "$work/out"
+            return 1
+        fi
+    done
+    mkdir -p "$project/src"
+    {
+        printf '[package]\nname = "doc"\nversion = "0.1.0"\n\n[toolchain]\nversion = "%s"\n\n[dependencies]\n' "$pin"
+        for each in $1; do
+            printf "%s = { path = '%s/packages/%s' }\n" "$each" "$toml_root" "$each"
+        done
+    } > "$project/khora.toml"
+    # `std`'s names and every name the packages export, for the rules.
+    {
+        cat "$names"
+        for each in $1; do
+            for source in $(find "packages/$each/src" -name '*.kh' -not -name '*_test.kh' | sort); do
+                awk '/^pub (type|effect|trait|fn|const|extern fn) / {
+                    name = $0
+                    sub(/^pub (extern fn|type|effect|trait|fn|const) /, "", name)
+                    sub(/[^A-Za-z0-9_].*$/, "", name)
+                    print name
+                }' "$source"
+            done
+        done
+    } | sort -u > "$project/names"
+}
+
+# `khora check` on the program in `$2`, as the packages in `$1` see it when
+# there are any, and alone otherwise.
+checked_with() {
+    if [ -z "$1" ]; then
+        "$khora" check "$2" > "$work/out" 2>&1
+        return
+    fi
+    project_for "$1" || return 1
+    cp "$2" "$project/src/main.kh"
+    "$khora" check "$project/src/main.kh" > "$work/out" 2>&1
+}
+
 # One file per block, twice: `.raw` is the body exactly as written, and
 # `.part`/`.whole` is what gets parsed first. `whole` in the name when the
 # block declared a module, so the loop below knows which to check as well.
@@ -173,6 +256,8 @@ sed 's/^import [^{]*{//; s/};$//; s/, /\n/g' "$imports" > "$names"
 # fence: `<!-- unchecked: the reason -->`, or the same after `///` in `std`.
 # The reason is recorded beside the block and counted, so a page cannot opt
 # out without saying so, and the total of opted-out blocks is printed every run.
+# `<!-- package: .. -->` in the same place is recorded beside it too; see "A
+# block that imports a package" above.
 #
 # **No `gensub`.** It is gawk's, and this runs under whatever `awk` the machine
 # has — mawk on Debian, BSD awk on macOS. The block's number comes from the
@@ -199,6 +284,12 @@ for page in $pages; do
                 sub(/^<!-- unchecked: /, "", reason)
                 sub(/ -->$/, "", reason)
             }
+            packages = ""
+            if (previous ~ /^<!-- *packages?:.*-->$/) {
+                packages = previous
+                sub(/^<!-- *packages?: */, "", packages)
+                sub(/ *-->$/, "", packages)
+            }
             next
         }
         text == "```" && inside {
@@ -211,7 +302,7 @@ for page in $pages; do
             raw = sprintf("%s/%04d.%03d.raw", work, seq, n)
             printf "%s", body > raw
             close(raw)
-            printf "%s\t%s:%d\t%s\n", file, page, line, reason >> (work "/index")
+            printf "%s\t%s:%d\t%s\t%s\n", file, page, line, reason, packages >> (work "/index")
             previous = text
             next
         }
@@ -520,13 +611,15 @@ typechecked() {
         *) printf '%s\n' "$2" ;;
         esac
     } > "$candidate"
-    "$khora" check "$candidate" > "$work/out" 2>&1 && return 0
+    checked_with "$packages" "$candidate" && return 0
     # Where the statements start: an error from there on is about a statement,
     # and what the function it was cut from would have said is excused for it
     # and for nothing above it.
     statements=$(awk '/^fn example\(\) -> \(\) \{$/ { print NR; exit }' "$candidate")
-    awk -v statements="${statements:-0}" -v declared=" $declared" \
-        -f "$root/scripts/doc-facts.awk" "$names" "$work/body" "$candidate" "$work/out" > "$work/facts"
+    known="$names"
+    [ -z "$packages" ] || known="$project/names"
+    awk -v statements="${statements:-0}" -v declared=" $declared" -v packages=" $packages " \
+        -f "$root/scripts/doc-facts.awk" "$known" "$work/body" "$candidate" "$work/out" > "$work/facts"
     # A block the rules recognized as a type rather than a statement only
     # parses, and is counted with the other types.
     if grep -q '^#type$' "$work/facts" && ! grep -qv '^#type$' "$work/facts"; then
@@ -541,6 +634,7 @@ checked=0
 typed=0
 parse_only=0
 excused=0
+against=0
 bad=0
 for block in "$work"/*.kh; do
     [ -e "$block" ] || continue
@@ -558,21 +652,31 @@ for block in "$work"/*.kh; do
         excused=$((excused + 1))
         continue
     fi
+    packages=$(awk -F'\t' -v want="$block" '$1 == want { print $4; exit }' "$work/index")
+    if [ -n "$packages" ] && ! project_for "$packages"; then
+        printf '  FAILED  %s %s\n' "$(where "$block")" "$(cat "$work/out")" >&2
+        bad=$((bad + 1))
+        continue
+    fi
     case "$shape" in
     whole)
-        if ! "$khora" check "$block" > "$work/out" 2>&1; then
+        if ! checked_with "$packages" "$block"; then
             printf '  FAILED  %s does not check\n' "$(where "$block")" >&2
             grep '^error' "$work/out" | head -3 >&2
             bad=$((bad + 1))
             continue
         fi
         checked=$((checked + 1))
+        [ -z "$packages" ] || against=$((against + 1))
         ;;
     inner | declaration | listed)
         verdict=0
         typechecked "$shape" "$(cat "${block%.part.kh}.raw")" || verdict=$?
         case $verdict in
-        0) typed=$((typed + 1)) ;;
+        0)
+            typed=$((typed + 1))
+            [ -z "$packages" ] || against=$((against + 1))
+            ;;
         2)
             parse_only=$((parse_only + 1))
             [ -z "${KHORA_DOC_CENSUS:-}" ] || printf 'PARSEONLY-%s\t%s\n' "$shape" "$(where "$block")" >> "$KHORA_DOC_CENSUS"
@@ -600,3 +704,4 @@ fi
 printf '  ok    %d example(s) parse: %d check as whole programs, %d type-check as\n' "$parsed" "$checked" "$typed"
 printf '        fragments, %d are a type, a pattern or a row and only parse, and %d\n' "$parse_only" "$excused"
 printf '        say why they are not checked\n'
+printf '        (%d of those checked were checked against a package)\n' "$against"

@@ -31,7 +31,7 @@ a published 0.4.0 toolchain, or `rev = "v0.4.0-rc.2"` for that published
 candidate — because `main` moves ahead of the compiler you have, and a package
 from a newer commit may use `std` that yours lacks. These tags must exist on
 the release page before the corresponding example can be installed.
-`khora install <url> --subdir <dir>` writes the line for you. The full set of
+`khora install <url> --rev <tag> --subdir <dir>` writes the line for you. The full set of
 dependency keys is in [the manifest reference](/docs/reference/manifest/).
 
 A registry is a 1.0 question. Until there is one, `git` and `subdir` are the

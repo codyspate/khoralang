@@ -149,7 +149,7 @@ package's source; there are no binary artifacts to publish or to trust.
 ```toml
 [dependencies]
 # From a git repository, at a branch, tag or commit.
-postgres = { git = "https://github.com/codyspate/khoralang", rev = "main", subdir = "packages/postgres" }
+postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.2.0", subdir = "packages/postgres" }
 
 # From a directory on this machine, for a package you are also editing.
 shared = { path = "../shared" }
@@ -165,7 +165,7 @@ Use `git` for anything you did not write and `path` for anything you did.
 add a dependency without editing the manifest by hand:
 
 ```bash
-khora install https://github.com/codyspate/khoralang --subdir packages/postgres
+khora install https://github.com/codyspate/khoralang --rev v0.2.0 --subdir packages/postgres
 ```
 
 That finds out the package's real name and whether it offers itself at all

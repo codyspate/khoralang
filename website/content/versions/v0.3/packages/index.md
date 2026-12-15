@@ -29,7 +29,7 @@ reproducible even when the revision is a branch name. **Pin a tag when the
 dependency lives in the compiler's own repository** — `rev = "v0.3.0"`, the
 release your `[toolchain]` names — because `main` moves ahead of the compiler
 you have, and a package from a newer commit may use `std` that yours lacks.
-`khora install <url> --subdir <dir>` writes the line for you. The full set of
+`khora install <url> --rev <tag> --subdir <dir>` writes the line for you. The full set of
 dependency keys is in [the manifest reference](/docs/reference/manifest/).
 
 A registry is a 1.0 question. Until there is one, `git` and `subdir` are the

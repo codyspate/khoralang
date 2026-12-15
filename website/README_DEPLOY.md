@@ -1,6 +1,6 @@
 # Deploying khoralang.com documentation
 
-The documentation site is an Astro + Starlight static build deployed as Cloudflare Workers Static Assets.
+The documentation site is an Astro + Starlight static build deployed as Cloudflare Workers Static Assets. It needs Node.js 22.23.4 or later, the oldest Astro accepts.
 
 ```bash
 cd website

@@ -25,12 +25,11 @@ name: release
 # commit as the last candidate. Nothing is ever promoted in place, because a
 # version number that changes meaning is worse than an extra tag.
 #
-# **`workflow_dispatch` is here because saving a draft may not fire anything.**
-# GitHub's `release` webhook documents `created` as covering a saved draft, and
-# Actions has historically been inconsistent about delivering release events
-# for drafts. Rather than depend on it, the same job can be started by hand
-# from the Actions tab with the tag as input — and that path is the one to use
-# if step 1 produces no run.
+# **Started by hand: `workflow_dispatch` with the tag.** Actions doesn't
+# trigger `release: created` for a draft, and since this refuses to upload
+# into a published release, the only release that event did fire for would
+# end red after a full build. So there is no `release` trigger: after step 1,
+# start this from the Actions tab (or `gh workflow run release.yml -f tag=...`).
 #
 # Artifacts are attached with `gh release upload`, which does not touch the
 # release's draft state. `softprops/action-gh-release` would have been shorter
@@ -38,8 +37,6 @@ name: release
 # already-published release can quietly unpublish it. Not a risk worth the
 # three lines it saves.
 on:
-  release:
-    types: [created]
   workflow_dispatch:
     inputs:
       tag:
@@ -463,6 +460,53 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
 
+      # **Everything that can refuse the release refuses it before the
+      # attestation.** An attestation is a signed, permanent public record that
+      # this workflow built these files; it cannot be withdrawn. Attesting
+      # first and then finding no draft, or no changelog section, left
+      # provenance on record for archives that were never published -- from a
+      # typo'd tag, or a test one. What can still fail after the attestation is
+      # the upload itself, which depends on the network and nothing checkable
+      # earlier.
+      #
+      # The release is *not* created here if it is missing: this workflow
+      # attaches to a decision somebody already made, and a run against a typo
+      # in a tag should say so rather than quietly produce a second release.
+      # **A published release is refused too.** Uploading with `--clobber`
+      # into one would replace what `install.sh` already serves, with nobody
+      # verifying it first (step 3 above), and a repository with immutable
+      # releases refuses the upload anyway -- after the attestation.
+      - name: The draft release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          # What `gh` said is shown: a refused token or an outage fails here
+          # too, and should not read as a missing release.
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> gh-said.txt); then
+            echo "No release tagged $TAG, or GitHub could not be asked. gh said:"
+            sed 's/^/  /' gh-said.txt
+            echo "Create it on GitHub first — as a draft — then run this."
+            exit 1
+          fi
+          if [ "$draft" != "true" ]; then
+            echo "The release tagged $TAG is already published."
+            echo "Attach to a draft; a published release is not rebuilt in place."
+            echo "To rebuild it anyway, turn it back into a draft on GitHub first"
+            echo "(install.sh stops offering it until it is published again),"
+            echo "then run this."
+            exit 1
+          fi
+
+      # **Notes, checksums and provenance are published together or not at
+      # all**, which is the whole point of doing this in the job that uploads.
+      # The notes are cut from `CHANGELOG.md` rather than written twice, and a
+      # version with no entry stops the release here rather than shipping a
+      # blank body.
+      - name: Release notes, from the changelog
+        run: sh scripts/release-notes.sh "${TAG#v}" > release-notes.md
+
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: artifacts
@@ -485,31 +529,14 @@ jobs:
 
       # `gh` is on every runner. `--clobber` so that re-running after a fixed
       # build replaces the file rather than failing on a name that is already
-      # there — which is the difference between a release you can iterate on
+      # there — which is the difference between a draft you can iterate on
       # and one you have to delete and remake.
-      #
-      # The release is *not* created here if it is missing: this workflow
-      # attaches to a decision somebody already made, and a run against a typo
-      # in a tag should say so rather than quietly produce a second release.
-      # **Notes, checksums and provenance are published together or not at
-      # all**, which is the whole point of doing this in the job that uploads.
-      # The notes are cut from `CHANGELOG.md` rather than written twice, and a
-      # version with no entry stops the release here rather than shipping a
-      # blank body.
-      - name: Release notes, from the changelog
-        run: sh scripts/release-notes.sh "${TAG#v}" > release-notes.md
-
       - name: Upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          if ! gh release view "$TAG" > /dev/null 2>&1; then
-            echo "No release tagged $TAG."
-            echo "Create it on GitHub first — as a draft — then run this."
-            exit 1
-          fi
           gh release upload "$TAG" artifacts/* --clobber
 
           # Only when nobody has written a body. A draft somebody has already
@@ -562,7 +589,11 @@ jobs:
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
+          # Astro needs 22.23.4 or later (`engines` in website/package.json).
+          # Without `check-latest` the runner's cached 22.x is taken as it
+          # is, and that can be older.
           node-version: 22
+          check-latest: true
 
       - name: Cut it from the tag
         run: sh scripts/cut-docs.sh "$TAG"

@@ -23,7 +23,7 @@ is the reference.** This page is the overview and a worked example.
 An HTTP service that counts requests by route and status, times them in a
 histogram, and answers `GET /metrics`:
 
-<!-- unchecked: imports the package, which the page checker does not load; prometheus::the_documented_service_answers_as_documented builds and runs it -->
+<!-- package: prometheus -->
 ```khora
 module shop::main;
 

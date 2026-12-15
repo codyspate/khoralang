@@ -650,11 +650,11 @@ fn as_the_page_shows(scrape: &str) -> String {
     out
 }
 
-/// **What this prevents: a worked example that does not compile, or that
-/// prints something other than what the page says it prints.** The page's
-/// checker cannot load a package, so this is what holds the example to it:
-/// the block is taken from the page, built against the package, served, and
-/// sent the requests the page describes.
+/// **What this prevents: a worked example that prints something other than
+/// what the page says it prints.** The page's checker type-checks the block
+/// against the package, which says it compiles and nothing about what it
+/// answers: here the block is taken from the page, built against the
+/// package, served, and sent the requests the page describes.
 #[test]
 fn the_documented_service_answers_as_documented() {
     let (program, shown) = documented();

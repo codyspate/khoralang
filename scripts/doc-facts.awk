@@ -2,11 +2,13 @@
 # facts about the block. Used by `check-docs.sh`; the rules are listed there,
 # above `typechecked`, and each one below says which it is.
 #
-# Inputs, in order: the names `std` supplies (one per line), the block's own
+# Inputs, in order: the names `std` supplies (one per line), with those of
+# any package the block names in `<!-- package: .. -->`, the block's own
 # text, the program it was checked as, and the checker's output. `statements`
 # is the line of that program where the block's statements begin, or 0 when it
 # has none; `declared` is the names the block makes its own, space-separated
-# with a leading space.
+# with a leading space; `packages` is the packages it was checked against, the
+# same way.
 
 FILENAME == ARGV[1] { known[$0] = 1; next }
 
@@ -107,6 +109,11 @@ function distance(a, b,    i, j, n, m, row, prev, cost, best) {
 # real type.
 function about_outside(message,    rest, piece, name) {
     if (message ~ /^cannot find module `std::/) return 0
+    # In a block checked against packages, every module it can import is
+    # `std`'s or one of theirs, and the project loads them all: not finding
+    # one is a fact about the block, a misspelled module, or about the
+    # annotation, which does not name the package the block imports.
+    if (message ~ /^cannot find module / && packages ~ /[^ ]/) return 0
     if (message ~ /^cannot find module /) return 1
     if (message ~ /^`[^`]+` is not a trait in scope/) {
         # Had `std` such a trait, it would be in scope.

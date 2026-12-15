@@ -26,6 +26,7 @@ The point of the package is that a caller does not hold a connection. It holds
 `Db`, and `std::db`'s [`transaction`](/docs/stdlib/api/db/) decides what
 happens when a fiber is canceled mid-statement:
 
+<!-- package: postgres -->
 ```khora
 import postgres::pool::{open, with_db};
 
@@ -100,6 +101,7 @@ A pool reconnects a connection it loses, and never lends one that is down.
   the reason the last attempt failed, and so do the callers that were
   already waiting. It does not wait for the next 30-second retry.
 
+<!-- package: postgres -->
 ```khora
 import std::resilience::{Schedule};
 import postgres::pool::{Reconnect, health, open_with};
@@ -166,6 +168,7 @@ TLS. A server that does not offer TLS is refused, never retried in the clear.
   provider's connection string can be used as it is. The mode is trimmed
   first, so a value read from a file with its newline still reads.
 
+<!-- package: postgres -->
 ```khora
 import postgres::conn::{Tls};
 import postgres::pool::{Reconnect, open_tls};

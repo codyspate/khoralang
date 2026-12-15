@@ -74,7 +74,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
+          # Astro needs 22.23.4 or later (`engines` in package.json). Without
+          # `check-latest` the runner's cached 22.x is taken as it is, and
+          # that can be older.
           node-version: 22
+          check-latest: true
       - run: npm install --no-audit --no-fund
       - run: npm run build
       - name: The agent-readable files are complete and every link resolves
@@ -93,7 +97,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
+          # As in `build`: Astro needs 22.23.4 or later.
           node-version: 22
+          check-latest: true
       - run: npm install --no-audit --no-fund
       - run: npm run deploy
         env:
