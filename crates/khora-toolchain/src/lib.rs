@@ -430,8 +430,23 @@ pub fn link(version: &str, binary: &Path) -> Result<PathBuf> {
         .with_context(|| format!("creating {}", dir.display()))?;
 
     let destination = dir.join(executable());
-    std::fs::copy(binary, &destination)
-        .with_context(|| format!("copying {} to {}", binary.display(), destination.display()))?;
+    // **Renamed into place, never copied over.** Re-registering a version
+    // copied onto the executable already there, and macOS kills a process
+    // whose signed executable was rewritten in place -- so the next run of
+    // that toolchain could die at start with `SIGKILL` and nothing written. A
+    // temporary beside it, renamed over it, leaves a new file at the path.
+    let temporary = dir.join(format!(".{}.khora-link-{}", executable(), std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let placed = std::fs::copy(binary, &temporary)
+        .with_context(|| format!("copying {} to {}", binary.display(), temporary.display()))
+        .and_then(|_| {
+            std::fs::rename(&temporary, &destination)
+                .with_context(|| format!("moving {} to {}", temporary.display(), destination.display()))
+        });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    placed?;
     Ok(destination)
 }
 

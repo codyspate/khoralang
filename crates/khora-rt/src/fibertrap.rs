@@ -27,7 +27,9 @@
 //! - the trap site was compiled to leave. The compiler calls the `*_contain`
 //!   entries below only from a frame that has a tag to leave with; the `-> !`
 //!   entries in `crate::trap` keep their meaning;
-//! - the process has not spent its trap budget ([`spend_the_budget`]).
+//! - the process has not spent its trap budget ([`spend_the_budget`]). A trap
+//!   the test runner takes for a failing test spends none, and under
+//!   `khora test` each test has a budget of its own.
 //!
 //! Never contained, whatever is on the stack: running out of stack, a
 //! compiler invariant (`trap_fatal` in the code generator), and the runtime's
@@ -130,11 +132,21 @@ static SPENT: Mutex<std::collections::VecDeque<Instant>> =
 ///
 /// Process-wide and exact over a sliding window: the instant of each of the
 /// last `N` traps is kept, so `N` traps in any `window` are allowed and the
-/// next is not. A lock on the trap path only.
+/// next is not. A lock on the trap path only. Under `khora test` the window
+/// is the running test's (`crate::testing::own_budget` says why).
 fn spend_the_budget() -> bool {
     let (most, window) = budget();
     let now = Instant::now();
-    let mut spent = SPENT.lock().unwrap_or_else(|held| held.into_inner());
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(own) = crate::testing::own_budget() {
+        return spend_from(own.spent(), most, window, now);
+    }
+    spend_from(&SPENT, most, window, now)
+}
+
+/// Takes one trap from the window `spent`, or says it is full.
+fn spend_from(spent: &Mutex<std::collections::VecDeque<Instant>>, most: usize, window: Duration, now: Instant) -> bool {
+    let mut spent = spent.lock().unwrap_or_else(|held| held.into_inner());
     while spent.front().is_some_and(|at| now.duration_since(*at) >= window) {
         spent.pop_front();
     }
@@ -163,9 +175,16 @@ fn covered() -> bool {
 
 /// Whether to contain this trap: covered, and the budget allows it. Says why
 /// on stderr when only the budget refuses, before the fatal path's message.
+///
+/// A trap the test runner takes for a failing test spends nothing:
+/// `crate::testing::runner_takes_it` says why a test run has no budget.
 fn contains(sentence: &str) -> bool {
     if !covered() {
         return false;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if crate::testing::runner_takes_it() {
+        return true;
     }
     if spend_the_budget() {
         return true;
@@ -184,10 +203,12 @@ fn contains(sentence: &str) -> bool {
 /// Reports a contained trap and keeps its sentence for `contain`.
 ///
 /// The same sentence the fatal path prints, and the fiber, so a log reads the
-/// same either way and can be matched against a request log.
+/// same either way and can be matched against a request log. A trap the test
+/// runner takes is reported as that test's instead (`crate::testing::trapped`):
+/// "the fiber continues" is a server's sentence, and the test does not.
 #[cfg(not(target_family = "wasm"))]
 fn record(sentence: &str) {
-    {
+    if !crate::testing::trapped(sentence) {
         let _ = std::io::stdout().flush();
         let fiber = crate::trap::on_which_fiber();
         let mut err = std::io::stderr().lock();

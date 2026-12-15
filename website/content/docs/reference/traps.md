@@ -46,7 +46,10 @@ Other operations trap on a violated invariant, and this is the whole list:
 
 An assertion that fails in a test is **not** a trap. `assert` reports the
 failing line and the test continues to the end of the run, because a test
-suite that stopped at the first failure would report one problem per run.
+suite that stopped at the first failure would report one problem per run. A
+trap in a test's body fails that test and the run goes on too: `khora test`
+runs each test under a `contain` of its own, as
+[Testing](./testing/#a-trap-fails-its-test) describes.
 
 A trap is appropriate when continuing would mean the program itself is wrong. It is not appropriate for ordinary external input that a caller is expected to reject.
 

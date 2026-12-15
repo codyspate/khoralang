@@ -932,6 +932,22 @@ it will behave differently now.
   root they approve the members' dependencies.
 - `khora tree` prints the dependency tree with each package's source and
   reach, marking items the lockfile has not approved.
+- `khora test --format <human|json|junit>`. `human`, the default, is the
+  line-per-test report.
+  `json` writes one event per line: `run_started` (with every test's name),
+  `test_started`, `test_passed`, `test_failed` (with `kind` `assertion`,
+  `trap` or `error`, the `message`, and a trap's `location`), and
+  `run_finished` with the counts and the run's duration. A run that a test
+  ends early, through something `contain` cannot contain, ends with
+  `run_ended`, naming that test with its message and what it printed up to
+  the end, after a `not_run` event for each test with no result. Each test's
+  result is written when it finishes. `junit` writes one JUnit XML document
+  for the whole run, a `testsuite` per package, and finishes it even when a
+  run ends early: the test that ended it is the one `error`, a test that
+  passed first is a pass, and a test with no result is `skipped`. In both,
+  what a test prints, from its own fiber or any it spawned, is captured into
+  its own record, so it cannot break the report. The compiled test executable
+  takes `--format json` too.
 - Sandboxed plugins, experimental. `khora build --plugin` (target
   `wasm32-khora-plugin`) builds a library as a WebAssembly module that a host
   loads with a grant per instance: directories it may read, an explicit map of
@@ -1277,6 +1293,17 @@ it will behave differently now.
   the job, and `Shared::update` is a cancellation point. The page is written
   around `Channel::claim`, and its hand-written pattern registers the job with
   nothing in between; both are tested over 200 canceled rounds.
+- A `khora test` or `khora bench` run whose executable was killed from
+  outside the process (by `SIGKILL`, for one) ended with a failed status and
+  nothing on either stream. One line on stderr names how it ended
+  (`` ended with signal: 9 (SIGKILL), which it could not report ``), and for
+  `khora test` in every `--format`.
+- On macOS, a program, test runner or bench runner reused from the build
+  cache could be killed at start with `SIGKILL` and nothing written, and so
+  could a toolchain run after `khora toolchain link` registered the same
+  version again: both copied over the executable already there, and macOS
+  kills a process whose signed executable was rewritten in place. Each writes
+  a new file beside it and renames it over the old one.
 
 ### Changed
 
@@ -1284,6 +1311,21 @@ it will behave differently now.
   writes cite pages on khoralang.com, or nothing, and name no file in the
   Khora repository. They cited design notes and setup notes by their path in
   the repository, which an installed toolchain does not have.
+- A trap in a test's body fails that test, and `khora test` goes on with the
+  rest. A trapping test ended the whole run, and the tests after it neither
+  ran nor were reported. The test is reported `trapped`, with the trap's
+  sentence, the test's name and, in a debug build, the line it happened on
+  (`` khora: test `b` trapped: Int division by zero ``, then `` at
+  ./src/main.kh:12:18 ``, with no column on Windows); every finalizer it
+  registered runs and what it held is
+  released. The exit status is 1, as for a failed assertion. These traps do not
+  count against `KHORA_TRAP_BUDGET`, so a suite with any number of trapping
+  tests reports each one, and a `contain` a test writes itself counts against
+  a budget of that test's own, so one test's contained traps cannot end the run
+  in another. What `contain` cannot contain still ends the run with
+  the message naming the tests it did not reach: a trap in a finalizer, a trap
+  on a fiber the test spawned without a `contain` of its own, running out of
+  stack, and the runtime's own fatal errors.
 - An error that reaches `main` uncaught is named, and when its type has
   `Show`, its value follows on a line of its own:
   `` khora: `SocketError` reached the entry point and nothing handled it ``,

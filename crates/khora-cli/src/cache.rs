@@ -534,16 +534,30 @@ impl Cache {
     }
 
     /// Puts a hit where the build was going to put its output.
+    ///
+    /// **A new file at the path, never the old one rewritten.** macOS kills a
+    /// process at start, with `SIGKILL` and nothing written, when its signed
+    /// executable was rewritten in place: the kernel keeps what it validated
+    /// for that vnode, and a file rewritten under it is refused -- seen in CI
+    /// with the very same bytes written back. A
+    /// reuse that copied over the executable the last run had started died
+    /// that way. So the hit is copied to a temporary beside the target and
+    /// renamed over it, which is atomic and leaves a new vnode at the path; a
+    /// process still running the old file keeps the old one.
+    ///
+    /// It costs a rename per reuse, and a temporary the size of the artifact
+    /// for as long as the copy takes. A crash between the two leaves a
+    /// dot-file beside the output, named for this process.
     pub fn place(hit: &Hit, target: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // Copied rather than linked: the output belongs to whoever asked for
         // it, and a hard link would let `strip` reach into the cache.
-        copy(&hit.artifact, target)
+        replace(&hit.artifact, target)
             .with_context(|| format!("writing {}", target.display()))?;
         if let Some(header) = &hit.header {
-            copy(header, &target.with_extension("h"))?;
+            replace(header, &target.with_extension("h"))?;
         }
         Ok(())
     }
@@ -773,6 +787,23 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     retrying(|| std::fs::copy(from, to))
         .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
     Ok(())
+}
+
+/// `from` copied to a temporary beside `to`, then renamed over it: `to` ends
+/// up a new file, never the old one rewritten ([`Cache::place`] says why).
+/// The temporary is removed if either step fails.
+fn replace(from: &Path, to: &Path) -> Result<()> {
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temporary = to.with_file_name(format!(".{name}.khora-place-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let placed = copy(from, &temporary).and_then(|()| {
+        retrying(|| std::fs::rename(&temporary, to))
+            .with_context(|| format!("moving {} to {}", temporary.display(), to.display()))
+    });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    placed
 }
 
 /// Runs `op` until it stops failing, for about a third of a second.

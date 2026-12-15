@@ -22,7 +22,12 @@ mod affected;
 mod cache;
 mod release;
 mod task;
+// Without the LLVM backend `khora test` can't run, so nothing builds a report.
+#[cfg_attr(not(feature = "llvm"), allow(dead_code))]
+mod test_report;
 mod workspace_cmds;
+
+use test_report::TestFormat;
 
 #[derive(Parser)]
 #[command(
@@ -133,6 +138,11 @@ enum Command {
         /// https://khoralang.com/docs/internals/build/#the-build-cache
         #[arg(long)]
         no_cache: bool,
+        /// How to report: `human`, one line per test; `json`, one event per
+        /// line; or `junit`, one XML document. In `json` and `junit`, what a
+        /// test prints goes into its own event, not onto stdout.
+        #[arg(long, value_enum, default_value_t = TestFormat::Human)]
+        format: TestFormat,
     },
     /// Compile and time the program's `bench` blocks.
     Bench {
@@ -636,7 +646,7 @@ fn dispatch() -> Result<ExitCode> {
         }
         Command::Tree { path } => workspace_cmds::tree(&path).map(|()| true),
         Command::Update { pre } => update(pre),
-        Command::Test { path, filter, no_cache } => test(&path, filter.as_deref(), no_cache),
+        Command::Test { path, filter, no_cache, format } => test(&path, filter.as_deref(), no_cache, format),
         Command::Bench { path, filter, no_cache } => bench(&path, filter.as_deref(), no_cache),
     }?;
     Ok(if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -1880,8 +1890,109 @@ fn fmt_one(paths: &[PathBuf], check: bool) -> Result<bool> {
 /// the CI recipe means. And each member's tests are their own compilation for
 /// the same reason `check`'s are -- a member's dependencies come from *its*
 /// manifest.
-fn test(path: &Path, filter: Option<&str>, no_cache: bool) -> Result<bool> {
-    over_workspace(path, "test", |directory| test_one(directory, filter, no_cache))
+fn test(path: &Path, filter: Option<&str>, no_cache: bool, format: TestFormat) -> Result<bool> {
+    match format {
+        TestFormat::Human => over_workspace(path, "test", |directory| test_one(directory, filter, no_cache)),
+        TestFormat::Json | TestFormat::Junit => reported_tests(path, filter, no_cache, format),
+    }
+}
+
+/// `khora test --format json|junit`: the run, with nothing on stdout but the
+/// report.
+///
+/// **The workspace's own lines go to stderr here.** `== test <member>` and the
+/// member count are for a reader, and on stdout they were a line in the
+/// middle of a JSON stream that no parser accepts. A member that does not
+/// build is reported as an error case in JUnit; in JSON it has no events, and
+/// the exit status and stderr say why.
+fn reported_tests(path: &Path, filter: Option<&str>, no_cache: bool, format: TestFormat) -> Result<bool> {
+    let members = workspace_members(std::slice::from_ref(&path.to_path_buf()));
+    let packages = members.clone().unwrap_or_else(|| vec![path.to_path_buf()]);
+    let mut suites = Vec::new();
+    let mut all = true;
+    for package in &packages {
+        if members.is_some() {
+            eprintln!("== test {}", package.display());
+        }
+        let name = suite_name(package);
+        let read_events = format == TestFormat::Junit;
+        let suite = test_reported(package, filter, no_cache, read_events, &name).unwrap_or_else(|why| {
+            eprintln!("khora: {}: {why:#}", package.display());
+            test_report::Suite::not_built(&name, &format!("{why:#}"))
+        });
+        all &= suite.passed();
+        suites.push(suite);
+    }
+    if format == TestFormat::Junit {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        out.write_all(test_report::junit_document(&suites).as_bytes())?;
+        out.flush()?;
+    }
+    Ok(all)
+}
+
+/// What a JUnit `testsuite` is called: the package's directory name, or the
+/// file's stem for a file outside a package.
+fn suite_name(path: &Path) -> String {
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let named = package_of(&real).unwrap_or_else(|| real.with_extension(""));
+    named.file_name().map_or_else(|| "tests".to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Builds one package's tests and runs them with `--format json`. With
+/// `read_events` (for `junit`) the events are read into the suite; without
+/// (for `json`) they go straight to stdout, and only the exit status is
+/// known here.
+#[cfg(feature = "llvm")]
+fn test_reported(
+    path: &Path,
+    filter: Option<&str>,
+    no_cache: bool,
+    read_events: bool,
+    name: &str,
+) -> Result<test_report::Suite> {
+    use std::process::Stdio;
+    let built = build_harness(path, no_cache, "khora-tests", cache::Kind::Tests, khora_codegen_llvm::compile_tests_of)?;
+    let Some(target) = built else {
+        return Ok(test_report::Suite::not_built(name, "the tests did not compile; the errors are on stderr"));
+    };
+    let mut command = harness_command(&target, filter);
+    command.args(["--format", "json"]).stderr(Stdio::inherit());
+    if !read_events {
+        let status = command.status().with_context(|| format!("running {}", target.display()))?;
+        say_an_unreported_ending(&target, status);
+        return Ok(test_report::Suite::streamed(name, status.success(), &status.to_string()));
+    }
+    let ran = command
+        .stdout(Stdio::piped())
+        .output()
+        .with_context(|| format!("running {}", target.display()))?;
+    say_an_unreported_ending(&target, ran.status);
+    let status = ran.status.to_string();
+    let suite = test_report::Suite::from_events(name, &String::from_utf8_lossy(&ran.stdout), &status);
+    // A clean report from a process that failed anyway: the status is the
+    // truth, so the suite says it -- or, for a filter that matched nothing,
+    // the reason `human` would have printed.
+    if !ran.status.success() && suite.passed() {
+        let why = suite.nothing_matched(filter).unwrap_or(status);
+        return Ok(test_report::Suite::not_built(name, &why));
+    }
+    Ok(suite)
+}
+
+#[cfg(not(feature = "llvm"))]
+fn test_reported(
+    _path: &Path,
+    _filter: Option<&str>,
+    _no_cache: bool,
+    _read_events: bool,
+    _name: &str,
+) -> Result<test_report::Suite> {
+    anyhow::bail!(
+        "this `khora` was built without the LLVM backend. \
+         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
+    )
 }
 
 /// Runs the benchmarks of everything `path` names, fanning out for the reason
@@ -1968,6 +2079,82 @@ fn harness(
     kind: cache::Kind,
     compile: CompileHarness,
 ) -> Result<bool> {
+    let Some(target) = build_harness(path, no_cache, name, kind, compile)? else {
+        return Ok(false);
+    };
+    let status = harness_command(&target, filter)
+        .status()
+        .with_context(|| format!("running {}", target.display()))?;
+    say_an_unreported_ending(&target, status);
+    Ok(status.success())
+}
+
+/// Says on stderr how a harness ended, when it ended some way the runtime
+/// never ends it and so could not have said anything itself.
+///
+/// **What it prevents: a red run with both streams empty.** The runtime ends a
+/// run by exiting 0, 1, 2 or 134, or by dying of the stack overflow it has
+/// just reported; anything else -- a `SIGKILL` from an out-of-memory killer or
+/// an operating system that refused the executable, an abort inside a C
+/// library -- came from outside, and nothing in the process wrote a word.
+///
+/// It costs a status check per run. It cannot say *who* killed the process,
+/// only how it ended.
+#[cfg(feature = "llvm")]
+fn say_an_unreported_ending(target: &Path, status: std::process::ExitStatus) {
+    /// `STATUS_STACK_OVERFLOW`, which the runtime's handler reports first.
+    #[cfg(windows)]
+    const OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+    let reported = match status.code() {
+        Some(0 | 1 | 2 | 134) => true,
+        #[cfg(windows)]
+        Some(OVERFLOW) => true,
+        Some(_) => false,
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                // Numbered here rather than through `libc`, which this crate
+                // does not otherwise need: `SIGSEGV` is 11 everywhere, and
+                // `SIGBUS` 7 on Linux and 10 on macOS and the BSDs. `SIGINT`
+                // is a person pressing Ctrl-C, who knows how it ended.
+                const SIGINT: i32 = 2;
+                const SIGSEGV: i32 = 11;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const SIGBUS: i32 = 7;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const SIGBUS: i32 = 10;
+                matches!(status.signal(), Some(SIGSEGV | SIGBUS | SIGINT))
+            }
+            #[cfg(not(unix))]
+            false
+        }
+    };
+    if !reported {
+        eprintln!("khora: {} ended with {status}, which it could not report", target.display());
+    }
+}
+
+/// The harness executable, started with the filter on its command line.
+#[cfg(feature = "llvm")]
+fn harness_command(target: &Path, filter: Option<&str>) -> std::process::Command {
+    let mut command = std::process::Command::new(target);
+    if let Some(want) = filter {
+        command.args(["--filter", want]);
+    }
+    command
+}
+
+/// Builds a harness executable, or takes it from the cache: its path, or
+/// `None` when it did not compile (the errors are already on stderr).
+#[cfg(feature = "llvm")]
+fn build_harness(
+    path: &Path,
+    no_cache: bool,
+    name: &str,
+    kind: cache::Kind,
+    compile: CompileHarness,
+) -> Result<Option<PathBuf>> {
     // `test` and `bench` both arrive here, and both compile a program from the
     // same manifest `build` would have read. See the note in `build`.
     report_manifest_warnings(Some(path))?;
@@ -2017,19 +2204,11 @@ fn harness(
     if !reused {
         if let Err(errors) = compile(&db as &dyn khora_db::Db, root, &target, &own) {
             report_build_errors(&db, &inputs, &errors);
-            return Ok(false);
+            return Ok(None);
         }
         cache_record(&slot, &target, None);
     }
-
-    let mut command = std::process::Command::new(&target);
-    if let Some(want) = filter {
-        command.args(["--filter", want]);
-    }
-    let status = command
-        .status()
-        .with_context(|| format!("running {}", target.display()))?;
-    Ok(status.success())
+    Ok(Some(target))
 }
 
 /// The files whose `test` and `bench` blocks are the package's own, by

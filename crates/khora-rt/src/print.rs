@@ -83,10 +83,33 @@ pub(crate) fn stderr_locked() -> std::io::StderrLock<'static> {
 // Write errors are discarded. A closed or full stdout is not a condition a
 // Khora program can react to, and turning it into an abort would make `print`
 // the most dangerous statement in the language.
+//
+// **Under `khora test --format json`, a test's prints are its own.** Each of
+// these hands its line to `crate::testing::captured` first, which keeps it for
+// the test's event; a line on stdout would land in the middle of the report.
+
+/// Whether the running test took this line for its own output. Never on
+/// wasm, where there is no test runner.
+#[cfg(not(target_family = "wasm"))]
+fn captured(write: impl FnOnce(&mut Vec<u8>)) -> bool {
+    crate::testing::captured(write)
+}
+
+/// Whether the running test took this line for its own output. Never on
+/// wasm, where there is no test runner.
+#[cfg(target_family = "wasm")]
+fn captured(_write: impl FnOnce(&mut Vec<u8>)) -> bool {
+    false
+}
 
 /// Prints an `Int` and a newline to stdout.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_int(value: i64) {
+    if captured(|out| {
+        let _ = writeln!(out, "{value}");
+    }) {
+        return;
+    }
     let mut out = stdout_locked();
     let _ = writeln!(out, "{value}");
 }
@@ -97,8 +120,12 @@ pub extern "C" fn khora_print_int(value: i64) {
 /// 1 — see the module documentation.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_bool(value: bool) {
+    let text: &[u8] = if value { b"true\n" } else { b"false\n" };
+    if captured(|out| out.extend_from_slice(text)) {
+        return;
+    }
     let mut out = stdout_locked();
-    let _ = out.write_all(if value { b"true\n" } else { b"false\n" });
+    let _ = out.write_all(text);
 }
 
 /// Prints `len` bytes from `ptr`, then a newline, to stdout.
@@ -121,17 +148,25 @@ pub extern "C" fn khora_print_bool(value: bool) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn khora_print_str(ptr: *const u8, len: u64) {
     let len = len as usize;
-    let mut out = stdout_locked();
-    if len != 0 {
+    let bytes: &[u8] = if len == 0 {
+        &[]
+    } else {
         if ptr.is_null() {
             fatal("print of a null string with a non-zero length");
         }
         // SAFETY: the caller guarantees `len` initialized bytes at `ptr`, live
         // and unmodified for this call, and `len` is far below `isize::MAX`
         // because it came from an allocation.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let _ = out.write_all(bytes);
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    if captured(|out| {
+        out.extend_from_slice(bytes);
+        out.push(b'\n');
+    }) {
+        return;
     }
+    let mut out = stdout_locked();
+    let _ = out.write_all(bytes);
     let _ = out.write_all(b"\n");
 }
 
@@ -142,6 +177,11 @@ pub unsafe extern "C" fn khora_print_str(ptr: *const u8, len: u64) {
 /// stored, and any two distinct doubles still print differently.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_print_float(value: f64) {
+    if captured(|out| {
+        let _ = writeln!(out, "{value}");
+    }) {
+        return;
+    }
     let mut out = stdout_locked();
     let _ = writeln!(out, "{value}");
 }

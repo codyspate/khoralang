@@ -28,6 +28,8 @@ khora-hir.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 sha2 = "0.10"
+# `khora test --format junit` reads the test executable's JSON events.
+serde_json = "1"
 
 [features]
 # `khora build` needs the LLVM backend; everything else works without it.
@@ -44,3 +46,6 @@ wasmtime = { version = "51.0.1", default-features = false, features = ["cranelif
 tempfile = "3"
 serde_json = "1"
 url = "2"
+# `tests/test_reports.rs` parses `khora test --format junit` with a real XML
+# parser rather than by matching text.
+quick-xml = "0.38"
