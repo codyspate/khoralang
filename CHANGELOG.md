@@ -467,6 +467,21 @@ it will behave differently now.
   the policy's other keys cap theirs. A member that grants
   `[permissions] process` without being named there is refused when its
   manifest loads.
+- A git dependency whose `rev` was edited in `khora.toml` kept building the
+  commit `khora.lock` had pinned for the old `rev`, and the build reported no
+  change: `rev = "v0.1.0"` changed to `"v0.2.0"` built v0.1.0. The lockfile
+  records the `rev` each pin answers, beside the commit, and a different
+  `rev` is resolved again; `--locked` refuses it. An entry written without a
+  `rev` keeps its commit while that commit is what the manifest's `rev`
+  names, while `rev` names a branch (a branch's pin stays where it was locked,
+  as before), and while the repository cannot be asked (offline, moved,
+  gone), in which case it builds the stored commit, says so in one line, and
+  records no `rev`.
+- A dependency named `std` or `khora`, or with a dotted name starting with
+  either (`"std.net"`), is refused when the manifest loads, naming the entry.
+  A dependency called `std` declared `std.core` itself and replaced the
+  standard library, and the build failed with hundreds of errors, none of
+  which named the dependency.
 
 ### Security
 
@@ -527,6 +542,11 @@ it will behave differently now.
   dial. It prints `listening on <address>:<port>` with the port the operating
   system chose.
 
+- Editing a git dependency's `rev` in `khora.toml` built the commit pinned
+  for the old `rev` (see Breaking). A changed `rev` is resolved again.
+- A dependency named `std` replaced the standard library and failed the build
+  with errors that never named it. `std` and `khora` are refused as
+  dependency names when the manifest loads (see Breaking).
 - `Float::to_string` writes a double outside `0.000001` up to below `1e21`
   with an exponent -- `1e300`, `1e-7`, `5e-324` -- the shortest digits that
   read back, as JavaScript writes them. It answered `"?"` for a double whose
@@ -856,6 +876,36 @@ it will behave differently now.
   socket is bound to, for both families; the port the operating system
   chose for a `listen_on(address, 0)`.
 
+- What each dependency reaches is recorded in `khora.lock` and held there.
+  Each `[[package]]` entry gains `reach`, a sorted list of the capabilities
+  the package's code names (`capability FsWrite`, whether in a row, a
+  parameter or a field of another dependency's type), the raw network modules
+  it imports (`network std::net::socket`, `network std::net::tls`), whether
+  it imports something that binds a port (`listen`: `listen_on`, or `Router`,
+  whose `listen` and siblings bind one with no capability) and the
+  `extern fn`s it declares (`extern getpid`) or defines with a body
+  (`export write`: a C symbol of that name, which in a native program takes
+  the place of the C library's), read from every file of the
+  package for every target. `khora check`, `build`, `run`, `test`, `bench`
+  and `khora install` refuse a dependency already in the lockfile that
+  reaches more than it approved, however it was resolved -- its code
+  changed, its `rev` was edited, its parent moved it, its `subdir` changed --
+  naming every package that grew, what pulled in each one the root did not
+  name (`b` (pulled in by app -> a -> b)), each new item with the file and line
+  it comes from, and the one command that approves them. A dependency new to
+  the lockfile is recorded and its items printed; one that reaches less is
+  recorded silently. In a lockfile where no entry has a `reach` (written by
+  0.4) each is recorded with a one-line note and never refused; an entry
+  missing its `reach` next to entries that have one is held to nothing
+  approved, and refused under `--locked`. `--locked` writes nothing and
+  still refuses growth. The package being built and `std` are not recorded.
+  It is least privilege against careless code, not a sandbox: the current
+  time read for an HTTP response's `Date` header does not show here.
+- `khora approve <package>...` and `khora approve --all` record what
+  dependencies reach, printing each item added and removed; at a workspace
+  root they approve the members' dependencies.
+- `khora tree` prints the dependency tree with each package's source and
+  reach, marking items the lockfile has not approved.
 - Sandboxed plugins, experimental. `khora build --plugin` (target
   `wasm32-khora-plugin`) builds a library as a WebAssembly module that a host
   loads with a grant per instance: directories it may read, an explicit map of

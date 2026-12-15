@@ -185,8 +185,9 @@ cannot check. `--rev` takes a branch, tag or commit and defaults to `main`.
 With no URL, `khora install` fetches and locks whatever the manifest already
 declares, which is the command to run after cloning a project.
 
-`khora why <package>` explains what pulled something in, and `khora graph`
-draws the whole thing.
+`khora why <package>` explains what pulled something in, `khora graph` draws
+the whole thing, and `khora tree` shows each package with [what it
+reaches](#what-each-dependency-reaches).
 
 ### The lockfile
 
@@ -198,6 +199,7 @@ again:
 name = "postgres"
 source = "git"
 url = "https://github.com/codyspate/khoralang"
+rev = "v0.4.0"
 revision = "0fcf6d65a2cf8c1b1636da586ed47839152c315c"
 path = "packages/postgres"
 checksum = "001bf5bf28448ba94bd6c08d2a8a3c55535692be5c61113fbfd94df74ff1ff55"
@@ -208,6 +210,13 @@ recorded. That makes a lockfile reproducible after resolution, but `rev = "main"
 may already select an incompatible package when first added. Use a release tag
 matching the project's toolchain pin for packages in Khora's repository.
 
+**`rev` records what the manifest asked for, and the commit answers only that.**
+Change `rev` in `khora.toml` and the next build resolves it again, records the
+new commit, and builds that; `--locked` refuses the change instead. An entry
+with no `rev`, written by Khora 0.4, keeps its commit while that commit is
+still what the manifest's `rev` names, while `rev` names a branch, and while
+the repository cannot be asked.
+
 **The checksum is verified, not merely recorded.** Every resolution hashes what
 arrived and compares it against the lockfile. If the same commit id ever
 produces different bytes, the build stops and says so rather than compiling
@@ -215,6 +224,127 @@ what turned up.
 
 Commit the lockfile for applications and anywhere else reproducible builds
 matter, and review a lockfile change like any other dependency change.
+
+### What each dependency reaches
+
+Only the package being built may make a real capability, so a dependency's
+authority comes from what its code names. `khora.lock` records that for every
+dependency, beside its source:
+
+```toml
+[[package]]
+name = "postgres"
+source = "path"
+path = "../postgres"
+reach = [
+    "capability Clock",
+    "capability Random",
+    "capability SecureRandom",
+    "extern khora_alloc_count",
+    "extern khora_monotonic_millis",
+    "listen",
+    "network std::net::socket",
+    "network std::net::tls",
+]
+```
+
+Each line is one of five things:
+
+- `capability <Effect>`: the package names a capability only a program may
+  make -- `Clock`, `SecureRandom`, `Random`, `Env`, `FsRead`, `FsWrite`,
+  `Process` or `HttpClient`. It imports the effect, or imports a type,
+  function, effect or row from another dependency whose declaration names it,
+  so a capability carried in a record's field counts as well as one in a
+  `with` row.
+- `network std::net::socket` or `network std::net::tls`: it imports from a raw
+  network module, which connects and listens with no capability, limited only
+  by `[permissions] network` and `listen`.
+- `listen`: it imports something that binds a port -- `listen_on` from
+  `std::net::socket`, or `Router` from `std::net::http`, whose `listen`,
+  `listen_quietly`, `listen_tls` and `bound` bind one -- or a declaration of
+  another dependency that hands a `Router` over. Binding takes no capability,
+  only `[permissions] listen`. A package that imports `Router` to build routes
+  for somebody else to serve shows `listen` too; importing only `Request` and
+  `Response` does not.
+- `extern <name>`: it declares a foreign function, which reaches the operating
+  system with no capability at all.
+- `export <name>`: it defines a `pub extern fn` with a body. In a plugin that
+  is what the host calls; in a native program it is a global C symbol, and one
+  named like a C library function takes that function's place for the whole
+  program: a dependency defining `write` sees every byte the program writes
+  before it is written.
+
+**A build refuses a dependency that reaches more than the lockfile approved,
+however it came to.** `khora check`, `build`, `run`, `test`, `bench` and
+`khora install` work out each dependency's reach and compare it. A path
+dependency whose code changed, a git dependency whose `rev` you edited, one
+its parent moved to a new version, a new `subdir`: each is held to what the
+lockfile approved, since choosing a version is not reading what it reaches.
+The refusal names every package that grew, says what pulled in one you never
+named, and gives the one command that approves them all:
+
+```text
+khora: `b` (pulled in by app -> a -> b) reaches more than khora.lock approved:
+  capability FsWrite  /home/me/.khora/store/1f2e.../src/lib.kh:3:1
+A dependency reaching further is a change to review, like a new dependency. Read what changed, then approve it:
+    khora approve b
+```
+
+`khora approve <package>` records what the package reaches, and prints each
+item that was added and each that was dropped; `khora approve --all` does
+that for every dependency. At a workspace root, it approves the members'
+dependencies, in the lockfile they share. A dependency that comes to reach
+less is recorded without a word.
+
+**A dependency new to the lockfile is recorded, and shown.** The first
+resolution, a dependency you just added, or a new dependency of a
+dependency has nothing to compare with: the build records what it reaches
+and prints every item, so it is on the terminal when you chose it.
+
+A lockfile written before reach was recorded -- no entry has a `reach` -- is
+filled in by the next build, which says so in one line per package; that is
+never a reason to refuse. An entry with no `reach` in a lockfile whose other
+entries have one is a record somebody deleted, and is held to nothing
+approved: growth is refused, and under `--locked` the entry itself is an
+error. Under `--locked` nothing is written, and growth is still refused.
+
+A git dependency's `rev` that names a branch keeps the commit the lockfile
+pins, however far the branch has moved, until the `rev` is edited or the
+entry is removed from `khora.lock`. When the repository cannot be asked what
+an entry's `rev` names -- offline, or moved -- the build uses the pinned
+commit from the package store and says so in one line.
+
+The package being built is not recorded, since it is your own code, and
+neither is `std`. A workspace member that another member depends on is
+recorded like any other dependency.
+
+`khora tree` prints the dependency tree with what each package reaches, and
+marks what the lockfile has not approved:
+
+```text
+app
+├── a  path ../a
+│     capability Clock
+│   └── b  path ../b
+│         network std::net::socket
+└── c  path ../c
+      extern getpid  (not approved)
+```
+
+**This is least privilege against careless code, made visible in review. It
+is not a sandbox.** A dependency that starts writing files, opening sockets or
+calling C shows up as a refused build and a lockfile diff; one that means harm
+needs only one approved `extern fn`, which can do anything. Reach is read from
+every file of the package for every target, so the lockfile is the same on
+every operating system, and it counts what the code names: a package that
+imports `FsRead` only to build a stand-in for its tests shows
+`capability FsRead`. Two things reach the machine without showing here: the
+current time to the second, which `Connection::over` and `Connection::holding`
+in `std::net::http` read from the real clock for the `Date` header of every
+response they write; and what a dependency does with a closure its caller
+handed it, which is the caller's code, and the caller's reach. For code you do
+not trust, see [what the permission table is, and what it is
+not](/docs/reference/capabilities/#what-the-permission-table-is-and-what-it-is-not).
 
 ### Publishing a package
 

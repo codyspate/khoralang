@@ -48,7 +48,7 @@ pub fn compilation(manifest: &Path, store: &Store, mode: SourceMode) -> Result<C
     Ok(Compilation { resolution, files })
 }
 
-fn module_belongs_to(module: Option<&str>, package: &str) -> bool {
+pub(crate) fn module_belongs_to(module: Option<&str>, package: &str) -> bool {
     let Some(module) = module else { return true };
     let normalize = |path: &str| path.replace("::", ".");
     let owner = normalize(package);
@@ -89,7 +89,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn is_bin_dir(dir: &Path) -> bool {
+pub(crate) fn is_bin_dir(dir: &Path) -> bool {
     dir.file_name().is_some_and(|n| n == "bin")
         && dir
             .parent()

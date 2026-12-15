@@ -248,6 +248,19 @@ tools = { git = "https://example.com/tools.kh", tag = "v1.4.0", subdir = "core" 
 
 Exactly one of `version`, `path` and `git` says where a package comes from. A `path` is resolved relative to this manifest and needs no version, because the source is right there. A `git` dependency takes `rev` or `tag`, and `subdir` when the package is not at the repository root.
 
+**`std` and `khora` are not dependency names**, and neither is a dotted name
+that starts with one (`"std.net"`). A package owns the modules under its name,
+`std` is the standard library every program already has, and `khora` is held
+back for the toolchain; the manifest is refused when it loads, naming the
+entry.
+
+`khora.lock` records the exact source each dependency resolved to, and [what
+each one's code
+reaches](/docs/reference/modules-and-packages/#what-each-dependency-reaches):
+the capabilities it names, raw sockets and `extern fn`. A build refuses a
+dependency that comes to reach more than the lockfile approved, until
+`khora approve` records it.
+
 **`version` has nothing to resolve against yet.** There is no public registry,
 so the key is accepted and reserved rather than usable; today a dependency comes
 from a `path` or a `git` URL. [Modules and

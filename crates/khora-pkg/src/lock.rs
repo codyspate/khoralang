@@ -113,6 +113,17 @@ pub struct LockedPackage {
     /// The repository URL, for a git package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The `rev` the manifest asked for, as written: a tag, a branch or a
+    /// commit id. For a git package.
+    ///
+    /// **What this prevents: an edited `rev` building the old commit.** The
+    /// pin below answers one request, and without the request written beside
+    /// it a lockfile cannot tell `rev = "v0.2.0"` from the `"v0.1.0"` it was
+    /// made for, so the old commit kept being built. Absent in a lockfile
+    /// written before it was recorded; the resolver then asks what the `rev`
+    /// names and keeps the pin only if it is that commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
     /// The full commit id — never a tag or a branch, which can move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -125,6 +136,15 @@ pub struct LockedPackage {
     /// What this package itself depends on, by name. Sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
+    /// What this package's code can reach beyond plain computation, as the
+    /// root approved it: one line per item, sorted. See [`crate::reach`].
+    ///
+    /// **`None` is "not recorded yet", and is not the empty list.** A
+    /// lockfile written before reach was recorded has none, and the next
+    /// build records it with a note rather than refusing; `Some(vec![])` is a
+    /// package approved to reach nothing, which a build refuses to let grow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Vec<String>>,
 }
 
 impl Lockfile {
@@ -165,10 +185,16 @@ impl Lockfile {
     ///
     /// Returns `None` both when the package is absent and when it is a path
     /// dependency, which is right: neither is a mismatch, both mean "no opinion".
+    /// **And when the commit differs from the pinned one**: a checksum is the
+    /// hash of one commit's tree, and held against another commit's it would
+    /// call an ordinary new revision a tampered one.
     pub fn pinned(&self, name: &str, source: &Source) -> Option<ContentHash> {
         let entry = self.get(name)?;
         match source {
-            Source::Git { url, .. } if entry.url.as_deref() == Some(url.as_str()) => {
+            Source::Git { url, rev, .. }
+                if entry.url.as_deref() == Some(url.as_str())
+                    && entry.revision.as_deref() == Some(rev.as_str()) =>
+            {
                 entry.checksum.as_deref().map(ContentHash::from_hex)
             }
             _ => None,
@@ -179,6 +205,11 @@ impl Lockfile {
     pub fn pinned_revision(&self, name: &str, url: &str) -> Option<&str> {
         let entry = self.get(name)?;
         (entry.url.as_deref() == Some(url)).then_some(entry.revision.as_deref())?
+    }
+
+    /// The `rev` the pin for `name` answered, if the lockfile recorded one.
+    pub fn requested(&self, name: &str) -> Option<&str> {
+        self.get(name)?.rev.as_deref()
     }
 
     /// Sorts, so that a diff shows a change rather than a walk order.
@@ -203,9 +234,13 @@ const HEADER: &str = "\
 ";
 
 /// Builds a lockfile entry.
+///
+/// `requested` is the `rev` the manifest wrote, for a git package; `source`
+/// carries the commit it was resolved to.
 pub fn entry(
     name: &str,
     source: &Source,
+    requested: Option<&str>,
     checksum: Option<&ContentHash>,
     dependencies: BTreeMap<String, ()>,
     lock_dir: &Path,
@@ -215,6 +250,7 @@ pub fn entry(
             name: name.to_string(),
             source: "git".into(),
             url: Some(url.clone()),
+            rev: requested.map(str::to_string),
             revision: Some(rev.clone()),
             // Reusing `path` for the subdirectory rather than adding a field:
             // for a git package it has no other meaning, and the pair
@@ -222,15 +258,18 @@ pub fn entry(
             path: subdir.clone(),
             checksum: checksum.map(|c| c.to_string()),
             dependencies: dependencies.into_keys().collect(),
+            reach: None,
         },
         Source::Path(p) => LockedPackage {
             name: name.to_string(),
             source: "path".into(),
             url: None,
+            rev: None,
             revision: None,
             path: Some(relative_to(lock_dir, p)),
             checksum: None,
             dependencies: dependencies.into_keys().collect(),
+            reach: None,
         },
     }
 }

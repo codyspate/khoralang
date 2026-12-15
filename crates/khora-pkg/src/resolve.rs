@@ -63,6 +63,18 @@ pub struct Resolved {
     pub checksum: Option<ContentHash>,
     /// Which packages asked for it, for an error message that names them.
     pub requested_by: Vec<String>,
+    /// The `rev` the manifest wrote, for a git package; `source` holds the
+    /// commit it resolved to.
+    pub requested: Option<String>,
+    /// Whether the lockfile that was read had no entry for it: the first
+    /// resolution, a dependency just added, or a new transitive one.
+    ///
+    /// What [`crate::reach`] needs to know: a package new to the lockfile has
+    /// nothing to compare what it reaches with, and has it written down and
+    /// shown. One that was there is held to what was approved however it was
+    /// resolved this time -- an edited `rev`, a parent that moved it, a new
+    /// `subdir` -- since choosing a version is not reading what it reaches.
+    pub new_to_lock: bool,
 }
 
 /// Everything a build needs, plus the lockfile that records it.
@@ -82,6 +94,12 @@ pub struct Resolution {
     /// silently stopped being read is the kind of thing somebody finds out
     /// about during an incident.
     pub stray_locks: Vec<PathBuf>,
+    /// Where the lockfile is: the workspace root's for a member.
+    pub lock_path: PathBuf,
+    /// One line each for what the resolution did on the lockfile's word
+    /// alone, for the caller to show: a pin kept because the repository could
+    /// not be asked what its `rev` names now.
+    pub notes: Vec<String>,
 }
 
 impl Resolution {
@@ -162,6 +180,7 @@ fn resolve_inner(
     let root_name = holder_name(&root, &root_dir);
 
     let mut resolved: BTreeMap<String, Resolved> = BTreeMap::new();
+    let mut notes: Vec<String> = Vec::new();
     let mut edges: BTreeMap<String, BTreeMap<String, ()>> = BTreeMap::new();
     let mut queue: VecDeque<(String, Manifest, PathBuf)> =
         VecDeque::from([(root_name.clone(), root, root_dir.clone())]);
@@ -210,7 +229,7 @@ fn resolve_inner(
                 continue;
             }
 
-            let package = acquire(name, &source, store, &existing, locked, cached)
+            let package = acquire(name, &source, store, &existing, locked, cached, &mut notes)
                 .with_context(|| format!("resolving `{name}`, asked for by `{holder}`"))?;
 
             // Its own manifest is what says what *it* needs.
@@ -241,25 +260,47 @@ fn resolve_inner(
 
     let mut lockfile = Lockfile { version: lock::FORMAT_VERSION, packages: Vec::new() };
     for (name, package) in &resolved {
-        lockfile.packages.push(lock::entry(
+        let mut entry = lock::entry(
             name,
             &package.source,
+            package.requested.as_deref(),
             package.checksum.as_ref(),
             edges.get(name).cloned().unwrap_or_default(),
             &lock_dir,
-        ));
+        );
+        // Reach is the reach pass's to change, after the program is read; a
+        // resolution keeps what was approved.
+        entry.reach = existing.get(name).and_then(|before| before.reach.clone());
+        lockfile.packages.push(entry);
     }
     lockfile.normalize();
 
+    for (name, package) in resolved.iter_mut() {
+        package.new_to_lock = existing.get(name).is_none();
+    }
+
     let mut before = existing;
     before.normalize();
-    let changed = before != lockfile;
+    let mut changed = before != lockfile;
 
+    // **A lockfile from before `rev` was recorded is not out of date for
+    // lacking it.** Recording it is a rewrite, and refusing that rewrite under
+    // `--locked` would fail every CI build on a lockfile that still pins
+    // exactly what the manifest asks for. So `--locked` compares as if the
+    // new entries had no `rev` where the old ones had none, and leaves them so.
     if changed && locked {
-        bail!(
-            "the lockfile does not match the manifest, and `--locked` says not to change \
-             it. Run the build without `--locked` and commit the result"
-        );
+        for entry in &mut lockfile.packages {
+            if before.get(&entry.name).is_some_and(|old| old.rev.is_none()) {
+                entry.rev = None;
+            }
+        }
+        changed = before != lockfile;
+        if changed {
+            bail!(
+                "the lockfile does not match the manifest, and `--locked` says not to change \
+                 it. Run the build without `--locked` and commit the result"
+            );
+        }
     }
     if changed {
         lockfile.write(&lock_path)?;
@@ -274,7 +315,7 @@ fn resolve_inner(
     let packages =
         resolved.into_iter().filter(|(name, _)| wanted.contains(name)).map(|(_, p)| p).collect();
 
-    Ok(Resolution { packages, lockfile, changed, stray_locks })
+    Ok(Resolution { packages, lockfile, changed, stray_locks, lock_path, notes })
 }
 
 /// The name a manifest goes by when saying who asked for a dependency.
@@ -325,6 +366,7 @@ fn acquire(
     locked_to: &Lockfile,
     locked: bool,
     cached: bool,
+    notes: &mut Vec<String>,
 ) -> Result<Resolved> {
     match source {
         Source::Path(directory) => {
@@ -340,18 +382,65 @@ fn acquire(
                 directory: directory.clone(),
                 checksum: None,
                 requested_by: Vec::new(),
+                requested: None,
+                new_to_lock: false,
             })
         }
         Source::Git { url, rev, subdir } => {
             // A lockfile's revision wins over the manifest's, which is the
             // whole point of having one: `rev = "main"` must keep meaning the
             // commit it meant when it was locked.
-            let wanted = match locked_to.pinned_revision(name, url) {
-                Some(pinned) => pinned.to_string(),
-                None if locked => bail!(
+            //
+            // **But only for the `rev` it was locked for.** Taken by URL alone,
+            // the pin also answered an edited `rev`, so `v0.1.0` changed to
+            // `v0.2.0` resolved as unchanged and built v0.1.0.
+            let mut asked_for = Some(rev.clone());
+            let wanted = match (locked_to.pinned_revision(name, url), locked_to.requested(name)) {
+                (Some(pinned), Some(asked)) if asked == rev => pinned.to_string(),
+                // A lockfile that did not record what its pin answered. The
+                // editor's cached read asks nobody, and keeps the pin.
+                (Some(pinned), None) if cached => pinned.to_string(),
+                (Some(pinned), None) => match fetch::resolve_ref(url, rev) {
+                    // **A branch keeps its pin**, as in 0.4: the commit it was
+                    // at when locked is what the lockfile means by it, and
+                    // the branch having moved since is not a request to move.
+                    // Recorded as the pin for this `rev`, so the next build
+                    // takes the pin without asking.
+                    Ok(named) if named.branch => pinned.to_string(),
+                    Ok(named) => {
+                        if named.id != pinned && locked {
+                            bail!(
+                                "`{name}` is locked to {pinned}, and `rev = \"{rev}\"` names {}; \
+                                 `--locked` says not to change the lockfile",
+                                named.id
+                            );
+                        }
+                        named.id
+                    }
+                    // **Nobody to ask** -- offline, or the repository moved or
+                    // went away. The pin is what this lockfile has been
+                    // building, and the store may hold it: keep it, as 0.4
+                    // did, and leave `rev` unrecorded so that the next build
+                    // that can ask checks it. Said, because the build is
+                    // taking the lockfile's word for a `rev` it could not
+                    // check.
+                    Err(_) => {
+                        asked_for = None;
+                        notes.push(format!(
+                            "`{name}` builds {pinned}, the commit khora.lock pins: {url} could \
+                             not be asked what `rev = \"{rev}\"` names"
+                        ));
+                        pinned.to_string()
+                    }
+                },
+                (Some(pinned), Some(asked)) if locked => bail!(
+                    "`{name}` is locked to {pinned} for `rev = \"{asked}\"`, and the manifest \
+                     asks for `rev = \"{rev}\"`; `--locked` says not to change the lockfile"
+                ),
+                (None, _) if locked => bail!(
                     "`{name}` is not in the lockfile and `--locked` says not to add it"
                 ),
-                None => fetch::resolve_revision(url, rev)?,
+                (Some(_), Some(_)) | (None, _) => fetch::resolve_revision(url, rev)?,
             };
 
             // Already in the store under a hash the lockfile pins? Then there
@@ -374,6 +463,8 @@ fn acquire(
                         directory: root,
                         checksum: Some(pinned),
                         requested_by: Vec::new(),
+                        requested: asked_for,
+                        new_to_lock: false,
                     });
                 }
             }
@@ -418,6 +509,8 @@ fn acquire(
                 directory: root,
                 checksum: Some(checksum),
                 requested_by: Vec::new(),
+                requested: asked_for,
+                new_to_lock: false,
             })
         }
     }

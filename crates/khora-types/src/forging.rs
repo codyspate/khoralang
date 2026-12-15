@@ -90,6 +90,44 @@ pub const CONSTRUCTORS: [Constructor; 8] = [
     },
 ];
 
+/// A `std` item a program imports to bind a port, and the functions of it
+/// that do.
+#[derive(Debug, Clone, Copy)]
+pub struct Listener {
+    /// The module that declares it, as a program spells it.
+    pub module: &'static str,
+    /// What a program imports: the function itself, or the type whose
+    /// functions bind.
+    pub item: &'static str,
+    /// The functions that bind a port, by name.
+    pub functions: &'static [&'static str],
+}
+
+/// Every way a program can bind a port.
+///
+/// **What this prevents: a dependency that starts listening and shows
+/// nothing for it.** Binding takes no capability -- `[permissions] listen`
+/// is checked when it happens, and under the default `allow` grants every
+/// port -- and `Router::listen` needs no import of `std::net::socket`, so the
+/// lockfile's record of what a dependency reaches counts an import of any of
+/// these as `listen`.
+///
+/// Matched by name, not signature, so a change to a binding function's
+/// parameters does not take it off the list. `khora-types/tests/forging.rs`
+/// walks `std` for every public function that ends in the socket layer's
+/// `bind` and fails for one that is not here, and for an entry std does not
+/// have. **What it costs:** the whole type for `Router`, so a package that
+/// imports `Router` only to build routes for somebody else to serve is
+/// counted as listening.
+pub const LISTENERS: [Listener; 2] = [
+    Listener { module: "std::net::socket", item: "listen_on", functions: &["listen_on"] },
+    Listener {
+        module: "std::net::http",
+        item: "Router",
+        functions: &["listen", "listen_quietly", "listen_tls", "bound"],
+    },
+];
+
 /// A `std` module that is half of another, which only `std` may name.
 #[derive(Debug, Clone, Copy)]
 pub struct Internal {

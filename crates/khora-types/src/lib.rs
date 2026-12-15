@@ -995,7 +995,9 @@ mod syntax;
 mod unresolved;
 
 pub use foreign::{can_raise, foreign_obstacle, foreign_signature_obstacle};
-pub use forging::{constructor, may_construct_capabilities, Constructor, Internal, CONSTRUCTORS, STD_INTERNAL};
+pub use forging::{
+    constructor, may_construct_capabilities, Constructor, Internal, Listener, CONSTRUCTORS, LISTENERS, STD_INTERNAL,
+};
 pub use imports::{foreign_symbols, ForeignDecl};
 pub use unimplemented::{is_named_intrinsic, NAMED_INTRINSICS};
 

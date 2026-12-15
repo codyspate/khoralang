@@ -238,10 +238,12 @@ mod tests {
             name: name.to_string(),
             source: "git".to_string(),
             url: Some(format!("https://example.invalid/{name}.git")),
+            rev: None,
             revision: Some(revision.to_string()),
             path: None,
             checksum: Some(format!("{:0>64}", name)),
             dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            reach: None,
         }
     }
 
@@ -301,10 +303,12 @@ mod tests {
             name: "local".to_string(),
             source: "path".to_string(),
             url: None,
+            rev: None,
             revision: None,
             path: Some("../local".to_string()),
             checksum: None,
             dependencies: Vec::new(),
+            reach: None,
         };
         let out = cyclonedx(&lock(vec![package]), "app", "1.0.0");
         assert!(out.contains("khora:unpinned"), "{out}");

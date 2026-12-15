@@ -26,6 +26,7 @@ mod fetch;
 mod hash;
 mod install;
 mod lock;
+pub mod reach;
 mod resolve;
 pub mod sbom;
 mod source;

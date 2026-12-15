@@ -266,6 +266,186 @@ fn locked_refuses_to_add_a_dependency() {
     );
 }
 
+/// A repository with `lib` tagged `v0.1.0` and `v0.2.0`, each version's
+/// source saying which it is, and the commit id of each tag.
+fn two_tagged_versions(at: &Path) -> (String, String, String) {
+    std::fs::create_dir_all(at.join("src")).expect("a directory");
+    git(&["init", "--quiet", "-b", "main"], at);
+    for version in ["0.1.0", "0.2.0"] {
+        write(
+            &at.join("khora.toml"),
+            &format!("[package]\nname = \"lib\"\nversion = \"{version}\"\npublish = true\n"),
+        );
+        write(&at.join("src").join("lib.kh"), &format!("module lib;\n// {version}\n"));
+        git(&["add", "-A"], at);
+        git(&["commit", "--quiet", "-m", version], at);
+        git(&["tag", &format!("v{version}")], at);
+    }
+    let id = |tag: &str| {
+        let out = Command::new("git").args(["rev-parse", tag]).current_dir(at).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    (url_of(at), id("v0.1.0"), id("v0.2.0"))
+}
+
+/// An application depending on `lib` at `rev`.
+fn depend_on_lib_at(app: &Path, url: &str, rev: &str) {
+    write(
+        &app.join("khora.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nlib = {{ git = \"{url}\", rev = \"{rev}\" }}\n"
+        ),
+    );
+}
+
+/// Which version's source a resolution handed the compiler.
+fn built_version(resolution: &khora_pkg::Resolution) -> String {
+    let lib = resolution.packages.iter().find(|p| p.name == "lib").expect("lib");
+    let text = std::fs::read_to_string(lib.directory.join("src").join("lib.kh")).expect("its source");
+    text.lines().nth(1).unwrap_or_default().trim_start_matches("// ").to_string()
+}
+
+/// **Editing `rev` in the manifest is a request for a different commit**, and
+/// the lockfile's pin answers only the `rev` it was made for. What this
+/// prevents: `rev = "v0.1.0"` changed to `"v0.2.0"` resolving as unchanged and
+/// building v0.1.0, because the pin was looked up by URL alone.
+#[test]
+fn editing_rev_in_the_manifest_resolves_the_new_revision() {
+    let w = world();
+    let (url, first, second) = two_tagged_versions(&w.root.parent().unwrap().join("lib"));
+
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    let before = resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+    assert_eq!(built_version(&before), "0.1.0");
+    let locked = Lockfile::read(&w.root.join("khora.lock")).expect("the lockfile");
+    assert_eq!(locked.get("lib").and_then(|p| p.revision.as_deref()), Some(first.as_str()));
+
+    depend_on_lib_at(&w.root, &url, "v0.2.0");
+    let after = resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+    assert!(after.changed, "a different `rev` is a different resolution");
+    assert_eq!(built_version(&after), "0.2.0", "the edited `rev` is what gets built");
+    let locked = Lockfile::read(&w.root.join("khora.lock")).expect("the lockfile");
+    let entry = locked.get("lib").expect("an entry");
+    assert_eq!(entry.revision.as_deref(), Some(second.as_str()));
+    assert_eq!(entry.rev.as_deref(), Some("v0.2.0"), "the lock says which `rev` it answers");
+
+    // And `--locked` refuses the edit rather than building the old pin.
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    let error = resolve(&w.root.join("khora.toml"), &w.store, true).expect_err("a changed rev");
+    assert!(format!("{error:#}").contains("--locked"), "{error:#}");
+}
+
+/// A lockfile written before entries recorded their `rev` keeps its pin when
+/// the pin is what the manifest's `rev` names, and is re-resolved when it is
+/// not: the pin alone cannot say which `rev` it answered.
+#[test]
+fn a_lock_without_a_recorded_rev_is_checked_against_the_manifest() {
+    let w = world();
+    let (url, first, second) = two_tagged_versions(&w.root.parent().unwrap().join("lib"));
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+
+    let lock_path = w.root.join("khora.lock");
+    let forget_rev = || {
+        let mut lockfile = Lockfile::read(&lock_path).expect("the lockfile");
+        lockfile.packages[0].rev = None;
+        lockfile.write(&lock_path).expect("writing");
+    };
+
+    // Still what `v0.1.0` names: kept, and the `rev` recorded.
+    forget_rev();
+    // `--locked` first: the pin is still right, so a lockfile that merely
+    // predates recording `rev` is not refused, and is left as it was.
+    let untouched = std::fs::read_to_string(&lock_path).expect("the lockfile");
+    let locked = resolve(&w.root.join("khora.toml"), &w.store, true).expect("a current pin");
+    assert!(!locked.changed);
+    assert_eq!(untouched, std::fs::read_to_string(&lock_path).expect("the lockfile"));
+    let kept = resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+    assert_eq!(built_version(&kept), "0.1.0");
+    let entry = Lockfile::read(&lock_path).expect("the lockfile").get("lib").cloned().expect("lib");
+    assert_eq!(entry.revision.as_deref(), Some(first.as_str()));
+    assert_eq!(entry.rev.as_deref(), Some("v0.1.0"));
+
+    // The manifest moved on while the lock said nothing about why it pinned
+    // v0.1.0: re-resolved.
+    forget_rev();
+    depend_on_lib_at(&w.root, &url, "v0.2.0");
+    let moved = resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+    assert_eq!(built_version(&moved), "0.2.0");
+    let entry = Lockfile::read(&lock_path).expect("the lockfile").get("lib").cloned().expect("lib");
+    assert_eq!(entry.revision.as_deref(), Some(second.as_str()));
+}
+
+/// A lockfile without a recorded `rev`, whose remote cannot be asked (offline,
+/// moved or deleted), builds the pin it has in the store, as 0.4 did, and
+/// leaves `rev` unrecorded so that a build that can ask still checks it.
+#[test]
+fn a_lock_without_a_recorded_rev_builds_when_the_remote_cannot_be_asked() {
+    let w = world();
+    let repo = w.root.parent().unwrap().join("lib");
+    let (url, first, _) = two_tagged_versions(&repo);
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+
+    let lock_path = w.root.join("khora.lock");
+    let mut lockfile = Lockfile::read(&lock_path).expect("the lockfile");
+    lockfile.packages[0].rev = None;
+    lockfile.write(&lock_path).expect("writing");
+    std::fs::rename(&repo, repo.with_extension("gone")).expect("moving the remote away");
+
+    for locked in [true, false] {
+        let kept = resolve(&w.root.join("khora.toml"), &w.store, locked).expect("the stored pin builds");
+        assert_eq!(built_version(&kept), "0.1.0");
+        let entry = Lockfile::read(&lock_path).expect("the lockfile").get("lib").cloned().expect("lib");
+        assert_eq!(entry.revision.as_deref(), Some(first.as_str()));
+        assert_eq!(entry.rev, None, "not recorded: nobody could say what `v0.1.0` names");
+        // **Said, in one line**: the build is taking the lockfile's word for
+        // a `rev` it could not check, which is what 0.4 did silently.
+        assert_eq!(kept.notes.len(), 1, "{:?}", kept.notes);
+        assert!(kept.notes[0].contains("`lib`") && kept.notes[0].contains("could not be asked"), "{:?}", kept.notes);
+    }
+}
+
+/// **A branch keeps its pin**, as it did in 0.4: `rev = "main"` means the
+/// commit `main` was at when the lockfile was written, until somebody moves
+/// it. A lockfile written before `rev` was recorded, whose `main` has since
+/// moved on, builds the pinned commit and records that it answers `main`.
+/// What this prevents: upgrading the toolchain moving every branch
+/// dependency to whatever its branch says today.
+#[test]
+fn a_lock_without_a_recorded_rev_keeps_its_pin_for_a_branch() {
+    let w = world();
+    let repo = w.root.parent().unwrap().join("lib");
+    std::fs::create_dir_all(repo.join("src")).expect("a directory");
+    git(&["init", "--quiet", "-b", "main"], &repo);
+    let version = |v: &str| {
+        write(&repo.join("khora.toml"), &format!("[package]\nname = \"lib\"\nversion = \"{v}\"\npublish = true\n"));
+        write(&repo.join("src").join("lib.kh"), &format!("module lib;\n// {v}\n"));
+        commit_all(&repo);
+        head(&repo)
+    };
+    let first = version("0.1.0");
+    depend_on_lib_at(&w.root, &url_of(&repo), "main");
+    resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+
+    let lock_path = w.root.join("khora.lock");
+    let mut lockfile = Lockfile::read(&lock_path).expect("the lockfile");
+    lockfile.packages[0].rev = None;
+    lockfile.write(&lock_path).expect("writing");
+    let moved = version("0.2.0");
+    assert_ne!(first, moved);
+
+    for locked in [true, false] {
+        let kept = resolve(&w.root.join("khora.toml"), &w.store, locked).expect("the pin builds");
+        assert_eq!(built_version(&kept), "0.1.0", "locked = {locked}: `main` moved, the pin did not");
+        let entry = Lockfile::read(&lock_path).expect("the lockfile").get("lib").cloned().expect("lib");
+        assert_eq!(entry.revision.as_deref(), Some(first.as_str()));
+    }
+    let entry = Lockfile::read(&lock_path).expect("the lockfile").get("lib").cloned().expect("lib");
+    assert_eq!(entry.rev.as_deref(), Some("main"), "the pin is recorded as `main`'s");
+}
+
 /// The reason a content hash is kept as well as a commit id: they can disagree,
 /// and if they ever do the build must stop rather than compile what arrived.
 #[test]

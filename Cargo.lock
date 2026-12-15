@@ -1080,6 +1080,8 @@ dependencies = [
  "khora-db",
  "khora-hir",
  "khora-manifest",
+ "khora-syntax",
+ "khora-types",
  "serde",
  "sha2",
  "tempfile",

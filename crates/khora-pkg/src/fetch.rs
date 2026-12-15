@@ -24,9 +24,28 @@ use anyhow::{bail, Context, Result};
 /// branch or a tag — both of which can be moved, which would make a locked
 /// build mean something different tomorrow.
 pub fn resolve_revision(url: &str, rev: &str) -> Result<String> {
+    resolve_ref(url, rev).map(|named| named.id)
+}
+
+/// What a `rev` named when the repository was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The full commit id.
+    pub id: String,
+    /// Whether `rev` is a branch, which moves, rather than a tag or a commit
+    /// id, which do not. A lockfile's pin for a branch is the commit the
+    /// branch was at, and stays that until somebody moves it.
+    pub branch: bool,
+}
+
+/// The commit `rev` names in `url`, and whether `rev` is a branch.
+///
+/// A branch by what `git ls-remote` answers, `refs/heads/...`, not by how the
+/// name looks: `main` may be a tag and `v1` a branch.
+pub fn resolve_ref(url: &str, rev: &str) -> Result<Named> {
     // Already a full id? `ls-remote` will not find it, and asking is pointless.
     if rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(rev.to_string());
+        return Ok(Named { id: rev.to_string(), branch: false });
     }
 
     let out = git(&["ls-remote", url, rev], None)
@@ -34,10 +53,12 @@ pub fn resolve_revision(url: &str, rev: &str) -> Result<String> {
     let Some(line) = out.lines().next() else {
         bail!("{url} has no `{rev}`. Check the tag or branch name")
     };
-    let Some(id) = line.split_whitespace().next() else {
+    let mut fields = line.split_whitespace();
+    let Some(id) = fields.next() else {
         bail!("`git ls-remote {url} {rev}` answered `{line}`, which has no commit id in it")
     };
-    Ok(id.to_string())
+    let branch = fields.next().is_some_and(|reference| reference.starts_with("refs/heads/"));
+    Ok(Named { id: id.to_string(), branch })
 }
 
 /// Checks `rev` out of `url` into `into`, which must already exist and be empty.

@@ -84,6 +84,9 @@ pub fn readable(path: std::path::PathBuf) -> std::path::PathBuf {
 pub use crate::warning::{Warning, WarningKind};
 pub use crate::workspace::{enclosing, read as read_workspace, Workspace as WorkspaceLayout};
 
+/// The names no dependency may have, nor start with before a `.`.
+const RESERVED_NAMES: [&str; 2] = ["std", "khora"];
+
 /// Whether a read enforces `[workspace.policy]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Policing {
@@ -259,6 +262,28 @@ impl Manifest {
         if let Some(package) = &manifest.package {
             crate::semver::Version::parse(&package.version)
                 .map_err(|why| ManifestError::invalid_value("package.version", why))?;
+        }
+
+        // **What this prevents: a dependency standing in for the standard
+        // library.** A package owns the module tree under its name, so a
+        // dependency called `std` declared `std.core` itself and replaced it,
+        // and the build failed with hundreds of errors about `std` that never
+        // said a dependency had done it. Here rather than in the resolver so
+        // that `check`, every build and the editor refuse it alike.
+        for name in manifest.dependencies.keys() {
+            let first = name.split('.').next().unwrap_or(name);
+            if RESERVED_NAMES.contains(&first) {
+                return Err(ManifestError::invalid_value(
+                    &format!("dependencies.{name}"),
+                    format!(
+                        "`{first}` is reserved: `std` is the standard library, which every \
+                         program already has, and `khora` is held back for the toolchain. A \
+                         package owns the modules under its name, so a dependency called \
+                         `{name}` would replace part of one of them. Depend on the package \
+                         under the name its own manifest gives it"
+                    ),
+                ));
+            }
         }
 
         // Second read: the typed one above cannot report what it ignored.

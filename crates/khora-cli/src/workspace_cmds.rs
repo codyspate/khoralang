@@ -1,6 +1,6 @@
-//! `khora new`, `khora why`, `khora graph`.
+//! `khora new`, `khora why`, `khora graph`, `khora approve`, `khora tree`.
 //!
-//! Three small commands, each the answer to a question people ask constantly
+//! Small commands, each the answer to a question people ask constantly
 //! in a monorepo and currently answer by reading files. Roadmap 14.21.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -332,6 +332,153 @@ pub fn graph(path: &Path, members: Option<&[PathBuf]>, dot: bool) -> Result<()> 
         println!("\nnothing depends on anything yet");
     }
     Ok(())
+}
+
+/// `khora approve`: records what the named dependencies reach, or every one.
+///
+/// **Prints what moved**, item by item, because the approval is only worth
+/// what the person reading it took in: a command that said "approved" and
+/// nothing else would be approving on their behalf.
+pub fn approve(path: &Path, names: Option<&[String]>) -> Result<()> {
+    let store = khora_pkg::Store::open()?;
+    let manifest = manifest_of(path)?;
+    let members = khora_manifest::read_workspace(&manifest).ok().flatten().map(|w| w.members).unwrap_or_default();
+    if members.is_empty() {
+        let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
+        let approval = match names {
+            Some(names) => khora_pkg::reach::Approval::Packages(names),
+            None => khora_pkg::reach::Approval::All,
+        };
+        print_approved(&khora_pkg::reach::settle(&resolution, approval)?);
+        return Ok(());
+    }
+
+    // A workspace root has no dependencies of its own; its members' share
+    // its lockfile, and `khora check` at the root names them as the root's.
+    // A name no member depends on is refused before anything is written.
+    if let Some(names) = names {
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        for member in &members {
+            let resolution = khora_pkg::resolve(&manifest_of(member)?, &store, crate::locked_requested())?;
+            known.extend(resolution.packages.iter().map(|p| p.name.clone()));
+        }
+        let missing: Vec<&str> = names.iter().filter(|n| !known.contains(*n)).map(String::as_str).collect();
+        if !missing.is_empty() {
+            bail!("not a dependency of any member of this workspace: {}", missing.join(", "));
+        }
+    }
+    // Each package once, at the first member that depends on it, so the
+    // person approving reads each change once. Resolved again per member,
+    // after the last one wrote, since they share the lockfile.
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    for member in &members {
+        let resolution = khora_pkg::resolve(&manifest_of(member)?, &store, crate::locked_requested())?;
+        let wanted: Vec<String> = resolution
+            .packages
+            .iter()
+            .map(|p| p.name.clone())
+            .filter(|name| !done.contains(name) && names.is_none_or(|names| names.contains(name)))
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        print_approved(&khora_pkg::reach::settle(&resolution, khora_pkg::reach::Approval::Packages(&wanted))?);
+        done.extend(wanted);
+    }
+    Ok(())
+}
+
+/// What an approval recorded, one package at a time: `+` for an item newly
+/// approved, `-` for one it no longer reaches.
+pub fn print_approved(settled: &khora_pkg::reach::Settled) {
+    for recorded in &settled.recorded {
+        if recorded.added.is_empty() && recorded.removed.is_empty() {
+            println!("`{}`: nothing to approve, it reaches what was approved", recorded.name);
+            continue;
+        }
+        println!("approved what `{}` reaches:", recorded.name);
+        for (item, place) in &recorded.added {
+            println!("  + {item}  {place}");
+        }
+        for item in &recorded.removed {
+            println!("  - {item}");
+        }
+    }
+    for name in &settled.unrecorded {
+        println!("`{name}`: not recorded, because `--locked` says not to change the lockfile");
+    }
+}
+
+/// `khora tree`: the dependency tree under a package, each package with what
+/// it reaches.
+///
+/// Computed now, not read from the lockfile, so it shows what the next build
+/// will hold the lockfile to; an item the lockfile has not approved is marked.
+/// A package reached twice is drawn once, and named the second time.
+pub fn tree(path: &Path) -> Result<()> {
+    let store = khora_pkg::Store::open()?;
+    let manifest = manifest_of(path)?;
+    let Some(root) = Manifest::load(&manifest).map_err(|e| anyhow::anyhow!("{e}"))?.manifest.package else {
+        bail!(
+            "{} is a workspace root, which depends on nothing itself. Name a member: \
+             `khora tree <member>`",
+            manifest.display()
+        );
+    };
+    let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
+    let reach = khora_pkg::reach::of(&resolution)?;
+
+    println!("{}", root.name);
+    let mut drawn = BTreeSet::new();
+    branch(&resolution, &reach, &root.name, "", &mut drawn);
+    Ok(())
+}
+
+/// Draws the packages `holder` asked for, under `prefix`.
+fn branch(
+    resolution: &khora_pkg::Resolution,
+    reach: &BTreeMap<String, khora_pkg::reach::Reach>,
+    holder: &str,
+    prefix: &str,
+    drawn: &mut BTreeSet<String>,
+) {
+    let mut children: Vec<&khora_pkg::Resolved> =
+        resolution.packages.iter().filter(|p| p.requested_by.iter().any(|h| h == holder)).collect();
+    children.sort_by(|a, b| a.name.cmp(&b.name));
+    for (at, child) in children.iter().enumerate() {
+        let last = at + 1 == children.len();
+        let (fork, under) = if last { ("└── ", "    ") } else { ("├── ", "│   ") };
+        if !drawn.insert(child.name.clone()) {
+            println!("{prefix}{fork}{}  (above)", child.name);
+            continue;
+        }
+        let entry = resolution.lockfile.get(&child.name);
+        println!("{prefix}{fork}{}  {}", child.name, source_of(entry));
+        let approved = entry.and_then(|e| e.reach.as_ref());
+        for item in reach.get(&child.name).into_iter().flat_map(|r| r.keys()) {
+            let mark = match approved {
+                None => "  (not recorded)",
+                Some(items) if !items.contains(item) => "  (not approved)",
+                Some(_) => "",
+            };
+            println!("{prefix}{under}  {item}{mark}");
+        }
+        branch(resolution, reach, &child.name, &format!("{prefix}{under}"), drawn);
+    }
+}
+
+/// Where a package comes from, as the lockfile records it.
+fn source_of(entry: Option<&khora_pkg::LockedPackage>) -> String {
+    let Some(entry) = entry else { return String::new() };
+    match (entry.source.as_str(), &entry.url, &entry.path) {
+        ("git", Some(url), inner) => {
+            let at = entry.rev.clone().or_else(|| entry.revision.as_ref().map(|r| r.chars().take(12).collect()));
+            let inner = inner.as_ref().map(|i| format!(" in {i}")).unwrap_or_default();
+            format!("git {url}{inner} at {}", at.unwrap_or_default())
+        }
+        (_, _, Some(path)) => format!("path {path}"),
+        (source, _, None) => source.to_string(),
+    }
 }
 
 /// The manifest governing `path`.

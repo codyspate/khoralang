@@ -358,6 +358,32 @@ enum Command {
         #[arg(long)]
         dot: bool,
     },
+    /// Approve what a dependency reaches, after reading what changed.
+    ///
+    /// A build refuses a dependency that reaches more than `khora.lock`
+    /// approved -- a capability its code names, a raw socket, an `extern fn`.
+    /// This records what it reaches now, and prints what was added and what
+    /// went away.
+    Approve {
+        /// The dependencies to approve.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        names: Vec<String>,
+        /// Approve every dependency.
+        #[arg(long)]
+        all: bool,
+        /// The package or workspace member whose dependencies these are.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Print the dependency tree, with what each package reaches.
+    ///
+    /// An item `khora.lock` has not approved is marked: the next build
+    /// refuses it.
+    Tree {
+        /// The package to start from.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Report what a release would contain, and what to call it.
     ///
     /// **It never tags and never pushes.** A person stands between "built"
@@ -605,6 +631,10 @@ fn dispatch() -> Result<ExitCode> {
             let members = workspace_members(std::slice::from_ref(&path));
             workspace_cmds::graph(&path, members.as_deref(), dot).map(|()| true)
         }
+        Command::Approve { names, all, path } => {
+            workspace_cmds::approve(&path, (!all).then_some(names.as_slice())).map(|()| true)
+        }
+        Command::Tree { path } => workspace_cmds::tree(&path).map(|()| true),
         Command::Update { pre } => update(pre),
         Command::Test { path, filter, no_cache } => test(&path, filter.as_deref(), no_cache),
         Command::Bench { path, filter, no_cache } => bench(&path, filter.as_deref(), no_cache),
@@ -3522,7 +3552,77 @@ fn dependencies_of(root: &Path) -> Result<Vec<PathBuf>> {
         );
     }
 
+    for note in &resolution.notes {
+        note_once(note.clone());
+    }
+
+    // After the extern check, which refuses a declaration the manifest does
+    // not allow; this one refuses a dependency reaching further than the
+    // lockfile approved, whatever the manifest allows.
+    let settled = khora_pkg::reach::settle(
+        resolution,
+        khora_pkg::reach::Approval::Build { locked: locked_requested() },
+    )?;
+    report_reach(&settled, &resolution.lock_path);
+
     Ok(compilation.files)
+}
+
+/// Prints `note: {text}` on stderr, once per process.
+///
+/// **Once**, because `khora run` and `khora build` read the program twice --
+/// to check it, then to compile it -- and each read resolves the
+/// dependencies: a note said on both would be said twice, and a reader
+/// counts it as two things.
+fn note_once(text: String) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.contains(&text) {
+        eprintln!("note: {text}");
+        said.push(text);
+    }
+}
+
+/// Says what a build wrote down about its dependencies' reach.
+///
+/// **On stderr, as `note:`**: the build is going ahead, and a script reading
+/// the program's own output should not have to skip past it. A package whose
+/// reach only shrank is not mentioned; one whose record merely agreed is not
+/// in `settled` at all.
+fn report_reach(settled: &khora_pkg::reach::Settled, lock: &Path) {
+    use khora_pkg::reach::Why;
+    let file = lock.file_name().map_or_else(|| lock.display().to_string(), |n| n.to_string_lossy().into_owned());
+    for recorded in &settled.recorded {
+        let items: Vec<&str> = recorded.added.iter().map(|(item, _)| item.as_str()).collect();
+        match recorded.why {
+            // One line, because it is said once per package and then never
+            // again, and a 0.4 lockfile with ten packages would otherwise
+            // open every first build with a screenful.
+            Why::NotRecorded => eprintln!(
+                "note: {file} had no record of what `{}` reaches, and now has one: {}",
+                recorded.name,
+                if items.is_empty() { "nothing".to_string() } else { items.join(", ") }
+            ),
+            Why::New | Why::Approved => {
+                if recorded.added.is_empty() {
+                    continue;
+                }
+                eprintln!(
+                    "note: `{}` is new to {file}, which records what it reaches:",
+                    recorded.name
+                );
+                for (item, place) in &recorded.added {
+                    eprintln!("  {item}  {place}");
+                }
+            }
+        }
+    }
+    for name in &settled.unrecorded {
+        note_once(format!(
+            "{file} has no record of what `{name}` reaches, and `--locked` keeps this build \
+             from writing one"
+        ));
+    }
 }
 
 /// Refuses a dependency that declares `extern fn` without being allowed to.
@@ -4169,6 +4269,23 @@ fn install(url: Option<&str>, rev: &str, subdir: Option<&str>, path: &Path) -> R
         "{count} {} resolved",
         if count == 1 { "package" } else { "packages" }
     );
+    for note in &resolution.notes {
+        eprintln!("note: {note}");
+    }
+    // A package new to the lockfile has its reach recorded and shown, item
+    // by item, since this is the moment the person installing can read it.
+    // One already there is held to what was approved, as a build holds it:
+    // installing again is not reading what changed.
+    let settled = khora_pkg::reach::settle(
+        &resolution,
+        khora_pkg::reach::Approval::Build { locked: locked_requested() },
+    )?;
+    for recorded in settled.recorded.iter().filter(|r| !r.added.is_empty()) {
+        println!("`{}` reaches:", recorded.name);
+        for (item, place) in &recorded.added {
+            println!("  + {item}  {place}");
+        }
+    }
     Ok(())
 }
 

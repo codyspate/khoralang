@@ -198,7 +198,9 @@ The rule is about **capability constructors**: no package but the one being
 built can make a capability out of nothing. It does not make every
 dependency's signature a complete account of what it reaches. Three things
 reach the machine with no capability row, and the manifest, not the type
-checker, is what limits them:
+checker, is what limits them. The first two are listed among a dependency's
+[reach in `khora.lock`](/docs/reference/modules-and-packages/#what-each-dependency-reaches),
+so a dependency that starts using one is refused until approved:
 
 - **Raw sockets and TLS.** `std::net::socket` (`connect_to`, `connect_by`,
   `listen_on`) and `std::net::tls` take no capability, so a dependency can dial
@@ -206,6 +208,9 @@ checker, is what limits them:
   `listen` are checked when they are called, so under `default = "deny"` a host
   the program did not grant is refused at run time; under the default `allow`,
   every host is granted. The `postgres` package dials its server this way.
+  `Router::listen` and its siblings in `std::net::http` bind a port the same
+  way, with no import of `std::net::socket`; a dependency's reach counts an
+  import of `Router` or `listen_on` as `listen`.
 - **`extern fn`.** A foreign function reaches the operating system without any
   capability, and that includes the runtime's own clock, file and process
   functions. `[permissions] extern` names the packages that may declare one.
@@ -614,7 +619,15 @@ code that is trying to get out:
 - **Grants apply to the whole program.** `[permissions]` is read from the
   manifest of the package being built, and what it grants, every line of code
   in the program holds, the dependencies included. There is no per-package
-  grant.
+  grant. **What each dependency reaches is recorded instead**, in
+  `khora.lock`: the capabilities its code names, the raw network modules it
+  imports and the `extern fn`s it declares. A build refuses a dependency that
+  comes to reach more than the lockfile approved, until somebody has read the
+  change and run `khora approve`. The table is the program limiting itself;
+  the lockfile is the supply-chain view of the same question, per package.
+  [What each dependency
+  reaches](/docs/reference/modules-and-packages/#what-each-dependency-reaches)
+  has the detail, and what it does not see.
 - **A dependency's own `[permissions]` table is ignored.** Only the root
   package's table is compiled in. A library cannot narrow itself, and cannot
   widen the program it is part of.

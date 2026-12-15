@@ -130,7 +130,7 @@ fn every_key_the_schema_documents_is_recognized() {
         tabled = { level = "deny" }
 
         [dependencies]
-        "std.effect" = { version = "1.0.0" }
+        "acme.effect" = { version = "1.0.0" }
         inner = { git = "https://example.com/z.git", rev = "abc", subdir = "packages/inner" }
 
         [build]
@@ -290,7 +290,7 @@ license = \"MIT\"
 gpu = [\"allow-gpu\"]
 
 [dependencies]
-\"std.effect\" = { version = \"1.0.0\", registry = \"internal\" }
+\"acme.effect\" = { version = \"1.0.0\", registry = \"internal\" }
 
 [tasks.ci]
 description = \"CI\"
@@ -303,7 +303,7 @@ retries = 3
         [
             "package.license",
             "permissions.gpu",
-            "dependencies.\"std.effect\".registry",
+            "dependencies.\"acme.effect\".registry",
             "tasks.ci.retries",
         ],
         "each unrecognized key should be reported at its own path"
@@ -316,7 +316,7 @@ retries = 3
         parsed.manifest.package().expect("a package").name, "p",
         "the recognized part of the manifest must survive intact"
     );
-    assert_eq!(parsed.manifest.dependencies["std.effect"].version.as_deref(), Some("1.0.0"));
+    assert_eq!(parsed.manifest.dependencies["acme.effect"].version.as_deref(), Some("1.0.0"));
     assert_eq!(parsed.manifest.tasks["ci"].description.as_deref(), Some("CI"));
 
     let license = &parsed.warnings[0];
@@ -521,6 +521,26 @@ fn task_names_may_be_anything_a_toml_key_may_be() {
         "task names are user-chosen keys, not a fixed set"
     );
     assert!(parsed.warnings.is_empty(), "a task name is never an unknown key");
+}
+
+/// **`std` and `khora` are not dependency names.** A package owns the module
+/// tree under its name, so a dependency called `std` declared `std.core` and
+/// replaced the standard library, and the build failed with hundreds of errors
+/// none of which said why. `khora` is held back for the toolchain the same
+/// way. A dotted name under either reaches into the same tree.
+#[test]
+fn a_dependency_named_std_or_khora_is_refused() {
+    for name in ["std", "khora", "\"std.net\"", "\"khora.tools\""] {
+        let error = parse_error(&format!(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n{name} = {{ path = \"../x\" }}\n"
+        ));
+        let message = error.to_string();
+        let bare = name.trim_matches('"');
+        assert!(message.contains(&format!("`dependencies.{bare}`")), "names the entry: {message}");
+        assert!(message.contains("reserved"), "says why: {message}");
+    }
+    // A name that merely starts with the letters is anybody's.
+    parse("[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\nstdlib = { path = \"../x\" }\nkhoras = { path = \"../y\" }\n");
 }
 
 /// A dotted name in quotes is one key, not a tree of tables. TOML will happily

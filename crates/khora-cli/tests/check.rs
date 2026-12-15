@@ -2197,7 +2197,9 @@ fn a_root_module_named_std_may_not_call_contain_with() {
     assert!(output.contains("`contain_with` is the standard library's own"), "{output}");
 }
 
-/// The same, from a dependency that calls itself `std`.
+/// The same, from a dependency that calls itself `std`. The manifest refuses
+/// the name before the program is read, so it never reaches the
+/// `contain_with` gate; the gate stays for a root `module std::...`.
 #[test]
 fn a_dependency_named_std_may_not_call_contain_with() {
     let dependency = format!("module std::evil;\n{CALLS_CONTAIN_WITH}");
@@ -2217,7 +2219,7 @@ fn a_dependency_named_std_may_not_call_contain_with() {
         ],
     );
     assert!(!ok, "a dependency named `std` called `contain_with`:\n{output}");
-    assert!(output.contains("`contain_with` is the standard library's own"), "{output}");
+    assert!(output.contains("`dependencies.std`: `std` is reserved"), "{output}");
 }
 
 /// A directory reached as `<base>/hop1/hop2` whose real path is longer than
@@ -2420,7 +2422,10 @@ fn two_dependencies_disagreeing_about_a_c_symbol_are_told_at_the_import() {
     assert!(!ok, "{output}");
     assert!(output.contains("main.kh:3"), "at the program's second import:\n{output}");
     assert!(output.contains("`la`") && output.contains("`lc`"), "both packages:\n{output}");
-    assert!(!output.contains("lib.kh"), "not inside a dependency:\n{output}");
+    assert!(
+        !output.lines().any(|line| line.trim_start().starts_with("-->") && line.contains("lib.kh")),
+        "not inside a dependency:\n{output}"
+    );
     assert!(output.contains("1 error(s)"), "{output}");
 }
 
