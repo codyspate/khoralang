@@ -69,16 +69,7 @@ fn spin(k: Int) -> Int {{
   s
 }}
 
-/// Descriptors this process holds, on a system that lists them; -1 where
-/// it does not.
-fn fds() -> Int {{
-  with {{ reads: FsRead::real() }} {{
-    match attempt(fn () => reads.read_dir(\"/dev/fd\")!) {{
-      Result::Ok(names) => List::length(names),
-      Result::Err(_) => -1,
-    }}
-  }}
-}}
+{fds}
 
 pub fn main() -> Int raises ChildFailed {{
   let mut k = 0;
@@ -105,7 +96,8 @@ pub fn main() -> Int raises ChildFailed {{
   print(\"canceled ${{Int::to_string(canceled)}} open ${{Int::to_string({count} - open)}} fds ${{Int::to_string(fd_delta)}}\");
   0
 }}
-"
+",
+        fds = crate::descriptors::FDS,
     )
 }
 

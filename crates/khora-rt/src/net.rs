@@ -2576,11 +2576,27 @@ mod tests {
         panic!("no port was free on both ::1 and 127.0.0.1 in twenty tries");
     }
 
-    /// How many descriptors this process has open. Exact only in a process
-    /// of its own: a test that counts calls [`alone`] first.
+    /// How many descriptors this process keeps. Exact only in a process of
+    /// its own: a test that counts calls [`alone`] first.
+    ///
+    /// **The least of five listings 5 ms apart, because one listing also
+    /// counts descriptors another thread holds for a moment.** glibc's
+    /// `malloc` opens `/sys/devices/system/cpu/online` on whichever thread
+    /// first needs a ninth arena, and a listing that catches it counts one
+    /// descriptor the process does not keep, which reads as a leak or as a
+    /// stray close. A transient only adds, so the least is what the process
+    /// keeps; a leak or a descriptor a stray close took is in all five. What
+    /// it costs: 20 ms per count. What it does not see past: a transient
+    /// held across all five.
     #[cfg(target_os = "linux")]
     fn open_descriptors() -> usize {
-        std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count()
+        let listed = || std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count();
+        let mut least = listed();
+        for _ in 1..5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            least = least.min(listed());
+        }
+        least
     }
 
     /// Set, to the test's name, in the copy of the test binary [`alone`]

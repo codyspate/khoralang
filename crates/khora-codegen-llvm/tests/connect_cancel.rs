@@ -260,21 +260,16 @@ pub fn main() -> Int {{
     }
 }
 
-/// How many descriptors process `pid` has open.
-#[cfg(target_os = "linux")]
-fn descriptors(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |entries| entries.count())
-}
-
 /// **A fiber canceled in the middle of a race stops at once and closes
 /// every attempt in flight**, on both backends.
 ///
 /// Both of `localhost`'s addresses drop packets, so 400 ms in there are two
 /// pending connects, one per family. The descriptors are counted from
-/// outside, in `/proc/<pid>/fd`: two more than before the race while it
-/// runs -- which shows both attempts were really in flight -- and none more
-/// once the cancel has landed. A race that closed only its newest attempt
-/// would leave one behind.
+/// outside, in `/proc/<pid>/fd` ([`crate::descriptors::of_process`], which
+/// the program's 500 ms sleep after each line leaves time for): two more
+/// than before the race while it runs -- which shows both attempts were
+/// really in flight -- and none more once the cancel has landed. A race
+/// that closed only its newest attempt would leave one behind.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancel_mid_race_closes_every_attempt() {
@@ -350,7 +345,7 @@ pub fn main() -> Int {{
             }
             let line = line.trim_end().to_string();
             if line == "ready" || line == "racing" || line == "done" {
-                counts.push(descriptors(pid));
+                counts.push(crate::descriptors::of_process(pid));
             } else {
                 said.push(line);
             }

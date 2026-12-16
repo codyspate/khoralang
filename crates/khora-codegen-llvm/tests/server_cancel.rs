@@ -19,7 +19,9 @@
 //!
 //! The accepted-connection tests count with `khora_net_accepted_open`, the
 //! runtime's exact count of accepted sockets not yet closed, which works on
-//! every system, and with `/dev/fd` where the system lists it.
+//! every system, and with `/dev/fd` where the system lists it, counted as
+//! `crate::descriptors::FDS` counts so that a descriptor another thread
+//! holds for a moment is not read as a leak or a stray close.
 //!
 //! **No fixed ports.** The accepted-connection tests bind port 0 in every
 //! round and ask the runtime which port they got; the `listen_tls` test,
@@ -111,16 +113,7 @@ fn spin(k: Int) -> Int {{
   s
 }}
 
-/// Descriptors this process holds, on a system that lists them; -1 where
-/// it does not.
-fn fds() -> Int {{
-  with {{ reads: FsRead::real() }} {{
-    match attempt(fn () => reads.read_dir("/dev/fd")!) {{
-      Result::Ok(names) => List::length(names),
-      Result::Err(_) => -1,
-    }}
-  }}
-}}
+{fds}
 
 /// Connects `count` clients, sending a request on every other one, and
 /// answers the list of their sockets.
@@ -204,6 +197,7 @@ pub fn main() -> Int raises ChildFailed {{
 }}
 "#,
         local_port = LOCAL_PORT,
+        fds = crate::descriptors::FDS,
     )
 }
 

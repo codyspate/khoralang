@@ -55,6 +55,7 @@ mod crypto;
 mod db;
 mod decimal;
 mod derive;
+mod descriptors;
 mod effects;
 mod emission;
 mod env;
