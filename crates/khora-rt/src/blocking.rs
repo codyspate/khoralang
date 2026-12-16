@@ -1257,6 +1257,24 @@ mod tests {
         }
     }
 
+    /// Fills `pool`'s one thread with a [`hanging`] job, and returns once it
+    /// is running; the job ends when `release` is set.
+    ///
+    /// **Submitted with no deadline, from a thread of its own.** Held by a
+    /// call with a 100 ms deadline instead, the first job was abandoned
+    /// before the pool's thread reached it whenever that thread started
+    /// late -- at load 16 in a landing run -- and, abandoned, it is skipped,
+    /// so "the first job never started" failed a test about something else.
+    fn holding_the_thread(
+        pool: &'static Pool,
+        release: &Arc<std::sync::atomic::AtomicBool>,
+        started: &Arc<AtomicUsize>,
+    ) {
+        let job = hanging(release.clone(), started.clone());
+        std::thread::spawn(move || abandonable_on(pool, job, None));
+        assert!(within_ten_seconds(|| started.load(Ordering::SeqCst) == 1), "the first job never started");
+    }
+
     /// **Abandoned lookups do not hold up a file read.** A lookup against a
     /// dead resolver is abandoned by its caller and still runs to the
     /// resolver's timeout. On the shared pool, enough of them held every
@@ -1315,9 +1333,7 @@ mod tests {
         let soon = || Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
 
         // The one thread, held.
-        let held = hanging(release.clone(), started.clone());
-        assert_eq!(abandonable_on(pool, held, soon()), Err(Abandoned::TimedOut));
-        assert!(within_ten_seconds(|| started.load(Ordering::SeqCst) == 1), "the first job never started");
+        holding_the_thread(pool, &release, &started);
         // Queued behind it, and given up on before the thread is free.
         let queued = hanging(release.clone(), started.clone());
         assert_eq!(abandonable_on(pool, queued, soon()), Err(Abandoned::TimedOut));
@@ -1335,8 +1351,7 @@ mod tests {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started = Arc::new(AtomicUsize::new(0));
         let soon = || Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
-        assert_eq!(abandonable_on(pool, hanging(release.clone(), started.clone()), soon()), Err(Abandoned::TimedOut));
-        assert!(within_ten_seconds(|| started.load(Ordering::SeqCst) == 1), "the first job never started");
+        holding_the_thread(pool, &release, &started);
         assert_eq!(abandonable_on(pool, hanging(release.clone(), started.clone()), soon()), Err(Abandoned::TimedOut));
         let began = std::time::Instant::now();
         assert_eq!(abandonable_on(pool, || (), soon()), Err(Abandoned::TimedOut));

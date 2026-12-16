@@ -225,36 +225,79 @@ pub fn main() -> () {{
     assert!(distinct > 49_990, "50,000 keys built to collide had only {distinct} distinct hashes");
 }
 
-/// The attack itself: 50,000 colliding keys into one `Map`, in reasonable time.
+/// The attack itself: 50,000 colliding keys into one `Map`, at the cost of
+/// 50,000 ordinary keys.
 ///
 /// Unkeyed, every insert walks a chain as long as the map, which is about 1.25
-/// billion string comparisons. Keyed, it is an ordinary map of 50,000 entries,
-/// which takes well under a second in a debug build; the limit is far above
-/// that so a slow machine does not fail it, and far below the unkeyed time.
+/// billion string comparisons: 47-54 s in a debug build. Keyed, it is an
+/// ordinary map of 50,000 entries, about 0.1 s.
+///
+/// **Timed against ordinary keys in the same run, not against a clock.** A
+/// fixed limit has to be far above the keyed time for a loaded machine, and so
+/// moves with the machine rather than with the map. Here the program fills one
+/// map with keys built the same way but not colliding (each colliding key with
+/// a `!` in front, which starts the unkeyed hash from another state than the
+/// one its blocks were found from), then the flooded map, then the ordinary
+/// one again, and the flood may take [`FLOOD_SLOWER_AT_MOST`] times the slower
+/// of the two ordinary fills. Both share whatever load the machine has; a run
+/// that lands on a burst is run again, three at most.
 #[test]
-fn fifty_thousand_colliding_keys_insert_in_reasonable_time() {
+fn fifty_thousand_colliding_keys_insert_as_fast_as_ordinary_ones() {
     let exe = build(
         "string_hash_flood",
         &format!(
             "module main;
 import std::core::{{Map, Option, print}};
 
+extern fn khora_monotonic_millis() -> Int;
+
 {}
-pub fn main() -> () {{
-  let flooded: Map<String, Int> = Map::new();
+fn fill(key: (Int) -> String) -> Int {{
+  let map: Map<String, Int> = Map::new();
+  let began = khora_monotonic_millis();
   let mut i = 0;
   while i < 50000 {{
-    Map::insert(flooded, colliding(i), i);
+    Map::insert(map, key(i), i);
     i = i + 1;
   }};
-  let last = Option::unwrap_or(Map::get(flooded, colliding(49999)), 0 - 1);
-  print(\"${{Map::len(flooded)}} ${{last}}\");
+  let took = khora_monotonic_millis() - began;
+  let last = Option::unwrap_or(Map::get(map, key(49999)), 0 - 1);
+  print(\"${{Map::len(map)}} ${{last}}\");
+  took
+}}
+
+pub fn main() -> () {{
+  let before = fill(fn i => \"!\" + colliding(i));
+  let flooded = fill(fn i => colliding(i));
+  let after = fill(fn i => \"!\" + colliding(i));
+  print(\"${{before}} ${{flooded}} ${{after}}\");
 }}
 ",
             key_function(&colliding_blocks())
         ),
     );
-    let out = run_within(&exe, Duration::from_secs(20))
-        .expect("50,000 colliding keys took more than 20 seconds to insert");
-    assert_eq!(out, "50000 49999\n");
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let out = run_within(&exe, Duration::from_secs(120))
+            .expect("the program should finish in 120 s; the three fills take about 0.3 s");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[..3], ["50000 49999"; 3], "{out}");
+        let millis: Vec<u64> =
+            lines[3].split(' ').map(|n| n.parse().expect("milliseconds")).collect();
+        let (before, flooded, after) = (millis[0], millis[1], millis[2]);
+        // A floor, so that a few milliseconds of noise on a fast fill is not
+        // read as a multiple of it.
+        let ordinary = before.max(after).max(50);
+        if flooded as f64 <= FLOOD_SLOWER_AT_MOST * ordinary as f64 {
+            return;
+        }
+        tries.push(format!("{flooded} ms against {before} and {after}"));
+    }
+    panic!("50,000 colliding keys took over {FLOOD_SLOWER_AT_MOST} times as long as ordinary ones, three times: {tries:?}");
 }
+
+/// How many times the time of 50,000 ordinary keys the colliding ones may take.
+///
+/// Keyed, the two are the same work, and the ratio is about 1. Unkeyed, it was
+/// 400-680. Three is room for a noisy machine.
+const FLOOD_SLOWER_AT_MOST: f64 = 3.0;

@@ -966,18 +966,16 @@ mod tests {
     /// from just before the poll began until something was reported.
     ///
     /// **Retries a round in which the test itself was late, and only that.**
-    /// A lost wake shows as the poll in flight running its whole
-    /// `LONGEST_SLICE`, so the bound the callers assert (`LONGEST_SLICE` less
-    /// 15 ms) only tells a lost wake from a delivered one if the registration
-    /// lands well inside that slice. The two macOS CI failures, 43.6 ms and
-    /// 57.5 ms, are what a *delivered* 5 ms deadline gives when the
-    /// registration lands at about 38 ms and 52 ms -- and 43.6 ms is shorter
-    /// than any lost wake can be, since the poll in flight runs 50 ms. So the
-    /// test thread was late, not the reactor. A registration later than
-    /// `REGISTER_BY` says nothing about the reactor either way, so that round
-    /// is repeated rather than judged; every round that *is* judged has the
-    /// original bound. A runner that never registers in time fails, saying
-    /// so, and never passes.
+    /// A lost wake shows as the poll in flight running out its slice and
+    /// reporting nothing, which a registration that lands after the slice
+    /// has ended looks exactly like. The two macOS CI failures, 43.6 ms and
+    /// 57.5 ms, were what a *delivered* 5 ms deadline gives when the
+    /// registration lands at about 38 ms and 52 ms: the test thread was late,
+    /// not the reactor. A registration later than `REGISTER_BY` -- well
+    /// inside the 50 ms slice, even one a Windows timer ends a 15.6 ms tick
+    /// early -- says nothing about the reactor either way, so that round is
+    /// repeated rather than judged. A runner that never registers in time
+    /// fails, saying so, and never passes.
     fn register_during_a_poll(
         name: &str,
         reactor: Reactor,
@@ -1045,21 +1043,35 @@ mod tests {
     /// when the poll began. Either way round, a mistake here reports the
     /// socket when the poll times out rather than when its data arrived, and
     /// every request that registered mid-poll pays the slice.
+    ///
+    /// **Judged by why the poll in flight returned, not by how long it
+    /// took.** A lost wake runs the poll out to its slice, and so does a
+    /// runner that deschedules this thread for as long; a bound on the time
+    /// (it was `LONGEST_SLICE` less 15 ms) cannot tell them apart, and could
+    /// not be widened without passing the bug, since that is a wait of the
+    /// slice itself. What each poll recorded can: the poll in flight must
+    /// have reported the socket itself (`epoll`, whose set the registration
+    /// reached), or have been ended by the waker so the next poll could
+    /// (the `poll` fallback). A poll in flight that neither reported it nor
+    /// was nudged ran out its slice. Watched red on Linux with
+    /// `REACTOR_MUTANT=drop-fallback`.
     #[test]
     fn a_registration_during_a_poll_is_seen_by_that_poll() {
         for (name, reactor) in every_backend() {
             let (client, mut server) = a_connected_pair();
             server.write_all(b"x").expect("the write should land");
-            let (woken, took, _) = register_during_a_poll(name, reactor, || Watch {
+            let (woken, took, passes) = register_during_a_poll(name, reactor, || Watch {
                 socket: socket_of(&client),
                 interest: Interest::Readable,
                 fiber: 2,
                 deadline: None,
             });
-            assert_eq!(woken, [2], "{name}: the poll in flight did not report the new socket");
+            assert_eq!(woken, [2], "{name}: the socket was never reported ({took:?}, {passes:?})");
+            let in_flight = passes.first().expect("the poll in flight recorded itself");
             assert!(
-                took < LONGEST_SLICE - Duration::from_millis(15),
-                "{name}: it waited out its slice: {took:?}"
+                passes.len() == 1 || in_flight.nudged,
+                "{name}: the poll in flight neither saw the socket nor was ended for it, so it \
+                 waited out its slice ({took:?}, {passes:?})"
             );
         }
     }

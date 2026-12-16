@@ -1382,14 +1382,64 @@ pub fn main() -> Int {
 }
 "#;
 
-/// A port nothing is listening on, found by binding port 0 and letting it
-/// go. A test that loses the race for it to another program fails to bind
-/// it and says so; it does not pass.
+/// A port nothing is listening on, found by binding port 0 on every
+/// interface, as the program binds, and letting it go. Another process can
+/// take it before the program binds it; the tests that use one go through
+/// [`on_a_free_port`], which tries another.
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
+    TcpListener::bind(("0.0.0.0", 0))
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
         .port()
+}
+
+/// What a case run on one port found out about the port.
+enum OnPort {
+    /// The case ran with the port to itself, and judged.
+    Judged,
+    /// Something else had the port, which says nothing about the program:
+    /// the operating system refused the program's bind of a port it was
+    /// granted, or the port stayed busy after the program let it go. Holds
+    /// what was seen.
+    Taken(String),
+}
+
+/// How many ports [`on_a_free_port`] tries.
+const PORT_TRIES: usize = 5;
+
+/// Runs `case` on a port [`free_port`] finds, and on a fresh one each time
+/// `case` says another program had it, [`PORT_TRIES`] times at most.
+///
+/// **What this prevents: a test failing because another process took its
+/// port.** Between finding a port free and the program binding it there is
+/// a window, and on a loaded machine running the suite in parallel other
+/// tests' sockets land in it; that failed landing runs with the program's
+/// bind refused. Only a refusal the program cannot have caused is retried
+/// -- a refused bind of a granted port, a port still busy once the program
+/// is gone -- so a program that never binds, or that holds a port it was
+/// refused, still fails every try and the test with it.
+fn on_a_free_port(mut case: impl FnMut(u16) -> OnPort) {
+    let mut taken = Vec::new();
+    for _ in 0..PORT_TRIES {
+        let port = free_port();
+        match case(port) {
+            OnPort::Judged => return,
+            OnPort::Taken(seen) => taken.push(format!("{port}: {seen}")),
+        }
+    }
+    panic!("each of {PORT_TRIES} ports was refused to the program or stayed busy after it: {taken:?}");
+}
+
+/// [`OnPort::Taken`] if `port` could not be bound while a refused program
+/// held what it bound and still cannot once it has ended: another
+/// process has it. A program that held the port it was refused let it go
+/// when it ended, so that one fails here.
+fn after_refusal(port: u16, free_while_held: bool, backend: &str) -> Option<OnPort> {
+    if free_while_held {
+        return None;
+    }
+    assert!(!can_bind(port), "`{backend}`: a refused listen held port {port} until the program ended");
+    Some(OnPort::Taken(format!("`{backend}`: busy while held and after")))
 }
 
 /// [`LISTENING`] for `ports`, holding until `CONTROL` closes.
@@ -1485,20 +1535,33 @@ fn chosen(line: &str) -> Option<u16> {
 /// itself, which it could not do if anything held it.
 #[test]
 fn listening_without_a_grant_is_denied_and_binds_nothing() {
-    let port = free_port();
-    let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
-    let program = listening(&[port, 0], control.local_addr().expect("an address").port());
-    let exe = build_with("perm_listen_denied", Some(listen_grants(&[])), &program);
-    for backend in BACKENDS {
-        while_held(&exe, backend, &control, 2, |said| {
-            assert_eq!(
-                said,
-                [format!("SocketError::Denied(0.0.0.0:{port})"), "SocketError::Denied(0.0.0.0:0)".to_string()],
-                "`{backend}`"
-            );
-            assert!(can_bind(port), "`{backend}`: a refused listen must leave the port free");
-        });
-    }
+    on_a_free_port(|port| {
+        let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
+        let program = listening(&[port, 0], control.local_addr().expect("an address").port());
+        let exe = build_with("perm_listen_denied", Some(listen_grants(&[])), &program);
+        for backend in BACKENDS {
+            let mut free = true;
+            while_held(&exe, backend, &control, 2, |said| {
+                assert_eq!(
+                    said,
+                    [format!("SocketError::Denied(0.0.0.0:{port})"), "SocketError::Denied(0.0.0.0:0)".to_string()],
+                    "`{backend}`"
+                );
+                // A refused listen must leave the port free.
+                free = can_bind(port);
+            });
+            if let Some(taken) = after_refusal(port, free, backend) {
+                return taken;
+            }
+        }
+        OnPort::Judged
+    });
+}
+
+/// Whether a `bound` line is the operating system refusing the bind, which
+/// for a port the program was granted means another process has it.
+fn refused_by_the_system(line: &str) -> bool {
+    line == "failed"
 }
 
 /// **A granted port binds, and only that port does.** Under `listen =
@@ -1508,43 +1571,62 @@ fn listening_without_a_grant_is_denied_and_binds_nothing() {
 /// operating system would choose.
 #[test]
 fn a_granted_port_binds_and_port_zero_does_not() {
-    let port = free_port();
-    let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
-    let program = listening(&[port, 0], control.local_addr().expect("an address").port());
-    let grant = port.to_string();
-    let exe = build_with("perm_listen_port", Some(listen_grants(&[&grant])), &program);
-    for backend in BACKENDS {
-        while_held(&exe, backend, &control, 2, |said| {
-            assert_eq!(
-                said,
-                [format!("listening {port}"), "SocketError::Denied(0.0.0.0:0)".to_string()],
-                "`{backend}`"
-            );
-            assert!(!can_bind(port), "`{backend}`: the granted port should be held");
-        });
-    }
+    on_a_free_port(|port| {
+        let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
+        let program = listening(&[port, 0], control.local_addr().expect("an address").port());
+        let grant = port.to_string();
+        let exe = build_with("perm_listen_port", Some(listen_grants(&[&grant])), &program);
+        for backend in BACKENDS {
+            let mut taken = false;
+            while_held(&exe, backend, &control, 2, |said| {
+                taken = refused_by_the_system(&said[0]);
+                if taken {
+                    return;
+                }
+                assert_eq!(
+                    said,
+                    [format!("listening {port}"), "SocketError::Denied(0.0.0.0:0)".to_string()],
+                    "`{backend}`"
+                );
+                assert!(!can_bind(port), "`{backend}`: the granted port should be held");
+            });
+            if taken {
+                return OnPort::Taken(format!("`{backend}`: the granted bind was refused"));
+            }
+        }
+        OnPort::Judged
+    });
 }
 
 /// **A range covers what is in it.** `low-high` around the port binds it; a
 /// range that starts just past it does not.
 #[test]
 fn a_range_covers_the_ports_in_it() {
-    let port = free_port();
-    let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
-    let program = listening(&[port], control.local_addr().expect("an address").port());
-    let around = format!("{}-{}", port - 1, port + 1);
-    let past = format!("{}-{}", port + 1, port + 2);
-    for (name, grant, expected) in [
-        ("perm_listen_range_in", &around, format!("listening {port}")),
-        ("perm_listen_range_past", &past, format!("SocketError::Denied(0.0.0.0:{port})")),
-    ] {
-        let exe = build_with(name, Some(listen_grants(&[grant])), &program);
-        for backend in BACKENDS {
-            while_held(&exe, backend, &control, 1, |said| {
-                assert_eq!(said, std::slice::from_ref(&expected), "`{backend}` under `{grant}`");
-            });
+    on_a_free_port(|port| {
+        let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
+        let program = listening(&[port], control.local_addr().expect("an address").port());
+        let around = format!("{}-{}", port - 1, port + 1);
+        let past = format!("{}-{}", port + 1, port + 2);
+        for (name, grant, expected) in [
+            ("perm_listen_range_in", &around, format!("listening {port}")),
+            ("perm_listen_range_past", &past, format!("SocketError::Denied(0.0.0.0:{port})")),
+        ] {
+            let exe = build_with(name, Some(listen_grants(&[grant])), &program);
+            for backend in BACKENDS {
+                let mut taken = false;
+                while_held(&exe, backend, &control, 1, |said| {
+                    taken = refused_by_the_system(&said[0]);
+                    if !taken {
+                        assert_eq!(said, std::slice::from_ref(&expected), "`{backend}` under `{grant}`");
+                    }
+                });
+                if taken {
+                    return OnPort::Taken(format!("`{backend}` under `{grant}`: the bind was refused"));
+                }
+            }
         }
-    }
+        OnPort::Judged
+    });
 }
 
 /// **`0` grants the port the operating system chooses, and nothing else.**
@@ -1552,24 +1634,33 @@ fn a_range_covers_the_ports_in_it() {
 /// refused. `["0", "<port>"]` grants both.
 #[test]
 fn zero_grants_an_os_chosen_port() {
-    let port = free_port();
-    let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
-    let program = listening(&[0, port], control.local_addr().expect("an address").port());
-    let exe = build_with("perm_listen_zero", Some(listen_grants(&["0"])), &program);
-    for backend in BACKENDS {
-        while_held(&exe, backend, &control, 2, |said| {
-            assert!(chosen(&said[0]).is_some(), "`{backend}`: port 0 should bind: {said:?}");
-            assert_eq!(said[1], format!("SocketError::Denied(0.0.0.0:{port})"), "`{backend}`");
-        });
-    }
-    let both = port.to_string();
-    let exe = build_with("perm_listen_zero_and_port", Some(listen_grants(&["0", &both])), &program);
-    for backend in BACKENDS {
-        while_held(&exe, backend, &control, 2, |said| {
-            assert!(chosen(&said[0]).is_some(), "`{backend}`: port 0 should bind: {said:?}");
-            assert_eq!(said[1], format!("listening {port}"), "`{backend}`");
-        });
-    }
+    on_a_free_port(|port| {
+        let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
+        let program = listening(&[0, port], control.local_addr().expect("an address").port());
+        let exe = build_with("perm_listen_zero", Some(listen_grants(&["0"])), &program);
+        for backend in BACKENDS {
+            while_held(&exe, backend, &control, 2, |said| {
+                assert!(chosen(&said[0]).is_some(), "`{backend}`: port 0 should bind: {said:?}");
+                assert_eq!(said[1], format!("SocketError::Denied(0.0.0.0:{port})"), "`{backend}`");
+            });
+        }
+        let both = port.to_string();
+        let exe = build_with("perm_listen_zero_and_port", Some(listen_grants(&["0", &both])), &program);
+        for backend in BACKENDS {
+            let mut taken = false;
+            while_held(&exe, backend, &control, 2, |said| {
+                assert!(chosen(&said[0]).is_some(), "`{backend}`: port 0 should bind: {said:?}");
+                taken = refused_by_the_system(&said[1]);
+                if !taken {
+                    assert_eq!(said[1], format!("listening {port}"), "`{backend}`");
+                }
+            });
+            if taken {
+                return OnPort::Taken(format!("`{backend}`: the granted bind was refused"));
+            }
+        }
+        OnPort::Judged
+    });
 }
 
 /// Tries `listen_on` on ports no socket can have, printing `failed`, the
@@ -1625,18 +1716,27 @@ fn a_port_outside_the_range_binds_nothing() {
 /// with no `listen` key writes `*`, which is what this compiles with.
 #[test]
 fn allow_and_no_table_bind_anything() {
-    let port = free_port();
-    let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
-    let program = listening(&[port, 0], control.local_addr().expect("an address").port());
-    for (name, module) in [("perm_listen_no_table", None), ("perm_listen_allow", Some(listen_grants(&["*"])))] {
-        let exe = build_with(name, module, &program);
-        for backend in BACKENDS {
-            while_held(&exe, backend, &control, 2, |said| {
-                assert_eq!(said[0], format!("listening {port}"), "`{backend}` ({name})");
-                assert!(chosen(&said[1]).is_some(), "`{backend}` ({name}): {said:?}");
-            });
+    on_a_free_port(|port| {
+        let control = TcpListener::bind(("127.0.0.1", 0)).expect("a control port");
+        let program = listening(&[port, 0], control.local_addr().expect("an address").port());
+        for (name, module) in [("perm_listen_no_table", None), ("perm_listen_allow", Some(listen_grants(&["*"])))] {
+            let exe = build_with(name, module, &program);
+            for backend in BACKENDS {
+                let mut taken = false;
+                while_held(&exe, backend, &control, 2, |said| {
+                    taken = refused_by_the_system(&said[0]);
+                    if !taken {
+                        assert_eq!(said[0], format!("listening {port}"), "`{backend}` ({name})");
+                    }
+                    assert!(chosen(&said[1]).is_some(), "`{backend}` ({name}): {said:?}");
+                });
+                if taken {
+                    return OnPort::Taken(format!("`{backend}` ({name}): the bind was refused"));
+                }
+            }
         }
-    }
+        OnPort::Judged
+    });
 }
 
 /// Starts `Router::listen_quietly`, `Router::listen` and
@@ -1690,21 +1790,27 @@ fn fixture_literal(name: &str) -> String {
 /// afterwards.
 #[test]
 fn a_router_and_a_tls_server_are_refused_alike() {
-    let port = free_port();
-    let program = SERVING
-        .replace("@PORT@", &port.to_string())
-        .replace("@CERT@", &fixture_literal("localhost.cert.pem"))
-        .replace("@KEY@", &fixture_literal("localhost.key.pem"));
-    let exe = build_with("perm_listen_router", Some(listen_grants(&[])), &program);
-    for backend in BACKENDS {
-        let said = run(&exe, exe.parent().expect("a directory"), backend);
-        assert_eq!(
-            said,
-            format!(
-                "quietly denied 0.0.0.0:{port}\nloudly denied 0.0.0.0:{port}\ntls denied 0.0.0.0:{port}\n"
-            ),
-            "`{backend}`"
-        );
-        assert!(can_bind(port), "`{backend}`: a refused server must leave the port free");
-    }
+    on_a_free_port(|port| {
+        let program = SERVING
+            .replace("@PORT@", &port.to_string())
+            .replace("@CERT@", &fixture_literal("localhost.cert.pem"))
+            .replace("@KEY@", &fixture_literal("localhost.key.pem"));
+        let exe = build_with("perm_listen_router", Some(listen_grants(&[])), &program);
+        for backend in BACKENDS {
+            let said = run(&exe, exe.parent().expect("a directory"), backend);
+            assert_eq!(
+                said,
+                format!(
+                    "quietly denied 0.0.0.0:{port}\nloudly denied 0.0.0.0:{port}\ntls denied 0.0.0.0:{port}\n"
+                ),
+                "`{backend}`"
+            );
+            // The program has ended, so a port still busy is another
+            // process's.
+            if !can_bind(port) {
+                return OnPort::Taken(format!("`{backend}`: busy after the program ended"));
+            }
+        }
+        OnPort::Judged
+    });
 }

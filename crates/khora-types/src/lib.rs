@@ -15,6 +15,8 @@ pub mod traits;
 pub mod unboxed;
 pub mod unify;
 pub mod usefulness;
+#[cfg(feature = "work-counts")]
+pub mod work;
 
 use std::collections::{HashMap, HashSet};
 

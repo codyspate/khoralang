@@ -33,6 +33,8 @@ impl Content {
     /// level**: a tail reached by two paths contributes its entries twice,
     /// and the level above reaches both copies twice again.
     fn absorb(&mut self, more: Content) {
+        #[cfg(feature = "work-counts")]
+        crate::work::note_merged_entries(more.entries.len());
         for entry in more.entries {
             if !self.entries.iter().any(|e| e.label == entry.label && e.ty == entry.ty) {
                 self.entries.push(entry);

@@ -26,8 +26,10 @@
 //! **No fixed ports.** The accepted-connection tests bind port 0 in every
 //! round and ask the runtime which port they got; the `listen_tls` test,
 //! which needs a port number before its program runs, binds port 0 in the
-//! harness, reads the port back and lets it go, and a test that loses that
-//! race to another test fails to bind and says so rather than passing.
+//! harness, reads the port back and lets it go. A test that loses that race
+//! to another process is tried again on a fresh port, five times at most,
+//! and only when the port is still busy after its program has ended -- so a
+//! server that keeps its port still fails.
 
 use std::time::Duration;
 
@@ -37,9 +39,10 @@ use crate::claims::{on_both, Ran};
 /// suite's own timeout.
 const PATIENCE: Duration = Duration::from_secs(240);
 
-/// A port nothing is listening on, found by binding port 0 and letting it go.
+/// A port nothing is listening on, found by binding port 0 on every
+/// interface, as the program binds, and letting it go.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
+    std::net::TcpListener::bind(("0.0.0.0", 0))
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
         .port()
@@ -388,8 +391,48 @@ fn secured_count(stdout: &str) -> i64 {
 /// port stayed bound until the process ended.
 #[test]
 fn a_canceled_listen_tls_releases_its_port() {
-    let port = free_port();
-    let program = format!(
+    let mut taken = Vec::new();
+    for _ in 0..PORT_TRIES {
+        let port = free_port();
+        let program = canceled_listen_tls(port);
+        let mut judged = true;
+        for (backend, ran) in on_both("server_cancel_tls_port", &program, Duration::from_secs(120)) {
+            assert!(!ran.hung, "{backend}: the program hung: {}{}", ran.stdout, ran.stderr);
+            assert_eq!(ran.code, Some(0), "{backend}: {}{}", ran.stdout, ran.stderr);
+            // The program has ended, and with it anything it held, so a
+            // port that still cannot be bound is another process's: the
+            // server never had it, and the connect found the other one.
+            if !ran.stdout.contains("rebinding ok") && std::net::TcpListener::bind(("0.0.0.0", port)).is_err() {
+                taken.push(format!("{port} ({backend}): {}", ran.stdout.trim()));
+                judged = false;
+                break;
+            }
+            assert!(
+                ran.stdout.contains("rebinding ok"),
+                "{backend}: the canceled server still holds its port: {}{}",
+                ran.stdout,
+                ran.stderr
+            );
+        }
+        if judged {
+            return;
+        }
+    }
+    panic!("each of {PORT_TRIES} ports stayed busy after the program ended: {taken:?}");
+}
+
+/// How many ports [`a_canceled_listen_tls_releases_its_port`] tries.
+///
+/// **What this prevents: the test failing because another process took
+/// its port** between [`free_port`] finding it and the server binding it,
+/// which on a loaded machine running the suite in parallel happened in
+/// landing runs. Only a port still busy once the program has ended is
+/// retried, so a server that keeps its port fails every try.
+const PORT_TRIES: usize = 5;
+
+/// The program [`a_canceled_listen_tls_releases_its_port`] runs on `port`.
+fn canceled_listen_tls(port: u16) -> String {
+    format!(
         r#"module main;
 
 import std::core::{{ChildFailed, Fiber, SharedFn, attempt, print, scoped}};
@@ -431,15 +474,5 @@ pub fn main() -> Int raises ChildFailed {{
 "#,
         cert = fixture("localhost.cert.pem"),
         key = fixture("localhost.key.pem"),
-    );
-    for (backend, ran) in on_both("server_cancel_tls_port", &program, Duration::from_secs(120)) {
-        assert!(!ran.hung, "{backend}: the program hung: {}{}", ran.stdout, ran.stderr);
-        assert_eq!(ran.code, Some(0), "{backend}: {}{}", ran.stdout, ran.stderr);
-        assert!(
-            ran.stdout.contains("rebinding ok"),
-            "{backend}: the canceled server still holds its port: {}{}",
-            ran.stdout,
-            ran.stderr
-        );
-    }
+    )
 }

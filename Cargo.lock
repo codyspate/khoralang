@@ -1217,6 +1217,7 @@ dependencies = [
  "khora-db",
  "khora-hir",
  "khora-syntax",
+ "khora-types",
  "rustc-hash 2.1.3",
  "salsa",
  "text-size",

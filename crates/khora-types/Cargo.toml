@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Counts of the checker's work (`khora_types::work`), for the tests that bound
+# a complexity blow-up by steps rather than seconds. Off in every build of the
+# compiler; this crate's tests turn it on through the dev-dependency below.
+work-counts = []
+
 [dependencies]
 khora-hir.workspace = true
 text-size.workspace = true
@@ -13,3 +19,7 @@ salsa.workspace = true
 khora-syntax.workspace = true
 khora-db.workspace = true
 rustc-hash.workspace = true
+
+[dev-dependencies]
+# Itself, with the counts: what `tests/late_raise_merge.rs` asserts on.
+khora-types = { path = ".", features = ["work-counts"] }

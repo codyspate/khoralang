@@ -12,6 +12,16 @@
 //!
 //! Every check here runs on a thread with a deadline, so a regression to the
 //! loop fails the test rather than hanging the suite.
+//!
+//! **The tests that guard against a blow-up bound the work, not the time.**
+//! They count the error entries the solver merges
+//! ([`khora_types::work::merged_entries`]), which is the same on a loaded
+//! machine as on a quiet one; a wall-clock limit of 3 s failed on a loaded one
+//! (1.8 s alone, over 3 s beside ten busy loops) whatever the code did. Each
+//! bound is four times the count the worklist gives today, and the
+//! regressions they guard against multiply it by 23 to over 500,000. The
+//! deadline is only there so that a regression that never ends fails rather
+//! than hangs, and is far from any time a working check takes.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,29 +29,56 @@ use std::time::Duration;
 use khora_db::{KhoraDatabase, SourceFile};
 use khora_types::diagnostics;
 
-/// The diagnostics for `text`, or a failure if checking takes over 20 s.
+/// How long any check here may run before the test gives up on it.
+///
+/// Not a bound on how fast checking is -- the counts are that -- but on how
+/// long a check that never ends holds the suite: the slowest program here
+/// takes about 4 s alone and up to 12 s beside ten busy loops.
+const HANG: Duration = Duration::from_secs(120);
+
+/// The diagnostics for `text`, or a failure if checking never returns.
 fn errors(text: &str) -> Vec<String> {
-    errors_within(text, Duration::from_secs(20))
+    counted(text).0
 }
 
-/// The diagnostics for `text`, or a failure if checking takes over `limit`.
+/// The diagnostics for `text`, and how many error entries the late-raise
+/// solver merged to find them, or a failure after [`HANG`].
 ///
 /// The test fails at the deadline and its process ends, so a regression to
 /// work that grows without bound costs the deadline, not the machine.
-fn errors_within(text: &str, limit: Duration) -> Vec<String> {
+fn counted(text: &str) -> (Vec<String>, u64) {
     let owned = text.to_string();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
+        // Per thread, and this thread checks one program, so the count is
+        // this program's alone.
+        let before = khora_types::work::merged_entries();
         let db = KhoraDatabase::new();
         let file = SourceFile::new(&db, "a.kh".into(), owned);
         let found: Vec<String> =
             diagnostics(&db, file).iter().map(|e| e.message.clone()).collect();
-        let _ = send.send(found);
+        let _ = send.send((found, khora_types::work::merged_entries() - before));
     });
-    match receive.recv_timeout(limit) {
+    match receive.recv_timeout(HANG) {
         Ok(found) => found,
-        Err(_) => panic!("checking did not return within {limit:?}:\n{text}"),
+        Err(_) => panic!("checking did not return within {HANG:?}:\n{text}"),
     }
+}
+
+/// Fails if checking merged more than four times `today` entries: the count
+/// the worklist merges for that program, recorded when the bound was set.
+///
+/// Four times is room for a change that reads a little more -- another pass
+/// over the definitions, a second source per tail -- without a review of
+/// every bound here; every regression these guard against was 23 times the
+/// count or more. A change that lowers a count should lower `today` with it,
+/// or the room grows silently.
+fn within_work(what: &str, merged: u64, today: u64) {
+    assert!(
+        merged <= 4 * today,
+        "{what}: the late-raise solver merged {merged} error entries, over four times the \
+         {today} it merged when this bound was set"
+    );
 }
 
 fn assert_clean(text: &str) {
@@ -268,8 +305,9 @@ fn a_pending_raise_reached_directly_and_through_a_catch_is_still_owed() {
 
 /// A chain of 22 diamonds: level `i` calls level `i - 1` inside a named
 /// `catch` and again outside it. Walking every path without remembering
-/// what a shared tail stood for is 2^22 walks; the check must finish in 3 s,
-/// and still charge the `Nf` to a function that does not raise it.
+/// what a shared tail stood for is 2^22 walks (50 million entries merged,
+/// against 89); the check must stay within four times today's count, and
+/// still charge the `Nf` to a function that does not raise it.
 #[test]
 fn a_chain_of_diamonds_checks_quickly_and_charges_the_raise() {
     let mut body = String::from("let l0 = fn (e) => { raise e }; ");
@@ -282,14 +320,12 @@ fn a_chain_of_diamonds_checks_quickly_and_charges_the_raise() {
     let text = format!(
         "{TYPES}{DIAMOND}fn work() -> Int raises Dn {{ {body}let n: Nf = {{ p: \"abc\" }}; l22(n)! }}\n"
     );
-    let started = std::time::Instant::now();
-    let found = errors(&text);
-    let took = started.elapsed();
+    let (found, merged) = counted(&text);
     assert!(
         found.iter().any(|e| e.contains("`l22` needs `Nf`, which this function does not raise")),
         "expected `l22` to be charged `Nf`, got {found:?}"
     );
-    assert!(took < Duration::from_secs(3), "checking took {took:?}, over 3 s");
+    within_work("22 diamonds", merged, 89);
 }
 
 // --- G2: a tail several closure rows end in -----------------------------
@@ -364,15 +400,13 @@ fn a_raise_reached_by_millions_of_paths_is_one_entry() {
         "{TYPES}fn dn0(c: Bool) -> Int raises Dn {{ if c {{ raise {{ q: 1 }} }} else {{ 0 }} }}\n\
          fn work() -> Int raises Dn {{ {body}let n: Nf = {{ p: \"abc\" }}; l7(n)! }}\n"
     );
-    let started = std::time::Instant::now();
-    let found = errors_within(&text, Duration::from_secs(3));
-    let took = started.elapsed();
+    let (found, merged) = counted(&text);
     assert!(
         found.iter().any(|e| e.contains("`l7` needs `Nf`, which this function does not raise")),
         "expected `l7` to be charged `Nf`, got {:?}",
         &found[..found.len().min(3)]
     );
-    assert!(took < Duration::from_secs(3), "checking took {took:?}, over 3 s");
+    within_work("8^7 paths", merged, 211);
 }
 
 // --- H1: a cycle through two closures' types ----------------------------
@@ -465,7 +499,8 @@ fn a_row_closed_by_where_a_caller_is_passed_says_so() {
 /// is one variable. Reading the definitions path by path, with a cycle's
 /// contents never remembered, walked every simple path through that cycle:
 /// ten layers took 20 s and twelve never finished -- a checker, and a
-/// language server, that does not return. Sixteen layers must check in 3 s.
+/// language server, that does not return. Sixteen layers must check within
+/// four times the work they take today.
 #[test]
 fn many_closures_in_one_list_check_quickly() {
     let mut body = String::from("let l0 = fn (e) => { raise e }; ");
@@ -483,17 +518,16 @@ fn many_closures_in_one_list_check_quickly() {
         "{TYPES}{TIE_DECLS}fn work() -> Int raises Nf {{ {body}let hs = {list}; \
          l16({{ p: \"abc\" }})! }}\n"
     );
-    let started = std::time::Instant::now();
-    let found = errors_within(&text, Duration::from_secs(3));
-    let took = started.elapsed();
+    let (found, merged) = counted(&text);
     assert!(found.is_empty(), "expected no errors, got {found:?}");
-    assert!(took < Duration::from_secs(3), "checking took {took:?}, over 3 s");
+    within_work("16 layers in one list", merged, 33);
 }
 
 /// A chain of 22 diamonds with only its top tied to its bottom
 /// (`same(l0, l22)`): one cycle through every level, and `2^22` simple
 /// paths around it. The path walk took 25 s at 20 levels and did not finish
-/// 22. It must check in 3 s, and still charge nothing it should not.
+/// 22. It must check within four times the work it takes today, and still
+/// charge nothing it should not.
 #[test]
 fn a_chain_of_diamonds_tied_top_to_bottom_checks_quickly() {
     let mut body = String::from("let l0 = fn (e) => { raise e }; ");
@@ -507,11 +541,9 @@ fn a_chain_of_diamonds_tied_top_to_bottom_checks_quickly() {
         "{TYPES}{TIE_DECLS}fn work() -> Int raises Nf {{ {body}let s = same(l0, l22); \
          l22({{ p: \"abc\" }})! }}\n"
     );
-    let started = std::time::Instant::now();
-    let found = errors_within(&text, Duration::from_secs(3));
-    let took = started.elapsed();
+    let (found, merged) = counted(&text);
     assert!(found.is_empty(), "expected no errors, got {found:?}");
-    assert!(took < Duration::from_secs(3), "checking took {took:?}, over 3 s");
+    within_work("22 diamonds tied", merged, 95);
 }
 
 // --- T1: what a cycle brings reaches every definition on it --------------
@@ -649,16 +681,15 @@ fn combo(n: usize, m: usize) -> String {
 
 /// combo_060_060. Re-reading every definition once per round made the chain
 /// cost one round per link, and every round re-read the 60-layer clique:
-/// 62 rounds, 253,000 reads of contents up to 60 entries, 26.6 s. It must
-/// check in 3 s.
+/// 62 rounds, 253,000 reads of contents up to 60 entries, 26.6 s. Brought
+/// back as a re-read of every definition whenever any grows, that merges
+/// 13.9 million entries here, 23 times what the worklist merges; the check
+/// must stay within four times.
 #[test]
 fn a_long_chain_beside_a_dense_cycle_checks_quickly() {
-    let text = combo(60, 60);
-    let started = std::time::Instant::now();
-    let found = errors_within(&text, Duration::from_secs(3));
-    let took = started.elapsed();
+    let (found, merged) = counted(&combo(60, 60));
     assert!(found.is_empty(), "expected no errors, got {:?}", &found[..found.len().min(3)]);
-    assert!(took < Duration::from_secs(3), "checking took {took:?}, over 3 s");
+    within_work("combo(60, 60)", merged, 590_209);
 }
 
 // --- T2: a `catch` arm is checked against what finally reaches it ---------
@@ -691,19 +722,17 @@ fn a_catch_arm_is_checked_against_an_error_that_arrives_late() {
 }
 
 /// combo_080_080: the same at 80 and 80, 84 s on the rounds (53 s on a quiet
-/// machine).
+/// machine), and 43 million entries merged against the worklist's 1.4
+/// million.
 ///
-/// **A limit of 20 s, not 3.** The worklist checks this in 1.4-2.8 s on the
-/// Linux and macOS runners, and took just over 3 s on the Windows one, whose
-/// debug build is slower. The limit is there to catch the rounds coming
-/// back, which take 53-84 s here, so 20 s still fails them by more than
-/// twice over while leaving a slow runner several times the room it needs.
+/// **Bounded by work because a time limit had to be loose enough to be
+/// useless.** The worklist checks this in 1.4-2.8 s on the Linux and macOS
+/// runners and took just over 3 s on the Windows one, whose debug build is
+/// slower, so its limit was 20 s: room for a slow runner, and still under
+/// what the rounds took. The count is the same on every runner.
 #[test]
 fn a_longer_chain_beside_a_denser_cycle_checks_quickly() {
-    let text = combo(80, 80);
-    let started = std::time::Instant::now();
-    let found = errors_within(&text, Duration::from_secs(20));
-    let took = started.elapsed();
+    let (found, merged) = counted(&combo(80, 80));
     assert!(found.is_empty(), "expected no errors, got {:?}", &found[..found.len().min(3)]);
-    assert!(took < Duration::from_secs(20), "checking took {took:?}, over 20 s");
+    within_work("combo(80, 80)", merged, 1_389_879);
 }

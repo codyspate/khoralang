@@ -1810,18 +1810,67 @@ fn check_capped(name: &str, source: &str, address_kb: u64, secs: u64) -> Capped 
 /// The two limits [`check_capped`] is run with here, and the memory bound.
 #[cfg(target_os = "linux")]
 const ADDRESS_CAP_KB: u64 = 512 * 1024;
+/// When a check that has not finished is killed.
+///
+/// **Not how fast checking must be** -- [`against_baseline`] is that -- but
+/// how long a check that never ends holds the suite. A good run takes about
+/// 4 s here and 5-12 s beside ten busy loops; it is checking `std`, which
+/// every program here imports, that costs those seconds.
 #[cfg(target_os = "linux")]
-const SECONDS: u64 = 5;
+const SECONDS: u64 = 120;
 #[cfg(target_os = "linux")]
 const RESIDENT_KB: u64 = 200 * 1024;
 
-/// Fails unless the run finished, in time, and (where `/proc` says) under
+/// What [`against_baseline`] compares a run with: a program that imports
+/// `std` and does nothing, so checking it costs what checking `std` costs.
+#[cfg(target_os = "linux")]
+const BASELINE: &str = "module baseline;\nimport std::core::{print};\npub fn main() -> () {\n  print(\"hi\");\n}\n";
+
+/// How many times the baseline's time a checked program may take.
+///
+/// The programs below cost the baseline's time and nothing measurable
+/// beside it: 4.06 s against 4.00 s, the medians of five runs each. Twice is
+/// room for a noisy machine -- a single pair beside ten busy loops came out as
+/// far apart as 1.8 -- and anything a blow-up brings back that costs less
+/// than checking `std` again is not caught.
+#[cfg(target_os = "linux")]
+const SLOWER_AT_MOST: f64 = 2.0;
+
+/// [`check_capped`] on `source`, timed against [`BASELINE`] checked just
+/// before it, and refused if it took over [`SLOWER_AT_MOST`] times as long.
+///
+/// **What this prevents: a bound on the check's time that fails on a loaded
+/// machine whatever the code does.** A limit of 5 s failed beside other
+/// work at 5.0-5.3 s on the code it was written for. Both runs here share
+/// the machine's load, so their ratio does not move with it; a pair that
+/// lands on a burst is run again, three times at most, and the best ratio
+/// is the one judged.
+///
+/// A run that was killed is returned at once, for [`within_bounds`] to
+/// refuse with its output.
+#[cfg(target_os = "linux")]
+fn against_baseline(name: &str, source: &str) -> Capped {
+    let mut ratios = Vec::new();
+    for _ in 0..3 {
+        let base = check_capped(&format!("{name}_baseline"), BASELINE, ADDRESS_CAP_KB, SECONDS);
+        assert_eq!(base.code, Some(0), "the baseline did not check: {}", base.output);
+        let run = check_capped(name, source, ADDRESS_CAP_KB, SECONDS);
+        let ratio = run.secs / base.secs;
+        if run.code.is_none() || ratio <= SLOWER_AT_MOST {
+            return run;
+        }
+        ratios.push(format!("{:.1}s against {:.1}s", run.secs, base.secs));
+    }
+    panic!("{name}: over {SLOWER_AT_MOST} times the time of checking `std` alone, three times: {ratios:?}");
+}
+
+/// Fails unless the run finished and (where `/proc` says) stayed under
 /// [`RESIDENT_KB`].
 #[cfg(target_os = "linux")]
 fn within_bounds(what: &str, run: &Capped) {
     assert!(
-        run.secs < SECONDS as f64,
-        "{what}: killed or slow after {:.1}s (exit {:?}):\n{}",
+        run.code.is_some(),
+        "{what}: killed after {:.1}s (exit {:?}):\n{}",
         run.secs,
         run.code,
         run.output
@@ -1863,14 +1912,15 @@ pub fn main() -> () {{
 /// ran `khora check` on this ten-line file out of memory: 1.3 GB and status
 /// 134 under a 2 GB cap, and the whole machine without one. Asked once per
 /// function -- does `grow`'s `A` reach a send -- it is the size of the
-/// program. Under 200 MB and 5 s, with two branches and with three; and the
-/// base case sends `n`, so nothing is refused.
+/// program. Under 200 MB, and in no more than twice the time checking `std`
+/// alone takes, with two branches and with three; and the base case sends
+/// `n`, so nothing is refused.
 #[cfg(target_os = "linux")]
 #[test]
 fn polymorphic_recursion_does_not_blow_up_the_handoff_check() {
     for branches in [2, 3] {
         let name = format!("polyrec_{branches}");
-        let run = check_capped(&name, &polyrec(branches, "Handoff::send(h, n)"), ADDRESS_CAP_KB, SECONDS);
+        let run = against_baseline(&name, &polyrec(branches, "Handoff::send(h, n)"));
         let what = format!("{branches} branches");
         within_bounds(&what, &run);
         assert_eq!(run.code, Some(0), "{what}: exit {:?}:\n{}", run.code, run.output);
@@ -1884,12 +1934,7 @@ fn polymorphic_recursion_does_not_blow_up_the_handoff_check() {
 fn polymorphic_recursion_that_sends_its_region_is_refused() {
     for branches in [2, 3] {
         let name = format!("polyrec_sends_{branches}");
-        let run = check_capped(
-            &name,
-            &polyrec(branches, "Handoff::send(Handoff::bounded(1), v)"),
-            ADDRESS_CAP_KB,
-            SECONDS,
-        );
+        let run = against_baseline(&name, &polyrec(branches, "Handoff::send(Handoff::bounded(1), v)"));
         let what = format!("{branches} branches, sending `v`");
         within_bounds(&what, &run);
         assert_eq!(run.code, Some(1), "{what}: exit {:?}:\n{}", run.code, run.output);
