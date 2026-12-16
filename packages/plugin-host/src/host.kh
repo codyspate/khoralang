@@ -1,0 +1,795 @@
+module plugin_host::host;
+
+import std::core::{Array, Channel, Eq, List, Option, Ptr, Raised, Region, Result, Scope, Show, attempt};
+import std::env::{Env, EnvError};
+import std::fs::{FsRead, IoError, join, real_path};
+
+//! Hosting sandboxed plugins: WebAssembly modules built with
+//! `khora build --plugin`, each given only what its grant names.
+//!
+//! **A capability, like `HttpClient` or `Clock`.** Loading a plugin runs
+//! somebody else's code in this process, so a function that does it says so
+//! in its signature, `with { plugins: PluginHost }`, and only the program
+//! being built may make the real one, `PluginHost::real()`; a dependency
+//! that wants to host plugins takes one from its caller. A test hands in a
+//! `handler for PluginHost` of its own instead, and runs no WebAssembly at
+//! all.
+//!
+//! **What a plugin can reach is its grant and nothing else**: a memory cap
+//! and a deadline it cannot run without, directories it may read beneath,
+//! and environment variables with the values this program chose. The checks
+//! are on the host's side of the boundary, against the grant, so a plugin
+//! that forges a capability gets what the grant allows and no more.
+//!
+//! **Native code, linked by the program.** The real handler calls into
+//! `libkhora_plugin_host`, a static archive released per target beside the
+//! toolchain. A program that hosts plugins names it in its own manifest's
+//! `[build] link`; one that does not pays nothing for it.
+
+// The C entries of `libkhora_plugin_host`. Every one checks what it is given
+// -- lengths, null pointers, handles -- and answers a negative code rather
+// than trusting this file; see `PluginError::of_code` for the codes.
+extern fn kplugin_grant(memory: Int, deadline: Int) -> Int;
+extern fn kplugin_grant_read(grant: Int, name: Ptr, name_len: Int, dir: Ptr, dir_len: Int, out: Ptr, cap: Int) -> Int;
+extern fn kplugin_grant_env(grant: Int, key: Ptr, key_len: Int, value: Ptr, value_len: Int) -> Int;
+extern fn kplugin_grant_drop(grant: Int) -> Int;
+extern fn kplugin_compile_job(bytes: Ptr, len: Int, most: Int, out: Ptr, cap: Int) -> Ptr;
+extern fn kplugin_instantiate_job(code: Int, grant: Int, out: Ptr, cap: Int) -> Ptr;
+extern fn kplugin_module_drop(code: Int) -> Int;
+extern fn kplugin_threads(which: Int) -> Int;
+extern fn kplugin_call_job(plugin: Int, export: Ptr, export_len: Int, args: Ptr, count: Int, out: Ptr, cap: Int) -> Ptr;
+extern fn kplugin_close(plugin: Int) -> Int;
+extern fn kplugin_printed_length(plugin: Int, stream: Int) -> Int;
+extern fn kplugin_printed_take(plugin: Int, stream: Int, into: Ptr, cap: Int) -> Int;
+extern fn kplugin_message_length(ticket: Int) -> Int;
+extern fn kplugin_message(ticket: Int, into: Ptr, cap: Int) -> Int;
+extern fn kplugin_instances() -> Int;
+
+// The runtime's: runs a job on a pool of threads named for it, so a plugin
+// running for its whole deadline holds one of this package's threads and
+// neither a scheduler worker nor one of the threads file reads use. Calls
+// the job's stop if this fiber is canceled while it waits; with `abandon`
+// 1, leaves the job to finish alone and answers at once.
+extern fn khora_blocking_foreign_in(pool: Ptr, pool_len: Int, threads: Int, abandon: Int, job: Ptr) -> Int;
+
+/// Why a plugin was not loaded, or a call into it did not answer.
+///
+/// **One case for each way the host can say no**, so a program can tell a
+/// plugin that misbehaved (`Trapped`, `Deadline`, `MemoryLimit`) from one it
+/// built wrong (`NotAModule`, `Refused`) and from a grant it got wrong
+/// (`BadGrant`). The text in a case is the host's explanation, for a person.
+derive(Show, Eq)
+pub type PluginError =
+  /// The grant cannot be enforced: a memory cap under one 64 KiB page, a
+  /// deadline under 10 ms, a directory this process cannot open, or a read
+  /// name that is not one plain path segment.
+  | BadGrant(why: String)
+  /// The grant names something this program may not reach itself: a
+  /// directory the manifest's `[permissions.fs] read` does not cover all of
+  /// (`dir/**`), or a variable outside its `[permissions] env`, given to
+  /// `pass_env`. A host cannot give a plugin more than it holds.
+  | NotHeld(what: String)
+  /// The bytes are not a WebAssembly module this host runs. A 64-bit memory
+  /// is refused here.
+  | NotAModule(why: String)
+  /// The module imports something outside the plugin world, or a function
+  /// in it with another signature. Refused before any of its code runs.
+  | Refused(why: String)
+  /// The plugin asked the host to read or write outside its own memory.
+  | HostRefused(why: String)
+  /// The call ran past the grant's deadline and was stopped.
+  | Deadline
+  /// The plugin's memory would have grown past the grant's cap.
+  | MemoryLimit
+  /// The module declares a table larger than a host allows.
+  | TableLimit
+  /// This process could not give the plugin what its grant allows -- the
+  /// address space for its memory, or a thread. Not the plugin's doing.
+  | OutOfResources(why: String)
+  /// The plugin trapped: an index out of bounds, an overflow, anything that
+  /// stops a native Khora program with status 134. `said` is what it
+  /// printed to standard error, which holds the trap's own sentence.
+  | Trapped(said: String)
+  /// The plugin exports no function by that name.
+  | NoSuchExport(name: String)
+  /// The export does not take and return `Int`s, or was given the wrong
+  /// number of them.
+  | WrongShape(why: String)
+  /// An earlier call stopped this plugin partway, leaving it unusable; load
+  /// a fresh one.
+  | Spent
+  /// The call or load was stopped because the fiber waiting for it was
+  /// canceled.
+  | Stopped
+  /// The plugin was closed: its scope ended, and it cannot be called again.
+  ///
+  /// A call in flight when the scope ends is stopped, and raises this too.
+  | Closed
+  /// The plugin was never loaded by the real host: one a test's handler
+  /// made with `Plugin::pretend`, handed to `PluginHost::real()`.
+  | NotLoaded
+  /// The module is larger than the grant allows compiling, `size` bytes
+  /// against `allowed`; nothing was compiled. See
+  /// `Grant::allowing_module_bytes`.
+  | TooLarge(size: Int, allowed: Int)
+  /// The host refused an argument it could not read: a module or text past
+  /// the host's size limits, or text that is not UTF-8.
+  | BadArgument
+  /// The host failed in a way it should not: a bug in the native library,
+  /// caught before it reached this program. `code` is what it answered.
+  | Internal(code: Int);
+
+impl PluginError {
+  /// The error a native code stands for, with the host's text for it.
+  ///
+  /// **Every code `libkhora_plugin_host` answers has its own line**, and the
+  /// native library's own tests read this function to hold the two to the
+  /// same table, so a failure added on that side cannot arrive here as
+  /// another one. A code not listed is `Internal`, which is the honest
+  /// answer to a library newer than this package.
+  pub fn of_code(code: Int, why: String) -> PluginError {
+    if code == -1 {
+      PluginError::BadGrant(why)
+    } else if code == -2 {
+      PluginError::NotAModule(why)
+    } else if code == -3 {
+      PluginError::Refused(why)
+    } else if code == -4 {
+      PluginError::HostRefused(why)
+    } else if code == -5 {
+      PluginError::Deadline
+    } else if code == -6 {
+      PluginError::MemoryLimit
+    } else if code == -7 {
+      PluginError::TableLimit
+    } else if code == -8 {
+      PluginError::OutOfResources(why)
+    } else if code == -9 {
+      PluginError::Trapped(why)
+    } else if code == -10 {
+      PluginError::NoSuchExport(why)
+    } else if code == -11 {
+      PluginError::WrongShape(why)
+    } else if code == -12 {
+      PluginError::Spent
+    } else if code == -13 {
+      PluginError::Stopped
+    } else if code == -20 {
+      PluginError::Closed
+    } else if code == -21 {
+      PluginError::BadArgument
+    } else {
+      PluginError::Internal(code)
+    }
+  }
+}
+
+/// One directory a plugin may read beneath, as paths starting `<name>/`.
+derive(Show, Eq)
+pub type Read = { pub name: String, pub dir: String };
+
+/// One environment variable a plugin is shown, with the value it sees.
+derive(Show, Eq)
+pub type Variable = { pub key: String, pub value: String };
+
+/// What one plugin instance may reach. Nothing else is reachable from it.
+///
+/// **A memory cap and a deadline are not optional**: a plugin with no
+/// deadline is one loop away from holding a thread for ever, and one with no
+/// cap can take the 4 GiB a WebAssembly memory addresses. Everything else is
+/// added: `read` for a directory, `env` for a variable. The host checks a
+/// grant when it loads the plugin, and refuses one it cannot enforce as
+/// `PluginError::BadGrant`.
+///
+/// **Built only by its own functions.** Every field is private to this
+/// module, so a program cannot write a `Grant` as a record, or change one
+/// with a record update, to hand a plugin a directory `read` would have
+/// refused: the only grants there are come from `limited` and the steps
+/// after it. Its parts are read with the methods of the same names, which
+/// is what a test's own `handler for PluginHost` looks at.
+derive(Show, Eq)
+pub type Grant = {
+  memory: Int,
+  deadline: Int,
+  most_bytes: Int,
+  reads: List<Read>,
+  variables: List<Variable>,
+};
+
+/// The largest module a grant lets the host compile unless
+/// `allowing_module_bytes` says otherwise: 16 MiB.
+fn default_module_bytes() -> Int {
+  16 * 1024 * 1024
+}
+
+impl Grant {
+  /// A grant of nothing but `memory` bytes and `deadline` milliseconds a
+  /// call, for a module of at most 16 MiB: every grant starts here.
+  pub fn limited(memory: Int, deadline: Int) -> Grant {
+    { memory: memory, deadline: deadline, most_bytes: default_module_bytes(), reads: List::Nil, variables: List::Nil }
+  }
+
+  /// The most memory the plugin may hold, in bytes; at least one 64 KiB page.
+  pub fn memory(self) -> Int {
+    self.memory
+  }
+
+  /// How long one call may run, in milliseconds; at least 10. Checked on a
+  /// 10 ms tick, so a call given `D` runs at least `D` and at most `D + 10`.
+  pub fn deadline(self) -> Int {
+    self.deadline
+  }
+
+  /// The largest module, in bytes, the host compiles under this grant.
+  pub fn module_bytes(self) -> Int {
+    self.most_bytes
+  }
+
+  /// The directories the plugin may read beneath, the latest granted first.
+  pub fn reads(self) -> List<Read> {
+    self.reads
+  }
+
+  /// The variables the plugin is shown, the latest given first.
+  pub fn variables(self) -> List<Variable> {
+    self.variables
+  }
+
+  /// The same grant, for a module of at most `bytes` bytes.
+  ///
+  /// **What the cap prevents: a load that costs more than anybody meant.**
+  /// Compiling is not under the memory cap or the deadline -- it happens
+  /// before the plugin runs -- and it cannot be interrupted once started:
+  /// Cranelift's time grows with the module's size and shape, from about
+  /// 2 s to over a minute for a 30 MB module. A load of a larger module is
+  /// refused as `PluginError::TooLarge` before anything is compiled. At most
+  /// 256 MiB; a cap outside 1 byte to 256 MiB is refused as `BadGrant` when
+  /// the grant is used.
+  pub fn allowing_module_bytes(self, bytes: Int) -> Grant {
+    { ..self, most_bytes: bytes }
+  }
+
+  /// The same grant, letting the plugin read beneath `dir` as `<name>/...`.
+  ///
+  /// **A host cannot grant what it does not hold.** The directory is asked
+  /// about through this program's own `FsRead`, so under the real one a
+  /// `dir` outside the manifest's `[permissions.fs] read` is refused here,
+  /// as `PluginError::NotHeld`, before any plugin loads -- `/etc` under a
+  /// grant of `data/**`, `data/../secret`, and a link in `data` that leads
+  /// out of it alike. What is asked is a path two levels below `dir`, so
+  /// the manifest has to grant the whole tree (`dir/**`), which is what a
+  /// plugin reading beneath `dir` can reach; `dir/*.txt` is not enough.
+  ///
+  /// `name` is one plain path segment, and is all the plugin learns: where
+  /// `dir` is on this machine stays here. The host opens `dir` itself and
+  /// resolves every path beneath it, so `..`, an absolute path and a
+  /// symbolic link leading out are refused by where the file is.
+  ///
+  /// What this does not close: the directory changing between this check
+  /// and the load that opens it -- a link replaced in between -- as for
+  /// `std::fs`.
+  pub fn read(self, name: String, dir: String) -> Grant
+    with { reads: FsRead }
+    raises PluginError
+  {
+    let held = attempt(fn () => reads.is_dir(join(join(dir, "khora-plugin-grant"), "beneath"))!);
+    match held {
+      Result::Ok(_) => (),
+      Result::Err(failure) => match Raised::only(failure) {
+        IoError::Denied(_) => raise PluginError::NotHeld(dir),
+        IoError::NotFound(_) => raise PluginError::BadGrant("`${dir}` cannot be read"),
+        IoError::Failed(_) => raise PluginError::BadGrant("`${dir}` cannot be read"),
+      },
+    };
+    { ..self, reads: List::Cons({ name: name, dir: dir }, self.reads) }
+  }
+
+  /// The same grant, showing the plugin `key` with `value`.
+  ///
+  /// The value is this one, never this process's own environment: a plugin
+  /// shown `HOME` sees what was written here.
+  pub fn env(self, key: String, value: String) -> Grant {
+    { ..self, variables: List::Cons({ key: key, value: value }, self.variables) }
+  }
+
+  /// The same grant, showing the plugin `key` with the value this program
+  /// sees for it, read now through this program's own `Env`.
+  ///
+  /// **A host cannot pass on what it may not read.** Under the real `Env`, a
+  /// variable outside the manifest's `[permissions] env` is refused here as
+  /// `PluginError::NotHeld(key)`, before any plugin loads. A variable that
+  /// is not set is not shown: the plugin sees it unset, as this program
+  /// does. The value is read once, when the grant is built; a later change
+  /// to the environment does not reach the plugin.
+  pub fn pass_env(self, key: String) -> Grant
+    with { env: Env }
+    raises PluginError
+  {
+    let read = attempt(fn () => env.variable(key)!);
+    match read {
+      Result::Ok(Option::Some(value)) => self.env(key, value),
+      Result::Ok(Option::None) => self,
+      Result::Err(failure) => match Raised::only(failure) {
+        EnvError::Denied(_) => raise PluginError::NotHeld(key),
+      },
+    }
+  }
+}
+
+/// One loaded plugin instance.
+///
+/// A handle: the instance lives in the host, which closes it when the scope
+/// it was loaded in ends. Cheap to copy, and every copy is the same
+/// instance; a call on one is a call on all.
+///
+/// **Only `load` makes one that reaches a plugin.** Its fields are private
+/// to this module and there is no constructor from a number, so code that
+/// holds a `PluginHost` but was never given a plugin cannot name one
+/// somebody else loaded -- one loaded under a grant it could not make. A
+/// test's own handler makes its plugins with `Plugin::pretend`, and the
+/// real host refuses those as `PluginError::NotLoaded`.
+derive(Show, Eq)
+pub type Plugin = { number: Int, real: Bool, turn: Turn };
+
+/// Whose turn it is to call one plugin: a channel holding one token while
+/// nobody is calling it.
+///
+/// **What this prevents: callers of a busy plugin holding threads while
+/// they wait.** A plugin runs one call at a time. Waiting on the native
+/// side, each later caller held one of the call pool's threads, polling,
+/// for as long as the call ahead of it ran -- so four callers of one
+/// spinning plugin held four threads. Here a caller waits for the token as
+/// a fiber, in the order it came, and a cancel ends the wait; only the
+/// caller holding the token is handed to a thread. Copies of a `Plugin`
+/// share it.
+type Turn = { channel: Channel<Int> };
+
+impl Show for Turn {
+  fn show(self) -> String { "Turn" }
+}
+
+impl Eq for Turn {
+  /// Every copy of one plugin shares its turn, and the plugin's number
+  /// already says which plugin it is.
+  fn eq(self, _other: Turn) -> Bool { true }
+}
+
+/// A turn with its one token in.
+fn fresh_turn() -> Turn {
+  let channel: Channel<Int> = Channel::bounded(1);
+  let _ = Channel::offer(channel, 1);
+  { channel: channel }
+}
+
+impl Plugin {
+  /// A plugin a `handler for PluginHost` of a test's own calls `number`.
+  ///
+  /// The real host never answers one of these: a call on it raises
+  /// `PluginError::NotLoaded`, and its output and errors are `""`, whatever
+  /// `number` is.
+  pub fn pretend(number: Int) -> Plugin {
+    { number: number, real: false, turn: fresh_turn() }
+  }
+
+  /// The number `Plugin::pretend` was given, for the handler that made it;
+  /// `0` for a plugin the real host loaded, whose number is the host's own.
+  pub fn number(self) -> Int {
+    if self.real { 0 } else { self.number }
+  }
+}
+
+/// Loading and calling plugins.
+///
+/// **An effect, so a test replaces it.** A library that hosts plugins takes
+/// a `PluginHost` from its caller and is tested with a handler that answers
+/// what the test needs, with no WebAssembly in the test at all. The program
+/// makes the real one, `PluginHost::real()`, which only the package being
+/// built may name.
+pub effect PluginHost {
+  /// Compiles `bytes` and instantiates it under `grant`, registering its
+  /// close with `held`: whatever ends `held` closes the instance.
+  ///
+  /// `held` is the handler's to register with and nothing else's. A handler
+  /// of a test's own may ignore it, or defer something of its own there to
+  /// see when a plugin would have been closed.
+  load: (Array<U8>, Grant, Region) -> Plugin raises PluginError,
+  /// Calls the export `name` with `args`, under the grant's deadline.
+  call: (Plugin, String, List<Int>) -> Int raises PluginError,
+  /// What the plugin printed to standard output since this was last asked.
+  output: (Plugin) -> String,
+  /// What the plugin printed to standard error since this was last asked.
+  errors: (Plugin) -> String,
+}
+
+impl PluginHost {
+  /// The real host: plugins run in this process, under wasmtime.
+  ///
+  /// **Only the package being built may make one**, as with every
+  /// capability that reaches the machine: a dependency's signature then has
+  /// to say `with { plugins: PluginHost }` to host anything.
+  ///
+  /// **Takes the `FsRead` in scope**, because the real host opens the
+  /// directories a grant names and has to be one that may read: before it
+  /// opens any, it asks `std::fs::real_path` whether the manifest's
+  /// `[permissions.fs] read` covers them, whatever `FsRead` handler a
+  /// grant's `read` was built under.
+  ///
+  /// Needs `libkhora_plugin_host` linked into the program; a program built
+  /// without it fails at the link, naming the first symbol it could not
+  /// find.
+  pub fn real() -> PluginHost with { reads: FsRead } {
+    hosting(reads)
+  }
+}
+
+/// The real host's handler, holding `files` for the manifest check.
+///
+/// **A value, not a requirement**, as `std::log`'s `json_using` holds its
+/// clock: an operation runs wherever the effect is performed, so the
+/// handler keeps the `FsRead` `PluginHost::real` was given.
+fn hosting(files: FsRead) -> PluginHost {
+  handler for PluginHost {
+    load: fn (bytes, grant, held) => loaded(bytes, grant, held, files)!,
+    call: fn (plugin, name, args) => called(plugin, name, args)!,
+    output: fn plugin => printed(plugin, 1),
+    errors: fn plugin => printed(plugin, 2),
+  }
+}
+
+/// Loads `bytes` as a plugin under `grant`, closed when the caller's scope
+/// ends.
+///
+/// ```khora
+/// import std::core::{Array, Scope};
+/// import plugin_host::host::{Grant, Plugin, PluginError, PluginHost, load};
+///
+/// fn sandboxed(bytes: Array<U8>) -> Plugin
+///   with { plugins: PluginHost, scope: Scope }
+///   raises PluginError
+/// {
+///   load(bytes, Grant::limited(16 * 1024 * 1024, 500))!
+/// }
+/// ```
+///
+/// **The close is registered before anything that can stop this fiber**, so
+/// a fiber canceled during a load does not leave the instance behind. A
+/// load is a cancellation point: a start function the module has is stopped
+/// within 10 ms of a cancel, and compiling, which is outside the grant, runs
+/// to its end first. Compiling costs time and memory with the module's size,
+/// about 2 s for 29 MiB; cap the size of bytes you did not build.
+pub fn load(bytes: Array<U8>, grant: Grant) -> Plugin
+  with { plugins: PluginHost, scope: Scope }
+  raises PluginError
+{
+  // The instance's close goes into `held`, and `held` into the caller's
+  // scope. Whichever way this ends -- a raise, a stop at the handoff, the
+  // scope ending -- the region's last reference goes and the instance is
+  // closed once.
+  let held = Region::open();
+  let plugin = plugins.load(bytes, grant, held)!;
+  scope.defer(keeping(held));
+  plugin
+}
+
+/// Calls `export` on `plugin` with `args` and answers what it returns.
+///
+/// An export is a `pub extern fn` of the plugin taking `Int`s and returning
+/// an `Int` or nothing; nothing comes back as `0`.
+///
+/// **Not on this fiber's worker.** The call runs on the package's own call
+/// pool, for up to the grant's deadline, while this fiber waits the way it
+/// would for a file read. **A cancellation point**: a fiber canceled while
+/// it waits stops the plugin within about 10 ms, and the call raises
+/// `PluginError::Stopped`, leaving the instance spent.
+pub fn call(plugin: Plugin, export: String, args: List<Int>) -> Int
+  with { plugins: PluginHost }
+  raises PluginError
+{
+  plugins.call(plugin, export, args)!
+}
+
+/// What `plugin` printed to standard output since this was last asked, and
+/// `""` for a plugin that was closed.
+///
+/// Kept by the host up to 1 MiB per stream; past that the text is cut and
+/// the cut marked.
+pub fn output(plugin: Plugin) -> String with { plugins: PluginHost } {
+  plugins.output(plugin)
+}
+
+/// What `plugin` printed to standard error since this was last asked. A
+/// trap's sentence is here as well as in `PluginError::Trapped`.
+pub fn errors(plugin: Plugin) -> String with { plugins: PluginHost } {
+  plugins.errors(plugin)
+}
+
+/// How many plugin instances this process holds: loaded, and not yet both
+/// closed and finished with their last call.
+///
+/// For a test that a program releases what it loads, cancellations
+/// included. Counts instances of the real host only.
+pub fn instances() -> Int {
+  kplugin_instances()
+}
+
+// ---------------------------------------------------------------------------
+// The real host
+// ---------------------------------------------------------------------------
+
+/// A finalizer that does nothing but hold `region` until it is dropped,
+/// which is what runs the region's own finalizers. See `load`.
+fn keeping(region: Region) -> () -> () {
+  fn () => { let _ = region; () }
+}
+
+/// The close of the instance numbered `number`, built in a function that
+/// calls no function value, so the closure has no entry check for a
+/// cancellation to stop it at.
+fn closing(number: Int) -> () -> () {
+  fn () => { let _ = kplugin_close(number); () }
+}
+
+/// The release of the grant numbered `grant`: a load uses a grant up, and
+/// this is for the ways out that never reach one.
+fn dropping(grant: Int) -> () -> () {
+  fn () => { let _ = kplugin_grant_drop(grant); () }
+}
+
+/// The release of the compiled module numbered `code`, as `dropping` is
+/// for a grant.
+fn dropping_module(code: Int) -> () -> () {
+  fn () => { let _ = kplugin_module_drop(code); () }
+}
+
+/// The message a failed native call left under `ticket`, or `""`.
+fn message(ticket: Int) -> String {
+  let length = kplugin_message_length(ticket);
+  if ticket <= 0 || length < 0 {
+    ""
+  } else {
+    let bytes: Array<U8> = Array::new(length, 0);
+    let copied = Array::with_data(bytes, fn (into, cap) => kplugin_message(ticket, into, cap));
+    if copied == length && Array::is_utf8(bytes) { String::from_bytes(bytes) } else { "" }
+  }
+}
+
+/// `code`, with the message under `ticket`, as the error to raise. A job
+/// the runtime let this fiber leave, because it was canceled, is `Stopped`.
+fn failure(code: Int, ticket: Int) -> PluginError {
+  if code == abandoned() {
+    PluginError::Stopped
+  } else {
+    PluginError::of_code(code, message(ticket))
+  }
+}
+
+/// What `khora_blocking_foreign_in` answers for a job its caller left:
+/// the runtime's `FOREIGN_ABANDONED`, the smallest `Int` plus one.
+fn abandoned() -> Int {
+  0 - 9223372036854775807
+}
+
+/// The pool compiles run on, `KHORA_PLUGIN_COMPILE_THREADS` threads (one
+/// unless set), and the one starts and calls run on.
+fn compiling() -> String { "khora-plugin-compile" }
+fn calling() -> String { "khora-plugin-call" }
+
+// **A job is made as the argument of `khora_blocking_foreign_in`, and
+// nowhere earlier.** From the moment a `kplugin_*_job` entry answers, the
+// job holds what it will use up -- the bytes, a compiled module, a grant,
+// or for a call the plugin itself -- and only the runtime releases it. A
+// function call is a point a canceled fiber can stop at, so a job made
+// first and handed on through a helper was left unreleased by a cancel
+// landing between the two; a call's job kept its plugin's instance alive
+// after the close, for good (1 run in 4 of 200 canceled loads and calls
+// left one). So the pool's name and size are found before the job is
+// made, and the job is made last, inside the innermost closure.
+
+/// The real `load`: the grant built on the host, the module compiled on
+/// the compile pool and instantiated on the call pool, the close
+/// registered in `held`.
+///
+/// **A cancel during the compile returns at once.** Compiling cannot be
+/// interrupted, so the runtime leaves it to finish on its thread and this
+/// raises `Stopped` straight away; what it made is dropped when it ends.
+///
+/// The next load waits for that thread, so the cost of an abandoned
+/// compile is still paid -- once, by the pool, not by the canceled fiber.
+fn loaded(bytes: Array<U8>, grant: Grant, held: Region, files: FsRead) -> Plugin raises PluginError {
+  let size = Array::length(bytes);
+  if grant.most_bytes < 1 || grant.most_bytes > 256 * 1024 * 1024 {
+    raise PluginError::BadGrant("a module cap of ${Int::to_string(grant.most_bytes)} bytes is not between 1 byte and 256 MiB")
+  };
+  if size > grant.most_bytes {
+    raise PluginError::TooLarge(size, grant.most_bytes)
+  };
+  // The grant holds the directories the host opened for it, and the
+  // compiled module its code. Both are used up by the instance; this
+  // region releases them on every way out that does not get that far, a
+  // cancel or a refused directory included.
+  let building = Region::open();
+  held_here(grant.reads, files)!;
+  let numbered = kplugin_grant(grant.memory, grant.deadline);
+  Region::defer(building, dropping(numbered));
+  let out: Array<Int> = Array::new(2, 0);
+  granting_reads(numbered, grant.reads, out)!;
+  granting_variables(numbered, grant.variables)!;
+  let turn = fresh_turn();
+  let compile_pool = compiling();
+  let compile_threads = kplugin_threads(1);
+  let compiled = Array::with_data(bytes, fn (from, length) =>
+    Array::with_data(out, fn (into, cap) =>
+      String::with_data(compile_pool, fn (pool, pool_length) =>
+        khora_blocking_foreign_in(pool, pool_length, compile_threads, 1,
+          kplugin_compile_job(from, length, grant.most_bytes, into, cap)))));
+  if compiled != 0 {
+    raise failure(compiled, Array::get(out, 1))
+  };
+  let code = Array::get(out, 0);
+  Region::defer(building, dropping_module(code));
+  let call_pool = calling();
+  let call_threads = kplugin_threads(2);
+  let status = Array::with_data(out, fn (into, cap) =>
+    String::with_data(call_pool, fn (pool, pool_length) =>
+      khora_blocking_foreign_in(pool, pool_length, call_threads, 0,
+        kplugin_instantiate_job(code, numbered, into, cap))));
+  if status == 0 {
+    // Straight after the call that made the instance, with nothing between
+    // that can stop: a comparison, an array read and a closure built by a
+    // function that calls none.
+    let number = Array::get(out, 0);
+    Region::defer(held, closing(number));
+    { number: number, real: true, turn: turn }
+  } else {
+    raise failure(status, Array::get(out, 1))
+  }
+}
+
+/// Refuses the first of `wanted` this program's manifest does not cover.
+///
+/// **The real host's own check, whatever `Grant::read` was told.** That
+/// asks the caller's `FsRead`, and a handler of the program's own answers
+/// it -- right for a test double, but not the manifest's answer. So before
+/// the host opens anything it asks `std::fs::real_path`, which answers from
+/// the manifest's `[permissions.fs] read` under any handler, for the same
+/// path `Grant::read` asks about. A directory it covers passes (that path
+/// names nothing, so `NotFound` is the answer for a covered one); one
+/// outside is `NotHeld`; one whose links cannot be followed is `BadGrant`.
+/// `files` is only the authority to ask, the `FsRead` `PluginHost::real`
+/// was made with.
+fn held_here(wanted: List<Read>, files: FsRead) -> () raises PluginError {
+  let mut rest = wanted;
+  let mut going = true;
+  while going {
+    match rest {
+      List::Nil => going = false,
+      List::Cons(read, more) => {
+        let probe = join(join(read.dir, "khora-plugin-grant"), "beneath");
+        match attempt(fn () => with { reads: files } { real_path(probe)! }) {
+          Result::Ok(_) => (),
+          Result::Err(failure) => match Raised::only(failure) {
+            IoError::NotFound(_) => (),
+            IoError::Denied(_) => raise PluginError::NotHeld(read.dir),
+            IoError::Failed(_) => raise PluginError::BadGrant("`${read.dir}` cannot be read"),
+          },
+        };
+        rest = more;
+      },
+    }
+  };
+  ()
+}
+
+/// Grants `reads` to the grant numbered `numbered`, or raises the first
+/// refusal.
+fn granting_reads(numbered: Int, reads: List<Read>, out: Array<Int>) -> () raises PluginError {
+  let mut rest = reads;
+  let mut going = true;
+  while going {
+    match rest {
+      List::Nil => going = false,
+      List::Cons(read, more) => {
+        let code = String::with_data(read.name, fn (name, name_length) =>
+          String::with_data(read.dir, fn (dir, dir_length) =>
+            Array::with_data(out, fn (into, cap) =>
+              kplugin_grant_read(numbered, name, name_length, dir, dir_length, into, cap))));
+        if code != 0 {
+          raise failure(code, Array::get(out, 0))
+        };
+        rest = more;
+      },
+    }
+  };
+  ()
+}
+
+/// Shows `variables` to the grant numbered `numbered`, or raises the first
+/// refusal.
+fn granting_variables(numbered: Int, variables: List<Variable>) -> () raises PluginError {
+  let mut rest = variables;
+  let mut going = true;
+  while going {
+    match rest {
+      List::Nil => going = false,
+      List::Cons(variable, more) => {
+        let code = String::with_data(variable.key, fn (key, key_length) =>
+          String::with_data(variable.value, fn (value, value_length) =>
+            kplugin_grant_env(numbered, key, key_length, value, value_length)));
+        if code != 0 {
+          raise failure(code, 0)
+        };
+        rest = more;
+      },
+    }
+  };
+  ()
+}
+
+/// `args` as an array, which is what crosses to the host.
+fn packed(args: List<Int>) -> Array<Int> {
+  let into: Array<Int> = Array::new(List::length(args), 0);
+  let mut rest = args;
+  let mut at = 0;
+  let mut going = true;
+  while going {
+    match rest {
+      List::Nil => going = false,
+      List::Cons(arg, more) => {
+        Array::set(into, at, arg);
+        at = at + 1;
+        rest = more;
+      },
+    }
+  };
+  into
+}
+
+/// The real `call`: on the call pool once it is this fiber's turn.
+///
+/// The turn is given back however this ends -- an answer, a raise, a
+/// cancel -- by the claim's abandon handler when the claim is let go.
+fn called(plugin: Plugin, export: String, args: List<Int>) -> Int raises PluginError {
+  if !plugin.real {
+    raise PluginError::NotLoaded
+  };
+  let turn = plugin.turn.channel;
+  match Channel::claim(turn, fn token => { let _ = Channel::offer(turn, token); }) {
+    Option::None => raise PluginError::Closed,
+    Option::Some(held) => {
+      let answer = calling_now(plugin.number, export, args)!;
+      let _ = held;
+      answer
+    },
+  }
+}
+
+/// One call of `export` on the plugin numbered `number`, on the call pool.
+fn calling_now(number: Int, export: String, args: List<Int>) -> Int raises PluginError {
+  let given = packed(args);
+  let out: Array<Int> = Array::new(2, 0);
+  let call_pool = calling();
+  let call_threads = kplugin_threads(2);
+  let status = Array::with_data(out, fn (into, cap) =>
+    String::with_data(export, fn (name, name_length) =>
+      Array::with_data(given, fn (from, count) =>
+        String::with_data(call_pool, fn (pool, pool_length) =>
+          khora_blocking_foreign_in(pool, pool_length, call_threads, 0,
+            kplugin_call_job(number, name, name_length, from, count, into, cap))))));
+  if status == 0 {
+    Array::get(out, 0)
+  } else {
+    raise failure(status, Array::get(out, 1))
+  }
+}
+
+/// What the plugin printed to `stream`, taken.
+fn printed(plugin: Plugin, stream: Int) -> String {
+  let length = if plugin.real { kplugin_printed_length(plugin.number, stream) } else { 0 };
+  if length <= 0 {
+    ""
+  } else {
+    let bytes: Array<U8> = Array::new(length, 0);
+    let taken = Array::with_data(bytes, fn (into, cap) => kplugin_printed_take(plugin.number, stream, into, cap));
+    if taken == length && Array::is_utf8(bytes) { String::from_bytes(bytes) } else { "" }
+  }
+}

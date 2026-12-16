@@ -411,6 +411,44 @@ fn note(line: String) -> () with { writes: FsWrite } raises IoError {
 No newline is added, because a caller appending a fragment did not ask for
 one. Add it yourself, as above.
 
+### real_path
+
+```khora
+pub fn real_path(path: String) -> String with { reads: FsRead } raises IoError
+```
+
+Where `path` leads: an absolute path with every symbolic link along it
+followed and every `.` and `..` resolved.
+
+```khora
+import std::fs::{FsRead, IoError, real_path};
+
+fn config_dir() -> String with { reads: FsRead } raises IoError {
+  real_path("config")!
+}
+```
+
+**Asked of the manifest, whatever handler is installed.** The answer is
+the machine's -- which file a name reaches -- and a check a handler
+could answer instead would tell any code holding a handler of its own
+where links lead outside what `[permissions.fs] read` grants. So this
+makes the same check `FsRead::real()` makes before a read, following
+links the same way, and `reads` is the authority to ask, as it is for
+`read_text`: a function that does not hold `FsRead` cannot learn where
+anything on disk is. Raises:
+
+- `Denied` when the manifest does not grant reading `path`, or where it
+  leads;
+- `Failed` when its links cannot be followed: a loop, or a directory
+  this process may not search;
+- `NotFound` when nothing is there. As with `FsRead::exists`, a file
+  that is there but cannot be opened counts as not there.
+
+What it costs: one `lstat` per component of the working directory and
+of `path`, and a `readlink` per link -- twice under a narrowed grant,
+once for the check and once for the answer. A link changed between the
+two is answered as it is at the second.
+
 ### chunk_size
 
 ```khora

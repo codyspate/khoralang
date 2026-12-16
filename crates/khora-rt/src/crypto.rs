@@ -334,7 +334,7 @@ pub unsafe extern "C" fn khora_crypto_hex_encode(data: *const u8, length: i64, o
     if into.len() != bytes.len() * 2 {
         super::fatal("std::crypto sized a hex buffer wrongly; this is a bug in std");
     }
-    for (pair, byte) in into.chunks_exact_mut(2).zip(bytes) {
+    for (pair, byte) in into.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 0x0f)];
     }
@@ -368,7 +368,7 @@ pub unsafe extern "C" fn khora_crypto_hex_decode(data: *const u8, length: i64, o
     if into.len() != text.len() / 2 {
         super::fatal("std::crypto sized a hex buffer wrongly; this is a bug in std");
     }
-    for (byte, pair) in into.iter_mut().zip(text.chunks_exact(2)) {
+    for (byte, pair) in into.iter_mut().zip(text.as_chunks::<2>().0) {
         match (nibble(pair[0]), nibble(pair[1])) {
             (Some(high), Some(low)) => *byte = (high << 4) | low,
             (None, _) | (_, None) => return -1,

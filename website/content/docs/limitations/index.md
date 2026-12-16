@@ -758,8 +758,11 @@ target — the Worker-facing pieces do not exist, and
 A **plugin** (`khora build --plugin`) is a wasm module that does reach its
 host: `FsRead`, `Env` and `Log` ask the host, which answers from what it
 granted that instance. It reads files and nothing else — no writes, no
-directory listing, no network and no processes — and a host is a Rust library
-that a Khora program cannot link yet. [Plugins](/docs/deployment/plugins/)
+directory listing, no network and no processes. A Khora program hosts one
+through the [`plugin_host`](/docs/packages/plugin-host/) package, which links
+a native library downloaded separately from each release; that library is
+built and tested for Linux, and a program hosting plugins on macOS or
+Windows links one built for that platform. [Plugins](/docs/deployment/plugins/)
 has the rest.
 
 ## Stability

@@ -15,11 +15,13 @@ it will behave differently now.
 ### Breaking
 
 - An `extern fn` whose name starts `khora_` names the runtime's own C
-  symbol, and outside the standard library only three may be declared, each
+  symbol, and outside the standard library only four may be declared, each
   with the runtime's signature: `extern fn khora_live_count() -> Int;`,
-  `extern fn khora_alloc_count() -> Int;` and
-  `extern fn khora_monotonic_millis() -> Int;`. Any other `extern fn khora_*`
-  is an error naming the three; one of them with another signature is an
+  `extern fn khora_alloc_count() -> Int;`,
+  `extern fn khora_monotonic_millis() -> Int;` and the foreign-job runner
+  `extern fn khora_blocking_foreign_in(pool: Ptr, pool_len: Int, threads:
+  Int, abandon: Int, job: Ptr) -> Int;`. Any other `extern fn khora_*`
+  is an error naming the four; one of them with another signature is an
   error showing the runtime's; a `pub extern fn` exported under the prefix is
   an error. A declaration at another signature compiled and called the
   runtime's function with arguments it does not read.
@@ -64,6 +66,9 @@ it will behave differently now.
   program that binds every interface. An entry with no address covers every
   address, so existing manifests grant what they did.
 
+- Building Khora from source takes Rust 1.97 or later. The workspace stated
+  1.85, which was wrong once the plugin host's sandbox, wasmtime 51, needed
+  1.97. Installed toolchains and programs built with them are unaffected.
 - Only the package being built may make a real capability. In a package that
   is a dependency of the build, naming `Clock::real`, `SecureRandom::real`,
   `Random::real`, `Env::real`, `FsRead::real`, `FsWrite::real`,
@@ -485,6 +490,14 @@ it will behave differently now.
 
 ### Security
 
+- The plugin host's sandbox was built on wasmtime 37, which has published
+  sandbox-escape advisories: Cranelift miscompiled guest heap accesses and
+  `br_table` jumps on aarch64 (GHSA-jhxm-h53p-jm7w, GHSA-mghf-wjfp-p5xm), a
+  bit-packing overflow miscompiled code (GHSA-897f-g5gm-fmxm), x86-64
+  `f64x2.splat` and `f64.copysign` loaded from outside the sandbox, and a
+  table allocation could panic the host. The host is built on wasmtime
+  51.0.1, past every fix. A plugin compiled by the old host ran with those
+  defects; nothing about building a plugin changes.
 - `[workspace.policy] process = [..]` capped nobody: any member could grant
   itself any program to run while the workspace root said only the listed
   members may. It is enforced (see Breaking).
@@ -882,6 +895,12 @@ it will behave differently now.
 - `std::net::socket::local_port(handle)`, the port a listening or connected
   socket is bound to, for both families; the port the operating system
   chose for a `listen_on(address, 0)`.
+- `std::fs::real_path(path)`, where a path leads with its links followed and
+  `.` and `..` resolved, as an absolute path, `with { reads: FsRead }`. The
+  manifest's `[permissions.fs] read` decides whatever `FsRead` handler is
+  installed: a path, or where it leads, outside the grant is `Denied`, a
+  link loop or an unsearchable directory `Failed`, and nothing there
+  `NotFound`. In a plugin it is always `Failed`.
 
 - What each dependency reaches is recorded in `khora.lock` and held there.
   Each `[[package]]` entry gains `reach`, a sorted list of the capabilities
@@ -936,10 +955,43 @@ it will behave differently now.
   instance reserves address space for its memory and 64 MiB of room to grow;
   and loading and calling leave the thread's alternate signal stack as they
   found it. Compiling a module is outside the grant, so a host caps the size
-  of what it loads. A Khora program cannot link the host yet. `khora-rt`
-  and `std` do not depend on it. Worker modules
+  of what it loads. `khora-rt`
+  and `std` do not depend on the host. Worker modules
   (`--target wasm32-unknown-unknown`) still import nothing. See
   `/docs/deployment/plugins`.
+- A Khora program hosts plugins, experimental, through the `plugin_host`
+  package (`/docs/packages/plugin-host`): `load(bytes, grant)`,
+  `call(plugin, export, args)`, `output` and `errors`, with every failure a
+  case of `PluginError`, which derives `Show` and `Eq`. Hosting is a
+  capability, `PluginHost`: only the program being built may make the real
+  one, a dependency that makes it is refused by `check` and `build`, and a
+  library's tests replace it with a `handler for PluginHost`. The real one,
+  `PluginHost::real()`, takes the `FsRead` in scope. A grant is
+  `Grant::limited(memory, deadline)` with `read(name, dir)`,
+  `env(key, value)` and `pass_env(key)`; `read` checks the directory through
+  the program's own `FsRead`, the real host checks it against the manifest
+  again when it loads, and `pass_env` reads through the program's own `Env`, so
+  a program cannot grant a plugin a directory its `[permissions.fs]` does
+  not cover, however the grant was built, or a variable its
+  `[permissions] env` does not list
+  (`PluginError::NotHeld`). A plugin is
+  closed when the scope it was loaded in ends, a canceled fiber included,
+  and a call another fiber is making on it then is stopped and raises
+  `PluginError::Closed`. Compiling runs on a pool of its own, one thread
+  unless `KHORA_PLUGIN_COMPILE_THREADS` says otherwise, and a load canceled
+  while it compiles returns at once; the grant's module cap,
+  `allowing_module_bytes`, 16 MiB unless raised, refuses a larger module
+  before compiling it (`PluginError::TooLarge`). Starting and calling
+  plugins run on another pool, `KHORA_PLUGIN_CALL_THREADS`, apart from the
+  blocking pool file reads use and from scheduler workers, and fibers
+  waiting for a busy plugin hold no thread. Canceling the waiting fiber
+  stops the plugin within about 10 ms, whatever its deadline. A `Plugin`
+  cannot be made from a number outside the package. The sandbox is a
+  native library attached to each release per target as
+  `khora-plugin-host-<version>-<triple>.tar.gz`, with a `BUILD-INFO.txt`
+  naming the Khora version and rustc that built it, which a hosting
+  program names in its own `[build] link`; the toolchain does not carry
+  it, and a program that hosts nothing links none of it.
 - Every release archive carries the WebAssembly runtime, in
   `targets/wasm32-unknown-unknown/`, so a released toolchain links
   `khora build --lib --target wasm32-unknown-unknown` with nothing set. It

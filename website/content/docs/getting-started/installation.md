@@ -257,7 +257,7 @@ The default installation lives under `~/.khora`. If you no longer want Khora ins
 
 Building from source is for contributing to Khora itself, testing compiler changes, or working on a platform without a published toolchain artifact. Application developers normally use the installer above.
 
-Requirements are Git, a current Rust toolchain, and LLVM 22.1.8 for native code generation.
+Requirements are Git, Rust 1.97 or later, and LLVM 22.1.8 for native code generation.
 
 ```bash
 git clone https://github.com/codyspate/khoralang.git

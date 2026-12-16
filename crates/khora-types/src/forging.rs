@@ -67,7 +67,7 @@ pub struct Constructor {
 /// (`khora-types/tests/forging.rs`, `every_constructor_in_std_is_decided`),
 /// which makes the author decide which side it is on rather than leaving it
 /// open by default.
-pub const CONSTRUCTORS: [Constructor; 8] = [
+pub const CONSTRUCTORS: [Constructor; 9] = [
     Constructor { module: "std::clock", effect: "Clock", label: "clock", functions: &["real"] },
     // `nonces`, not `random`: that is `Random`'s, and a function that needs
     // both -- `postgres`, which jitters its reconnects and signs a SCRAM
@@ -88,6 +88,12 @@ pub const CONSTRUCTORS: [Constructor; 8] = [
         label: "client",
         functions: &["real", "within", "bounded", "bounded_within"],
     },
+    // **Not `std`'s: the first package capability on the list.** Hosting a
+    // plugin runs somebody else's code in this process, and a library that
+    // does it says so in its row like one that dials out. The rule is by the
+    // module that declares the effect, so it holds for the `plugin_host`
+    // package wherever a program found it.
+    Constructor { module: "plugin_host::host", effect: "PluginHost", label: "plugins", functions: &["real"] },
 ];
 
 /// A `std` item a program imports to bind a port, and the functions of it

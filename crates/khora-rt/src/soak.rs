@@ -845,7 +845,7 @@ fn pin() -> Option<Restore> {
         }
         // The lowest CPU this process is already allowed, rather than CPU 0 --
         // which it may not be allowed at all under an affinity a runner set.
-        let one = allowed & allowed.wrapping_neg();
+        let one = allowed.isolate_lowest_one();
         // SAFETY: as above, with a mask that is a subset of `allowed`.
         let set = unsafe { SetProcessAffinityMask(GetCurrentProcess(), one) };
         if set == 0 { None } else { Some(allowed) }

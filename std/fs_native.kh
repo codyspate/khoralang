@@ -320,9 +320,53 @@ pub fn append_text(path: String, text: String) -> ()
   writes.append(path, String::bytes(text))!
 }
 
+/// Where `path` leads: an absolute path with every symbolic link along it
+/// followed and every `.` and `..` resolved.
+///
+/// ```khora
+/// import std::fs::{FsRead, IoError, real_path};
+///
+/// fn config_dir() -> String with { reads: FsRead } raises IoError {
+///   real_path("config")!
+/// }
+/// ```
+///
+/// **Asked of the manifest, whatever handler is installed.** The answer is
+/// the machine's -- which file a name reaches -- and a check a handler
+/// could answer instead would tell any code holding a handler of its own
+/// where links lead outside what `[permissions.fs] read` grants. So this
+/// makes the same check `FsRead::real()` makes before a read, following
+/// links the same way, and `reads` is the authority to ask, as it is for
+/// `read_text`: a function that does not hold `FsRead` cannot learn where
+/// anything on disk is. Raises:
+///
+/// - `Denied` when the manifest does not grant reading `path`, or where it
+///   leads;
+/// - `Failed` when its links cannot be followed: a loop, or a directory
+///   this process may not search;
+/// - `NotFound` when nothing is there. As with `FsRead::exists`, a file
+///   that is there but cannot be opened counts as not there.
+///
+/// What it costs: one `lstat` per component of the working directory and
+/// of `path`, and a `readlink` per link -- twice under a narrowed grant,
+/// once for the check and once for the answer. A link changed between the
+/// two is answered as it is at the second.
+pub fn real_path(path: String) -> String
+  with { reads: FsRead }
+  raises IoError
+{
+  allow_read(path)!;
+  match followed_path(path, through()) {
+    Option::None => raise IoError::Failed(path),
+    Option::Some(there) =>
+      if is_directory(there) || can_open(there) { there } else { raise IoError::NotFound(path) },
+  }
+}
+
 /// Refuses a path the manifest does not grant for reading.
 ///
-/// **Only the real handlers call this.** A double installed by a test is not
+/// **Only the real handlers call this**, and `real_path`, whose answer is
+/// the machine's under any handler. A double installed by a test is not
 /// subject to the manifest, and should not be: the grant is about what this
 /// program may do to the machine it runs on, and a test double touches no
 /// machine. Putting the check in `real()` rather than in the callers is what
@@ -332,7 +376,7 @@ pub fn append_text(path: String, text: String) -> ()
 /// them too: see `granted_followed` for what that closes and what it leaves,
 /// and [`allowed`] for which refusal is `Denied` and which `Failed`.
 fn allow_read(path: String) -> () raises IoError {
-  allowed(reach(fs_read(), path, through(), real_path), path)!
+  allowed(reach(fs_read(), path, through(), followed_path), path)!
 }
 
 /// Refuses a path the manifest does not grant for writing.
@@ -340,7 +384,7 @@ fn allow_read(path: String) -> () raises IoError {
 /// `follow_last` is [`through`] for an operation that opens the file and
 /// [`at_the_name`] for one that acts on the name itself.
 fn allow_write(path: String, follow_last: Bool) -> () raises IoError {
-  allowed(reach(fs_write(), path, follow_last, real_path), path)!
+  allowed(reach(fs_write(), path, follow_last, followed_path), path)!
 }
 
 /// The check's answer as `std::fs` reports it.
@@ -369,7 +413,7 @@ fn allowed(answer: Reach, path: String) -> () raises IoError {
 /// an error the caller had no reason to expect. A path the manifest does not
 /// grant is still `Denied`.
 fn probed(path: String) -> Bool raises IoError {
-  match reach(fs_read(), path, through(), real_path) {
+  match reach(fs_read(), path, through(), followed_path) {
     Reach::Inside => true,
     Reach::Outside => raise IoError::Denied(path),
     Reach::Unfollowable => false,
@@ -391,7 +435,7 @@ fn at_the_name() -> Bool { false }
 /// Asked once into a buffer sized for an ordinary path and, when the answer
 /// is longer, once more into one sized for that answer. The walk is done
 /// twice in that case, which a path longer than 4 KB pays and nothing else.
-fn real_path(path: String, follow_last: Bool) -> Option<String> {
+fn followed_path(path: String, follow_last: Bool) -> Option<String> {
   let first = real_into(path, follow_last, name_capacity());
   if first.length < 0 {
     Option::None

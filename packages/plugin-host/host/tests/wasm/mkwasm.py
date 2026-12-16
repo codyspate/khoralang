@@ -79,16 +79,17 @@ def table_grow(delta, times):
     return body + b"\xac\x0b"  # i64.extend_i32_s of the last answer
 
 
-def with_start():
-    """`go() -> i64` answering 7, and a start function (a `nop`) that runs at
-    instantiation: plugin code entered by `load`, before any call."""
+def with_start(start=b"\x00\x01\x0b"):
+    """`go() -> i64` answering 7, and a start function (by default a `nop`)
+    that runs at instantiation: plugin code entered by `load`, before any
+    call."""
     m = b"\0asm\x01\0\0\0"
     m += section(1, vec([b"\x60\x00\x00", b"\x60\x00\x01\x7e"]))
     m += section(3, vec([uleb(0), uleb(1)]))
     m += section(5, vec([b"\x00\x01"]))
     m += section(7, vec([name("memory") + b"\x02\x00", name("go") + b"\x00\x01"]))
     m += section(8, uleb(0))
-    start, go = b"\x00\x01\x0b", b"\x00\x42\x07\x0b"
+    go = b"\x00\x42\x07\x0b"
     m += section(10, vec([uleb(len(start)) + start, uleb(len(go)) + go]))
     return m
 
@@ -146,8 +147,14 @@ MODULES = {
     "grow_pages": module(GROW_PAGES, params=[I64]),
     "stale_refusal": module(STALE_REFUSAL, params=[I64]),
     "start": with_start(),
+    # A start function that loops for ever: a load only a deadline or a stop
+    # can end.
+    "start_spin": with_start(b"\x00\x03\x40\x0c\x00\x0b\x0b"),
     # A memory64 memory: indexed by i64, so not bounded at 4 GiB by its type.
     "memory64": module(b"\x42\x00\x0b", memory64=True),
+    # go(a, b, c, d) = a + b + c + d: more arguments than the host calls
+    # typed, so the general path.
+    "add4": module(b"\x20\x00\x20\x01\x7c\x20\x02\x7c\x20\x03\x7c\x0b", params=[I64, I64, I64, I64]),
 }
 
 for key, bytes_ in MODULES.items():

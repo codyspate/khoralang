@@ -1,0 +1,21 @@
+[package]
+name = "plugin_host"
+version.workspace = true
+# Offered for other people to depend on, like `postgres`: hosting a plugin is
+# a library a program opts into, never something `std` carries.
+publish = true
+
+# **The native half is not here, and not in the toolchain.** This package
+# declares `extern fn`s against `libkhora_plugin_host`, the static archive of
+# the Rust crate beside it (`host/`), which embeds wasmtime. A program that
+# depends on this package links that archive through its own root manifest:
+#
+#     [build]
+#     link = ["khora_plugin_host"]
+#     link-search = ["<where the release's archive was unpacked>"]
+#
+# `link` is read from the root package only, so this package cannot add the
+# line for its users -- the same arrangement as any package that binds a
+# native library. A program that depends on nothing here links nothing of
+# wasmtime. Under `default = "deny"`, a dependent also lists `plugin_host`
+# under `[permissions] extern`.

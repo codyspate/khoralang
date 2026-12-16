@@ -12,7 +12,8 @@
 //!
 //! **The table is what a program may declare**, not what the runtime has:
 //! [`RUNTIME_EXTERNS`] lists the symbols programs declare today, the
-//! allocation counters a leak check reads and the monotonic clock, with the
+//! allocation counters a leak check reads, the monotonic clock and the
+//! foreign-job runner the plugin host uses, with the
 //! signatures the runtime defines. `khora-types/tests/runtime_externs.rs`
 //! reads each entry against the runtime's own `extern "C"` definition, so a
 //! change to the runtime that the table does not follow fails a test rather
@@ -30,7 +31,7 @@
 //! editor and the MCP server declare, so this is the answer a program meets.
 //!
 //! What it costs: a string comparison per `extern fn` in a file that is not
-//! the standard library's, and a lookup in a three-entry table for the ones
+//! the standard library's, and a lookup in a four-entry table for the ones
 //! that start `khora_`. The `khora_host_` symbols are the plugin host's and
 //! have their own rule, which refuses every one of them.
 
@@ -105,12 +106,21 @@ impl RuntimeExtern {
 ///
 /// **Each is one a program declares today**, and none is a promise about the
 /// runtime's internals: the counters are what the documented leak check
-/// reads, and the clock is the one `packages/postgres` takes its deadlines
-/// from.
-pub const RUNTIME_EXTERNS: [RuntimeExtern; 3] = [
+/// reads, the clock is the one `packages/postgres` takes its deadlines
+/// from, and `khora_blocking_foreign_in` is how `packages/plugin-host` runs
+/// its native library's long work on a pool of its own without holding a
+/// scheduler worker, stopping it when the waiting fiber is canceled. It
+/// reaches no capability: what the job does is the native library's, and
+/// the package that declares it is the one that may.
+pub const RUNTIME_EXTERNS: [RuntimeExtern; 4] = [
     RuntimeExtern { name: "khora_live_count", params: &[], ret: Some(RuntimeValue::Int) },
     RuntimeExtern { name: "khora_alloc_count", params: &[], ret: Some(RuntimeValue::Int) },
     RuntimeExtern { name: "khora_monotonic_millis", params: &[], ret: Some(RuntimeValue::Int) },
+    RuntimeExtern {
+        name: "khora_blocking_foreign_in",
+        params: &[RuntimeValue::Ptr, RuntimeValue::Int, RuntimeValue::Int, RuntimeValue::Int, RuntimeValue::Ptr],
+        ret: Some(RuntimeValue::Int),
+    },
 ];
 
 /// The table entry for `name`.

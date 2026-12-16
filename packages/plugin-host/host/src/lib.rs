@@ -53,7 +53,9 @@
 
 #![deny(missing_docs, unsafe_code)]
 
-use std::collections::BTreeMap;
+pub mod ffi;
+
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +63,7 @@ use std::time::Duration;
 use cap_std::fs::Dir;
 use wasmtime::{
     Caller, Config, Engine, Extern, ExternType, Func, Instance, Linker, Module, ResourceLimiter,
-    Store, StoreLimits, StoreLimitsBuilder, Trap, Val, ValType,
+    Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc, Val, ValType,
 };
 
 /// The type of one value crossing the plugin boundary.
@@ -184,6 +186,9 @@ pub enum Error {
     WrongShape(String),
     /// An earlier call on this instance stopped it; load a fresh one.
     Spent,
+    /// The host asked the call or load to stop, through the [`Stop`] it was
+    /// given, and it did. A call stopped partway leaves the instance spent.
+    Stopped,
 }
 
 impl std::fmt::Display for Error {
@@ -201,6 +206,7 @@ impl std::fmt::Display for Error {
             Error::NoSuchExport(name) => write!(f, "the plugin exports no function `{name}`"),
             Error::WrongShape(why) => write!(f, "{why}"),
             Error::Spent => write!(f, "an earlier call stopped this plugin; load a fresh instance"),
+            Error::Stopped => write!(f, "the host stopped the plugin before it answered"),
         }
     }
 }
@@ -222,6 +228,40 @@ impl std::error::Error for HostRefusal {}
 
 fn refuse<T>(why: String) -> wasmtime::Result<T> {
     Err(wasmtime::Error::new(HostRefusal(why)))
+}
+
+/// What a host flips to end a plugin call or load from another thread.
+///
+/// **What this prevents: a caller that has given up waiting for a plugin
+/// for as long as its deadline.** A grant's deadline bounds a call, but a
+/// host whose own caller was canceled -- a request abandoned, a program
+/// shutting down -- has no reason to let a spinning plugin keep the thread
+/// for the rest of a 60 s deadline. A stop is seen on the same 10 ms tick the
+/// deadline is checked on, so a stopped call ends within about one tick.
+///
+/// Cloned freely; every clone is the same flag. Once stopped it stays
+/// stopped, so a stop that arrives before the call starts is not lost: the
+/// call answers [`Error::Stopped`] without running. Give each call a fresh
+/// one.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Stop {
+    /// A stop not yet asked for.
+    pub fn new() -> Stop {
+        Stop::default()
+    }
+
+    /// Asks whatever this was given to stop. Safe from any thread, and from
+    /// a signal handler's point of view one atomic store.
+    pub fn stop(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether [`Stop::stop`] has been called on this or any clone of it.
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// What one plugin instance may reach. Nothing else is reachable from it.
@@ -317,8 +357,51 @@ impl ResourceLimiter for Limits {
 struct State {
     grant: Grant,
     limits: Limits,
-    out: Vec<u8>,
-    err: Vec<u8>,
+    printed: Printed,
+    /// What the call or load in progress was given to be stopped by.
+    stop: Stop,
+    /// Ticks seen since the call or load in progress began.
+    elapsed: u64,
+    /// The ticks it may run: the grant's deadline, counted by [`tick`].
+    limit: u64,
+}
+
+/// A stop asked for through [`Stop`], carried out of the call as the error
+/// that ends it.
+#[derive(Debug)]
+struct StopAsked;
+
+impl std::fmt::Display for StopAsked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host stopped the plugin")
+    }
+}
+
+impl std::error::Error for StopAsked {}
+
+/// What happens on every 10 ms tick while a plugin runs: the deadline and
+/// the stop are both checked here.
+///
+/// **A deadline of one tick, renewed each tick, rather than a deadline of
+/// `limit` ticks set once.** wasmtime checks a store's deadline only against
+/// the engine's epoch, which every plugin of a [`Host`] shares, so the
+/// deadline cannot be brought forward from another thread for one plugin
+/// alone. Asking each tick is what lets a [`Stop`] end one call within a
+/// tick and leave the others alone. Counting `elapsed` against `limit` keeps
+/// the deadline what it was: `n + 1` ticks for a deadline of `n`. What it
+/// costs: one call of this per tick per running plugin, a load and a
+/// compare.
+fn tick(mut store: wasmtime::StoreHookState<'_, State>) -> wasmtime::Result<wasmtime::UpdateDeadline> {
+    let state = store.data_mut();
+    if state.stop.is_stopped() {
+        return Err(wasmtime::Error::new(StopAsked));
+    }
+    state.elapsed = state.elapsed.saturating_add(1);
+    if state.elapsed >= state.limit {
+        Ok(wasmtime::UpdateDeadline::Interrupt)
+    } else {
+        Ok(wasmtime::UpdateDeadline::Continue(1))
+    }
 }
 
 /// The plugin's own memory, or a refusal for a module that exports none.
@@ -470,6 +553,41 @@ fn fs_read(grant: &Grant, path: &str, into: &mut [u8]) -> Result<i64, i64> {
     Ok(i64::try_from(meta.len()).unwrap_or(FAILED))
 }
 
+/// What a plugin printed, kept per stream up to [`OUTPUT_LIMIT`].
+///
+/// **Apart from the instance, so it can be read while a call runs.** The
+/// instance is held by whichever thread is running a call into it, for up
+/// to the call's deadline; a host that wants the output so far, from
+/// another thread, would otherwise wait for the call. Clones share one
+/// buffer. Costs a lock per print, held for the copy.
+#[derive(Clone, Default)]
+pub struct Printed(Arc<std::sync::Mutex<Streams>>);
+
+/// The two buffers behind [`Printed`].
+#[derive(Default)]
+struct Streams {
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Printed {
+    /// The buffers, whoever panicked while holding them: a poisoned lock
+    /// here only means a print was cut short.
+    fn streams(&self) -> std::sync::MutexGuard<'_, Streams> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What the plugin printed to standard output since it was last taken.
+    pub fn take_output(&self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.streams().out)).into_owned()
+    }
+
+    /// What the plugin printed to standard error since it was last taken.
+    pub fn take_errors(&self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.streams().err)).into_owned()
+    }
+}
+
 /// Appends a plugin's text to one stream's buffer, up to [`OUTPUT_LIMIT`].
 fn keep(buffer: &mut Vec<u8>, text: &[u8]) {
     const CUT: &[u8] = b"\n[output cut: the plugin printed more than the host keeps]\n";
@@ -493,10 +611,10 @@ fn plugin_world(engine: &Engine) -> wasmtime::Result<Linker<State>> {
         "khora_host_print",
         |mut caller: Caller<'_, State>, ptr: i32, len: i32, stream: i32| -> wasmtime::Result<()> {
             let bytes = read_bytes(&mut caller, ptr, i64::from(len))?;
-            let state = caller.data_mut();
+            let mut streams = caller.data().printed.streams();
             match stream {
-                1 => keep(&mut state.out, &bytes),
-                2 => keep(&mut state.err, &bytes),
+                1 => keep(&mut streams.out, &bytes),
+                2 => keep(&mut streams.err, &bytes),
                 other => return refuse(format!("{other} is not a stream: 1 is output, 2 is error")),
             }
             Ok(())
@@ -615,6 +733,12 @@ pub struct Host {
     clock: Arc<Clock>,
 }
 
+/// A module [`Host::compile`] compiled and checked against the plugin
+/// world, for [`Host::instantiate_with_stop`]. Cheap to clone: the
+/// compiled code is shared, not copied.
+#[derive(Clone)]
+pub struct Compiled(Module);
+
 impl Host {
     /// A host with no plugins loaded.
     pub fn new() -> Result<Host, Error> {
@@ -686,8 +810,33 @@ impl Host {
     /// length before calling this; a Khora plugin is typically well under
     /// 1 MiB.
     pub fn load(&self, bytes: &[u8], grant: Grant) -> Result<Plugin, Error> {
+        self.load_with_stop(bytes, grant, &Stop::new())
+    }
+
+    /// [`Host::load`], ended early with [`Error::Stopped`] once `stop` is
+    /// stopped. Compiling is not interrupted; a start function is.
+    pub fn load_with_stop(&self, bytes: &[u8], grant: Grant, stop: &Stop) -> Result<Plugin, Error> {
+        let module = self.compile(bytes)?;
+        self.instantiate_with_stop(&module, grant, stop)
+    }
+
+    /// The first half of [`Host::load`]: compiles `bytes` and refuses any
+    /// import outside the plugin world, under no grant at all.
+    ///
+    /// **Cannot be stopped once started**: Cranelift gives no way in. A
+    /// caller that must not wait for it runs it where it can be left to
+    /// finish alone, and caps the length of what it compiles.
+    pub fn compile(&self, bytes: &[u8]) -> Result<Compiled, Error> {
         let module = Module::new(&self.engine, bytes).map_err(|e| Error::NotAModule(format!("{e:#}")))?;
         check_imports(&module)?;
+        Ok(Compiled(module))
+    }
+
+    /// The second half of [`Host::load`]: instantiates `module` under
+    /// `grant`, running its start function, if it has one, under the grant's
+    /// deadline; ended early with [`Error::Stopped`] once `stop` is.
+    pub fn instantiate_with_stop(&self, module: &Compiled, grant: Grant, stop: &Stop) -> Result<Plugin, Error> {
+        let module = &module.0;
         let limits = Limits {
             // A grow past either limit answers -1 to the plugin, as
             // `memory.grow` and `table.grow` are specified to; it is never an
@@ -702,10 +851,9 @@ impl Host {
             refused: false,
             refused_table: false,
         };
-        // A deadline too long to count saturates, rather than wrapping to
-        // some short one -- and saturates at `NEVER`, not `u64::MAX`:
-        // wasmtime adds the count to the current epoch, and a sum that wraps
-        // is a deadline already past.
+        // A deadline too long to count saturates at `NEVER`, rather than
+        // wrapping to some short one: `tick` counts up to it one tick at a
+        // time, and `NEVER` is a count no process lives to reach.
         //
         // **One tick more than the deadline holds**, so that it is never
         // early. The clock ticks out of phase with the call, and its first
@@ -714,15 +862,27 @@ impl Host {
         // for at least `D` and at most one tick (10 ms) past it.
         let ticks = u64::try_from(grant.deadline.as_millis().div_ceil(TICK.as_millis()))
             .map_or(NEVER, |ticks| ticks.saturating_add(1).min(NEVER));
-        let mut store = Store::new(&self.engine, State { grant, limits, out: Vec::new(), err: Vec::new() });
+        let state = State {
+            grant,
+            limits,
+            printed: Printed::default(),
+            stop: stop.clone(),
+            elapsed: 0,
+            limit: ticks,
+        };
+        let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
         // The deadline covers instantiation too: a module's start function
-        // is plugin code.
-        store.set_epoch_deadline(ticks);
+        // is plugin code. So does a stop.
+        store.epoch_deadline_callback(tick);
+        store.set_epoch_deadline(1);
+        if stop.is_stopped() {
+            return Err(Error::Stopped);
+        }
         // A start function is this thread's first entry into wasm as much as
         // a call is; see `AlternateStack`.
         let alternate = AlternateStack::kept();
-        let instantiated = self.linker.instantiate(&mut store, &module);
+        let instantiated = self.linker.instantiate(&mut store, module);
         drop(alternate);
         let instance = match instantiated {
             Ok(instance) => instance,
@@ -741,10 +901,11 @@ impl Host {
                     | Error::NoSuchExport(why)
                     | Error::WrongShape(why) => Error::Refused(why),
                     Error::Spent => Error::Spent,
+                    Error::Stopped => Error::Stopped,
                 });
             }
         };
-        Ok(Plugin { store, instance, ticks, spent: false, _clock: self.clock.clone() })
+        Ok(Plugin { store, instance, ticks, spent: false, exports: HashMap::new(), _clock: self.clock.clone() })
     }
 }
 
@@ -764,6 +925,9 @@ fn classify(e: wasmtime::Error, store: &mut Store<State>) -> Error {
     if let Some(refusal) = e.downcast_ref::<HostRefusal>() {
         return Error::HostRefused(refusal.0.clone());
     }
+    if e.downcast_ref::<StopAsked>().is_some() {
+        return Error::Stopped;
+    }
     if e.downcast_ref::<Trap>().is_none() {
         if refused_table {
             return Error::TableLimit;
@@ -777,7 +941,10 @@ fn classify(e: wasmtime::Error, store: &mut Store<State>) -> Error {
         // The runtime traps when the allocator is refused a page; the cap
         // is the cause, and the trap is how it surfaced.
         Some(_) if refused_memory => Error::MemoryLimit,
-        Some(trap) => Error::Trapped { trap: trap.to_string(), output: String::from_utf8_lossy(&store.data().err).into_owned() },
+        Some(trap) => {
+            let output = String::from_utf8_lossy(&store.data().printed.streams().err).into_owned();
+            Error::Trapped { trap: trap.to_string(), output }
+        }
         None if refused_memory => Error::MemoryLimit,
         None => Error::Refused(format!("{e:#}")),
     }
@@ -869,8 +1036,66 @@ pub struct Plugin {
     instance: Instance,
     ticks: u64,
     spent: bool,
+    /// Every export called so far, looked up and shape-checked once.
+    ///
+    /// **What this saves**: a lookup by name in the instance and two `Vec`s
+    /// of its type on every call, which the design prototype measured as a
+    /// large part of a 210 ns call. Costs one entry per distinct name
+    /// called; a name that is not exported, or has the wrong shape, is not
+    /// kept, so a plugin's caller cannot grow it with names that fail.
+    exports: HashMap<String, Export>,
     /// Keeps the deadline clock running while this plugin lives.
     _clock: Arc<Clock>,
+}
+
+/// An export already found and checked, in the form it is called in.
+///
+/// **Typed for the shapes plugins have**, up to three `Int`s in and one
+/// out: a `TypedFunc` call passes its arguments in registers, with no
+/// `Val`s to build and no type check, which wasmtime made once when the
+/// export was kept. Any other shape the host calls -- more arguments, or
+/// nothing returned -- goes through `Func::call`, as every call did before.
+#[derive(Clone)]
+enum Export {
+    Answers0(TypedFunc<(), i64>),
+    Answers1(TypedFunc<i64, i64>),
+    Answers2(TypedFunc<(i64, i64), i64>),
+    Answers3(TypedFunc<(i64, i64, i64), i64>),
+    Untyped { func: Func, takes: usize, returns: bool },
+}
+
+impl Export {
+    /// How many `Int`s the export takes.
+    fn takes(&self) -> usize {
+        match self {
+            Export::Answers0(_) => 0,
+            Export::Answers1(_) => 1,
+            Export::Answers2(_) => 2,
+            Export::Answers3(_) => 3,
+            Export::Untyped { takes, .. } => *takes,
+        }
+    }
+
+    /// Calls it with `args`, whose length is [`Export::takes`].
+    fn call(&self, store: &mut Store<State>, args: &[i64]) -> wasmtime::Result<i64> {
+        match (self, args) {
+            (Export::Answers0(f), []) => f.call(store, ()),
+            (Export::Answers1(f), [a]) => f.call(store, *a),
+            (Export::Answers2(f), [a, b]) => f.call(store, (*a, *b)),
+            (Export::Answers3(f), [a, b, c]) => f.call(store, (*a, *b, *c)),
+            (Export::Untyped { func, returns, .. }, args) => {
+                let given: Vec<Val> = args.iter().map(|a| Val::I64(*a)).collect();
+                let mut answer = [Val::I64(0)];
+                let answer = if *returns { &mut answer[..] } else { &mut answer[..0] };
+                func.call(store, &given, answer)?;
+                Ok(answer.first().and_then(Val::i64).unwrap_or(0))
+            }
+            // The count is checked against `takes` before any call.
+            (Export::Answers0(_) | Export::Answers1(_) | Export::Answers2(_) | Export::Answers3(_), _) => {
+                unreachable!("an argument count was not checked")
+            }
+        }
+    }
 }
 
 impl Plugin {
@@ -879,13 +1104,51 @@ impl Plugin {
     /// An export is a `pub extern fn` taking `Int`s and returning an `Int`
     /// or nothing; nothing comes back as `0`.
     pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, Error> {
+        self.call_with_stop(name, args, &Stop::new())
+    }
+
+    /// [`Plugin::call`], ended early with [`Error::Stopped`] once `stop` is
+    /// stopped: at once if it already is, and otherwise within about one
+    /// 10 ms tick, as the deadline is. A call stopped partway leaves the
+    /// instance spent, as any stopped call does; one stopped before it
+    /// started does not.
+    pub fn call_with_stop(&mut self, name: &str, args: &[i64], stop: &Stop) -> Result<i64, Error> {
         if self.spent {
             return Err(Error::Spent);
         }
-        let func: Func = self
-            .instance
-            .get_func(&mut self.store, name)
-            .ok_or_else(|| Error::NoSuchExport(name.to_string()))?;
+        if stop.is_stopped() {
+            return Err(Error::Stopped);
+        }
+        let export = self.export(name)?;
+        if export.takes() != args.len() {
+            return Err(Error::WrongShape(format!("`{name}` takes {} argument(s) and was given {}", export.takes(), args.len())));
+        }
+        // What stopped an earlier call that the plugin survived -- a grow
+        // it was refused and handled -- says nothing about this one.
+        let state = self.store.data_mut();
+        state.limits.refused = false;
+        state.limits.refused_table = false;
+        state.stop = stop.clone();
+        state.elapsed = 0;
+        self.store.set_epoch_deadline(1);
+        let _alternate = AlternateStack::kept();
+        match export.call(&mut self.store, args) {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                self.spent = true;
+                Err(classify(e, &mut self.store))
+            }
+        }
+    }
+
+    /// The export `name`, from [`Plugin::exports`] or looked up, checked and
+    /// kept there.
+    fn export(&mut self, name: &str) -> Result<Export, Error> {
+        if let Some(known) = self.exports.get(name) {
+            return Ok(known.clone());
+        }
+        let func: Func =
+            self.instance.get_func(&mut self.store, name).ok_or_else(|| Error::NoSuchExport(name.to_string()))?;
         let ty = func.ty(&self.store);
         let params: Vec<ValType> = ty.params().collect();
         let results: Vec<ValType> = ty.results().collect();
@@ -894,35 +1157,54 @@ impl Plugin {
         if !all_i64 || !result_ok {
             return Err(Error::WrongShape(format!("`{name}` is {ty}, and an export a host calls takes and returns Ints")));
         }
-        if params.len() != args.len() {
-            return Err(Error::WrongShape(format!("`{name}` takes {} argument(s) and was given {}", params.len(), args.len())));
-        }
-        let given: Vec<Val> = args.iter().map(|a| Val::I64(*a)).collect();
-        let mut answer = vec![Val::I64(0); results.len()];
-        // What stopped an earlier call that the plugin survived -- a grow
-        // it was refused and handled -- says nothing about this one.
-        let limits = &mut self.store.data_mut().limits;
-        limits.refused = false;
-        limits.refused_table = false;
-        self.store.set_epoch_deadline(self.ticks);
-        let _alternate = AlternateStack::kept();
-        match func.call(&mut self.store, &given, &mut answer) {
-            Ok(()) => Ok(answer.first().and_then(Val::i64).unwrap_or(0)),
-            Err(e) => {
-                self.spent = true;
-                Err(classify(e, &mut self.store))
-            }
+        let takes = params.len();
+        let typed = |store: &Store<State>| -> wasmtime::Result<Export> {
+            Ok(match (takes, results.len()) {
+                (0, 1) => Export::Answers0(func.typed(store)?),
+                (1, 1) => Export::Answers1(func.typed(store)?),
+                (2, 1) => Export::Answers2(func.typed(store)?),
+                (3, 1) => Export::Answers3(func.typed(store)?),
+                _ => Export::Untyped { func, takes, returns: !results.is_empty() },
+            })
+        };
+        // The shape was checked above, so `typed` cannot refuse it; were it
+        // to, the export is still callable the general way.
+        let export = typed(&self.store).unwrap_or(Export::Untyped { func, takes, returns: !results.is_empty() });
+        self.exports.insert(name.to_string(), export.clone());
+        Ok(export)
+    }
+
+    /// How many exports this plugin has kept, for the test that a call
+    /// does not look its export up twice.
+    #[cfg(test)]
+    fn exports_kept(&self) -> usize {
+        self.exports.len()
+    }
+
+    /// Whether the export `name` was kept typed, for the test that the
+    /// common shapes skip `Func::call`.
+    #[cfg(test)]
+    fn kept_typed(&self, name: &str) -> bool {
+        match self.exports.get(name) {
+            Some(Export::Answers0(_) | Export::Answers1(_) | Export::Answers2(_) | Export::Answers3(_)) => true,
+            Some(Export::Untyped { .. }) | None => false,
         }
     }
 
     /// What the plugin printed to standard output, taken.
     pub fn take_output(&mut self) -> String {
-        String::from_utf8_lossy(&std::mem::take(&mut self.store.data_mut().out)).into_owned()
+        self.store.data().printed.take_output()
     }
 
     /// What the plugin printed to standard error, taken.
     pub fn take_errors(&mut self) -> String {
-        String::from_utf8_lossy(&std::mem::take(&mut self.store.data_mut().err)).into_owned()
+        self.store.data().printed.take_errors()
+    }
+
+    /// What the plugin prints, readable from another thread while a call
+    /// runs on this one.
+    pub fn printed(&self) -> Printed {
+        self.store.data().printed.clone()
     }
 
     /// How many 10 ms ticks each call may run before it is stopped.
@@ -1012,5 +1294,38 @@ mod tests {
         assert!(checked_range(-1, 2, 1 << 20).is_err(), "a pointer is read unsigned: 0xffffffff");
         assert!(checked_range(0, -1, 1 << 20).is_err());
         assert!(checked_range(-1, i64::MAX, 1 << 20).is_err());
+    }
+
+    /// **An export is looked up once, not on every call.** What this
+    /// prevents: each call paying a lookup by name and its type's
+    /// introspection. A name that fails is not kept, so callers cannot grow
+    /// the table with names a plugin does not have.
+    #[test]
+    fn an_export_is_looked_up_once() {
+        let bytes = include_bytes!("../tests/wasm/seven.wasm").to_vec();
+        let host = super::Host::new().expect("a host");
+        let grant = super::Grant::new(1 << 20, std::time::Duration::from_secs(1)).expect("a grant");
+        let mut plugin = host.load(&bytes, grant).expect("loads");
+        assert_eq!(plugin.call("go", &[]).expect("answers"), 7);
+        assert_eq!(plugin.call("go", &[]).expect("answers"), 7);
+        assert_eq!(plugin.exports_kept(), 1, "the export was not kept");
+        assert!(plugin.call("missing", &[]).is_err());
+        assert!(plugin.call("go", &[1]).is_err(), "a kept export still checks its arguments");
+        assert_eq!(plugin.exports_kept(), 1, "a name that failed was kept");
+        assert!(plugin.kept_typed("go"), "a no-argument export answering an Int is called typed");
+    }
+
+    /// **An export with more arguments than the host calls typed still
+    /// answers**, through the general path, and is kept too.
+    #[test]
+    fn an_export_with_four_arguments_answers() {
+        let bytes = include_bytes!("../tests/wasm/add4.wasm").to_vec();
+        let host = super::Host::new().expect("a host");
+        let grant = super::Grant::new(1 << 20, std::time::Duration::from_secs(1)).expect("a grant");
+        let mut plugin = host.load(&bytes, grant).expect("loads");
+        assert_eq!(plugin.call("go", &[1, 2, 3, 4]).expect("answers"), 10);
+        assert_eq!(plugin.call("go", &[10, 20, 30, 40]).expect("answers"), 100);
+        assert!(!plugin.kept_typed("go"));
+        assert!(plugin.call("go", &[1, 2, 3]).is_err(), "three arguments for four");
     }
 }

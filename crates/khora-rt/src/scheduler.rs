@@ -1608,7 +1608,7 @@ fn next(
     // worker's queue waits up to about sixty turns on each other worker. And
     // it needs one worker whose thread is not blocked: with one worker, or
     // every worker blocked on the same lock, nothing is left to steal.
-    if *turn % GLOBAL_INTERVAL == 0 {
+    if turn.is_multiple_of(GLOBAL_INTERVAL) {
         if let Some(task) = shared.queued.lock().expect("the shared queue").pop_front() {
             return Some(task);
         }
