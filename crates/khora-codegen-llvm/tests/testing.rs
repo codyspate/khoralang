@@ -303,9 +303,11 @@ test \"c passes\" {{ assert(2 == 2); }}
             "the trap's sentence, with the test's name:\n{said}"
         );
         // Where, when the suite was built with line tables (the default
-        // profile): the trap's own line, under the sentence.
+        // profile): the trap's own line, under the sentence, and its column
+        // after it -- except on Windows, whose line tables carry no column.
         if located {
-            assert!(ran.err.contains(&format!("main.kh:{line}:")), "where, line {line}:\n{said}");
+            let at = if cfg!(windows) { format!("main.kh:{line}\n") } else { format!("main.kh:{line}:") };
+            assert!(ran.err.contains(&at), "where, line {line}:\n{said}");
         }
         assert!(!ran.err.contains("this ended the test run"), "nothing ended:\n{said}");
         assert!(!ran.err.contains("(contained; the fiber continues)"), "a test's trap is not a server's:\n{said}");

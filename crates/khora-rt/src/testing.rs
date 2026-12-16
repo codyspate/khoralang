@@ -476,7 +476,9 @@ static WRITERS: AtomicUsize = AtomicUsize::new(0);
 static ENDING: AtomicBool = AtomicBool::new(false);
 
 /// The sentence a `run_ended` event gives for a fault the runtime reports
-/// from its signal handler, where nothing can be formatted.
+/// from its signal handler, where nothing can be formatted. Unix only: the
+/// Windows handler writes no event (see `stack.rs`).
+#[cfg(unix)]
 pub(crate) const STACK_SENTENCE: &str =
     "the stack ran out, or the runtime touched memory that is not the program's";
 

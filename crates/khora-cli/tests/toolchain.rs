@@ -94,6 +94,43 @@ fn link(w: &World, version: &str) {
 /// The version this test binary's `khora` reports itself as.
 const RUNNING: &str = env!("CARGO_PKG_VERSION");
 
+/// **Linking a version again puts a new file there, not the old one
+/// rewritten.** The registered executable has run when it is linked over, and
+/// runs again after; where the platform says, it is another inode, and the
+/// directory holds nothing else.
+///
+/// What it prevents: macOS kills a process whose signed executable was
+/// rewritten in place, at start and with nothing written; `link` copied onto
+/// the executable already registered.
+#[test]
+fn linking_a_version_again_replaces_the_executable() {
+    let w = world(None);
+    link(&w, "0.99.0");
+    let bin = w.home.join("toolchains").join("0.99.0").join("bin");
+    let exe = bin.join(if cfg!(windows) { "khora.exe" } else { "khora" });
+    let (ok, first) = run(&w, &exe, &w.home, &["--version"]);
+    assert!(ok, "the linked toolchain runs: {first}");
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&exe).expect("the linked executable").ino()
+    };
+    link(&w, "0.99.0");
+    let (ok, again) = run(&w, &exe, &w.home, &["--version"]);
+    assert!(ok, "and runs after it is linked again: {again}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = std::fs::metadata(&exe).expect("the linked executable").ino();
+        assert_ne!(before, after, "a new file, not the old one rewritten");
+    }
+    let names: Vec<String> = std::fs::read_dir(&bin)
+        .expect("the bin directory")
+        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names.len(), 1, "nothing left beside it: {names:?}");
+}
+
 /// **A project with no pin is refused, and told what to write.**
 ///
 /// This used to be `with_no_pin_the_running_toolchain_is_used`, and the

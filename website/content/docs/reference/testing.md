@@ -158,9 +158,10 @@ test c ... ok
 ```
 
 The `khora:` line names the test and the trap. The `at` line is where the
-trap happened, which needs the line tables a debug build carries: under
-`KHORA_PROFILE=release` or `KHORA_DEBUG=0` the sentence is printed alone, and
-`KHORA_BACKTRACE=1` adds the whole backtrace.
+trap happened, as file, line and column; on Windows, whose line tables carry
+no column, as file and line. It needs the line tables a debug build carries:
+under `KHORA_PROFILE=release` or `KHORA_DEBUG=0` the sentence is printed
+alone, and `KHORA_BACKTRACE=1` adds the whole backtrace.
 
 A trap the runner takes this way does not count against the trap budget
 (`KHORA_TRAP_BUDGET`, see [Traps](./traps/#containing-a-trap-with-contain)). The
@@ -290,6 +291,12 @@ writing at that moment is reported with what could be read without waiting,
 which can be nothing. On Windows, a test that runs out of stack ends the run
 with no `run_ended` event; the tests with no result are then in no event, and
 `junit` reports each as an `error`.
+
+A test executable that ends some way the runtime never ends it — killed by
+the operating system, say, which nothing inside the process can see coming
+— has written no event about it. In every format, `khora test` then adds one
+line to standard error naming how it ended, such as `ended with signal: 9
+(SIGKILL)`.
 
 In a workspace, each member's run is its own `run_started` to `run_finished`
 or `run_ended`, in member order, and the `== test <member>` lines go to

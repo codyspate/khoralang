@@ -1961,12 +1961,14 @@ fn test_reported(
     command.args(["--format", "json"]).stderr(Stdio::inherit());
     if !read_events {
         let status = command.status().with_context(|| format!("running {}", target.display()))?;
+        say_an_unreported_ending(&target, status);
         return Ok(test_report::Suite::streamed(name, status.success(), &status.to_string()));
     }
     let ran = command
         .stdout(Stdio::piped())
         .output()
         .with_context(|| format!("running {}", target.display()))?;
+    say_an_unreported_ending(&target, ran.status);
     let status = ran.status.to_string();
     let suite = test_report::Suite::from_events(name, &String::from_utf8_lossy(&ran.stdout), &status);
     // A clean report from a process that failed anyway: the status is the
@@ -2083,7 +2085,54 @@ fn harness(
     let status = harness_command(&target, filter)
         .status()
         .with_context(|| format!("running {}", target.display()))?;
+    say_an_unreported_ending(&target, status);
     Ok(status.success())
+}
+
+/// Says on stderr how a harness ended, when it ended some way the runtime
+/// never ends it and so could not have said anything itself.
+///
+/// **What it prevents: a red run with both streams empty.** The runtime ends a
+/// run by exiting 0, 1, 2 or 134, or by dying of the stack overflow it has
+/// just reported; anything else -- a `SIGKILL` from an out-of-memory killer or
+/// an operating system that refused the executable, an abort inside a C
+/// library -- came from outside, and nothing in the process wrote a word.
+///
+/// It costs a status check per run. It cannot say *who* killed the process,
+/// only how it ended.
+#[cfg(feature = "llvm")]
+fn say_an_unreported_ending(target: &Path, status: std::process::ExitStatus) {
+    /// `STATUS_STACK_OVERFLOW`, which the runtime's handler reports first.
+    #[cfg(windows)]
+    const OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+    let reported = match status.code() {
+        Some(0 | 1 | 2 | 134) => true,
+        #[cfg(windows)]
+        Some(OVERFLOW) => true,
+        Some(_) => false,
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                // Numbered here rather than through `libc`, which this crate
+                // does not otherwise need: `SIGSEGV` is 11 everywhere, and
+                // `SIGBUS` 7 on Linux and 10 on macOS and the BSDs. `SIGINT`
+                // is a person pressing Ctrl-C, who knows how it ended.
+                const SIGINT: i32 = 2;
+                const SIGSEGV: i32 = 11;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const SIGBUS: i32 = 7;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const SIGBUS: i32 = 10;
+                matches!(status.signal(), Some(SIGSEGV | SIGBUS | SIGINT))
+            }
+            #[cfg(not(unix))]
+            false
+        }
+    };
+    if !reported {
+        eprintln!("khora: {} ended with {status}, which it could not report", target.display());
+    }
 }
 
 /// The harness executable, started with the filter on its command line.

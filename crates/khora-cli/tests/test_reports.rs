@@ -420,6 +420,24 @@ fn json_accounts_for_every_test_when_the_run_ends_early() {
                         .collect()
                 };
                 let (a, b, c) = (about("a passes"), about("b ends the run"), about("c"));
+                // **Windows reports a stack overflow on stderr only.** Its
+                // handler runs on the overflowed stack in what the system
+                // keeps back, which is no room to write a report from, so the
+                // stream stops where the overflow happened: the test that ran
+                // out and every test after it have no event. Everything else
+                // below holds there as it does elsewhere.
+                if cfg!(windows) && ending == "stack" {
+                    assert!(said.err.contains(why), "the overflow, on stderr:\n{all}");
+                    assert!(b.is_empty(), "no event for the test that ran out:\n{all}");
+                    assert!(!events.iter().any(|e| e["event"] == "run_ended"), "{all}");
+                    if serial {
+                        assert_eq!(a.len(), 1, "{all}");
+                        assert_eq!(a[0]["event"], "test_passed", "it passed before the end:\n{all}");
+                        assert!(c.is_empty(), "{all}");
+                    }
+                    assert!(!events.iter().any(|e| e["event"] == "run_finished"), "{all}");
+                    continue;
+                }
                 for (name, records) in [("a", &a), ("b", &b), ("c", &c)] {
                     assert_eq!(records.len(), 1, "{name}: exactly one record:\n{all}");
                 }
@@ -488,6 +506,39 @@ fn json_accounts_for_every_test_in_every_run() {
     }
 }
 
+/// **A test executable killed from outside says so.** Under every format, a
+/// run that ends some way the runtime does not end it -- here `SIGKILL`, which
+/// nothing in the process can catch -- gets one line on stderr naming how it
+/// ended, after whatever the report managed to say.
+///
+/// What it was: nothing at all. Both streams empty and a failed status, so a
+/// CI log showed a red test with no clue, which is how one macOS failure of
+/// `json_accounts_for_every_test_when_the_run_ends_early` arrived.
+#[cfg(unix)]
+#[test]
+fn a_run_killed_from_outside_says_how_it_ended() {
+    let w = world(
+        r#"module app::main;
+
+import std::core::{assert, print};
+
+extern fn getpid() -> Int;
+extern fn kill(pid: Int, signal: Int) -> Int;
+
+pub fn main() {}
+
+test "a is killed" { print("a printed"); assert(kill(getpid(), 9) == 0); }
+"#,
+    );
+    for format in ["human", "json", "junit"] {
+        for said in khora_test(&w, &["--format", format]) {
+            let all = format!("[{format}] {}", said.all());
+            assert!(!said.ok, "{all}");
+            assert!(said.err.contains("ended with signal: 9 (SIGKILL)"), "how it ended, on stderr:\n{all}");
+        }
+    }
+}
+
 /// **The same in JUnit.** A serial run that a test ends early: the test that
 /// passed first is a plain `testcase`, the one that ended the run is the one
 /// `error`, with what it printed in its `system-out`, and the one that never
@@ -502,13 +553,26 @@ fn junit_reports_a_passed_test_as_passed_when_a_later_one_ends_the_run() {
             let doc = junit(&said.out);
             let name = |n: &str| format!("{ending}: {n}");
             assert_eq!(doc.cases, [name("a passes"), name("b ends the run"), name("c")], "{all}");
-            assert_eq!(doc.errors, [name("b ends the run")], "only the test that ended the run:\n{all}");
+            // Windows: the stream stops at the overflow (see the JSON test
+            // above), so the test that ran out and the one after it are each
+            // an `error` naming how the process ended, not one error and one
+            // skip; the test that passed first is still a pass.
+            let (errors, skipped) = if cfg!(windows) && ending == "stack" {
+                (vec![name("b ends the run"), name("c")], vec![])
+            } else {
+                (vec![name("b ends the run")], vec![name("c")])
+            };
+            assert_eq!(doc.errors, errors, "only the test that ended the run:\n{all}");
             assert!(doc.failures.is_empty(), "{all}");
-            assert_eq!(doc.skipped, [name("c")], "{all}");
+            assert_eq!(doc.skipped, skipped, "{all}");
             let output_of = |n: &str| -> String {
                 doc.outputs.iter().filter(|(case, _)| *case == name(n)).map(|(_, t)| t.as_str()).collect()
             };
             assert_eq!(output_of("a passes"), "a printed {\n", "{all}");
+            if cfg!(windows) && ending == "stack" {
+                assert!(said.err.contains(why), "the overflow, on stderr:\n{all}");
+                continue;
+            }
             assert!(output_of("b ends the run").starts_with("b printed this before the end\n"), "{all}");
             let root = &doc.roots[0];
             let attr = |key: &str| root.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());

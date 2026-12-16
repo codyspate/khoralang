@@ -1241,6 +1241,17 @@ it will behave differently now.
   the job, and `Shared::update` is a cancellation point. The page is written
   around `Channel::claim`, and its hand-written pattern registers the job with
   nothing in between; both are tested over 200 canceled rounds.
+- A `khora test` or `khora bench` run whose executable was killed from
+  outside the process (by `SIGKILL`, for one) ended with a failed status and
+  nothing on either stream. One line on stderr names how it ended
+  (`` ended with signal: 9 (SIGKILL), which it could not report ``), and for
+  `khora test` in every `--format`.
+- On macOS, a program, test runner or bench runner reused from the build
+  cache could be killed at start with `SIGKILL` and nothing written, and so
+  could a toolchain run after `khora toolchain link` registered the same
+  version again: both copied over the executable already there, and macOS
+  kills a process whose signed executable was rewritten in place. Each writes
+  a new file beside it and renames it over the old one.
 
 ### Changed
 
@@ -1253,7 +1264,8 @@ it will behave differently now.
   ran nor were reported. The test is reported `trapped`, with the trap's
   sentence, the test's name and, in a debug build, the line it happened on
   (`` khora: test `b` trapped: Int division by zero ``, then `` at
-  ./src/main.kh:12:18 ``); every finalizer it registered runs and what it held is
+  ./src/main.kh:12:18 ``, with no column on Windows); every finalizer it
+  registered runs and what it held is
   released. The exit status is 1, as for a failed assertion. These traps do not
   count against `KHORA_TRAP_BUDGET`, so a suite with any number of trapping
   tests reports each one, and a `contain` a test writes itself counts against

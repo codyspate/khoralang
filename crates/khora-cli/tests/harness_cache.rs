@@ -256,6 +256,46 @@ fn a_cached_harness_runs_on_either_fiber_backend() {
     }
 }
 
+/// **A cached harness is a new file, not the old one rewritten.** Each reuse
+/// below lands over a `build/khora-tests` that has already run, and is run
+/// again at once, on each backend. Where the platform says, the file is a new
+/// one each time (another inode), and the directory keeps nothing else.
+///
+/// What it prevents: macOS kills a process at start, with `SIGKILL` and not a
+/// word, when its signed executable was rewritten in place -- the kernel
+/// still holds the old file's code signature for that vnode. A reuse copied
+/// over the existing executable, so a cached build could die before its
+/// first line on any Mac. A rename puts a new file at the path instead.
+#[test]
+fn a_reused_harness_replaces_the_executable_rather_than_rewriting_it() {
+    let w = world(&package(41, 41));
+    warmed(&w);
+    let harness = w.project.join("build").join(if cfg!(windows) { "khora-tests.exe" } else { "khora-tests" });
+    for backend in ["threads", "scheduler"] {
+        #[cfg(unix)]
+        let before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&harness).expect("the harness from the last run").ino()
+        };
+        let (ok, output) = test(&w, &[("KHORA_FIBERS", backend)]);
+        assert!(ok && reused(&output), "{backend}: {}", w.story.borrow());
+        assert!(output.contains("1 passed"), "{backend}, the reused harness ran: {output}");
+        assert!(harness.is_file(), "{backend}: the harness is at its path");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after = std::fs::metadata(&harness).expect("the reused harness").ino();
+            assert_ne!(before, after, "{backend}: a new file, not the old one rewritten: {}", w.story.borrow());
+        }
+        let left: Vec<String> = std::fs::read_dir(w.project.join("build"))
+            .expect("the build directory")
+            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{backend}: nothing left beside it: {left:?}");
+    }
+}
+
 /// The program, the test runner and the bench runner are three artifacts from
 /// one set of sources, and none is served for another.
 #[test]
