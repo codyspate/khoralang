@@ -56,13 +56,15 @@ fn program(declaration: &str) -> String {
     )
 }
 
-/// The documented leak check and the clock a package takes deadlines from.
+/// The documented leak check, the clock a package takes deadlines from,
+/// and the foreign-job runner the plugin host package declares.
 #[test]
 fn the_table_s_symbols_declared_as_the_runtime_defines_them_check() {
     for declaration in [
         "extern fn khora_live_count() -> Int;",
         "extern fn khora_alloc_count() -> Int;",
         "extern fn khora_monotonic_millis() -> Int;",
+        "extern fn khora_blocking_foreign_in(pool: Ptr, pool_len: Int, threads: Int, abandon: Int, job: Ptr) -> Int;",
     ] {
         let found = diagnostics(&program(declaration));
         assert!(found.is_empty(), "{declaration}: {found:#?}");
@@ -81,6 +83,11 @@ fn a_runtime_symbol_at_another_signature_is_refused_with_the_runtime_s() {
     );
     let found = diagnostics(&program("extern fn khora_monotonic_millis() -> I32;"));
     assert_eq!(found.len(), 1, "{found:#?}");
+    // The plugin host's runner with the pool's length dropped: refused,
+    // showing the runtime's five parameters.
+    let found = diagnostics(&program("extern fn khora_blocking_foreign_in(pool: Ptr, threads: Int, abandon: Int, job: Ptr) -> Int;"));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("`extern fn khora_blocking_foreign_in(_: Ptr, _: Int, _: Int, _: Int, _: Ptr) -> Int`"), "{found:#?}");
 }
 
 /// A runtime symbol a program may not declare, and a made-up one with the

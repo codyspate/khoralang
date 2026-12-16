@@ -59,10 +59,10 @@ MUTANTS = {
                        "    let Ok(len) = usize::try_from(len) else {\n        return Err(format!(\"{len} is not a length\"));\n    };",
                        "    let len = len as usize;",
                        "binary(plugins) & test(negative_length)", "host"),
-    # No deadline: the epoch never runs out.
+    # No deadline: the tick never says the time is up.
     "nodeadline": (HOST,
-                   "        self.store.set_epoch_deadline(self.ticks);",
-                   "        self.store.set_epoch_deadline(u64::MAX / 2);",
+                   "    if state.elapsed >= state.limit {",
+                   "    if false && state.elapsed >= state.limit {",
                    "binary(plugins) & test(spinning)", "host"),
     # The grant's cap is not the one applied. Eight times it, not none: with
     # no cap at all the plugin grows toward wasm32's 4 GB inside its deadline,
@@ -130,8 +130,8 @@ MUTANTS = {
                  "binary(review_probes) & test(64_bit_memory)", "host"),
     # A refused grow from an earlier call still explains this one's trap.
     "stalerefusal": (HOST,
-                     "        limits.refused = false;\n        limits.refused_table = false;\n",
-                     "        let _ = limits;\n",
+                     "        state.limits.refused = false;\n        state.limits.refused_table = false;\n",
+                     "        let _ = &state.limits;\n",
                      "binary(review_probes) & test(survived_refusal)", "host"),
     # A deadline of `n` ticks is armed as `n`, which can fire a tick early.
     "earlytick": (HOST,

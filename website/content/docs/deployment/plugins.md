@@ -10,11 +10,12 @@ inside a sandbox and gives each loaded instance its own grant: the directories
 it may read, the environment variables it may see, a memory cap and a
 deadline. Anything outside the grant does not exist for the plugin.
 
-**State: experimental.** Building a plugin works and is tested. **A Khora
-program cannot host one.** The only host is a Rust library in the
-[Khora repository](https://github.com/codyspate/khoralang), used by the
-toolchain's own tests, and a Khora program has no way to link it in. A Rust
-program can depend on it.
+**State: experimental.** Building a plugin and hosting one from a Khora
+program both work and are tested on Linux. A Khora program hosts plugins
+through the [`plugin_host`](/docs/packages/plugin-host/) package, linked
+against a native library published with each release; see
+[Hosting a plugin](#hosting-a-plugin). A Rust program can use the same host
+as a Rust library.
 
 ## Writing a plugin
 
@@ -146,7 +147,207 @@ program with status 134. In a plugin, the call returns an error that carries
 the trap's message. The instance is then spent and refuses further calls,
 because the trapped call's objects were never freed. Load a fresh instance.
 
+## Hosting a plugin
+
+A Khora program hosts plugins with the `plugin_host` package. The package is
+Khora; the sandbox under it is native code, wasmtime, in a static library
+attached to each release as a separate download. The toolchain does not carry
+it, so a program that hosts nothing links none of it.
+
+**1. Download the library for your target** from the
+[release](https://github.com/codyspate/khoralang/releases):
+`khora-plugin-host-<version>-<triple>.tar.gz`, beside its `.sha256`. It holds
+`libkhora_plugin_host.a` (`khora_plugin_host.lib` on Windows). Unpack it
+somewhere in your project, `vendor/khora-plugin-host/` below; the archive's
+top directory carries the version and triple, so drop it:
+
+```sh
+mkdir -p vendor/khora-plugin-host
+tar xzf khora-plugin-host-<version>-<triple>.tar.gz --strip-components=1 -C vendor/khora-plugin-host
+```
+
+**2. Depend on the package and link the library**, in your program's own
+`khora.toml`:
+
+```toml
+[dependencies]
+plugin_host = { git = "https://github.com/codyspate/khoralang", rev = "v0.5.0", subdir = "packages/plugin-host" }
+
+[build]
+link = ["khora_plugin_host"]
+link-search = ["vendor/khora-plugin-host"]
+```
+
+`link` is read from the program being built only, as for any package that
+binds a native library, so a library that hosts plugins tells its users to
+add these two lines. Use the version of your toolchain for both the package
+and the download: the library and the toolchain's runtime share Rust's
+standard library at link time, and one from another release can fail to
+link with symbols defined twice.
+Under `[permissions] default = "deny"`, list `plugin_host` under `extern`.
+
+**3. Load and call.** The `price` plugin above, built into
+`plugins/price.wasm`, asked for the price of 7 units:
+
+<!-- unchecked: imports the package, which the page checker does not load; plugin_hosting::the_documented_host_runs_as_documented builds and runs it -->
+```khora
+module shop::main;
+
+import std::core::{Array, List, Raised, Result, Show, attempt, print, scoped};
+import std::fs::{FsRead, IoError};
+import plugin_host::host::{Grant, PluginError, PluginHost, call, load};
+
+/// Asks the pricing plugin in `bytes` for the price of `units`.
+fn priced(bytes: Array<U8>, units: Int) -> Int
+  with { plugins: PluginHost, reads: FsRead }
+  raises PluginError
+{
+  let grant = Grant::limited(16 * 1024 * 1024, 500).read("config", "plugins/config")!;
+  scoped(fn () => call(load(bytes, grant)!, "price", [units, 3])!)!
+}
+
+pub fn main() -> Int raises IoError {
+  with { reads: FsRead::real(), plugins: PluginHost::real() } {
+    let bytes = reads.read("plugins/price.wasm")!;
+    match attempt(fn () => priced(bytes, 7)!) {
+      Result::Ok(total) => print("price: ${Int::to_string(total)}"),
+      Result::Err(failure) => print("the plugin failed: ${Show::show(Raised::only(failure))}"),
+    }
+  };
+  0
+}
+```
+
+It prints `price: 21`.
+
+**`PluginHost` is a capability**, like `HttpClient` and `Clock`: loading a
+plugin runs somebody else's code in your process, so a function that does it
+says `with { plugins: PluginHost }`, and only the program being built may
+make the real one with `PluginHost::real()`. A library takes one from its
+caller, and its tests hand it a `handler for PluginHost` that answers what
+the test needs without running any WebAssembly. The
+[package page](/docs/packages/plugin-host/) shows one.
+
+`PluginHost::real()` takes the `FsRead` in scope, so `main` above makes
+`reads` first, in the same `with`: the real host opens the directories a
+grant names, and before it does it asks `std::fs::real_path` whether the
+manifest's `[permissions.fs] read` covers them.
+
+### Grants
+
+`Grant::limited(memory, deadline)` starts every grant: the most memory the
+plugin may hold, in bytes (at least one 64 KiB page), and how long one call
+may run, in milliseconds (at least 10). Then:
+
+- `read(name, dir)` lets the plugin read beneath `dir`, as paths starting
+  `name/`. **A program cannot grant what it does not hold**: the directory is
+  checked through the program's own `FsRead`, so with the real one the
+  manifest's `[permissions.fs] read` has to cover the whole tree, `dir/**`.
+  A directory outside it is refused with `PluginError::NotHeld` while the
+  grant is built, before any plugin loads, whether it is named directly, by
+  `..`, or through a symbolic link that leads out of a granted directory.
+  The real host checks every directory against the manifest again when it
+  loads, so a grant written as a record, or built under an `FsRead` handler
+  of the program's own, is refused the same way.
+- `env(key, value)` shows the plugin one variable with exactly that value.
+  The plugin never sees the program's own environment.
+- `pass_env(key)` shows the plugin one variable with the value the program
+  reads for it when the grant is built, through the program's own `Env`.
+  With the real one, a
+  variable outside the manifest's `[permissions] env` is refused with
+  `PluginError::NotHeld` while the grant is built. A variable that is not set
+  is not shown.
+- `allowing_module_bytes(bytes)` sets the largest module the grant lets the
+  host compile: 16 MiB unless set, at most 256 MiB. A larger module is
+  refused with `PluginError::TooLarge(size, allowed)` before any of it is
+  compiled, because compiling cannot be interrupted and takes time with the
+  module's size.
+
+### Errors
+
+Every way a load or a call can fail is a case of `PluginError`, which derives
+`Show` and `Eq`:
+
+| case | when |
+| --- | --- |
+| `BadGrant(why)` | a grant the host cannot enforce: memory under a page, a deadline under 10 ms, a module cap outside 1 byte to 256 MiB, a directory it cannot open, a name that is not one path segment |
+| `NotHeld(what)` | a directory or variable the program's own grant does not cover |
+| `NotAModule(why)` | the bytes are not a WebAssembly module the host runs |
+| `Refused(why)` | the module imports something outside the plugin world |
+| `HostRefused(why)` | the plugin passed the host memory it does not have |
+| `Deadline` | the call ran past its deadline |
+| `MemoryLimit` | the plugin's memory would have grown past its cap |
+| `TableLimit` | the module declares a table larger than a host allows |
+| `OutOfResources(why)` | this process could not provide what the grant allows |
+| `Trapped(said)` | the plugin trapped; `said` is what it printed to standard error, the trap's sentence included |
+| `NoSuchExport(name)` | no export by that name |
+| `WrongShape(why)` | the export does not take and return `Int`s, or got the wrong number |
+| `Spent` | an earlier call stopped partway and left the instance unusable |
+| `Stopped` | the load or call was stopped because the fiber waiting for it was canceled |
+| `Closed` | the plugin's scope ended, before the call or during it |
+| `NotLoaded` | the plugin was made by `Plugin::pretend` for a test's handler, not loaded by the real host |
+| `TooLarge(size, allowed)` | the module is larger than the grant allows compiling |
+| `BadArgument` | a module or text past the host's size limits, or text that is not UTF-8 |
+| `Internal(code)` | a failure inside the native library, caught before it reached your program |
+
+`output(plugin)` and `errors(plugin)` take what the plugin has printed to
+standard output and standard error since they were last asked.
+
+### Closing and cancellation
+
+**A plugin is closed when the scope it was loaded in ends**, by the same
+mechanism that closes a file or a socket. A fiber canceled while it loads or
+calls a plugin still closes it. A call another fiber is making on the plugin
+when its scope ends is stopped within about 10 ms and raises
+`PluginError::Closed`.
+
+**Plugins run on threads of their own.** Compiling runs on one pool, one
+thread unless `KHORA_PLUGIN_COMPILE_THREADS` says otherwise; starting and
+calling plugins run on another, as many threads as the machine has cores
+unless `KHORA_PLUGIN_CALL_THREADS` says otherwise (each from 1 to 256).
+Neither is the blocking pool file reads use, and no load or call holds a
+scheduler worker. A plugin runs one call at a time: a fiber calling a
+plugin that is busy waits as a fiber, holding no thread, and the callers
+are served in the order they came.
+
+**Canceling the caller stops the plugin.** A call is a cancellation point:
+when the waiting fiber is canceled, by `timeout` for example, the plugin is
+stopped within about 10 ms, whatever its deadline, and the instance is spent.
+A load is one too: a start function the module has is stopped the same way.
+Compiling cannot be interrupted, so a load canceled while it compiles
+returns at once and leaves the compile to finish on its thread, where what
+it made is dropped. The compile pool's next load waits for that thread.
+
+### What hosting costs
+
+- **The library** is about 125 MB as an archive. What the linker keeps of
+  it adds about 14 MB of code and data to a program that hosts plugins,
+  19 MB to the file as built. A program that does not depend on
+  `plugin_host` links none of it.
+- **Loading** compiles the module, which takes time with its size: about
+  0.2 s for a 2.5 MB plugin, about 2 s for a 29 MB one.
+- **A call** costs a handoff to the call pool and back, on top of
+  the plugin's own work. See the
+  [package page](/docs/packages/plugin-host/#what-it-costs) for the measured
+  figure.
+
 ## Threat model
+
+**What was measured.** A plugin that forges every capability it can was run
+against the host, beside the same source built natively. The native build,
+with its manifest granting everything, read a secret file by `..`, by an
+absolute path and through a symbolic link, and read a secret environment
+variable. As a plugin, every one of those was refused: at build (a module the
+plugin target does not have), at link (an `extern fn` outside the plugin
+world), when the host loaded the module (a hand-built import outside the
+world, or one with a forged signature), or on the host call (the grant, and
+the bounds of every pointer). A loop was stopped at its deadline, an
+allocation at its cap, and a trap ended its instance, not the host.
+
+**What a host author takes from it:** a grant is preopened directories, a map
+of variables, a memory cap and a deadline, and **everything a plugin returns
+is untrusted input**. Plugin authors write the same `FsRead` and `Env` code
+and the same `pub extern fn`s as anywhere else.
 
 An adversarial plugin runs inside wasmtime's linear-memory sandbox with no
 ambient imports. It can corrupt only its own memory. It reaches the outside
@@ -172,8 +373,10 @@ bounds-checked against its own memory.
 - **Cost the host its compile time.** Compiling a module happens when the
   host loads it, before the grant applies: neither the memory cap nor the
   deadline covers it, and Cranelift's time and memory grow with the module's
-  size (about 2 s and 120 MiB for a 29 MiB module). A host loading modules it
-  did not build should cap their size before loading them.
+  size (about 2 s and 120 MiB for a 29 MiB module). The grant's module cap,
+  16 MiB unless raised, refuses a larger module before compiling it; a load
+  canceled while it compiles returns at once, but the compile still holds
+  its thread until it ends.
 - **Observe timing.** It can measure wall-clock time through the host's own
   latency, and use cache and Spectre-class side channels within the process.
   The sandbox mitigates these and does not exclude them; a separate process is

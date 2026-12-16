@@ -33,11 +33,16 @@ declare only these, and only with these signatures:
 extern fn khora_live_count() -> Int;
 extern fn khora_alloc_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
+extern fn khora_blocking_foreign_in(pool: Ptr, pool_len: Int, threads: Int, abandon: Int, job: Ptr) -> Int;
 ```
 
 The first two are the allocation counters a leak check reads (see
 [Making your program faster](/docs/performance/your-program/)); the third is a
-monotonic clock in milliseconds. Any other `extern fn khora_*`, one of these
+monotonic clock in milliseconds. The fourth runs a native library's job on a
+pool of threads named `pool`, `threads` strong, so the waiting fiber holds no
+scheduler worker, and calls the job's `stop` when that fiber is canceled; with
+`abandon` 1 the fiber leaves at once and the job finishes alone. The
+[plugin host](/docs/packages/plugin-host/) package is built on it. Any other `extern fn khora_*`, one of these
 with another signature, and any `pub extern fn` exported under the prefix are
 compile errors: a declaration whose signature differs from the runtime's would
 call it with arguments it does not read. A C function of your own needs

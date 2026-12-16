@@ -561,6 +561,114 @@ fn a_path_that_cannot_be_followed_failed_rather_than_denied() {
     }
 }
 
+/// `std::fs::real_path` over [`linked_tree`], under the real `FsRead` and
+/// under a handler of the program's own that answers yes to everything.
+#[cfg(unix)]
+const RESOLVING: &str = r#"module demo::main;
+
+import std::core::{Array, List, Raised, Result, attempt, print};
+import std::fs::{FsRead, IoError, real_path};
+
+fn real(path: String) -> String with { reads: FsRead } {
+  match attempt(fn () => real_path(path)!) {
+    Result::Ok(there) => there,
+    Result::Err(e) => match Raised::only(e) {
+      IoError::Denied(_) => "denied",
+      IoError::NotFound(_) => "missing",
+      IoError::Failed(_) => "failed",
+    },
+  }
+}
+
+/// Says yes to everything, as a test double might.
+fn agreeing() -> FsRead {
+  handler for FsRead {
+    read: fn _ => Array::new(0, 0),
+    exists: fn _ => true,
+    size: fn _ => 0,
+    read_at: fn (_, _, _) => Array::new(0, 0),
+    read_dir: fn _ => List::Nil,
+    is_dir: fn _ => true,
+  }
+}
+
+pub fn main() -> Int {
+  with { reads: FsRead::real() } {
+    print("plain=" + real("granted/ok.txt"));
+    print("link=" + real("granted/inside"));
+    print("dotdot=" + real("granted/../granted/./ok.txt"));
+    print("dotdot_read=" + match attempt(fn () => reads.size("granted/../granted/./ok.txt")!) { Result::Ok(_) => "ok", Result::Err(_) => "refused" });
+    print("dot=" + real("./granted/./ok.txt"));
+    print("dir=" + real("granted"));
+    print("missing=" + real("granted/missing.txt"));
+    print("outside=" + real("granted/outside"));
+    print("up=" + real("granted/../secret.txt"));
+    print("ungranted=" + real("secret.txt"));
+    print("loop=" + real("granted/loop"));
+  };
+  with { reads: agreeing() } {
+    print("double_outside=" + real("granted/outside"));
+    print("double_link=" + real("granted/inside"));
+  };
+  0
+}
+"#;
+
+/// **`real_path` says where a path leads, and only inside the grant.**
+/// What it prevents: a package learning where links lead -- or resolving a
+/// path the manifest refuses -- by reaching the runtime's file functions
+/// directly, past `FsRead`. A link inside the grant and `.` resolve to the
+/// file; a path with nothing there is `NotFound`; a link out, `..` out and a
+/// path the manifest does not name are `Denied`; a link loop is `Failed`.
+///
+/// A `..` that comes back inside is `Denied` too, as the same text is for
+/// a read: the grant is matched against the text before anything is
+/// followed, and a grant of `granted/**` does not name `granted/..`.
+///
+/// Under a handler of the program's own that says yes to everything the
+/// manifest still answers, so no handler opens the way out.
+#[cfg(unix)]
+#[test]
+fn real_path_answers_where_a_path_leads_inside_the_grant() {
+    use std::os::unix::fs::symlink;
+    let grants = Grants { read: &["granted", "granted/**"], write: &["granted/**"], network: &["*"] };
+    let exe = build("perm_real_path", &grants, RESOLVING);
+    for backend in BACKENDS {
+        let tree = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("perm_real_path_{backend}"));
+        linked_tree(&tree);
+        symlink("loop", tree.join("granted").join("loop")).expect("a link");
+        let at = tree.canonicalize().expect("the tree").display().to_string();
+        let said = run(&exe, &tree, backend).replace(&at, "<tree>");
+        assert_eq!(
+            said,
+            "plain=<tree>/granted/ok.txt
+link=<tree>/granted/ok.txt
+dotdot=denied
+dotdot_read=refused
+dot=<tree>/granted/ok.txt
+dir=<tree>/granted
+missing=missing
+outside=denied
+up=denied
+ungranted=denied
+loop=failed
+double_outside=denied
+double_link=<tree>/granted/ok.txt
+",
+            "`{backend}`"
+        );
+    }
+    // Under the default `**` the text is not narrowed, and `..` resolves.
+    let open = build("perm_real_path_open", &Grants { read: &["**"], write: &["**"], network: &["*"] }, RESOLVING);
+    let tree = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("perm_real_path_open_tree");
+    linked_tree(&tree);
+    symlink("loop", tree.join("granted").join("loop")).expect("a link");
+    let at = tree.canonicalize().expect("the tree").display().to_string();
+    let said = run(&open, &tree, "threads").replace(&at, "<tree>");
+    assert!(said.contains("dotdot=<tree>/granted/ok.txt\n"), "{said}");
+    assert!(said.contains("up=<tree>/secret.txt\n"), "{said}");
+}
+
 // ---------------------------------------------------------------------------
 // The network
 // ---------------------------------------------------------------------------

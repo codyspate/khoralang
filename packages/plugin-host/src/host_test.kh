@@ -1,0 +1,152 @@
+module plugin_host::host_test;
+
+//! A library that hosts plugins, tested with a `handler for PluginHost` of
+//! its own: no WebAssembly, no native library, no grant on this machine.
+//!
+//! **What this holds: the effect is the seam.** A dependency that hosts
+//! plugins takes a `PluginHost` from its caller, so its tests hand it one
+//! that answers what the test needs. These are the tests a user of this
+//! package writes, and they link nothing of wasmtime.
+
+import std::core::{Array, List, Option, Raised, Region, Result, Scope, Shared, assert, attempt, scoped};
+import std::env::{Env, EnvError};
+import std::fs::{FsRead, IoError};
+import plugin_host::host::{Grant, Plugin, PluginError, PluginHost, Variable, call, errors, load, output};
+
+/// A file system, as far as a grant asks, that holds everything beneath
+/// `/srv` and nothing else, the way a manifest granting `/srv/**` would.
+fn holding_srv() -> FsRead {
+  handler for FsRead {
+    read: fn path => raise IoError::Denied(path),
+    exists: fn path => raise IoError::Denied(path),
+    size: fn path => raise IoError::Denied(path),
+    read_at: fn (path, _offset, _size) => raise IoError::Denied(path),
+    read_dir: fn path => raise IoError::Denied(path),
+    is_dir: fn path => if String::starts_with(path, "/srv/") { false } else { raise IoError::Denied(path) },
+  }
+}
+
+/// A library function that hosts a plugin: loads it and asks it a price.
+fn priced(bytes: Array<U8>, units: Int, while_loaded: Shared<Int>, closed: Shared<Int>) -> Int
+  with { plugins: PluginHost, reads: FsRead, scope: Scope }
+  raises PluginError
+{
+  let plugin = load(bytes, Grant::limited(1048576, 100).read("rates", "/srv/rates")!.env("CURRENCY", "EUR"))!;
+  // Still loaded: the close belongs to the caller's scope, not to `load`.
+  Shared::set(while_loaded, Shared::get(closed));
+  call(plugin, "price", [units, 3])!
+}
+
+/// A host that runs nothing. Every plugin is number 7; `price` multiplies
+/// its two arguments, any other export does not exist; a close is counted
+/// in `closed`, and the grant's directories in `reads`.
+fn pretend(closed: Shared<Int>, reads: Shared<Int>) -> PluginHost {
+  handler for PluginHost {
+    load: fn (_bytes, grant, held) => {
+      Shared::set(reads, List::length(grant.reads()));
+      Region::defer(held, fn () => Shared::set(closed, Shared::get(closed) + 1));
+      Plugin::pretend(7)
+    },
+    call: fn (plugin, name, args) =>
+    if name == "price" && plugin.number() == 7 {
+      match args {
+        List::Cons(units, List::Cons(scale, List::Nil)) => units * scale,
+        _ => raise PluginError::WrongShape("price takes two"),
+      }
+    } else {
+      raise PluginError::NoSuchExport(name)
+    },
+    output: fn _ => "pretend output",
+    errors: fn _ => "",
+  }
+}
+
+test "a library that hosts plugins runs against a handler of its own" {
+  let closed = Shared::of(0);
+  let reads = Shared::of(0);
+  let while_loaded = Shared::of(-1);
+  let bytes: Array<U8> = Array::new(0, 0);
+  let answer = with { plugins: pretend(closed, reads), reads: holding_srv() } {
+    scoped(fn () => priced(bytes, 7, while_loaded, closed)!)!
+  };
+  assert(answer == 21);
+  assert(Shared::get(reads) == 1);
+  assert(Shared::get(while_loaded) == 0);
+  assert(Shared::get(closed) == 1);
+}
+
+test "a host cannot grant a directory it does not hold" {
+  let closed = Shared::of(0);
+  let reads = Shared::of(0);
+  let got = with { plugins: pretend(closed, reads), reads: holding_srv() } {
+    attempt(fn () => scoped(fn () => load(Array::new(0, 0), Grant::limited(65536, 10).read("system", "/etc")!)!)!)
+  };
+  let refused = match got {
+    Result::Ok(_) => false,
+    Result::Err(failure) => Raised::only(failure) == PluginError::NotHeld("/etc"),
+  };
+  assert(refused);
+  // Refused while the grant was built: nothing was loaded, so nothing closed.
+  assert(Shared::get(reads) == 0);
+  assert(Shared::get(closed) == 0);
+}
+
+test "an error the handler raises reaches the library's caller" {
+  let closed = Shared::of(0);
+  let reads = Shared::of(0);
+  let got = with { plugins: pretend(closed, reads) } {
+    attempt(fn () => scoped(fn () => call(load(Array::new(0, 0), Grant::limited(65536, 10))!, "missing", List::Nil)!)!)
+  };
+  let refused = match got {
+    Result::Ok(_) => false,
+    Result::Err(failure) => Raised::only(failure) == PluginError::NoSuchExport("missing"),
+  };
+  assert(refused);
+  assert(Shared::get(closed) == 1);
+}
+
+/// An environment, as far as a grant asks, that may read `MODE` (set to
+/// `fast`) and `UNSET` (not set), and nothing else -- as a manifest with
+/// `env = ["MODE", "UNSET"]` would.
+fn reading_mode() -> Env {
+  handler for Env {
+    variable: fn name =>
+    if name == "MODE" {
+      Option::Some("fast")
+    } else if name == "UNSET" {
+      Option::None
+    } else {
+      raise EnvError::Denied(name)
+    },
+    arguments: fn () => List::Nil,
+  }
+}
+
+test "a host passes on a variable it may read, and only that" {
+  let grant = with { env: reading_mode() } {
+    Grant::limited(65536, 10).pass_env("MODE")!.pass_env("UNSET")!
+  };
+  let shown = match grant.variables() {
+    List::Cons(only, List::Nil) => only.key == "MODE" && only.value == "fast",
+    _ => false,
+  };
+  assert(shown);
+  let got = with { env: reading_mode() } {
+    attempt(fn () => Grant::limited(65536, 10).pass_env("SECRET_TOKEN")!)
+  };
+  let refused = match got {
+    Result::Ok(_) => false,
+    Result::Err(failure) => Raised::only(failure) == PluginError::NotHeld("SECRET_TOKEN"),
+  };
+  assert(refused);
+}
+
+test "output and errors come from the handler" {
+  let closed = Shared::of(0);
+  let reads = Shared::of(0);
+  with { plugins: pretend(closed, reads) } {
+    let plugin = Plugin::pretend(7);
+    assert(output(plugin) == "pretend output");
+    assert(errors(plugin) == "");
+  }
+}

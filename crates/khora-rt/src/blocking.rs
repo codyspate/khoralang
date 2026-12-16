@@ -29,6 +29,7 @@
 //! which is the same rule safepoints follow — `docs/design/scheduler.md` §1.
 
 use crate::scheduler::{park_current_for, park_current_until, waker_for_current, Waker, Why};
+use core::ffi::c_void;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -582,6 +583,387 @@ impl Drop for Abandon<'_> {
     }
 }
 
+/// Work a foreign library hands the runtime to run off the calling fiber,
+/// and how to ask it to stop: the C side of [`khora_blocking_foreign`].
+///
+/// `#[repr(C)]` and four pointers, because the library that fills it in is
+/// another Rust crate or a C one, linked beside this runtime with no type in
+/// common: its own declaration of this layout must match field for field.
+///
+/// **`data` is the library's, used from two threads at once**: `work` runs
+/// on a pool thread while `stop` may be called from the thread the caller
+/// waits on. Whatever `stop` touches must be safe to touch while `work`
+/// runs -- an atomic flag that `work` polls is the intended shape.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ForeignJob {
+    /// Does the work and answers. Runs once, on a blocking-pool thread.
+    pub work: Option<extern "C" fn(*mut c_void) -> i64>,
+    /// Asks `work` to end early. Called at most once, from the thread the
+    /// caller waits on, possibly before `work` has started.
+    pub stop: Option<extern "C" fn(*mut c_void)>,
+    /// Frees `data`. Called exactly once, after `work` has returned and
+    /// `stop` can no longer be called.
+    pub release: Option<extern "C" fn(*mut c_void)>,
+    /// What the three are given.
+    pub data: *mut c_void,
+}
+
+/// What [`khora_blocking_foreign`] answers for a job it cannot run.
+pub const FOREIGN_REFUSED: i64 = i64::MIN;
+
+/// How often a caller off a fiber that waits for a foreign job looks again
+/// for a cancel that landed between its look and its wait. A cancel also
+/// wakes it directly; this bounds the one that raced it.
+const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A [`ForeignJob`]'s `data`, carried to the pool thread.
+#[derive(Clone, Copy)]
+struct ForeignData(*mut c_void);
+
+// SAFETY: `ForeignJob`'s contract makes `data` usable from the pool thread
+// that runs `work` and from the waiting thread that may call `stop`; this
+// runtime only carries the pointer there and never dereferences it.
+unsafe impl Send for ForeignData {}
+
+/// Runs a foreign library's blocking work without holding a worker, and
+/// stops it when the caller is canceled.
+///
+/// **What this prevents: a package's blocking foreign call stalling the
+/// scheduler, or outliving the caller that wanted it.** `std`'s own
+/// blocking work -- a file read, a name lookup -- goes to the blocking pool
+/// from inside the runtime, and nothing outside the runtime could reach that
+/// pool: a package binding a library that blocks (a plugin host running a
+/// guest for up to its deadline) held a scheduler worker for the whole call,
+/// and a canceled caller could only wait it out. Here the job runs on the
+/// shared blocking pool, the calling fiber suspends as it would for a file
+/// read, and a cancel calls the job's `stop` once and goes on waiting.
+///
+/// **It waits for `work` to answer even after a stop**, rather than
+/// returning at once the way an abandoned name lookup does: `work` may hold
+/// the caller's buffers and the library's state, and only the library knows
+/// when it has let go of them. So a cancel ends the wait as soon as the
+/// library honors `stop`, and no sooner. Off a fiber, the caller waits on a
+/// condition variable a cancel notifies, looking again every
+/// [`STOP_SLICE`] for a cancel that raced the wait.
+///
+/// What it costs: a hand-off to a pool thread and back, as for any blocking
+/// call, plus a few microseconds and one allocation for the answer's slot;
+/// the job takes one of the pool's threads while it runs. Answers what
+/// `work` answered, or [`FOREIGN_REFUSED`] for a null job or one missing an
+/// entry, of which nothing is called.
+///
+/// # Safety
+///
+/// `job` is null or points to a [`ForeignJob`] readable for this call, whose
+/// three entries, if present, may be called with its `data` as the fields
+/// describe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn khora_blocking_foreign(job: *const ForeignJob) -> i64 {
+    if job.is_null() {
+        return FOREIGN_REFUSED;
+    }
+    // SAFETY: not null, and the caller promises it points to a readable
+    // `ForeignJob`; it is copied out once, so nothing here reads it again.
+    let job = unsafe { std::ptr::read(job) };
+    let (Some(work), Some(stop), Some(release)) = (job.work, job.stop, job.release) else {
+        return FOREIGN_REFUSED;
+    };
+    let data = ForeignData(job.data);
+    let value = foreign_on(pool(), work, || stop(data.0), data);
+    release(data.0);
+    value
+}
+
+/// [`khora_blocking_foreign`]'s wait, against a particular pool: runs `work`
+/// there, calls `stop` at most once if the calling fiber is canceled, and
+/// answers what `work` answered.
+fn foreign_on(
+    pool: &'static Pool,
+    work: extern "C" fn(*mut c_void) -> i64,
+    stop: impl Fn(),
+    data: ForeignData,
+) -> i64 {
+    let slot: std::sync::Arc<Answer<i64>> = std::sync::Arc::new(Answer {
+        value: Mutex::new(None),
+        arrived: std::sync::Arc::new(Condvar::new()),
+        abandoned: std::sync::atomic::AtomicBool::new(false),
+    });
+    let into = slot.clone();
+    let job: Job = Box::new(move || {
+        let data = data;
+        let value = work(data.0);
+        *into.value.lock().expect("the result slot") = Some(value);
+        into.arrived.notify_all();
+    });
+    let mut stopped = false;
+    let mut stop_if_canceled = || {
+        if !stopped && crate::current::current(|f| f.gives_up_waiting()) {
+            stopped = true;
+            stop();
+        }
+    };
+    match waker_for_current() {
+        Some(done) => {
+            pool.submit(job, done);
+            loop {
+                // Into a local first, for the reason `blocking_on` gives.
+                let arrived = slot.value.lock().expect("the result slot").take();
+                if let Some(value) = arrived {
+                    return value;
+                }
+                // A cancel wakes this fiber; the job's end wakes it again.
+                stop_if_canceled();
+                park_current_for(Why::BlockingResult, std::sync::Arc::as_ptr(&slot) as usize);
+            }
+        }
+        None => {
+            pool.offer(job, None, None, None);
+            crate::current::current(|fiber| fiber.park_on(&slot.arrived));
+            let value = loop {
+                let arrived = slot.value.lock().expect("the result slot").take();
+                if let Some(value) = arrived {
+                    break value;
+                }
+                // Outside the lock: `stop` is the library's code.
+                stop_if_canceled();
+                let held = slot.value.lock().expect("the result slot");
+                if held.is_none() {
+                    drop(slot.arrived.wait_timeout(held, STOP_SLICE).expect("the result slot"));
+                }
+            };
+            crate::current::current(|fiber| fiber.unpark_from());
+            value
+        }
+    }
+}
+
+/// What [`khora_blocking_foreign_in`] answers when its caller stopped
+/// waiting before the job answered: canceled while the job waited for room
+/// in its pool, or, for a job given `abandon`, while it ran.
+pub const FOREIGN_ABANDONED: i64 = i64::MIN + 1;
+
+/// The most pools [`khora_blocking_foreign_in`] makes, program-wide.
+///
+/// **What this prevents: a name per call growing the program without
+/// end.** A pool is made once per name and kept for the program's life,
+/// its name and bookkeeping leaked; a library is meant to use one or two
+/// fixed names. A name past this many is refused rather than made.
+const MOST_FOREIGN_POOLS: usize = 16;
+
+/// The most threads one of [`khora_blocking_foreign_in`]'s pools may
+/// have. The pool's queue is eight jobs per thread, and this keeps that
+/// well clear of overflowing.
+const MOST_FOREIGN_THREADS: i64 = 1024;
+
+/// The pool named `name`, made with `threads` threads the first time it is
+/// asked for; `None` once [`MOST_FOREIGN_POOLS`] other names have one.
+///
+/// Later askers get the pool as it was made, whatever `threads` they give.
+fn foreign_pool(name: &str, threads: usize) -> Option<&'static Pool> {
+    static POOLS: Mutex<Vec<&'static Pool>> = Mutex::new(Vec::new());
+    let mut pools = POOLS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = pools.iter().find(|pool| pool.name == name) {
+        return Some(pool);
+    }
+    if pools.len() >= MOST_FOREIGN_POOLS {
+        return None;
+    }
+    let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+    let pool: &'static Pool = Box::leak(Box::new(Pool::named(name, threads, threads.saturating_mul(8))));
+    pools.push(pool);
+    Some(pool)
+}
+
+/// Where a [`khora_blocking_foreign_in`] job leaves its answer, and whether
+/// its caller has gone.
+struct ForeignAnswer {
+    state: Mutex<ForeignState>,
+    arrived: std::sync::Arc<Condvar>,
+}
+
+#[derive(Default)]
+struct ForeignState {
+    value: Option<i64>,
+    /// Set by a caller that left without the answer. From then on the job
+    /// is the pool thread's to release: skipped if it has not started,
+    /// released when `work` returns if it has.
+    abandoned: bool,
+}
+
+/// [`khora_blocking_foreign`] on a pool of the library's own, which a job
+/// may be left running on.
+///
+/// **What this prevents: one library's long jobs holding the threads every
+/// file read in the program waits for, and a cancel that waits for work
+/// nobody can interrupt.** On the shared pool, a few plugin calls spinning
+/// to their deadline held the threads a file read on another fiber needed
+/// (a 7 ms read took 2.8 s), and a canceled load waited for compilation,
+/// which cannot be stopped, for over a minute. Here:
+///
+/// - The job runs on the pool named `pool` -- `pool_len` bytes of UTF-8 --
+///   made with `threads` threads (1 to 1024) the first time the name is
+///   used and kept for the program's life. Jobs on it wait for its threads
+///   and no others. At most 16 names; another is refused.
+/// - A caller canceled while its job waits for room in the pool's queue
+///   leaves at once, with [`FOREIGN_ABANDONED`]; the job is released and
+///   never run.
+/// - With `abandon` 0, a canceled caller calls `stop` once and waits for
+///   `work` to answer, as [`khora_blocking_foreign`] does: `work` may be
+///   using the caller's buffers.
+/// - With `abandon` 1, a canceled caller calls `stop` once and then leaves
+///   at once with [`FOREIGN_ABANDONED`], unless `work` had already
+///   answered. `work` runs on to its end, and the pool thread calls
+///   `release` then; one that had not started is released without running.
+///   **So `work` must touch nothing of the caller's once `stop` has
+///   returned**: whatever it would have written back, it writes under a
+///   lock that `stop` takes and closes.
+///
+/// What it costs: what [`khora_blocking_foreign`] costs, plus a lock and a
+/// short scan of at most 16 names to find the pool. Answers what `work`
+/// answered, [`FOREIGN_ABANDONED`], or [`FOREIGN_REFUSED`] for a job, name,
+/// thread count or `abandon` it cannot take, of which nothing is called.
+///
+/// # Safety
+///
+/// As for [`khora_blocking_foreign`]; and `pool` is null or points to
+/// `pool_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn khora_blocking_foreign_in(
+    pool: *const u8,
+    pool_len: i64,
+    threads: i64,
+    abandon: i64,
+    job: *const ForeignJob,
+) -> i64 {
+    if job.is_null() || pool.is_null() || !(1..=64).contains(&pool_len) || !(1..=MOST_FOREIGN_THREADS).contains(&threads) {
+        return FOREIGN_REFUSED;
+    }
+    let abandon = match abandon {
+        0 => false,
+        1 => true,
+        _ => return FOREIGN_REFUSED,
+    };
+    // SAFETY: not null, a length checked to 1..=64, and the caller's
+    // promise that this much is readable.
+    let name = unsafe { std::slice::from_raw_parts(pool, pool_len as usize) };
+    let Ok(name) = std::str::from_utf8(name) else { return FOREIGN_REFUSED };
+    // SAFETY: as in `khora_blocking_foreign`.
+    let job = unsafe { std::ptr::read(job) };
+    let (Some(work), Some(stop), Some(release)) = (job.work, job.stop, job.release) else {
+        return FOREIGN_REFUSED;
+    };
+    let Some(pool) = foreign_pool(name, threads as usize) else { return FOREIGN_REFUSED };
+    foreign_in(pool, work, stop, release, ForeignData(job.data), abandon)
+}
+
+/// [`khora_blocking_foreign_in`]'s wait, against a pool already found.
+fn foreign_in(
+    pool: &'static Pool,
+    work: extern "C" fn(*mut c_void) -> i64,
+    stop: extern "C" fn(*mut c_void),
+    release: extern "C" fn(*mut c_void),
+    data: ForeignData,
+    abandon: bool,
+) -> i64 {
+    let slot = std::sync::Arc::new(ForeignAnswer { state: Mutex::new(ForeignState::default()), arrived: std::sync::Arc::new(Condvar::new()) });
+    let into = slot.clone();
+    let job: Job = Box::new(move || {
+        let data = data;
+        if into.state.lock().expect("the result slot").abandoned {
+            release(data.0);
+            return;
+        }
+        let value = work(data.0);
+        let mut state = into.state.lock().expect("the result slot");
+        if state.abandoned {
+            drop(state);
+            release(data.0);
+            return;
+        }
+        state.value = Some(value);
+        drop(state);
+        into.arrived.notify_all();
+    });
+    let gave_up = || crate::current::current(|f| f.gives_up_waiting()).then_some(Abandoned::Stopped);
+    // The answer, once there; taken by the caller, who then releases.
+    let take = || slot.state.lock().expect("the result slot").value.take();
+    // After a stop: the answer if it came first, or the job left to the
+    // pool thread.
+    let leave = || {
+        let mut state = slot.state.lock().expect("the result slot");
+        match state.value.take() {
+            Some(value) => Some(value),
+            None => {
+                state.abandoned = true;
+                None
+            }
+        }
+    };
+    let mut stopped = false;
+    match waker_for_current() {
+        Some(done) => {
+            if pool.offer(job, Some(done), Some(&gave_up), None).is_some() {
+                release(data.0);
+                return FOREIGN_ABANDONED;
+            }
+            loop {
+                if let Some(value) = take() {
+                    release(data.0);
+                    return value;
+                }
+                if !stopped && gave_up().is_some() {
+                    stopped = true;
+                    stop(data.0);
+                    if abandon {
+                        return match leave() {
+                            Some(value) => {
+                                release(data.0);
+                                value
+                            }
+                            None => FOREIGN_ABANDONED,
+                        };
+                    }
+                }
+                park_current_for(Why::BlockingResult, std::sync::Arc::as_ptr(&slot) as usize);
+            }
+        }
+        None => {
+            if pool.offer(job, None, Some(&gave_up), None).is_some() {
+                release(data.0);
+                return FOREIGN_ABANDONED;
+            }
+            crate::current::current(|fiber| fiber.park_on(&slot.arrived));
+            let answer = loop {
+                if let Some(value) = take() {
+                    release(data.0);
+                    break value;
+                }
+                // Outside the lock: `stop` is the library's code.
+                if !stopped && gave_up().is_some() {
+                    stopped = true;
+                    stop(data.0);
+                    if abandon {
+                        break match leave() {
+                            Some(value) => {
+                                release(data.0);
+                                value
+                            }
+                            None => FOREIGN_ABANDONED,
+                        };
+                    }
+                }
+                let held = slot.state.lock().expect("the result slot");
+                if held.value.is_none() {
+                    drop(slot.arrived.wait_timeout(held, STOP_SLICE).expect("the result slot"));
+                }
+            };
+            crate::current::current(|fiber| fiber.unpark_from());
+            answer
+        }
+    }
+}
+
 // What the pool is doing, as C symbols, beside the allocation counters in
 // `crate::counters` and there for the same reason: `docs/design/scheduler.md`
 // §14 asks for queued and active so that a slow result can say *why* it was
@@ -1127,5 +1509,269 @@ mod tests {
             assert_eq!(pool.threads, want, "KHORA_LOOKUP_THREADS={setting:?}");
             assert_eq!(pool.depth, want * 8, "KHORA_LOOKUP_THREADS={setting:?}");
         }
+    }
+
+    /// A foreign job for the tests: spins until it is stopped, or for at
+    /// most ten seconds, and answers -7 if it was stopped and 7 if not.
+    /// `sleep` instead makes it sleep that long and answer 7. Counts how often
+    /// each of the three entries was called.
+    #[derive(Default)]
+    struct Spinner {
+        stopped: std::sync::atomic::AtomicBool,
+        sleep_ms: u64,
+        works: AtomicUsize,
+        stops: AtomicUsize,
+        releases: AtomicUsize,
+        /// The name of the thread `work` ran on: each pool names its
+        /// threads after itself, so this says which pool ran the job
+        /// whatever else the test process is running.
+        ran_on: Mutex<Option<String>>,
+    }
+
+    extern "C" fn spinner_work(data: *mut c_void) -> i64 {
+        // SAFETY: `data` is an `Arc<Spinner>` the test leaked into the job,
+        // and `spinner_release` is what gives it back, after this returns.
+        let spinner = unsafe { &*(data as *const Spinner) };
+        *spinner.ran_on.lock().expect("ran_on") = std::thread::current().name().map(str::to_string);
+        spinner.works.fetch_add(1, Ordering::SeqCst);
+        if spinner.sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(spinner.sleep_ms));
+            return 7;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            if spinner.stopped.load(Ordering::SeqCst) {
+                return -7;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        7
+    }
+
+    extern "C" fn spinner_stop(data: *mut c_void) {
+        // SAFETY: as in `spinner_work`.
+        let spinner = unsafe { &*(data as *const Spinner) };
+        spinner.stops.fetch_add(1, Ordering::SeqCst);
+        spinner.stopped.store(true, Ordering::SeqCst);
+    }
+
+    extern "C" fn spinner_release(data: *mut c_void) {
+        // SAFETY: gives back the reference the test leaked into the job.
+        let spinner = unsafe { Arc::from_raw(data as *const Spinner) };
+        spinner.releases.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A job over `spinner`, holding a reference of its own to it.
+    fn job_over(spinner: &Arc<Spinner>) -> ForeignJob {
+        ForeignJob {
+            work: Some(spinner_work),
+            stop: Some(spinner_stop),
+            release: Some(spinner_release),
+            data: Arc::into_raw(spinner.clone()) as *mut c_void,
+        }
+    }
+
+    /// Runs the job over `spinner` with [`khora_blocking_foreign`], from
+    /// whatever thread or fiber calls this.
+    fn run_foreign(spinner: &Arc<Spinner>) -> i64 {
+        let job = job_over(spinner);
+        // SAFETY: `job` is a complete `ForeignJob` on this frame, valid for
+        // the call.
+        unsafe { khora_blocking_foreign(&job) }
+    }
+
+    /// **A canceled fiber stops its foreign job and gets the answer back.**
+    /// What this prevents: a Khora caller canceled during a plugin call
+    /// waiting for the call's deadline -- a minute, for a plugin that spins.
+    /// The job is stopped once, released once, and the fiber comes back with
+    /// what the job answered, well inside the job's own ten seconds.
+    #[test]
+    fn a_canceled_fiber_stops_its_foreign_job() {
+        let spinner = Arc::new(Spinner::default());
+        let answer = Arc::new(Mutex::new(None));
+        let scheduler = Scheduler::new(2);
+        let (into, given) = (answer.clone(), spinner.clone());
+        let task = Task::new(move || {
+            *into.lock().expect("answer") = Some(run_foreign(&given));
+        });
+        let id = task.fiber().id();
+        scheduler.spawn(task);
+        assert!(within_ten_seconds(|| spinner.works.load(Ordering::SeqCst) == 1), "the job never started");
+        let canceled = std::time::Instant::now();
+        scheduler.cancel_fiber(id);
+        let came = within_ten_seconds(|| answer.lock().expect("answer").is_some());
+        let took = canceled.elapsed();
+        scheduler.drain();
+        assert!(came, "a canceled fiber waited out its foreign job");
+        assert_eq!(*answer.lock().expect("answer"), Some(-7), "the job was not stopped");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?} after the cancel");
+        assert_eq!(spinner.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(spinner.releases.load(Ordering::SeqCst), 1);
+    }
+
+    /// **The same off a scheduler**, where a fiber is a thread of its own
+    /// (`KHORA_FIBERS=threads`): the wait is on a condition variable a cancel
+    /// notifies, and the job runs on the pool, never on the caller.
+    #[test]
+    fn a_canceled_thread_stops_its_foreign_job() {
+        let spinner = Arc::new(Spinner::default());
+        let (tell, fiber) = std::sync::mpsc::channel();
+        let given = spinner.clone();
+        let caller = std::thread::spawn(move || {
+            let _ = tell.send(crate::current::current_held());
+            let began = std::thread::current().id();
+            (run_foreign(&given), began)
+        });
+        let fiber = fiber.recv().expect("the caller's fiber");
+        assert!(within_ten_seconds(|| spinner.works.load(Ordering::SeqCst) == 1), "the job never started");
+        let canceled = std::time::Instant::now();
+        fiber.cancel();
+        let (answer, _) = caller.join().expect("the caller");
+        let took = canceled.elapsed();
+        assert_eq!(answer, -7, "the job was not stopped");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?} after the cancel");
+        assert_eq!(spinner.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(spinner.releases.load(Ordering::SeqCst), 1);
+    }
+
+    /// **A foreign job does not hold its worker**, and one nobody cancels is
+    /// never stopped. One worker, a fiber whose job sleeps 80 ms, and another
+    /// that does not block: the second must not wait for the first.
+    #[test]
+    fn a_foreign_job_does_not_hold_its_worker() {
+        let spinner = Arc::new(Spinner { sleep_ms: 80, ..Spinner::default() });
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let scheduler = Scheduler::new(1);
+        let (slow, given) = (order.clone(), spinner.clone());
+        scheduler.spawn(Task::new(move || {
+            let answer = run_foreign(&given);
+            slow.lock().expect("order").push(format!("slow {answer}"));
+        }));
+        let quick = order.clone();
+        scheduler.spawn(Task::new(move || quick.lock().expect("order").push("quick".to_string())));
+        scheduler.drain();
+        assert_eq!(*order.lock().expect("order"), vec!["quick".to_string(), "slow 7".to_string()]);
+        assert_eq!(spinner.stops.load(Ordering::SeqCst), 0, "a job nobody canceled was stopped");
+        assert_eq!(spinner.releases.load(Ordering::SeqCst), 1);
+    }
+
+    /// A job that is not one is refused, and nothing of it is called: a null
+    /// pointer, or an entry missing.
+    #[test]
+    fn an_incomplete_foreign_job_is_refused() {
+        // SAFETY: null is one of the two things the contract allows.
+        assert_eq!(unsafe { khora_blocking_foreign(std::ptr::null()) }, FOREIGN_REFUSED);
+        let spinner = Arc::new(Spinner::default());
+        let mut job = job_over(&spinner);
+        job.stop = None;
+        // SAFETY: a complete `ForeignJob` value on this frame.
+        assert_eq!(unsafe { khora_blocking_foreign(&job) }, FOREIGN_REFUSED);
+        assert_eq!(spinner.works.load(Ordering::SeqCst), 0);
+        // The refused job's reference, which nothing released.
+        // SAFETY: the `Arc::into_raw` in `job_over`, given back once.
+        drop(unsafe { Arc::from_raw(job.data as *const Spinner) });
+    }
+
+    /// Runs the job over `spinner` with [`khora_blocking_foreign_in`] on the
+    /// pool `name` of one thread.
+    fn run_foreign_in(spinner: &Arc<Spinner>, name: &str, abandon: i64) -> i64 {
+        let job = job_over(spinner);
+        // SAFETY: `job` is a complete `ForeignJob` on this frame, and `name`
+        // is readable for its length, both for the call.
+        unsafe { khora_blocking_foreign_in(name.as_ptr(), name.len() as i64, 1, abandon, &job) }
+    }
+
+    /// `run_foreign_in` on a fiber of a new scheduler; the scheduler, the
+    /// fiber's id, and where its answer lands.
+    fn foreign_in_on_a_fiber(spinner: &Arc<Spinner>, name: &'static str, abandon: i64) -> (Scheduler, usize, Arc<Mutex<Option<i64>>>) {
+        let answer = Arc::new(Mutex::new(None));
+        let scheduler = Scheduler::new(2);
+        let (into, given) = (answer.clone(), spinner.clone());
+        let task = Task::new(move || {
+            *into.lock().expect("answer") = Some(run_foreign_in(&given, name, abandon));
+        });
+        let id = task.fiber().id();
+        scheduler.spawn(task);
+        (scheduler, id, answer)
+    }
+
+    /// **A canceled caller of a job it may abandon leaves at once**, and the
+    /// job is released when it ends, not before. What this prevents: a
+    /// canceled plugin load waiting out a compilation nothing can
+    /// interrupt -- over a minute for a 30 MB module. The job here sleeps
+    /// 1.5 s and ignores its stop, as compiling does.
+    #[test]
+    fn an_abandoned_foreign_job_lets_its_caller_go_at_once() {
+        let spinner = Arc::new(Spinner { sleep_ms: 1500, ..Spinner::default() });
+        let (scheduler, id, answer) = foreign_in_on_a_fiber(&spinner, "test-abandon", 1);
+        assert!(within_ten_seconds(|| spinner.works.load(Ordering::SeqCst) == 1), "the job never started");
+        let canceled = std::time::Instant::now();
+        scheduler.cancel_fiber(id);
+        assert!(within_ten_seconds(|| answer.lock().expect("answer").is_some()), "the caller never came back");
+        let took = canceled.elapsed();
+        assert_eq!(*answer.lock().expect("answer"), Some(FOREIGN_ABANDONED));
+        assert!(took < std::time::Duration::from_millis(500), "{took:?} after the cancel");
+        assert_eq!(spinner.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(spinner.releases.load(Ordering::SeqCst), 0, "released while `work` still ran");
+        assert!(within_ten_seconds(|| spinner.releases.load(Ordering::SeqCst) == 1), "never released");
+        scheduler.drain();
+    }
+
+    /// **A job abandoned before a thread reached it is never run**, and is
+    /// released once. One thread, held by a first job for 500 ms; the
+    /// second caller, queued behind it, is canceled.
+    #[test]
+    fn an_abandoned_foreign_job_that_never_started_is_skipped() {
+        let first = Arc::new(Spinner { sleep_ms: 500, ..Spinner::default() });
+        let (busy, _, first_answer) = foreign_in_on_a_fiber(&first, "test-skip", 0);
+        assert!(within_ten_seconds(|| first.works.load(Ordering::SeqCst) == 1), "the first job never started");
+        let second = Arc::new(Spinner { sleep_ms: 10, ..Spinner::default() });
+        let (scheduler, id, answer) = foreign_in_on_a_fiber(&second, "test-skip", 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        scheduler.cancel_fiber(id);
+        assert!(within_ten_seconds(|| answer.lock().expect("answer").is_some()), "the caller never came back");
+        assert_eq!(*answer.lock().expect("answer"), Some(FOREIGN_ABANDONED));
+        assert!(within_ten_seconds(|| first_answer.lock().expect("answer").is_some()), "the first job never ended");
+        assert!(within_ten_seconds(|| second.releases.load(Ordering::SeqCst) == 1), "the skipped job was not released");
+        assert_eq!(second.works.load(Ordering::SeqCst), 0, "an abandoned job ran");
+        scheduler.drain();
+        busy.drain();
+    }
+
+    /// **A job on a pool of its own takes none of the shared pool's
+    /// threads.** What this prevents: plugin calls holding the threads a
+    /// file read on another fiber waits for.
+    #[test]
+    fn a_foreign_job_on_its_own_pool_leaves_the_shared_pool_alone() {
+        let spinner = Arc::new(Spinner { sleep_ms: 300, ..Spinner::default() });
+        let (scheduler, _, answer) = foreign_in_on_a_fiber(&spinner, "test-own", 0);
+        assert!(within_ten_seconds(|| spinner.works.load(Ordering::SeqCst) == 1), "the job never started");
+        // Which thread ran it, not how busy the shared pool is: other tests
+        // in this process use the shared pool at the same moment, so its
+        // `active` count says nothing about this job.
+        let ran_on = spinner.ran_on.lock().expect("ran_on").clone();
+        assert_eq!(ran_on.as_deref(), Some("test-own"), "the job ran on another pool's thread");
+        scheduler.drain();
+        assert_eq!(*answer.lock().expect("answer"), Some(7));
+        assert_eq!(spinner.releases.load(Ordering::SeqCst), 1);
+    }
+
+    /// A name, thread count or `abandon` the entry cannot take is refused,
+    /// and nothing of the job is called.
+    #[test]
+    fn a_foreign_pool_it_cannot_make_is_refused() {
+        let spinner = Arc::new(Spinner::default());
+        let job = job_over(&spinner);
+        let name = "test-refused";
+        // SAFETY: every pointer is this frame's and readable for its length.
+        unsafe {
+            assert_eq!(khora_blocking_foreign_in(name.as_ptr(), 0, 1, 0, &job), FOREIGN_REFUSED);
+            assert_eq!(khora_blocking_foreign_in(name.as_ptr(), name.len() as i64, 0, 0, &job), FOREIGN_REFUSED);
+            assert_eq!(khora_blocking_foreign_in(name.as_ptr(), name.len() as i64, 1, 2, &job), FOREIGN_REFUSED);
+            assert_eq!(khora_blocking_foreign_in(std::ptr::null(), 4, 1, 0, &job), FOREIGN_REFUSED);
+        }
+        assert_eq!(spinner.works.load(Ordering::SeqCst), 0);
+        // SAFETY: the `Arc::into_raw` in `job_over`, given back once.
+        drop(unsafe { Arc::from_raw(job.data as *const Spinner) });
     }
 }

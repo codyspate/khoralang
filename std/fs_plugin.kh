@@ -131,6 +131,16 @@ pub fn append_text(path: String, text: String) -> ()
   writes.append(path, String::bytes(text))!
 }
 
+/// Where `path` leads, links followed. Not in the plugin world: a plugin
+/// sees only names its host granted, never where they are, so this is
+/// always `Failed`.
+pub fn real_path(path: String) -> String
+  with { reads: FsRead }
+  raises IoError
+{
+  raise IoError::Failed(path)
+}
+
 /// How much of a file to read at a time: 64 KiB.
 pub fn chunk_size() -> Int { 65536 }
 

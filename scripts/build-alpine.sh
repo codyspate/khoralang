@@ -56,6 +56,11 @@ git config --global --add safe.directory "$(pwd)" 2> /dev/null || true
 
 sh scripts/package.sh --version "$version"
 
+# The plugin host's library for this musl target, beside the toolchain and
+# not in it, as on every other runner. wasmtime builds here: its one C file
+# needs a C compiler and musl's headers, which `build-base` brings.
+sh scripts/package-plugin-host.sh --version "$version"
+
 # **A bill of materials for this archive**, as the release has for the
 # others -- and one that says more, because more is inside. The other
 # toolchains link their C libraries dynamically from the machine; this one is

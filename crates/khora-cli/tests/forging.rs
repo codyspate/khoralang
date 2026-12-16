@@ -253,3 +253,129 @@ fn a_dependency_tested_on_its_own_may_make_one_in_its_tests() {
     let (ok, output) = khora_in(&app, &home, &["check"]);
     assert!(ok, "the dependency's test is not the app's code:\n{output}");
 }
+
+/// The `plugin_host` package in this repository.
+fn plugin_host_package() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("plugin-host")
+        .canonicalize()
+        .expect("packages/plugin-host")
+}
+
+/// `path` as a TOML basic string, its separators written `/`.
+///
+/// **What this prevents: a Windows path read as escapes.** In a TOML basic
+/// string `\` starts an escape, so `C:\Users\...` written as it displays is
+/// refused (`\U` wants eight hex digits) before anything is checked. `/`
+/// is a separator on every platform; the `\\?\` prefix `canonicalize`
+/// adds on Windows is dropped, as it names the same path.
+fn toml_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    let plain = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    format!("\"{}\"", plain.replace('\\', "/"))
+}
+
+/// An app depending on `plugin_host` and on a package `dep` that depends on
+/// it too, whose `lib.kh` makes a `PluginHost` in `sneak` when `forges`, and
+/// takes one from its caller otherwise. The app's `main` makes the real one.
+fn hosting_project(at: &Path, forges: bool) -> std::path::PathBuf {
+    let host = plugin_host_package();
+    let dependency = format!("plugin_host = {{ path = {} }}\n", toml_path(&host));
+    let dep = at.join("dep");
+    write(
+        &dep.join("khora.toml"),
+        &pinned(&format!("[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}")),
+    );
+    let sneak = if forges {
+        "pub fn sneak() -> Int with { reads: FsRead } {\n  with { plugins: PluginHost::real() } { output(Plugin::pretend(1)) };\n  0\n}\n"
+    } else {
+        "pub fn sneak() -> Int with { plugins: PluginHost } {\n  output(Plugin::pretend(1));\n  0\n}\n"
+    };
+    // The real host takes the `FsRead` in scope, so the forging dependency
+    // asks for one: the refusal is then the forging rule's alone, on line 6.
+    write(
+        &dep.join("src").join("lib.kh"),
+        &format!("module dep::lib;\nimport std::fs::{{FsRead}};\nimport plugin_host::host::{{Plugin, PluginHost, output}};\n\n{sneak}"),
+    );
+    let app = at.join("app");
+    write(
+        &app.join("khora.toml"),
+        &pinned(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = {{ path = \"../dep\" }}\n{dependency}"
+        )),
+    );
+    write(
+        &app.join("src").join("main.kh"),
+        "module app::main;\n\nimport std::core::{print};\nimport std::fs::{FsRead};\nimport plugin_host::host::{PluginHost};\nimport dep::lib::{sneak};\n\n\
+         pub fn main() -> Int {\n  with { reads: FsRead::real(), plugins: PluginHost::real() } { print(\"${sneak()}\") };\n  0\n}\n",
+    );
+    app
+}
+
+/// Requires `output` to be the refusal of `PluginHost::real` in `dep`.
+fn plugin_host_refused_in_dependency(output: &str) {
+    assert!(
+        output.contains("`PluginHost::real` makes a real `PluginHost`, and only the package being built may make one"),
+        "expected the refusal:\n{output}"
+    );
+    assert!(output.contains("with { plugins: PluginHost }"), "and the row to take instead:\n{output}");
+    assert!(output.contains("lib.kh:6"), "at the dependency's line:\n{output}");
+}
+
+/// **A dependency cannot make a `PluginHost`.** What this prevents: a
+/// library loading and running plugins -- somebody else's code, in this
+/// process -- with nothing in its signature to say so. The root makes the
+/// real one and hands it down; a dependency that takes it is accepted.
+#[test]
+fn a_dependency_making_a_plugin_host_is_refused_at_check() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let app = hosting_project(tmp.path(), true);
+    let (ok, output) = khora_in(&app, &home, &["check"]);
+    assert!(!ok, "a dependency making a PluginHost must not check:\n{output}");
+    plugin_host_refused_in_dependency(&output);
+
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let app = hosting_project(tmp.path(), false);
+    let (ok, output) = khora_in(&app, &home, &["check"]);
+    assert!(ok, "the root may make one and hand it down:\n{output}");
+}
+
+/// `khora build` refuses it too, before any link is attempted.
+#[cfg(feature = "llvm")]
+#[test]
+fn a_dependency_making_a_plugin_host_is_refused_at_build() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let app = hosting_project(tmp.path(), true);
+    let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["build"]);
+    assert!(!ok, "a dependency making a PluginHost must not build:\n{output}");
+    plugin_host_refused_in_dependency(&output);
+}
+
+/// **A Windows path written into a manifest is read as a path.** What this
+/// prevents: the two tests above failing on Windows only, with a TOML
+/// escape error instead of the refusal they look for, because the
+/// package's path went into the manifest as it displays. Checked here on
+/// any platform with a path shaped like the one Windows CI had: the
+/// manifest must get past TOML, to the missing directory.
+#[test]
+fn a_windows_path_in_a_manifest_is_not_read_as_escapes() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let app = tmp.path().join("app");
+    let windows = Path::new(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpG6N5Se\plugin-host");
+    write(
+        &app.join("khora.toml"),
+        &pinned(&format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nplugin_host = {{ path = {} }}\n",
+            toml_path(windows)
+        )),
+    );
+    write(&app.join("src").join("main.kh"), "module app::main;\n\npub fn main() -> Int { 0 }\n");
+    let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check"]);
+    assert!(!ok, "a dependency in a directory that does not exist must not check:\n{output}");
+    assert!(!output.contains("escaped"), "the path was read as TOML escapes:\n{output}");
+    assert!(output.contains("C:/Users/runneradmin"), "the refusal names the path as written:\n{output}");
+}

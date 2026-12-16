@@ -202,7 +202,7 @@ const NETWORK: [&str; 2] = ["std::net::socket", "std::net::tls"];
 
 /// Public functions that reach the machine with no capability and are not
 /// counted in a dependency's reach, each with why that is accepted.
-const UNGUARDED: [(&str, &str); 8] = [
+const UNGUARDED: [(&str, &str); 9] = [
     // The `Date` header: the current second, from the real clock. The
     // capabilities page lists it as unguarded.
     ("std::net::http::Connection::over", "reads the real clock for `Date`"),
@@ -215,6 +215,10 @@ const UNGUARDED: [(&str, &str); 8] = [
     ("std::net::http::Router::answer_on_holding", "serves a transport made elsewhere"),
     ("std::net::http::over_socket", "wraps a socket handle made elsewhere"),
     ("std::net::http::over_tls", "wraps a TLS connection made elsewhere"),
+    // Asks for `reads: FsRead` and checks the manifest's read grant itself
+    // (whatever handler is installed), then resolves the name without
+    // reading the file: guarded by the grant, not by a handler.
+    ("std::fs::real_path", "takes `reads: FsRead` and checks the read grant itself"),
 ];
 
 fn spelled(f: &Function) -> String {

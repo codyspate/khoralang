@@ -19,7 +19,8 @@ shape is obvious from the ones beside it.
 
 ## Building it
 
-You need Rust (stable) and LLVM 22.1.8. `docs/llvm-setup.md` is the whole
+You need Rust 1.97 or later and LLVM 22.1.8; CI builds with the Rust its
+workflows pin. `docs/llvm-setup.md` is the whole
 story, including the two things that go wrong on Windows.
 
 ```sh

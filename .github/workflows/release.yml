@@ -171,12 +171,19 @@ jobs:
       # one bundle, so one of the two globs never matches, and under this
       # shell's `-o pipefail` the failing `ls` ended the step before anything
       # was checked -- on every runner, so `attach` published nothing.
+      #
+      # **The toolchain's bundle, never the plugin host's.** That archive is
+      # a `.tar.gz` on every runner and is named `khora-plugin-host-...`, so
+      # on Windows, where the toolchain is a `.zip`, the first glob took it
+      # and the layout check failed the leg. It is packaged after these
+      # checks, and the loop skips it besides.
       - name: The archive builds for wasm32-unknown-unknown
         shell: bash
         run: |
           set -eu
           bundle=
           for candidate in dist/khora-*.tar.gz dist/khora-*.zip; do
+            case "$candidate" in dist/khora-plugin-host-*) continue ;; esac
             if [ -e "$candidate" ]; then bundle=$candidate; break; fi
           done
           if [ -z "$bundle" ]; then
@@ -302,6 +309,17 @@ jobs:
             fi
             echo "static $musl: $said"
           fi
+
+      # **The plugin host's library, as a download of its own.** A program
+      # that hosts plugins links it through its own manifest; the toolchain
+      # does not carry it, so nothing above includes it. Same version, same
+      # triple, same `dist/`, so the upload and the attestation below take it
+      # with the rest. **After the toolchain's checks**, which find the
+      # toolchain's bundle in `dist/` by a glob that this archive's name
+      # also matches.
+      - name: Package the plugin host library
+        shell: bash
+        run: sh scripts/package-plugin-host.sh --version "${TAG#v}"
 
       # **One platform, because the answer is the same on all of them.** The
       # bill of materials comes from `cargo metadata --locked`, which reads

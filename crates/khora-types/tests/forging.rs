@@ -112,6 +112,12 @@ pub fn sneak() -> Int {{
 #[test]
 fn a_dependency_cannot_make_any_capability() {
     for c in khora_types::CONSTRUCTORS {
+        // A package's capability needs the package, which this harness does
+        // not load; `khora-cli/tests/forging.rs` refuses `PluginHost::real`
+        // through the binary, against the real `plugin_host`.
+        if !c.module.starts_with("std::") {
+            continue;
+        }
         for function in c.functions {
             let args = match *function {
                 "real" => "",
@@ -742,13 +748,31 @@ fn every_constructor_in_std_is_decided() {
         "these build an effect's handler and are in neither `khora_types::CONSTRUCTORS` nor \
          this test's `OPEN`: {undecided:?}"
     );
-    // And the table names nothing std does not have.
+    // And the table names nothing that does not exist: a `std` entry is in
+    // `std`, and a package's is in the module it names, in this repository's
+    // `packages/`.
     for c in khora_types::CONSTRUCTORS {
+        let package_text;
+        let searched: &[String] = match c.module.split_once("::") {
+            Some(("std", _)) => &texts,
+            Some((package, module)) => {
+                let file = std_dir()
+                    .join("..")
+                    .join("packages")
+                    .join(package.replace('_', "-"))
+                    .join("src")
+                    .join(format!("{}.kh", module.replace("::", "/")));
+                package_text = [std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))];
+                &package_text
+            }
+            None => panic!("`{}` is not a module path", c.module),
+        };
         for f in c.functions {
             assert!(
-                texts.iter().any(|t| t.contains(&format!("pub fn {f}(")) && t.contains(&format!("impl {} {{", c.effect))),
-                "`{}::{f}` is in the table and not in std",
-                c.effect
+                searched.iter().any(|t| t.contains(&format!("pub fn {f}(")) && t.contains(&format!("impl {} {{", c.effect))),
+                "`{}::{f}` is in the table and not in `{}`",
+                c.effect,
+                c.module
             );
         }
     }
