@@ -1470,7 +1470,7 @@ pub type Route<'er> = {
 /// responses it was not expecting. Nothing here configures them: a path that
 /// has to answer JSON for a method it does not want must mount that method and
 /// refuse inside the handler.
-pub type Router<'er> = {
+pub unstable type Router<'er> = {
   pub routes: List<Route<'er>>,
   /// The most bytes one request may occupy, headers and body together.
   ///

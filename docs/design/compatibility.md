@@ -218,12 +218,13 @@ Stating the policy is not meeting it. 1.0 is blocked on at least:
   the compiler names, and what the runtime implements -- and everything above it
   answers "would two independent packages have to *agree* on this, or could each
   bring its own". The first removal it implies, `std::ai`, is done.
-- **A way to say "not settled yet".** There is none: no `unstable`, no
-  `preview`, nothing. So at 1.0 every item in `std` freezes at the same moment,
-  on a library whose oldest line is weeks old, and every admission question is
-  binary when the honest answer is usually "ask again in a year".
-  `std-admission.md` proposes two shapes. **This is the largest thing this
-  document lists and does not have.**
+- ~~**A way to say "not settled yet".**~~ Done: an item-level marker,
+  `pub unstable fn ..`, which only `std` may write. A use is allowed and
+  reported by the `preview-api` lint, the item is outside the compatibility
+  promise, and graduating deletes the word and keeps the path. The public
+  statement is `/docs/reference/compatibility` § Preview items;
+  `std-admission.md` has why an item marker and not a `std::preview`
+  namespace.
 - **Editions**, if anything before 1.0 needs one.
 
 ## Not decided here

@@ -136,10 +136,15 @@ fn declaration(src: &mut Entropy<'_>) -> String {
 }
 
 fn vis(src: &mut Entropy<'_>) -> &'static str {
-    if src.chance(96) {
-        "pub "
+    if !src.chance(96) {
+        return "";
+    }
+    // `pub unstable` is spelled in the slot `pub` opens, so it is generated
+    // there: on every declaration that takes `pub`, a method's included.
+    if src.chance(32) {
+        "pub unstable "
     } else {
-        ""
+        "pub "
     }
 }
 

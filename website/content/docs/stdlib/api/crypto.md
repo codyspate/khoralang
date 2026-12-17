@@ -66,16 +66,20 @@ time.
 
 ### Hex
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Hex;
+pub unstable type Hex;
 ```
 
 Bytes as hexadecimal text, two digits a byte.
 
 ### Base64
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Base64;
+pub unstable type Base64;
 ```
 
 Bytes as base64 text (RFC 4648).
@@ -186,6 +190,8 @@ time, as [`Hmac::verify_sha256`](#verify_sha256).
 
 ### Hex
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
 impl Hex
 ```
@@ -210,6 +216,8 @@ Either case is accepted. An odd number of digits, whitespace, a `0x`
 prefix or any other character is `None`.
 
 ### Base64
+
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
 
 ```khora
 impl Base64

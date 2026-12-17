@@ -991,6 +991,7 @@ mod unimplemented;
 mod reporting;
 pub mod runtime_externs;
 mod map;
+mod preview;
 mod queries;
 mod standard_library;
 mod syntax;
@@ -1001,6 +1002,9 @@ pub use forging::{
     constructor, may_construct_capabilities, Constructor, Internal, Listener, CONSTRUCTORS, LISTENERS, STD_INTERNAL,
 };
 pub use imports::{foreign_symbols, ForeignDecl};
+pub use preview::{
+    in_standard_library, marked_builtin_methods, preview_item, preview_method, PreviewItem,
+};
 pub use unimplemented::{is_named_intrinsic, NAMED_INTRINSICS};
 
 pub use reporting::*;

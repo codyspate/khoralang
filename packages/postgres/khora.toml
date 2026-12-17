@@ -15,3 +15,8 @@ publish = true
 # runtime's clock and counters, used by `conn.kh` and its tests, so a
 # dependent whose `[permissions]` says `default = "deny"` lists this package
 # under `extern` -- see `docs/design/permissions.md`.
+
+# Bounds a connect with `timeout`, encodes SCRAM with `Base64` and carries
+# failures as `Raised`, all previews in 0.5.
+[lints]
+preview-api = "allow"

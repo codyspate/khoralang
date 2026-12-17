@@ -291,6 +291,22 @@ ast_enum!(Pat {
 
 // --- accessors -----------------------------------------------------------
 
+impl Decl {
+    /// The `unstable` in `pub unstable fn ..`, when the declaration has one.
+    ///
+    /// The token rather than a flag, so that a refusal can point at the word
+    /// and not at the whole declaration. The parser takes it on every kind
+    /// that has a name; which of them may keep it is the checker's rule.
+    pub fn unstable_marker(&self) -> Option<SyntaxToken> {
+        token(self.syntax(), UNSTABLE_KW)
+    }
+
+    /// Whether the declaration is marked `unstable`.
+    pub fn is_unstable(&self) -> bool {
+        self.unstable_marker().is_some()
+    }
+}
+
 impl SourceFile {
     pub fn module(&self) -> Option<ModuleDecl> {
         child(&self.0)
@@ -464,6 +480,15 @@ impl FnDecl {
     /// kept yet — a useful thing to write, and not a thing to call.
     pub fn is_extern(&self) -> bool {
         token(&self.0, EXTERN_KW).is_some()
+    }
+    /// Whether the function is marked `unstable`: see [`Decl::is_unstable`].
+    /// Asked of a method, which is not a [`Decl`] of its own.
+    pub fn is_unstable(&self) -> bool {
+        self.unstable_marker().is_some()
+    }
+    /// The `unstable` word itself, for a message to point at.
+    pub fn unstable_marker(&self) -> Option<SyntaxToken> {
+        token(&self.0, UNSTABLE_KW)
     }
     pub fn name(&self) -> Option<Name> {
         child(&self.0)

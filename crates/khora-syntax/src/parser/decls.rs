@@ -21,12 +21,12 @@ pub(super) fn source_file_contents(p: &mut Parser<'_>) {
     }
 }
 
-/// Declaration position is where `context`, `test`, `bench` and `derive` are
-/// keywords.
+/// Declaration position is where `context`, `test`, `bench`, `derive`,
+/// `extern` and `unstable` are keywords.
 ///
 /// Nothing is given up by recognizing them here: no declaration may begin with
 /// a bare identifier, so an `IDENT` in this position is either one of these
-/// four words or a syntax error either way.
+/// words or a syntax error either way.
 fn declaration(p: &mut Parser<'_>) {
     match p.current() {
         MODULE_KW => module_decl(p),
@@ -49,6 +49,20 @@ fn declaration(p: &mut Parser<'_>) {
         IDENT if p.at_contextual(TEST_KW) || p.at_contextual(BENCH_KW) => test_decl(p),
         IDENT if p.at_contextual(EXTERN_KW) => fn_decl(p),
         IDENT if p.at_contextual(DERIVE_KW) => type_decl(p),
+        IDENT if p.at_contextual(UNSTABLE_KW) => {
+            if p.nth_at(1, PUB_KW) {
+                // Recovery keeps the declaration: the word is consumed as an
+                // error, and the `pub ..` after it parses as written.
+                p.err_and_bump(
+                    "`unstable` comes after `pub`, in the place `extern` takes: write \
+                     `pub unstable fn ..`",
+                );
+                declaration(p);
+            } else {
+                marked_declaration(p, 1);
+            }
+        }
+        PUB_KW if p.nth_at_contextual(1, UNSTABLE_KW) => marked_declaration(p, 2),
         PUB_KW => match p.nth(1) {
             TYPE_KW => type_decl(p),
             TRAIT_KW => trait_decl(p),
@@ -114,6 +128,48 @@ fn declaration(p: &mut Parser<'_>) {
             declaration(p);
         }
         _ => p.err_recover("expected a declaration", Parser::at_decl_start),
+    }
+}
+
+/// A declaration whose `pub? unstable` has been seen but not consumed: `n` is
+/// how many tokens those are, and what follows them decides which rule runs.
+///
+/// Each rule then eats the marker itself, after its own `pub`, so the word
+/// lands inside the declaration's node -- where a reader of the tree asks for
+/// it -- and not beside it.
+fn marked_declaration(p: &mut Parser<'_>, n: usize) {
+    match p.nth(n) {
+        TYPE_KW => type_decl(p),
+        TRAIT_KW => trait_decl(p),
+        EFFECT_KW => effect_decl(p),
+        FN_KW => fn_decl(p),
+        CONST_KW => const_decl(p),
+        IDENT if p.nth_at_contextual(n, CONTEXT_KW) => context_decl(p),
+        IDENT if p.nth_at_contextual(n, ROW_KW) => row_decl(p),
+        IDENT if p.nth_at_contextual(n, EXTERN_KW) => fn_decl(p),
+        // Consumed before recovering, for the reason the `pub` arm below
+        // gives: `unstable` is a declaration start, so recovery would stop on
+        // it and the file loop would come round on the same token.
+        _ => {
+            let m = p.start();
+            p.error(
+                "`unstable` marks a declaration other packages can name: a `fn`, `type`, \
+                 `trait`, `effect`, `const`, `context` or `row`",
+            );
+            p.eat(PUB_KW);
+            p.bump_contextual(UNSTABLE_KW);
+            while !p.at(EOF) && !p.at_decl_start() {
+                p.bump_any();
+            }
+            m.complete(p, ERROR);
+        }
+    }
+}
+
+/// The `unstable` after a declaration's `pub`, if it is there.
+fn unstable_marker(p: &mut Parser<'_>) {
+    if p.at_contextual(UNSTABLE_KW) {
+        p.bump_contextual(UNSTABLE_KW);
     }
 }
 
@@ -242,6 +298,7 @@ fn type_decl(p: &mut Parser<'_>) {
         derive_clause(p);
     }
     p.eat(PUB_KW);
+    unstable_marker(p);
     // Reached only through the `derive` arm above: every other caller checked
     // for `type` first. A `derive` in front of anything else is the mistake
     // worth naming, and naming it here — rather than letting the clause be
@@ -333,6 +390,7 @@ fn derive_clause(p: &mut Parser<'_>) {
 fn trait_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     p.bump(TRAIT_KW);
     name(p);
     if p.at(LT) {
@@ -392,6 +450,14 @@ fn trait_body(p: &mut Parser<'_>) {
         match p.current() {
             TYPE_KW => assoc_type_decl(p),
             FN_KW | PUB_KW => fn_decl(p),
+            // A type's own method may be marked, as `Channel::claim` is.
+            // The reverse order is named as it is at the top level; the
+            // `pub fn ..` after the word then parses as written.
+            IDENT if p.at_contextual(UNSTABLE_KW) && p.nth_at(1, PUB_KW) => p.err_and_bump(
+                "`unstable` comes after `pub`, in the place `extern` takes: write \
+                 `pub unstable fn ..`",
+            ),
+            IDENT if p.at_contextual(UNSTABLE_KW) => fn_decl(p),
             _ => {
                 p.err_recover("expected `fn` or `type`", |p| {
                     p.at_any(&[R_BRACE, FN_KW, TYPE_KW]) || p.at_decl_start()
@@ -428,6 +494,7 @@ fn assoc_type_decl(p: &mut Parser<'_>) {
 fn effect_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     p.bump(EFFECT_KW);
     name(p);
     if p.at(LT) {
@@ -457,6 +524,7 @@ fn effect_decl(p: &mut Parser<'_>) {
 fn context_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     p.bump_contextual(CONTEXT_KW);
     name(p);
     let brace = p.open(L_BRACE);
@@ -498,6 +566,7 @@ fn context_decl(p: &mut Parser<'_>) {
 fn row_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     p.bump_contextual(ROW_KW);
     name(p);
     if p.expect(EQ) {
@@ -522,6 +591,7 @@ fn row_decl(p: &mut Parser<'_>) {
 fn fn_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     // `extern fn` says the body is a C symbol found at link time. Without it a
     // function with no body is a declaration nobody has kept yet, which the
     // checker allows — a signature ahead of its implementation is a useful
@@ -656,6 +726,7 @@ pub(super) fn let_decl(p: &mut Parser<'_>) {
 pub(super) fn const_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
+    unstable_marker(p);
     // Whichever word got us here. A `let` only reaches this from the recovery
     // path in `declaration`, which has already said what the right one is.
     p.bump_any();

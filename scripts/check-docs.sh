@@ -169,9 +169,9 @@ names="$work/std-names"
 for source in $(find std -name '*.kh' -not -name '*_windows.kh' -not -name '*_macos.kh' | sort); do
     awk '
         /^module [A-Za-z_:]+;/ { home = $2; sub(/;$/, "", home) }
-        /^pub (type|effect|trait|fn|const|extern fn) / {
+        /^pub (unstable )?(type|effect|trait|fn|const|extern fn) / {
             name = $0
-            sub(/^pub (extern fn|type|effect|trait|fn|const) /, "", name)
+            sub(/^pub (unstable )?(extern fn|type|effect|trait|fn|const) /, "", name)
             sub(/[^A-Za-z0-9_].*$/, "", name)
             if (name ~ /^[A-Z]/ || home == "std::core") print home "\t" name
         }

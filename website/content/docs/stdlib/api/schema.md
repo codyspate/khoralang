@@ -1472,8 +1472,10 @@ rendered document needs; this is for the rule the vocabulary lacks.
 
 ### via
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn via<A, B: Show>(inner: Schema<B>, becomes: String, forward: (B) -> Option<A>) -> Schema<A>
+pub unstable fn via<A, B: Show>(inner: Schema<B>, becomes: String, forward: (B) -> Option<A>) -> Schema<A>
 ```
 
 A value whose wire form is not its domain form.
@@ -1592,8 +1594,10 @@ was wanted without quoting what it saw.
 
 ### key
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn key<A>(wire: String, inner: Schema<A>) -> Schema<A>
+pub unstable fn key<A>(wire: String, inner: Schema<A>) -> Schema<A>
 ```
 
 A field read under a key that is not its name: `key("userId", int())`.
@@ -1603,8 +1607,10 @@ wire key, because that is the one the client sent.
 
 ### renamed
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn renamed<A>(inner: Schema<A>, wire: String, field: String) -> Schema<A>
+pub unstable fn renamed<A>(inner: Schema<A>, wire: String, field: String) -> Schema<A>
 ```
 
 A record schema with one of its keys spelled differently on the wire:

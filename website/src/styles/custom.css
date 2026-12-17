@@ -25,6 +25,18 @@
   white-space: nowrap;
 }
 
+/* The badge `khora doc` puts in front of a preview item's entry. */
+.khora-preview {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--sl-color-orange);
+  border-radius: 0.35rem;
+  color: var(--sl-color-orange-high);
+  background: var(--sl-color-orange-low);
+  font-size: 0.8em;
+  font-weight: 600;
+}
+
 /* Landing page ------------------------------------------------------------ */
 
 .khora-home {

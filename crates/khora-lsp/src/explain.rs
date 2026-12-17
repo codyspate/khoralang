@@ -41,6 +41,10 @@ pub struct Explained {
     /// particular; which one it is cannot be worked out from the declaration
     /// and is usually the thing the reader is hovering to find out.
     pub generic: bool,
+    /// Whether the declaration is written `pub unstable`: a preview, which
+    /// the hover says under the signature, where somebody deciding to use it
+    /// is looking.
+    pub preview: bool,
 }
 
 impl Explained {
@@ -69,6 +73,12 @@ impl Explained {
             }
             _ => out.push_str(&format!("```khora\n{}\n```", self.signature)),
         }
+        if self.preview {
+            out.push_str(
+                "\n\n**Preview.** This may change in a minor release: the compatibility promise \
+                 does not cover it, and using it is reported by the `preview-api` lint.",
+            );
+        }
         if let Some(docs) = &self.docs {
             out.push_str("\n\n");
             out.push_str(docs);
@@ -89,6 +99,38 @@ pub fn at(db: &dyn Db, file: SourceFile, range: TextRange) -> Option<Explained> 
         signature: signature_of(&node),
         docs: docs_of(&node),
         generic: is_generic(&node),
+        preview: is_marked(&node) || is_method_of_marked_type(&node),
+    })
+}
+
+/// Whether the declaration itself is written `pub unstable`.
+fn is_marked(node: &SyntaxNode) -> bool {
+    node.children_with_tokens().any(|element| element.kind() == SyntaxKind::UNSTABLE_KW)
+}
+
+/// Whether `node` is a function of an inherent impl for a type or effect the
+/// same file marks `unstable`. The `preview-api` lint reports a use of one
+/// (`Hex::encode` with only `Hex` marked), and `khora doc` badges the methods
+/// section, so the hover says it too.
+fn is_method_of_marked_type(node: &SyntaxNode) -> bool {
+    use khora_syntax::ast::{AstNode, Decl, ImplDecl, SourceFile};
+    if node.kind() != SyntaxKind::FN_DECL {
+        return false;
+    }
+    let Some(block) = node.parent().and_then(ImplDecl::cast).filter(ImplDecl::is_inherent) else {
+        return false;
+    };
+    let Some(self_type) = block.self_type() else { return false };
+    let text = self_type.syntax().text().to_string();
+    let base = text.trim().split(['<', ' ']).next().unwrap_or_default().to_string();
+    let Some(file) = node.ancestors().last().and_then(SourceFile::cast) else { return false };
+    file.decls().any(|decl| {
+        let name = match &decl {
+            Decl::Type(t) => t.name(),
+            Decl::Effect(e) => e.name(),
+            _ => None,
+        };
+        decl.is_unstable() && name.is_some_and(|n| n.syntax().text().to_string().trim() == base)
     })
 }
 

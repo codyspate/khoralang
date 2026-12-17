@@ -315,7 +315,7 @@ fn fib(n: Int) -> Int {
 /// have latency invisible in its type, and a test could not make it instant --
 /// and the jitter is drawn from `random` rather than invented, so a thousand
 /// clients that failed together do not come back together.
-pub fn retry<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> A
+pub unstable fn retry<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> A
   with { 'ef | clock: Clock, random: Random }
   raises 'er
 {
@@ -330,7 +330,7 @@ pub fn retry<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er)
 /// "succeeded on attempt 3" kept a `Shared<Int>` and took a lock on every
 /// attempt to find out. That is a mutex and a fiber-crossing allocation to
 /// count to three.
-pub type Tried<A, E> = {
+pub unstable type Tried<A, E> = {
   /// What happened in the end: the value, or the failure that stopped it.
   pub outcome: Result<A, E>,
   /// How many times `body` ran. One when it succeeded first go, and never
@@ -376,7 +376,7 @@ pub type Tried<A, E> = {
 /// `(raise problem) catch { DbError::Disconnected(_) => true, _ => false }`.
 /// The failure that stops the retrying is raised as itself, with any context
 /// it carries.
-pub fn retry_while<A, 'er, 'ef>(
+pub unstable fn retry_while<A, 'er, 'ef>(
   schedule: Schedule,
   again: (Raised<'er>) -> Bool,
   body: () -> A with 'ef raises 'er,
@@ -443,7 +443,7 @@ pub fn retry_while<A, 'er, 'ef>(
 /// The count comes back with the answer, which is what a caller logs or turns
 /// into a metric. `retry` throws it away, which is right when nobody was
 /// going to look at it.
-pub fn retry_counting<A, 'er, 'ef>(
+pub unstable fn retry_counting<A, 'er, 'ef>(
   schedule: Schedule,
   again: (Raised<'er>) -> Bool,
   body: () -> A with 'ef raises 'er,
@@ -502,7 +502,7 @@ pub fn retry_counting<A, 'er, 'ef>(
 /// The mirror of `retry`: it runs the body again while it *succeeds* and stops
 /// at the first failure, answering how many times it ran. `Spaced` rather than
 /// `Exponential` because a poller wants a grid it does not drift off.
-pub fn repeat<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> Int
+pub unstable fn repeat<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> Int
   with { 'ef | clock: Clock, random: Random }
 {
   let began = clock.monotonic_millis();

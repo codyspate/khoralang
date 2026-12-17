@@ -196,7 +196,7 @@
         },
         {
           "comment": "`context Name { .. }` is a keyword only at the start of a declaration.",
-          "match": "^\\s*(?:pub\\s+)?(context)\\b(?=\\s)",
+          "match": "^\\s*(?:pub\\s+)?(?:unstable\\s+)?(context)\\b(?=\\s)",
           "captures": {
             "1": {
               "name": "keyword.declaration.khora"
@@ -205,7 +205,7 @@
         },
         {
           "comment": "`row Deps = { .. };` is a keyword only at the start of a declaration. `row` is an ordinary word for a database row and `Row` is a type in `std::db`, so anything not in declaration position is left alone.",
-          "match": "^\\s*(?:pub\\s+)?(row)\\b(?=\\s)",
+          "match": "^\\s*(?:pub\\s+)?(?:unstable\\s+)?(row)\\b(?=\\s)",
           "captures": {
             "1": {
               "name": "keyword.declaration.khora"
@@ -232,7 +232,16 @@
         },
         {
           "comment": "`extern fn` only: the word is a keyword when it is what a `fn` declaration begins with.",
-          "match": "^\\s*(?:pub\\s+)?(extern)\\b(?=\\s+fn\\b)",
+          "match": "^\\s*(?:pub\\s+)?(?:unstable\\s+)?(extern)\\b(?=\\s+fn\\b)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.khora"
+            }
+          }
+        },
+        {
+          "comment": "`pub unstable fn ..`: a keyword only between `pub` and the declaration's own keyword. A local or a field named `unstable` is left alone.",
+          "match": "^\\s*(?:pub\\s+)?(unstable)\\b(?=\\s+(?:fn|type|trait|effect|const|context|row|extern)\\b)",
           "captures": {
             "1": {
               "name": "keyword.declaration.khora"

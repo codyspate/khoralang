@@ -304,7 +304,7 @@ while loop break continue for return true false
 These words are keywords only in their grammatical position and remain usable as ordinary identifiers elsewhere:
 
 ```text
-handler in capability row test bench derive extern
+handler in capability row test bench derive extern unstable
 ```
 
 Examples of their keyword positions:
@@ -320,14 +320,14 @@ type Point = { x: Int, y: Int };
 extern fn strlen(text: Ptr) -> Int;
 ```
 
-`in` is contextual in the `for pattern in expression` form.
+`in` is contextual in the `for pattern in expression` form. `unstable` is contextual between `pub` and the declaration's keyword, as in `pub unstable fn race(..)`, and only the standard library may write it there: it marks a [preview item](/docs/reference/compatibility/#preview-items).
 
 ## Reserved words
 
 These words are refused as identifiers and mean nothing yet:
 
 ```text
-where yield macro unsafe unstable
+where yield macro unsafe
 ```
 
 Using one as a name is an error naming the word, not a syntax error:
@@ -339,10 +339,10 @@ error: `yield` is reserved for a future version of Khora and cannot be used as
        had named something with it
 ```
 
-They are held back because Khora has no editions and no `unstable` marker, so
-a keyword introduced after 1.0 would break every program that had used the
-word as a name, with no mechanism to migrate one. Reserving a word now costs
-one name; reserving it afterwards is not possible at all.
+They are held back because Khora has no editions, so a keyword introduced
+after 1.0 would break every program that had used the word as a name, with no
+mechanism to migrate one. Reserving a word now costs one name; reserving it
+afterwards is not possible at all.
 
 **A reservation is an option, not a promise.** None of these words is
 scheduled, and the spellings are not fixed — if generators arrive written some

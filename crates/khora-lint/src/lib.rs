@@ -42,6 +42,7 @@ mod exported;
 pub mod fixing;
 pub mod groups;
 mod method_call;
+mod preview_api;
 mod unlabeled_flag;
 pub mod idiomatic;
 
@@ -52,6 +53,7 @@ pub use crate::idiomatic::{
     SUBTRACTION_FROM_ZERO,
 };
 pub use crate::method_call::METHOD_CALL;
+pub use crate::preview_api::PREVIEW_API;
 pub use crate::unlabeled_flag::UNLABELED_FLAG;
 
 use khora_db::{Db, SourceFile};
@@ -90,6 +92,7 @@ pub const LINTS: &[&str] = &[
     NEEDLESS_RETURN,
     NESTED_VERDICT,
     PARENTHESIZED_PARAMETER,
+    PREVIEW_API,
     REFERENCE_CYCLE,
     SUBTRACTION_FROM_ZERO,
     UNDOCUMENTED_EXPORT,
@@ -233,6 +236,17 @@ pub fn findings(db: &dyn Db, file: SourceFile) -> Vec<Finding> {
         }
     }
     idiomatic::findings(db, file, &typed, &mut out);
+
+    // Constants' initializers too: a `const` naming a preview item is a use.
+    // A body with no types still names what it names; only its method calls,
+    // which need the receiver's type, are passed over.
+    let with_types = |name: &String| checked.bodies.iter().find(|(n, _)| n == name).map(|(_, t)| t);
+    let every: Vec<(&Body, Option<&BodyTypes>)> = bodies
+        .iter()
+        .chain(khora_hir::body::const_bodies(db, file))
+        .map(|(name, body)| (body, with_types(name)))
+        .collect();
+    preview_api::preview_uses(db, file, &every, &mut out);
 
     unused_imports(db, file, checked, &mut out);
     undocumented_exports(db, file, &mut out);

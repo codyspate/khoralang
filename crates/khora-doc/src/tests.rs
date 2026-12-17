@@ -676,3 +676,42 @@ fn a_reference_inside_a_fenced_block_is_left_alone() {
     ));
     assert!(page.contains("let x = m[`k`];"), "{page}");
 }
+
+// --- preview items ------------------------------------------------------------
+
+/// A marked item says so on its entry, before its signature: a reader who
+/// copies the signature has read the warning first. A method is marked on its
+/// own entry; an unmarked neighbor carries nothing.
+#[test]
+fn a_preview_item_carries_the_badge_and_the_sentence() {
+    let page = markdown(&module(
+        "module m;\n\n/// Marked.\npub unstable fn race() -> Int { 1 }\n\n\
+         /// Not marked.\npub fn settled() -> Int { 1 }\n\n\
+         /// A thing.\npub type Thing = { n: Int };\n\n\
+         impl Thing {\n  /// Marked.\n  pub unstable fn claim(self) -> Int { 1 }\n  \
+         /// Not marked.\n  pub fn keep(self) -> Int { 1 }\n}\n",
+    ));
+    let badge = "<span class=\"khora-preview\">Preview</span> This item may change in a minor \
+                 release: the compatibility promise does not cover it, and using it is reported \
+                 by the `preview-api` lint.\n\n";
+    let golden = format!("### race\n\n{badge}```khora\npub unstable fn race() -> Int\n```\n\nMarked.\n\n");
+    assert!(page.contains(&golden), "{page}");
+    let method = format!("#### claim\n\n{badge}```khora\npub unstable fn claim(self) -> Int\n```\n\nMarked.\n\n");
+    assert!(page.contains(&method), "{page}");
+    assert_eq!(page.matches("khora-preview").count(), 2, "only the marked two: {page}");
+}
+
+/// A preview type's methods are previews too (the lint reports a call to any
+/// of them), so its methods' section says so as well as the type's entry.
+#[test]
+fn a_preview_types_methods_carry_the_badge() {
+    let page = markdown(&module(
+        "module m;\n\n/// Marked.\npub unstable type Held = { n: Int };\n\n\
+         impl Held {\n  /// Its own.\n  pub fn n(self) -> Int { 1 }\n}\n\n\
+         /// Not marked.\npub type Kept = { n: Int };\n\n\
+         impl Kept {\n  /// Its own.\n  pub fn n(self) -> Int { 1 }\n}\n",
+    ));
+    assert_eq!(page.matches("khora-preview").count(), 2, "the type and its methods: {page}");
+    let methods = page.find("## Methods").expect("a methods section");
+    assert!(page[methods..].find("khora-preview") < page[methods..].find("### Kept"), "{page}");
+}

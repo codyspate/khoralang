@@ -107,13 +107,12 @@ which would duplicate the effect rows the language already has.
 
 ## What this does not decide, and should
 
-**`std` has no way to say "not settled yet".** There is no `unstable`, no
-`preview`, no `experimental` marker anywhere in the front end. At 1.0 every item
-freezes at once, on a library whose oldest line is weeks old. That makes every
+**`std` had no way to say "not settled yet".** At 1.0 every item would have
+frozen at once, on a library whose oldest line is weeks old, which made every
 question here binary -- promise it forever, or exile it -- when the honest
 answer for much of this library is "probably right, ask again in a year".
 
-Two shapes, neither built:
+Two shapes were sketched:
 
 1. **`std::preview::*`**, a namespace items graduate out of, carrying no
    compatibility promise. Cheap; no package machinery needed.
@@ -121,6 +120,14 @@ Two shapes, neither built:
    outside the 1.0 promise -- Go's `golang.org/x/*`. Better, and it needs
    resolution without a registry round-trip, which `khora-pkg` does not have.
 
-Either would let `Router`, the retry drivers and the `schema` combinators ship,
-be used, and be *fixed*. This is worth more than any individual cut, including
-`std::ai`, and it is the recommended next structural change.
+**Neither was built; an item marker was.** `pub unstable fn ..` marks one item
+as a preview: allowed, reported by the `preview-api` lint, and outside the
+promise. It beats the namespace on the one thing that matters at graduation:
+the item keeps its path, so graduating is deleting a word and breaks nobody,
+where moving out of `std::preview` would be a rename for every user. It is
+Rust's model, not Go's. Only `std` may write it, because a package already has
+a version number to say what it has settled.
+
+`Router`, the retry drivers and the `schema` wire-key combinators are marked,
+with the 0.5 additions whose shape is new; the CHANGELOG has the list and one
+line of why for each. Each can ship, be used, and be *fixed*.

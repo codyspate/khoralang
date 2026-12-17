@@ -186,8 +186,10 @@ person means by "give up after a minute".
 
 ### Tried
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Tried<A, E> = {
+pub unstable type Tried<A, E> = {
   pub outcome: Result<A, E>,
   pub attempts: Int,
 };
@@ -308,8 +310,10 @@ deciding when to redeliver -- needs the *decision* without the waiting.
 
 ### retry
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn retry<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> A with { 'ef | clock: Clock, random: Random } raises 'er
+pub unstable fn retry<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> A with { 'ef | clock: Clock, random: Random } raises 'er
 ```
 
 Runs `body` until it succeeds or the schedule runs out.
@@ -348,8 +352,10 @@ clients that failed together do not come back together.
 
 ### retry_while
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn retry_while<A, 'er, 'ef>(schedule: Schedule, again: (Raised<'er>) -> Bool, body: () -> A with 'ef raises 'er) -> A with { 'ef | clock: Clock, random: Random } raises 'er
+pub unstable fn retry_while<A, 'er, 'ef>(schedule: Schedule, again: (Raised<'er>) -> Bool, body: () -> A with 'ef raises 'er) -> A with { 'ef | clock: Clock, random: Random } raises 'er
 ```
 
 `retry`, for a caller that can tell a retryable failure from a permanent one.
@@ -393,8 +399,10 @@ it carries.
 
 ### retry_counting
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn retry_counting<A, 'er, 'ef>(schedule: Schedule, again: (Raised<'er>) -> Bool, body: () -> A with 'ef raises 'er) -> Tried<A, Raised<'er>> with { 'ef | clock: Clock, random: Random }
+pub unstable fn retry_counting<A, 'er, 'ef>(schedule: Schedule, again: (Raised<'er>) -> Bool, body: () -> A with 'ef raises 'er) -> Tried<A, Raised<'er>> with { 'ef | clock: Clock, random: Random }
 ```
 
 `retry_while`, reporting how many attempts it took.
@@ -429,8 +437,10 @@ going to look at it.
 
 ### repeat
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn repeat<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> Int with { 'ef | clock: Clock, random: Random }
+pub unstable fn repeat<A, 'er, 'ef>(schedule: Schedule, body: () -> A with 'ef raises 'er) -> Int with { 'ef | clock: Clock, random: Random }
 ```
 
 Runs `body` on the schedule until it fails or the schedule runs out, and

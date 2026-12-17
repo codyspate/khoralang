@@ -67,6 +67,9 @@ pub struct Item {
     /// A trait's or an impl's functions, a variant type's cases, a record's
     /// fields. Empty for everything else.
     pub members: Vec<Item>,
+    /// Whether the declaration is written `pub unstable`: a preview, which
+    /// its entry says before anything else.
+    pub preview: bool,
 }
 
 /// What kind of declaration an [`Item`] is.
@@ -252,6 +255,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::declaration(t.syntax()),
             doc: doc_of(t.syntax()),
             members: definition_members(t),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Trait(t) if t.is_exported() => Some(Item {
             name: named(t.name())?,
@@ -259,6 +263,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::header(t.syntax()),
             doc: doc_of(t.syntax()),
             members: assoc_types(t.assoc_types()).chain(functions(t.functions())).collect(),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Effect(e) if e.is_exported() => Some(Item {
             name: named(e.name())?,
@@ -266,6 +271,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::declaration(e.syntax()),
             doc: doc_of(e.syntax()),
             members: operations(e.operations()),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Context(c) if c.is_exported() => Some(Item {
             name: named(c.name())?,
@@ -273,6 +279,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::declaration(c.syntax()),
             doc: doc_of(c.syntax()),
             members: Vec::new(),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Fn(f) if f.is_exported() => Some(Item {
             name: named(f.name())?,
@@ -280,6 +287,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::function(f),
             doc: doc_of(f.syntax()),
             members: Vec::new(),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Const(c) if c.is_exported() => Some(Item {
             name: const_name(c)?,
@@ -287,6 +295,7 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             signature: signature::declaration(c.syntax()),
             doc: doc_of(c.syntax()),
             members: Vec::new(),
+            preview: decl.is_unstable(),
         }),
         ast::Decl::Impl(i) => impl_item(i),
         _ => None,
@@ -302,6 +311,7 @@ fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
     let self_type = i.self_type()?;
     let self_name = signature::type_text(&self_type);
     let base = base_name(&self_name);
+    let marked = marked_here(i.syntax(), base);
 
     // An impl belongs to this module when this module declares one of the two
     // things it names. An impl of somebody else's trait for somebody else's
@@ -350,6 +360,33 @@ fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
         signature: signature::header(i.syntax()),
         doc: doc_of(i.syntax()),
         members,
+        // A preview type's methods are as unsettled as the type, and the lint
+        // reports them, so their section carries the badge too.
+        preview: kind == Kind::Methods && marked,
+    })
+}
+
+/// Whether the file containing `node` declares a type or effect called
+/// `name` and marks it `unstable`.
+fn marked_here(node: &SyntaxNode, name: &str) -> bool {
+    let Some(file) = node.ancestors().last().and_then(ast::SourceFile::cast) else {
+        return false;
+    };
+    file.decls().any(|d| {
+        let declared = match &d {
+            ast::Decl::Type(t) => named(t.name()),
+            ast::Decl::Effect(e) => named(e.name()),
+            // Only a type's or an effect's own methods are an inherent impl's.
+            ast::Decl::Trait(_)
+            | ast::Decl::Impl(_)
+            | ast::Decl::Context(_)
+            | ast::Decl::Test(_)
+            | ast::Decl::Bench(_)
+            | ast::Decl::Fn(_)
+            | ast::Decl::Row(_)
+            | ast::Decl::Const(_) => None,
+        };
+        d.is_unstable() && declared.as_deref() == Some(name)
     })
 }
 
@@ -422,6 +459,7 @@ fn functions(decls: impl Iterator<Item = ast::FnDecl>) -> impl Iterator<Item = I
             signature: signature::function(&f),
             doc: doc_of(f.syntax()),
             members: Vec::new(),
+            preview: f.is_unstable(),
         })
     })
 }
@@ -443,6 +481,7 @@ fn operations(fields: impl Iterator<Item = ast::Field>) -> Vec<Item> {
                 signature: signature::one_line(field.syntax()),
                 doc: doc_of(field.syntax()),
                 members: Vec::new(),
+                preview: false,
             })
         })
         .collect()
@@ -456,6 +495,7 @@ fn assoc_types(decls: impl Iterator<Item = ast::AssocTypeDecl>) -> impl Iterator
             signature: signature::declaration(a.syntax()),
             doc: doc_of(a.syntax()),
             members: Vec::new(),
+            preview: false,
         })
     })
 }
@@ -474,6 +514,7 @@ fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
                     signature: signature::one_line(case.syntax()),
                     doc: doc_of(case.syntax()),
                     members: Vec::new(),
+                    preview: false,
                 });
             }
         }
@@ -486,6 +527,7 @@ fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
                     signature: signature::one_line(field.syntax()),
                     doc: doc_of(field.syntax()),
                     members: Vec::new(),
+                    preview: false,
                 });
             }
         }

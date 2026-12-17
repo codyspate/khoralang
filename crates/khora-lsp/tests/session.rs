@@ -1561,6 +1561,60 @@ fn hovering_a_match_arm_binding_shows_the_payload_type() {
     assert_binding_hover(text, 2, "(t)", "t");
 }
 
+/// Hovering a name `std` marks `unstable` says it is a preview, under the
+/// signature, before the prose: the editor is where somebody decides to use
+/// it. `contain` is one `std` marks; if it graduates, name another here.
+#[test]
+fn hovering_a_preview_item_says_so() {
+    let text = "module app::main;\n\nimport std::core::{contain};\n\n\
+                fn f() -> Int { let _ = contain(fn () => 1); 1 }\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let path = w.root.join("src/main.kh");
+    let column = text.lines().nth(4).expect("the line").find("contain").expect("the name") as u32;
+    let replies =
+        session(&[initialize(&w.root), did_open(&path, text), hover(&path, 4, column + 1), exit()]);
+    let reply = replies.iter().find(|r| r.get("id") == Some(&json!(42))).expect("a reply");
+    let shown = reply.pointer("/result/contents/value").and_then(Value::as_str).unwrap_or_default();
+    assert!(shown.contains("pub unstable fn contain"), "the declaration first: {reply}");
+    assert!(
+        shown.contains("**Preview.**") && shown.contains("may change in a minor release"),
+        "hovering a preview should say so: {reply}"
+    );
+}
+
+/// A function of a preview type is as unsettled as the type, and the lint
+/// reports `Hex::encode` though only `Hex` is marked, so its hover says so
+/// too. `Hex` is one `std` marks; if it graduates, name another here.
+#[test]
+fn hovering_a_function_of_a_preview_type_says_so() {
+    let text = "module app::main;\n\nimport std::core::{Array, U8};\nimport std::crypto::{Hex};\n\n\
+                fn f() -> String { Hex::encode(Array::new(1, U8::of(1))) }\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let path = w.root.join("src/main.kh");
+    let column = text.lines().nth(5).expect("the line").find("encode").expect("the name") as u32;
+    let replies =
+        session(&[initialize(&w.root), did_open(&path, text), hover(&path, 5, column + 1), exit()]);
+    let reply = replies.iter().find(|r| r.get("id") == Some(&json!(42))).expect("a reply");
+    let shown = reply.pointer("/result/contents/value").and_then(Value::as_str).unwrap_or_default();
+    assert!(shown.contains("pub fn encode"), "the declaration first: {reply}");
+    assert!(shown.contains("**Preview.**"), "a function of a preview type should say so: {reply}");
+}
+
+/// The control: a settled item's hover says nothing about previews.
+#[test]
+fn hovering_a_settled_item_says_nothing_about_previews() {
+    let text = "module app::main;\n\nimport std::core::{print};\n\nfn f() -> () { print(\"hi\") }\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let path = w.root.join("src/main.kh");
+    let column = text.lines().nth(4).expect("the line").find("print").expect("the name") as u32;
+    let replies =
+        session(&[initialize(&w.root), did_open(&path, text), hover(&path, 4, column + 1), exit()]);
+    let reply = replies.iter().find(|r| r.get("id") == Some(&json!(42))).expect("a reply");
+    let shown = reply.pointer("/result/contents/value").and_then(Value::as_str).unwrap_or_default();
+    assert!(shown.contains("pub fn print"), "{reply}");
+    assert!(!shown.contains("Preview"), "{reply}");
+}
+
 /// Nothing under the cursor is `null`, not an error. An editor asks about
 /// every position the pointer passes over.
 #[test]

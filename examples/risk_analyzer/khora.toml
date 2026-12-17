@@ -36,6 +36,8 @@ workspace = true
 # manifest comes to describe a policy nobody is keeping.
 [lints]
 unused-capability = "deny"
+# Serves HTTP with `Router`, a preview in 0.5.
+preview-api = "allow"
 
 # `std` is not here: the standard library is found beside the compiler, the way
 # `rustc` finds its sysroot. A line every package repeats and none can get

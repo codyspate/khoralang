@@ -75,10 +75,10 @@ fn the_reference_manifest_parses_with_no_warnings() {
     // parser. The property it was reaching for -- that a bare level and a table
     // land in the same map -- has its own synthetic test below,
     // `lints_accept_a_bare_level_or_a_table`, which is where it belongs.
-    assert_eq!(
-        manifest.lints.keys().collect::<Vec<_>>(),
-        ["unused-capability"],
-        "a `[lints]` entry lands in the map under the name as written"
+    assert!(
+        manifest.lints.contains_key("unused-capability"),
+        "a `[lints]` entry lands in the map under the name as written: {:?}",
+        manifest.lints.keys().collect::<Vec<_>>()
     );
     assert_eq!(manifest.lints["unused-capability"].level, Some(LintLevel::Deny));
 

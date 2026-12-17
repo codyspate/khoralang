@@ -5981,7 +5981,7 @@ impl<A> Share for Channel<A> {}
 ///
 /// A claim holds a `Region`, so it stays on the fiber that took it: it cannot
 /// be sent on a `Channel` or a `Handoff`, or captured by a spawned fiber.
-pub type Claim<A> = { pub value: A, state: ClaimState, region: Region };
+pub unstable type Claim<A> = { pub value: A, state: ClaimState, region: Region };
 type ClaimState = { mut settled: Bool };
 
 impl<A: Share> Claim<A> {
@@ -6090,7 +6090,7 @@ impl<A: Share> Channel<A> {
   /// `Fiber::abort` it starts and runs until the first loop trip, `!` or
   /// blocking call it reaches: a handler with a loop or a wait may be cut
   /// short.
-  pub fn claim(self, abandon: (A) -> ()) -> Option<Claim<A>> {
+  pub unstable fn claim(self, abandon: (A) -> ()) -> Option<Claim<A>> {
     match Channel::receive(self) {
       Option::None => Option::None,
       Option::Some(value) => {
@@ -6197,7 +6197,7 @@ impl<A: Share> Channel<A> {
 /// **What it costs.** A `Select` is a list of closures, and each `wait`
 /// allocates the runtime's list of channels and one array: a receive with
 /// a value waiting is several times cheaper. Use `receive` for one channel.
-pub type Select<B> = { branches: List<Branch<B>>, millis: Int };
+pub unstable type Select<B> = { branches: List<Branch<B>>, millis: Int };
 
 /// One `Select::on`: put the channel on a selection, and take from it.
 ///
@@ -6206,7 +6206,7 @@ pub type Select<B> = { branches: List<Branch<B>>, millis: Int };
 type Branch<B> = { add: (Selection) -> (), take: () -> Option<B> };
 
 /// How a `Select::wait` ended.
-pub type Selected<B> =
+pub unstable type Selected<B> =
   /// A value arrived, and this is what its branch made of it.
   | Got(B)
   /// Every channel is closed and drained.
@@ -6666,7 +6666,7 @@ pub fn join_all<A: Share, 'er>(fibers: List<Fiber<A, 'er>>) -> List<A> raises 'e
 /// reason `Fiber::join`'s is.
 ///
 /// **What it costs.** A fiber per branch and one channel.
-pub fn race<A: Share, 'er>(branches: List<SharedFn<(), A, 'er>>) -> A raises 'er {
+pub unstable fn race<A: Share, 'er>(branches: List<SharedFn<(), A, 'er>>) -> A raises 'er {
   match branches {
     List::Nil => khora_race_empty(),
     List::Cons(_, _) => {
@@ -7038,7 +7038,7 @@ pub fn attempt<A, 'er, 'ef>(body: () -> A with 'ef raises 'er) -> Result<A, Rais
 /// division by zero, a narrowing that did not fit, a `todo()`, a `Decimal`
 /// that did not fit. `message` is the sentence the trap printed.
 derive(Show, Eq)
-pub type Trapped = { pub message: String };
+pub unstable type Trapped = { pub message: String };
 
 /// Runs `body`, and if it traps, answers the trap rather than ending the
 /// process.
@@ -7085,7 +7085,7 @@ pub type Trapped = { pub message: String };
 /// as a loop or a `!` is, so a function that does checked arithmetic or
 /// indexes an array returns a tag and its callers test it. The trap path
 /// itself is out of the way of the code that does not trap.
-pub fn contain<A, 'er, 'ef>(body: () -> A with 'ef raises 'er) -> Result<A, Trapped>
+pub unstable fn contain<A, 'er, 'ef>(body: () -> A with 'ef raises 'er) -> Result<A, Trapped>
   with 'ef
   raises 'er
 {
@@ -7208,7 +7208,7 @@ fn within_deadline<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) 
 /// and nothing else: no fiber, no allocation in Khora. The deadline is the
 /// runtime's monotonic clock, not the `Clock` capability, so a fake `Clock`
 /// does not move it.
-pub fn timeout<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) -> Option<A>
+pub unstable fn timeout<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) -> Option<A>
   with 'ef
   raises 'er
 {
@@ -7245,7 +7245,7 @@ pub fn timeout<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) -> O
 /// `context`. A `Raised` cannot be compared, hashed or sent to another fiber:
 /// its error and note are counted by the fiber that caught it alone. Send
 /// `failure.show()`, or `Raised::only(failure)` when the error is `Share`.
-pub type Raised<'er>;
+pub unstable type Raised<'er>;
 
 /// The row of a failure that forgot which types it could be.
 ///

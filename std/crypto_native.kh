@@ -194,7 +194,7 @@ pub fn constant_time_eq(a: Array<U8>, b: Array<U8>) -> Bool {
 // ---------------------------------------------------------------------------
 
 /// Bytes as hexadecimal text, two digits a byte.
-pub type Hex;
+pub unstable type Hex;
 
 impl Hex {
   /// `bytes` as lowercase hex: `[255, 1]` is `ff01`.
@@ -232,7 +232,7 @@ impl Hex {
 /// the standard variant, any padding in the URL-safe one, and unused bits that
 /// are not zero. Each value then has exactly one encoding, so a signature
 /// compared after decoding cannot be altered in transit and still match.
-pub type Base64;
+pub unstable type Base64;
 
 impl Base64 {
   /// `bytes` as standard, padded base64: `foo` is `Zm9v`, `f` is `Zg==`.

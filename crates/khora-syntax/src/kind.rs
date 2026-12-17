@@ -29,8 +29,9 @@ pub enum SyntaxKind {
 
     // --- keywords -------------------------------------------------------
     //
-    // `HANDLER_KW`, `FOR_KW`, `CONTEXT_KW`, `TEST_KW`, `BENCH_KW` and
-    // `DERIVE_KW` are *contextual*: the lexer never produces them, the parser
+    // `HANDLER_KW`, `FOR_KW`, `CONTEXT_KW`, `TEST_KW`, `BENCH_KW`,
+    // `DERIVE_KW`, `EXTERN_KW` and `UNSTABLE_KW` are *contextual*: the lexer
+    // never produces them, the parser
     // remaps an `IDENT` to one of them in the single position where the word is
     // a keyword. See `CONTEXTUAL_KEYWORDS` below.
     MODULE_KW,
@@ -62,6 +63,7 @@ pub enum SyntaxKind {
     TEST_KW,
     BENCH_KW,
     DERIVE_KW,
+    UNSTABLE_KW,
     WHILE_KW,
     LOOP_KW,
     BREAK_KW,
@@ -422,14 +424,22 @@ contextual_keywords! {
     // nothing here, and adding it cannot break a program that already uses the
     // word for something.
     "extern" => EXTERN_KW,
+    // `pub unstable fn ..`, and only between `pub` and the declaration's own
+    // keyword: an item that is not settled yet, which using reports and the
+    // compatibility promise does not cover. Contextual for the reason the two
+    // above are: the slot is one no identifier can stand in, so recognizing
+    // the word there costs no program its name. It was held as a reserved
+    // word until it had this meaning.
+    "unstable" => UNSTABLE_KW,
 }
 
 /// Words refused as identifiers that mean nothing yet.
 ///
-/// **Khora has no editions and no `unstable` marker**, so a keyword added
-/// after 1.0 breaks every program that used the word as a name, with no
-/// mechanism to migrate one. Holding a word back now costs one name nobody may
-/// use; holding it back after 1.0 is not available at any price.
+/// **Khora has no editions**, and `unstable` marks a library item rather than
+/// a piece of syntax, so a keyword added after 1.0 breaks every program that
+/// used the word as a name, with no mechanism to migrate one. Holding a word
+/// back now costs one name nobody may use; holding it back after 1.0 is not
+/// available at any price.
 ///
 /// What this buys is the *option* to spend a word, and nothing more. It does
 /// not promise the feature arrives, and it does not promise the spelling: if
@@ -469,16 +479,11 @@ pub const RESERVED_WORDS: &[&str] = &[
     // Marking that boundary in the source is the obvious next thing to want,
     // and every language with the concept spells it this way.
     "unsafe",
-    // The roadmap names this one first: there is no
-    // `unstable`/`preview`/`experimental` marker at any level, keyword,
-    // attribute or manifest. It is the escape hatch the 1.0 freeze has no
-    // other form of, and a word a feature-flag table plausibly uses as a key.
-    "unstable",
 ];
 
 /// Whether `text` is a word held for a later Khora.
 ///
-/// A linear scan of a five-element list, called where the parser is about to
+/// A linear scan of a four-element list, called where the parser is about to
 /// bind a name — not per token. A reserved word reached as a *field
 /// projection* (`config.unsafe`) is somebody else's field name and none of
 /// Khora's business.

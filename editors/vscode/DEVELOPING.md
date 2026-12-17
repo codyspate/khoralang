@@ -160,8 +160,8 @@ There are two lists, and they live in separate repository rules:
 
 - `#keywords` mirrors `KEYWORDS` — the hard keywords, matched as bare words.
 - `#contextual-keywords` mirrors `CONTEXTUAL_KEYWORDS` — `handler`, `in`,
-  `context`, `test`, `bench`, `derive` and `extern`, which are ordinary
-  identifiers everywhere except one position each. `for` used to be on this
+  `context`, `test`, `bench`, `derive`, `extern` and `unstable`, which are
+  ordinary identifiers everywhere except one position each. `for` used to be on this
   list and is a hard keyword now, which is the sort of drift the sync test
   exists to catch. Matching them as bare words would color a
   parameter named `handler` or a variable named `test`, so each rule instead
@@ -171,8 +171,8 @@ There are two lists, and they live in separate repository rules:
   replace.
 
 There is a **third** list in the compiler, `RESERVED_WORDS`, and it
-deliberately has no rule here. Those words — `where`, `yield`, `macro`,
-`unsafe`, `unstable` — are refused as identifiers and mean nothing else;
+deliberately has no rule here. Those words — `where`, `yield`, `macro` and
+`unsafe` — are refused as identifiers and mean nothing else;
 coloring one as a keyword would tell a reader there is a construct to look
 up, and there is not. `reserved_words.rs` asserts they appear in neither
 `KEYWORDS` nor `CONTEXTUAL_KEYWORDS`, which is what keeps this grammar honest

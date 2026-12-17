@@ -82,6 +82,11 @@ pub struct Item {
     pub kind: ItemKind,
     /// Whether the item is exported from its module.
     pub is_public: bool,
+    /// Whether it is written `pub unstable`: a preview item, which using is
+    /// reported (`preview-api`) and the compatibility promise does not cover.
+    /// Only `std`'s marks count, and only `std` may write one; this records
+    /// what the source says, and `khora-types` refuses it anywhere else.
+    pub unstable: bool,
     pub range: TextRange,
 }
 
@@ -246,6 +251,8 @@ pub struct Method {
     /// The trait, or `None` for an inherent impl.
     pub trait_name: Option<String>,
     pub name: String,
+    /// Whether the method is written `pub unstable`; see [`Item::unstable`].
+    pub unstable: bool,
     /// The function's own range, not the impl block's.
     pub range: TextRange,
 }
@@ -258,6 +265,8 @@ pub struct ApiItem {
     pub name: String,
     pub kind: ItemKind,
     pub is_public: bool,
+    /// See [`Item::unstable`].
+    pub unstable: bool,
 }
 
 /// What a module offers, with nothing in it that moves when a body is edited.
@@ -307,7 +316,12 @@ pub fn module_api(db: &dyn Db, file: SourceFile) -> ModuleApi {
         items: map
             .items
             .iter()
-            .map(|i| ApiItem { name: i.name.clone(), kind: i.kind, is_public: i.is_public })
+            .map(|i| ApiItem {
+                name: i.name.clone(),
+                kind: i.kind,
+                is_public: i.is_public,
+                unstable: i.unstable,
+            })
             .collect(),
         variants: map.variants.clone(),
     }
@@ -473,6 +487,7 @@ fn collect_decl(decl: &ast::Decl, map: &mut ItemMap) {
                     type_name: type_name.clone(),
                     trait_name: trait_name.clone(),
                     name,
+                    unstable: function.is_unstable(),
                     range: function.syntax().text_range(),
                 });
             }
@@ -500,7 +515,7 @@ fn collect_decl(decl: &ast::Decl, map: &mut ItemMap) {
     };
 
     if let Some(name) = name.and_then(|n| n.ident()) {
-        map.items.push(Item { name, kind, is_public, range });
+        map.items.push(Item { name, kind, is_public, unstable: decl.is_unstable(), range });
     }
 }
 

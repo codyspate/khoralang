@@ -702,6 +702,11 @@ impl Body {
         self.exprs.iter().enumerate().map(|(i, e)| (ExprId(i as u32), e))
     }
 
+    /// Every pattern in the body, in arena order.
+    pub fn pats(&self) -> impl Iterator<Item = (PatId, &Pat)> {
+        self.pats.iter().enumerate().map(|(i, p)| (PatId(i as u32), p))
+    }
+
     /// Every expression lowered inside `lambda`, nested lambdas and inlined
     /// constants included; nothing for an id that is not a lambda.
     ///

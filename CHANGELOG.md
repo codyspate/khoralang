@@ -882,6 +882,23 @@ it will behave differently now.
 
 ### Added
 
+- Preview items in `std`. An item declared `pub unstable` (`pub unstable fn
+  race(..)`) is outside the compatibility promise: it may change or go away in
+  a minor release. Graduating one deletes the word and keeps its path, so code
+  using it is unaffected; the changelog says so under **Changed**. `unstable`
+  is a contextual keyword between `pub` and the declaration's own keyword, on a
+  function, method, type, trait, effect, constant, context or row. Only the
+  standard library may write it, and only on an exported item: anywhere else
+  it is an error naming why. `unstable` is otherwise an ordinary identifier.
+- The `preview-api` lint, default `warn`: a use of a `std` preview item --
+  an import, a call, a value, a type, a case, a `Type::f`, or a method call on
+  a marked method or on any method of a marked type -- is reported where it is
+  written, naming the item and saying it may change in a minor release.
+  `preview-api = "allow"` in `[lints]` silences it; nothing has to be switched
+  on to use a preview. `std` is not told about its own.
+- `khora doc` puts a **Preview** badge and a sentence on the entry of every
+  preview item, before its signature, and the editor's hover says the same
+  under the signature.
 - `[permissions] listen` entries may name an address before the port:
   `127.0.0.1:8080`, `127.0.0.1:8000-8099`, `[::1]:*`, `[::]:9000`. An entry
   with an address covers that address only, compared as an address, so
@@ -1307,6 +1324,31 @@ it will behave differently now.
 
 ### Changed
 
+- These `std` items are previews (`pub unstable`), outside the compatibility
+  promise until they graduate:
+  - `std::net::http::Router`, and so every method of it: how a server is
+    built and served is what a package could equally offer, and its shape --
+    layers, `listen`, containment -- is the part most likely to change.
+  - `std::resilience`'s drivers `retry`, `retry_while`, `retry_counting`,
+    `repeat`, and `Tried`: how a retry is driven and what it reports back is
+    still being decided; `Schedule`, the policy, is not marked.
+  - `std::schema`'s `via`, `key` and `renamed`: two spellings of a wire key
+    and a conversion whose name goes out as JSON Schema's `format` are the
+    combinators whose shape is least settled.
+  - `std::core::timeout`, which takes milliseconds as an `Int` before `std`
+    has one duration type.
+  - `std::core::race`, `Select` and `Selected`: new ways to wait on several
+    things, whose shape follows from use not yet had.
+  - `std::core::contain` and `Trapped`: what a contained trap answers, and
+    the budget around it, are new.
+  - `Channel::claim` and `Claim`: an abandon-on-cancel receive, new.
+  - `std::core::Raised`: a failure held as a value, whose operations
+    (`context`, `forget`, `only`) are new. A `catch` arm or `attempt` still
+    produces one; only naming it, or calling one of its own methods, is
+    reported.
+  - `std::crypto`'s `Hex` and `Base64`: encodings whose home in `crypto` is
+    not settled. The hashes, `Hmac`, `constant_time_eq` and
+    `pbkdf2_sha256` are not marked.
 - Compiler messages, `--help` pages and the C header `khora build --lib`
   writes cite pages on khoralang.com, or nothing, and name no file in the
   Khora repository. They cited design notes and setup notes by their path in
@@ -1536,6 +1578,9 @@ it will behave differently now.
   calls itself `std::..` what `khora check` refuses there: a bodiless
   `attempt` is reported. It reported nothing, because with no folder a file
   was taken for the standard library's by its `module` line.
+- The VS Code grammar colors `unstable` as a keyword between `pub` and a
+  declaration's keyword, and nowhere else: a variable named `unstable` is
+  an ordinary name.
 
 ## 0.4.0 — 2026-10-09
 

@@ -27,3 +27,7 @@ write = ["./links.txt"]
 # The repository's formatter settings, from `[workspace.fmt]` in the root.
 [fmt]
 workspace = true
+
+# Serves HTTP with `Router`, a preview in 0.5.
+[lints]
+preview-api = "allow"

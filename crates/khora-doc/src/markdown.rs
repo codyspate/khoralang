@@ -133,6 +133,19 @@ impl Page<'_> {
         self.out.push_str("\n\n");
     }
 
+    /// The badge and the sentence a preview item carries, ahead of its
+    /// signature, so that a reader who copies the signature has read it.
+    ///
+    /// **A `<span>` and not Starlight's `<Badge>`**: these pages are `.md`,
+    /// where a component is literal text. The class is styled by the site;
+    /// anywhere else the word still reads, unstyled, in front of the sentence.
+    fn preview(&mut self, item: &Item) {
+        if item.preview {
+            self.out.push_str(PREVIEW_NOTE);
+            self.out.push_str("\n\n");
+        }
+    }
+
     fn signature(&mut self, item: &Item) {
         if item.signature.is_empty() {
             return;
@@ -154,6 +167,7 @@ impl Page<'_> {
         if let Some(scope) = &scope {
             self.found.record(scope.clone(), &anchor);
         }
+        self.preview(item);
         self.signature(item);
         self.prose(&item.doc, depth, scope.as_deref());
 
@@ -214,10 +228,16 @@ impl Page<'_> {
         if let Some(scope) = scope {
             self.found.record(format!("{scope}::{}", item.name), &anchor);
         }
+        self.preview(item);
         self.signature(item);
         self.prose(&item.doc, depth, scope);
     }
 }
+
+/// What a preview item's entry says before its signature.
+const PREVIEW_NOTE: &str = "<span class=\"khora-preview\">Preview</span> This item may change in a \
+     minor release: the compatibility promise does not cover it, and using it is reported by the \
+     `preview-api` lint.";
 
 /// A heading's text with `<` escaped, so the renderer prints it.
 ///

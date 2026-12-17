@@ -19,3 +19,8 @@ publish = true
 # native library. A program that depends on nothing here links nothing of
 # wasmtime. Under `default = "deny"`, a dependent also lists `plugin_host`
 # under `[permissions] extern`.
+
+# Holds a plugin's failure as `Raised` and receives with `Channel::claim`,
+# both previews in 0.5.
+[lints]
+preview-api = "allow"

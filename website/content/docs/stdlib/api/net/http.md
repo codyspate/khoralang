@@ -465,8 +465,10 @@ to carry — `Router<'er>` says only how its handlers can fail.
 
 ### Router
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Router<'er> = {
+pub unstable type Router<'er> = {
   pub routes: List<Route<'er>>,
   pub limit: Int,
   pub contained: Bool,
@@ -1074,6 +1076,8 @@ pub fn shut(self) ->()
 Ends the conversation and releases the transport.
 
 ### Router
+
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
 
 ```khora
 impl Router

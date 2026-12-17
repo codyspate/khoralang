@@ -21,6 +21,7 @@ sidebar:
 | `needless-return` | `allow` | `return e;` as a function's last statement, where the tail `e` says it. In the `idiomatic` group. |
 | `nested-verdict` | `warn` | A `Result` handed to something that decides on the outer tag alone, so the inner one's failure passes as success. |
 | `parenthesized-parameter` | `allow` | `fn (x) =>` with one untyped parameter, which is `fn x =>`. In the `idiomatic` group. |
+| `preview-api` | `warn` | A use of a `std` item marked `unstable`, which may change in a minor release. See [preview items](/docs/reference/compatibility/#preview-items). |
 | `reference-cycle` | `warn` | A cycle that reference counting cannot collect. |
 | `subtraction-from-zero` | `allow` | `0 - 1` on `Int` literals, which is `-1`. In the `idiomatic` group. |
 | `undocumented-export` | `allow` | A `pub` item nobody described in one line. |

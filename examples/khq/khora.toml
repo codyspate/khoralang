@@ -21,3 +21,7 @@ read = ["."]
 # The repository's formatter settings, from `[workspace.fmt]` in the root.
 [fmt]
 workspace = true
+
+# Reports failures as `Raised` values, a preview in 0.5.
+[lints]
+preview-api = "allow"

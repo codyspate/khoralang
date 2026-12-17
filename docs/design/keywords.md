@@ -263,15 +263,15 @@ supported. Whole-row only until something needs more.
 
 ## Words held for a Khora that does not exist yet
 
-Everything above is about words the language *has*. This is about five it does
+Everything above is about words the language *has*. This is about four it does
 not:
 
 ```text
-where yield macro unsafe unstable
+where yield macro unsafe
 ```
 
 They are refused as identifiers and mean nothing. The reason is structural
-rather than aesthetic: **Khora has no editions and no `unstable` marker**, so a
+rather than aesthetic: **Khora has no editions**, so a
 keyword introduced after 1.0 breaks every program that had used the word as a
 name and there is no mechanism to migrate one. `compatibility.md` says a
 mechanical source break gets an edition and that the machinery lands "with the
@@ -280,14 +280,18 @@ machinery built before it, and until that exists every such keyword is simply
 unavailable. Holding a word back now costs one name. Holding it back afterwards
 is not available at any price.
 
+A fifth, `unstable`, was held here for the marker the 1.0 freeze had none of,
+and has been spent on it: `pub unstable fn ..` marks a `std` preview item. It
+became a contextual keyword, like `extern`, and left this list, so it is an
+ordinary name everywhere but that one slot.
+
 The test for an entry has two halves, and a word needs both:
 
 1. **Khora plausibly needs it.** Not "some language has it" — something in this
    repository has to have said so. `where` is `typeclasses.md` §7's deferred
    follow-on to `+`-separated bounds; `macro` is `testing.md` calling assertion
    decomposition "a macro-shaped problem and not one to solve before there are
-   macros"; `unstable` is the roadmap naming the absence of exactly that marker
-   as a hole in the 1.0 freeze.
+   macros".
 2. **A user plausibly picks it as a name.** A word nobody would name a variable
    costs nothing to reserve and buys nothing either. `yield` is an ordinary
    English noun; `where` is a SQL clause, and errata 75 found `pub fn where_`

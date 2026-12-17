@@ -387,4 +387,4 @@ General form:
 bench "name" Block
 ```
 
-`test`, `bench`, `context`, `extern`, and `derive` are contextual keywords in their declaration positions rather than globally reserved identifiers.
+`test`, `bench`, `context`, `extern`, `derive` and `unstable` are contextual keywords in their declaration positions rather than globally reserved identifiers. `pub unstable` marks a standard-library [preview item](/docs/reference/compatibility/#preview-items); a package cannot write it.

@@ -33,6 +33,7 @@ A pin that cannot be satisfied fails loudly. It never silently runs a different 
 | Adding any field to a type whose fields are all `pub` | Yes: literals outside the module stop compiling |
 | A `std` signature, type or behavior | Yes |
 | A `std` item's removal or rename | Yes |
+| A change to a `std` item marked `unstable`, removal included | No: see [preview items](#preview-items) |
 | Renaming a parameter of a public function, in `std` or a package | Yes. A caller may have [labeled the argument](./expressions/#labeled-arguments) with the name |
 | Lockfile format | Yes |
 | Manifest keys the toolchain requires | Yes |
@@ -57,6 +58,35 @@ So the backend is not an implementation detail, and **the default cannot change
 without a breaking-change note.** [Known
 limitations](/docs/limitations/#the-two-fiber-backends-are-distinguishable) has
 the detail.
+
+## Preview items
+
+Some `std` items ship before their shape is settled, so that they can be used and then corrected without waiting for a major version. Each is declared `pub unstable`:
+
+<!-- unchecked: a declaration only the standard library may write, refused in a program -->
+```khora
+pub unstable fn race<A: Share, 'er>(branches: List<SharedFn<(), A, 'er>>) -> A raises 'er
+```
+
+**A preview item is outside the compatibility promise.** Its signature, its behavior or its existence may change in a minor release, and that change is not listed as breaking. Everything else on this page holds for every other item. An item that is not a preview does not become one later: that would withdraw a promise, which is itself a breaking change.
+
+**Using one is allowed, and reported.** The `preview-api` lint warns at each place a program names one: an import, a call, a value, a type, a case, a method call. A method of a preview type counts, though the call does not name the type. A program that has decided to take the risk says so once, in its manifest:
+
+```toml
+# Serves HTTP with `Router`, a preview in 0.5.
+[lints]
+preview-api = "allow"
+```
+
+In a workspace, each member that uses previews says so in its own manifest, or takes the root's `[workspace.lints]` with `lints.workspace = true` (see [`[lints]`](/docs/reference/manifest/#lints--turning-findings-up-and-down)). A dependency's setting never reaches the package that depends on it. A single use can be accepted instead with `// @klint allow preview-api` on the line before it.
+
+No manifest key turns previews on: a program that uses one compiles, with a warning.
+
+**Where you see it.** The [standard library reference](/docs/stdlib/) shows a **Preview** badge on the entry of every preview item, and the editor's hover says the same under the signature.
+
+**How an item graduates.** The `unstable` is deleted from its declaration and the changelog says so under **Changed**. Nothing changes for a program that uses it: the item keeps its path and its name, and the warning stops. An item that does not graduate changes or goes away, and the changelog says that too.
+
+**Only `std` marks items.** A package says what is settled with its own version number, so `unstable` anywhere else is refused, as is `unstable` on an item no other module can name (a private one, or a method of a trait implementation, whose mark belongs on the trait).
 
 ## Editions
 

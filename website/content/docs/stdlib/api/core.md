@@ -743,8 +743,10 @@ an error.
 
 ### Claim
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Claim<A> = { pub value: A, state: ClaimState, region: Region };
+pub unstable type Claim<A> = { pub value: A, state: ClaimState, region: Region };
 ```
 
 A value taken off a channel by `Channel::claim`, which this fiber is now
@@ -765,8 +767,10 @@ be sent on a `Channel` or a `Handoff`, or captured by a spawned fiber.
 
 ### Select
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Select<B> = { branches: List<Branch<B>>, millis: Int };
+pub unstable type Select<B> = { branches: List<Branch<B>>, millis: Int };
 ```
 
 A receive from whichever of several channels has a value first.
@@ -819,8 +823,10 @@ a value waiting is several times cheaper. Use `receive` for one channel.
 
 ### Selected
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Selected<B> =
+pub unstable type Selected<B> =
   | Got(B)
   | Closed
   | TimedOut;
@@ -972,9 +978,11 @@ nursery(gather)! catch {
 
 ### Trapped
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
 derive(Show, Eq)
-pub type Trapped = { pub message: String };
+pub unstable type Trapped = { pub message: String };
 ```
 
 A trap that `contain` stopped from ending the process.
@@ -985,8 +993,10 @@ that did not fit. `message` is the sentence the trap printed.
 
 ### Raised
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub type Raised<'er>;
+pub unstable type Raised<'er>;
 ```
 
 A failure, as a value: what a body raising the row `'er` failed with.
@@ -5608,6 +5618,8 @@ Calls it. A plain closure call; the wrapper costs nothing at runtime.
 
 ### Claim\<A>
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
 impl<A: Share> Claim<A>
 ```
@@ -5725,8 +5737,10 @@ let requeue = fn job => {
 
 #### claim
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn claim(self, abandon: (A) ->()) -> Option<Claim<A>>
+pub unstable fn claim(self, abandon: (A) ->()) -> Option<Claim<A>>
 ```
 
 Takes a value out as a `Claim`, waiting while the channel is empty.
@@ -5811,6 +5825,8 @@ How many values are waiting to be taken.
 a pool reporting its depth and for tests; nothing should branch on it.
 
 ### Select\<B>
+
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
 
 ```khora
 impl<B> Select<B>
@@ -6095,6 +6111,8 @@ itself.
 
 ### Raised\<'er>
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
 impl<'er> Raised<'er>
 ```
@@ -6158,6 +6176,8 @@ The failure, with its row forgotten. For keeping outcomes from several
 places under one type; see `Opaque`.
 
 ### Raised\<E>
+
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
 
 ```khora
 impl<E> Raised<E>
@@ -7670,8 +7690,10 @@ computed on another fiber and has to be safe to hold from this one.
 
 ### race
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn race<A: Share, 'er>(branches: List<SharedFn<(), A, 'er>>) -> A raises 'er
+pub unstable fn race<A: Share, 'er>(branches: List<SharedFn<(), A, 'er>>) -> A raises 'er
 ```
 
 Runs every branch on a fiber of its own, and answers with the first to
@@ -7931,8 +7953,10 @@ allocates nothing.
 
 ### contain
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn contain<A, 'er, 'ef>(body: () -> A with 'ef raises 'er) -> Result<A, Trapped> with 'ef raises 'er
+pub unstable fn contain<A, 'er, 'ef>(body: () -> A with 'ef raises 'er) -> Result<A, Trapped> with 'ef raises 'er
 ```
 
 Runs `body`, and if it traps, answers the trap rather than ending the
@@ -8015,8 +8039,10 @@ one of them, and its call is refused like any other.
 
 ### timeout
 
+<span class="khora-preview">Preview</span> This item may change in a minor release: the compatibility promise does not cover it, and using it is reported by the `preview-api` lint.
+
 ```khora
-pub fn timeout<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) -> Option<A> with 'ef raises 'er
+pub unstable fn timeout<A, 'er, 'ef>(millis: Int, body: () -> A with 'ef raises 'er) -> Option<A> with 'ef raises 'er
 ```
 
 Runs `body`, and gives up on it after `millis` milliseconds.

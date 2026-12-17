@@ -1278,7 +1278,7 @@ fn checked<A>(inner: Schema<A>, rule: Rule, holds: (A) -> Bool) -> Schema<A> {
 /// wire form at all -- so a type built with this implements `Encode` itself if
 /// it has one. Folding a `back` in here would promise a round trip that
 /// `Redacted` is a standing counterexample to.
-pub fn via<A, B: Show>(inner: Schema<B>, becomes: String, forward: (B) -> Option<A>) -> Schema<A> {
+pub unstable fn via<A, B: Show>(inner: Schema<B>, becomes: String, forward: (B) -> Option<A>) -> Schema<A> {
   {
     shape: Shape::Via(inner.shape, becomes),
     read: fn (path, value) =>
@@ -1378,7 +1378,7 @@ pub fn secret<A>(inner: Schema<A>) -> Schema<Redacted<A>> {
 ///
 /// For the wire whose spelling the type cannot use. The rejection names the
 /// wire key, because that is the one the client sent.
-pub fn key<A>(wire: String, inner: Schema<A>) -> Schema<A> {
+pub unstable fn key<A>(wire: String, inner: Schema<A>) -> Schema<A> {
   { shape: Shape::Keyed(wire, inner.shape), read: inner.read }
 }
 
@@ -1388,7 +1388,7 @@ pub fn key<A>(wire: String, inner: Schema<A>) -> Schema<A> {
 ///
 /// For the one odd key in a record that is otherwise fine as declared. The
 /// rejection names the wire key.
-pub fn renamed<A>(inner: Schema<A>, wire: String, field: String) -> Schema<A> {
+pub unstable fn renamed<A>(inner: Schema<A>, wire: String, field: String) -> Schema<A> {
   {
     shape: rename_shape(inner.shape, wire, field),
     read: fn (path, value) => {

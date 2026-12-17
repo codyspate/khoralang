@@ -23,11 +23,17 @@ Path           ::= Ident ( "::" Ident )* ;
    order the parser takes it in: a reader asking what a type derives should not
    have to look at what came before it in the file. Structural and refusing
    rather than guessing — a field whose type lacks the trait is named. *)
-TypeDecl       ::= ( DeriveClause )? ( "pub" )? "type" Ident ( TypeParams )?
+TypeDecl       ::= ( DeriveClause )? Exported "type" Ident ( TypeParams )?
                    ( "=" TypeDef )? ";" ;
 DeriveClause   ::= "derive" "(" Ident ( "," Ident )* ( "," )? ")" ;
 
-TraitDecl      ::= ( "pub" )? "trait" Ident ( TypeParams )?
+(* `pub unstable` marks a preview: a `std` item outside the compatibility
+   promise, whose every use the `preview-api` lint reports. The word sits in
+   the modifier slot `extern` also uses, after `pub`. Only `std` may write it,
+   and only on an exported item; the checker refuses it anywhere else. *)
+Exported       ::= ( "pub" )? ( "unstable" )? ;
+
+TraitDecl      ::= Exported "trait" Ident ( TypeParams )?
                    ( ":" TypeBounds )? "{" ( TraitItem )* "}" ;
 ImplDecl       ::= "impl" ( TypeParams )? Type ( "for" Type )?
                    "{" ( TraitItem )* "}" ;   (* without "for": the type's
@@ -46,7 +52,7 @@ TypeDef        ::= VariantType | ( "pub" )? Type ;
 
 (* An effect is a named set of operations, shaped like a record of functions —
    which is what a capability already was. docs/design/effects.md. *)
-EffectDecl     ::= ( "pub" )? "effect" Ident ( TypeParams )?
+EffectDecl     ::= Exported "effect" Ident ( TypeParams )?
                    "{" ( Field ( "," Field )* ( "," )? )? "}" ;
 
 TypeParams     ::= "<" TypeParam ( "," TypeParam )* ( "," )? ">" ;
@@ -99,11 +105,11 @@ VariantPayload ::= Field ( "," Field )* ( "," )?       (* named payload       *)
    ends at `;` rather than a block. A foreign function takes and returns scalars
    and pointers, requires capabilities without receiving them, and cannot raise
    — docs/design/ffi.md, and the compiler checks it. *)
-FunctionDecl   ::= ( "pub" )? ( "extern" )? "fn" Ident ( TypeParams )? ParamList
+FunctionDecl   ::= Exported ( "extern" )? "fn" Ident ( TypeParams )? ParamList
                    ( "->" Type )? EffectClauses ( Block | ";" ) ;
 
 (* A module-level constant. Its initializer is evaluated at compile time. *)
-ConstDecl      ::= ( "pub" )? "const" Ident ( ":" Type )? "=" Expr ";" ;
+ConstDecl      ::= Exported "const" Ident ( ":" Type )? "=" Expr ";" ;
 ParamList      ::= "(" ( Param ( "," Param )* ( "," )? )? ")" ;
 Param          ::= ( Ident | "_" ) ( ":" Type )? ;
 
@@ -111,7 +117,7 @@ LetDecl        ::= ( "pub" )? "let" ( "mut" )? Pattern ( ":" Type )? "=" Expr ";
 
 (* A named bundle of handlers. Bindings are sequential: each may use the ones
    above it, which keeps service composition flat. *)
-ContextDecl    ::= ( "pub" )? "context" Ident
+ContextDecl    ::= Exported "context" Ident
                    "{" ( RecordExprField ( "," RecordExprField )* ( "," )? )? "}" ;
 
 TestDecl       ::= ( "test" | "bench" ) StringLiteral Block ;
@@ -285,11 +291,12 @@ ContextualKeyword
                  | "test"     (* only at the start of a declaration       *)
                  | "bench"    (* only at the start of a declaration       *)
                  | "derive"   (* only at the start of a declaration       *)
-                 | "extern" ; (* only before "fn"                         *)
+                 | "extern"   (* only before "fn"                         *)
+                 | "unstable" ; (* only between "pub" and a declaration    *)
 
 (* Reserved words: refused as an identifier, and meaning nothing yet.
 
-   Khora has no editions and no `unstable` marker, so a keyword added after 1.0
+   Khora has no editions, so a keyword added after 1.0
    breaks every program that used the word as a name and there is no mechanism
    to migrate one. Holding a word back costs one name; holding it back
    afterwards is not available at any price.
@@ -301,5 +308,4 @@ ContextualKeyword
 ReservedWord   ::= "where"     (* a bound list; typeclasses.md 7        *)
                  | "yield"     (* generators                            *)
                  | "macro"
-                 | "unsafe"    (* a marked trusted boundary             *)
-                 | "unstable" ; (* the marker the 1.0 freeze has none of *)
+                 | "unsafe" ;  (* a marked trusted boundary             *)
