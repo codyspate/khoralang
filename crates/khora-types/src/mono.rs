@@ -130,13 +130,19 @@ fn mangle(ty: &Type) -> String {
 /// `None` when the mention is not a trait method, or when `Self` is unsolved:
 /// the caller has nothing to emit and the diagnostic was raised elsewhere.
 pub fn select_impl(types: &TypeMap, instance: &Instance) -> Option<Instance> {
+    select_impl_from(&types.traits, instance)
+}
+
+/// [`select_impl`] against a set of traits and impls alone, which is all of a
+/// [`TypeMap`] it reads.
+fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
     let (trait_name, method) = instance.function.split_once("::")?;
     // `#User::birthday` is already the thing to call: an inherent method has no
     // trait to resolve through and no impl to choose between.
     if trait_name.starts_with('#') {
         return None;
     }
-    let def = types.traits.traits.get(trait_name)?;
+    let def = traits.traits.get(trait_name)?;
     def.method(method)?;
 
     let self_ty = instance.args.first()?;
@@ -148,7 +154,7 @@ pub fn select_impl(types: &TypeMap, instance: &Instance) -> Option<Instance> {
     // with nothing anywhere reporting it.
     let trait_args: Vec<Type> =
         instance.args.iter().skip(1).take(def.type_params.len()).cloned().collect();
-    let imp = types.traits.find_at(trait_name, &trait_args, self_ty)?;
+    let imp = traits.find_at(trait_name, &trait_args, self_ty)?;
     let head = imp.head()?;
 
     // An impl that leaves a function out is taking the trait's default, and the
@@ -199,11 +205,14 @@ pub fn select_impl(types: &TypeMap, instance: &Instance) -> Option<Instance> {
 /// The file first, so that a type with a local impl resolves to it without a
 /// search; the program second, because an impl for a type this file never saw
 /// is the ordinary case for anything generic in a library.
+///
+/// **Borrowed, never assembled.** This ran once per trait-method mention in
+/// every emitted body, and it built a `TypeMap` from a clone of the whole
+/// program's impls and the file's own map to ask a question that reads only
+/// the impls. The clone and its drop were over 90% of monomorphizing a
+/// 3,700-line program, most of a one-line edit's rebuild.
 fn select_impl_in(whole: &Traits, local: &TypeMap, mention: &Instance) -> Option<Instance> {
-    select_impl(local, mention).or_else(|| {
-        let borrowed = TypeMap { traits: whole.clone(), ..local.clone() };
-        select_impl(&borrowed, mention)
-    })
+    select_impl_from(&local.traits, mention).or_else(|| select_impl_from(whole, mention))
 }
 
 /// Whether a name refers to a trait's own function rather than to an impl's.
@@ -427,6 +436,11 @@ fn walk(db: &dyn Db, files: &[SourceFile], roots: Roots, own: Option<&[SourceFil
         whole.impls.extend(unit.types.traits.impls.iter().cloned());
         whole.inherent.extend(unit.types.traits.inherent.iter().cloned());
     }
+    // **Once per walk, not once per instance.** `whole` does not change while
+    // the walk runs, and rebuilding the bindings for each of a program's
+    // seven hundred instances cloned every impl's associated types seven
+    // hundred times.
+    let assoc = whole.assoc_bindings();
 
     let mut out = Instances::default();
     let mut seen: HashSet<Instance> = HashSet::new();
@@ -520,7 +534,6 @@ fn walk(db: &dyn Db, files: &[SourceFile], roots: Roots, own: Option<&[SourceFil
         // application declared, whose `type Item` `std::core` cannot see. The
         // unit's own bindings resolve `Range::Item` and leave `Ticks::Item`
         // for the backend to trip over.
-        let assoc = whole.assoc_bindings();
         let specialized = generic.specialized(&mapping, &assoc);
         let owner = instance.symbol();
 

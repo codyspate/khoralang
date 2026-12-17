@@ -10,13 +10,16 @@ ships, so a number from one says nothing about what a user waits for. This
 script builds `khora` with `--release` if it has to, and refuses to report
 anything if it cannot.
 
-Four questions, because they fail in different ways and a single wall-clock
+Five questions, because they fail in different ways and a single wall-clock
 number hides which one moved:
 
 * **Cold build.** `--no-cache`, from an empty cache, which is what somebody
-  cloning a repository waits for.
+  cloning a repository waits for; three of them, the median kept.
 * **Warm rebuild.** The same build again with nothing changed, which is what
-  the edit loop costs.
+  a build with nothing to do costs: a cache lookup.
+* **One-line edit.** A comment appended to khq's entry module and a debug
+  `khora build`, five times, the median kept. This is the edit loop: the
+  build somebody waits for after every change, which the cache cannot answer.
 * **Peak memory.** The compiler's own resident set, sampled while it runs. A
   compiler that is fast and needs eight gigabytes is not usable on a laptop.
 * **Monomorphization scaling.** A generated package with N generic
@@ -25,19 +28,37 @@ number hides which one moved:
 
 `KHORA_TIMINGS=1` splits each build into check, monomorphize, lower, optimize,
 object and link, so a regression points at a phase rather than at the whole.
+`--check` prints the one-line edit's phases beside the baseline's for that
+reason. It fails when a row's wall-clock time is over 1.5x the baseline *and*
+over that row's floor (`WALL_FLOOR_S`), or when the monomorphize phase of the
+cold build or the one-line edit is over 1.5x *and* over one second more: a
+wall clock moves with the machine's load, and a phase of thirty milliseconds
+moves by half on a busy machine, but seconds of new work are a regression at
+any load.
+
+`--compiler PATH` measures a release compiler that is already built, with
+its runtime archive beside it, instead of building the tree's: it is how a
+regression is shown against an older compiler, and how a gate is shown to
+go red.
 """
 import argparse
 import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-RELEASE_KHORA = os.path.join(ROOT, "target", "release", "khora" + EXE)
+# Where cargo puts it: `CARGO_TARGET_DIR` moves the whole target directory, and
+# a script that looked under `target/` regardless reported "could not build"
+# about a build that had succeeded somewhere else.
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+RELEASE_KHORA = os.path.join(TARGET, "release", "khora" + EXE)
 BASELINE = os.path.join(ROOT, "docs", "compiler-perf-baseline.json")
 
 # The largest program in the corpus, which is what a scaling question wants.
@@ -50,6 +71,41 @@ TIMING = re.compile(r"^khora-timing\s+(\S+)\s+([0-9.]+) ms", re.M)
 # that cries wolf is a gate that gets skipped. It catches a doubling, which is
 # the size of regression worth stopping a change for.
 TOLERANCE = 1.5
+
+# The phases `KHORA_TIMINGS` reports, in the order a build runs them.
+PHASES = ("check", "monomorphize", "lower", "optimize", "object", "link", "total")
+
+# **Phases gated on their own, and the floor that keeps them quiet.** A wall
+# clock moves with the machine's load: monomorphization's 4.4 s regression in
+# khq's one-line edit made the build 1.4-1.9x slower, so a 1.5x wall-clock gate
+# caught it against a baseline taken on a quiet machine and missed it against
+# one taken under load. The phase itself went from 20 ms to 4,400 ms, which no
+# load explains. A phase fails when it is over `TOLERANCE` times the baseline
+# *and* more than `PHASE_FLOOR_MS` over it, so a 20 ms phase that doubles on a
+# busy machine is not a regression and a second's new work is.
+PHASE_GATED = ("monomorphize",)
+PHASE_FLOOR_MS = 1000.0
+
+# **The same shape for the wall-clock rows: a ratio *and* a floor.** Against a
+# baseline taken on a quiet machine, the build that set it went red at load
+# ~8: check-only 0.55 s -> 0.89 s is 1.61x and a third of a second, and one
+# cold build took 14.3 s where the next two took 8.4 and 8.9. A row fails when
+# it is over `TOLERANCE` times the baseline *and* more than its floor over it.
+# The floors are sized from that run and from the regression this gate exists
+# for: main's monomorphize phase added 4.4 s to the one-line edit (6.0 s ->
+# 10.6 s quiet, 13.9-14.4 s at load 8-10), while the build that set the
+# baseline took up to 9.2 s (+3.2 s) at load ~10; a 4 s floor sits between
+# them. The cold build is the median of three, and one cold build with that
+# regression in it is the same 4 s or more slower; its own load noise, median
+# against median, stayed under +2.2 s, so its floor is 3 s. Check-only and
+# a warm rebuild are under a second, so a second is the floor that lets load
+# move them and still catches a doubling of anything that matters there.
+WALL_FLOOR_S = {"cold": 3.0, "warm": 1.0, "check": 1.0, "edit": 4.0}
+
+# How many cold builds are taken, the median kept: one of three cold builds at
+# load ~8 took 14.3 s against 8.4 and 8.9 for the others, and a single run
+# made that one the row.
+COLD_RUNS = 3
 
 
 def release_compiler():
@@ -167,35 +223,124 @@ def generated(where, instantiations):
         f.write("\n".join(lines) + "\n")
 
 
+def edited(khora, runs=5):
+    """khq's one-line-edit debug rebuild: the median of `runs`.
+
+    **A copy, never the tree's khq.** Each run appends a comment to the entry
+    module; done in place, an interrupted measurement leaves the edit in the
+    repository. The copy is outside the workspace, so its manifest says what
+    the workspace would have: the version, and the toolchain pin, which is
+    the compiler being measured.
+
+    The copy is built once first, so the measured runs find what a person
+    editing finds: a warm file cache and a cache that has the previous
+    build, which the edit makes a miss.
+    """
+    version = subprocess.run([khora, "--version"], capture_output=True, text=True, check=True)
+    running = version.stdout.split()[1]
+    with tempfile.TemporaryDirectory() as tmp:
+        where = os.path.join(tmp, "khq")
+        shutil.copytree(SUBJECT, where, ignore=shutil.ignore_patterns("build"))
+        manifest = os.path.join(where, "khora.toml")
+        with open(manifest) as f:
+            text = f.read()
+        text = text.replace("version.workspace = true", f'version = "{running}"')
+        text = text.replace("[fmt]\nworkspace = true\n", "")
+        text += f'\n[toolchain]\nversion = "{running}"\n'
+        with open(manifest, "w") as f:
+            f.write(text)
+        entry = os.path.join(where, "src", "main.kh")
+        timed([khora, "build", where], ROOT, watch=False)
+        samples = []
+        for i in range(runs):
+            with open(entry, "a") as f:
+                f.write(f"// edit {i}\n")
+            samples.append(timed([khora, "build", where], ROOT, watch=False))
+    middle = statistics.median_low([s["seconds"] for s in samples])
+    chosen = next(s for s in samples if s["seconds"] == middle)
+    return {**chosen, "runs": [s["seconds"] for s in samples]}
+
+
+def phase_regressions(before, measured):
+    """The gated phases of the cold build and the one-line edit that regressed.
+
+    A row or phase the baseline does not have is skipped: there is nothing to
+    compare it with, and the wall-clock check already says so for a row.
+    """
+    bad = []
+    for name in ("cold", "edit"):
+        if name not in before or name not in measured:
+            continue
+        for phase in PHASE_GATED:
+            was = before[name].get("phases", {}).get(phase)
+            now = measured[name].get("phases", {}).get(phase)
+            if was is None or now is None:
+                continue
+            if now > was * TOLERANCE and now - was > PHASE_FLOOR_MS:
+                bad.append(f"{name} {phase}: {was:.0f} ms -> {now:.0f} ms "
+                           f"(+{now - was:.0f} ms, over the {PHASE_FLOOR_MS:.0f} ms floor)")
+    return bad
+
+
+def wall_rows(before, measured):
+    """Each wall-clock row against the baseline: `(name, was, now, ratio,
+    regressed)`, with `regressed` true when the row is over `TOLERANCE` times
+    the baseline *and* more than its `WALL_FLOOR_S` over it.
+
+    A row the baseline does not have is `(name, None, now, None, False)`:
+    there is nothing to compare it with.
+    """
+    rows = []
+    for name in ("cold", "warm", "check", "edit"):
+        now = measured[name]["seconds"]
+        if name not in before:
+            rows.append((name, None, now, None, False))
+            continue
+        was = before[name]["seconds"]
+        ratio = now / was if was else 0
+        regressed = ratio > TOLERANCE and now - was > WALL_FLOOR_S[name]
+        rows.append((name, was, now, ratio, regressed))
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="compare against the recorded baseline")
     parser.add_argument("--write-baseline", action="store_true", help="record what this run measured")
+    parser.add_argument("--compiler", help="measure this release compiler instead of building the tree's")
     args = parser.parse_args()
 
-    khora = release_compiler()
+    khora = os.path.abspath(args.compiler) if args.compiler else release_compiler()
     print(f"{sys.platform}, {os.cpu_count()} cores, release compiler at {khora}")
     print()
 
     clean(SUBJECT)
-    cold = timed([khora, "build", SUBJECT, "--no-cache"], ROOT)
+    colds = []
+    for _ in range(COLD_RUNS):
+        clean(SUBJECT)
+        colds.append(timed([khora, "build", SUBJECT, "--no-cache"], ROOT))
+    middle = statistics.median_low([c["seconds"] for c in colds])
+    cold = {**next(c for c in colds if c["seconds"] == middle), "runs": [c["seconds"] for c in colds]}
     warm = timed([khora, "build", SUBJECT], ROOT)
     checked = timed([khora, "check", SUBJECT], ROOT)
+    edit = edited(khora)
 
     print(f"khq, {sum(1 for _ in open(os.path.join(SUBJECT, 'src', 'main.kh')))} lines in its entry module")
-    print(f"  cold build   {cold['seconds']:7.2f}s   peak RSS {cold['peak_rss_kb'] // 1024:5d} MB")
+    print(f"  cold build   {cold['seconds']:7.2f}s   peak RSS {cold['peak_rss_kb'] // 1024:5d} MB"
+          f"   median of {cold['runs']}")
     print(f"  warm build   {warm['seconds']:7.2f}s")
     print(f"  check only   {checked['seconds']:7.2f}s")
-    if cold["phases"]:
-        print("  where the cold build went:")
-        for name in ("check", "monomorphize", "lower", "optimize", "object", "link", "total"):
-            if name in cold["phases"]:
-                print(f"    {name:<14} {cold['phases'][name]:9.1f} ms")
+    print(f"  1-line edit  {edit['seconds']:7.2f}s   median of {edit['runs']}")
+    for label, run in (("cold build", cold), ("1-line edit", edit)):
+        if run["phases"]:
+            print(f"  where the {label} went:")
+            for name in PHASES:
+                if name in run["phases"]:
+                    print(f"    {name:<14} {run['phases'][name]:9.1f} ms")
 
     print()
     print("monomorphization scaling")
     scaling = []
-    import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         for count in (10, 50, 200, 400):
             where = os.path.join(tmp, f"mono{count}")
@@ -234,6 +379,7 @@ def main():
         "cold": cold,
         "warm": warm,
         "check": checked,
+        "edit": edit,
         "scaling": scaling,
     }
 
@@ -254,20 +400,32 @@ def main():
             print(f"!! the baseline was taken on {before.get('platform')} and this is {sys.platform}.")
             print("!! Wall-clock numbers do not travel between machines; comparing anyway.")
         bad = []
-        for name in ("cold", "warm", "check"):
-            was, now = before[name]["seconds"], measured[name]["seconds"]
-            ratio = now / was if was else 0
-            mark = "ok" if ratio <= TOLERANCE else "REGRESSED"
-            if ratio > TOLERANCE:
-                bad.append(f"{name}: {was:.2f}s -> {now:.2f}s ({ratio:.2f}x)")
+        for name, was, now, ratio, regressed in wall_rows(before, measured):
+            # A baseline from before the row existed has nothing to compare
+            # it with; saying so is better than a KeyError.
+            if was is None:
+                print(f"  {name:<8} not in the baseline; rerun with --write-baseline")
+                continue
+            if regressed:
+                bad.append(f"{name}: {was:.2f}s -> {now:.2f}s ({ratio:.2f}x, "
+                           f"+{now - was:.2f}s, over the {WALL_FLOOR_S[name]:.0f}s floor)")
+            mark = "REGRESSED" if regressed else "ok"
             print(f"  {name:<8} {was:7.2f}s -> {now:7.2f}s  {ratio:5.2f}x  {mark}")
+        if "edit" in before:
+            print("  the 1-line edit by phase, baseline -> now:")
+            for phase in PHASES:
+                was = before["edit"]["phases"].get(phase)
+                now = measured["edit"]["phases"].get(phase)
+                if was is not None or now is not None:
+                    print(f"    {phase:<14} {was or 0:9.1f} ms -> {now or 0:9.1f} ms")
+        bad.extend(phase_regressions(before, measured))
         if bad:
             print()
             for line in bad:
                 print(f"REGRESSED {line}")
             sys.exit(1)
         print()
-        print(f"within {TOLERANCE}x of the baseline")
+        print(f"within {TOLERANCE}x of the baseline, or within each floor")
 
 
 if __name__ == "__main__":

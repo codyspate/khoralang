@@ -2568,7 +2568,18 @@ fn cache_lookup(wanted: &cache::Inputs<'_>, target: &Path, no_cache: bool) -> (C
         let _ = store;
         eprintln!("khora: cache key {key}");
     }
-    if !no_cache {
+    // **A build asked for its IR compiles.** The `.ll` is written while
+    // compiling, so a build served from the cache wrote none, said `reused`,
+    // and left whatever `.ll` an earlier build had written to be read as this
+    // one's. Not in the key: the artifact is the same, and the build still
+    // files it, so the next ordinary build is a hit.
+    let emitting = khora_codegen_llvm::emit_llvm_wanted();
+    if emitting && !no_cache {
+        eprintln!(
+            "khora: KHORA_EMIT_LLVM is set, so this build compiles rather than using the cache"
+        );
+    }
+    if !no_cache && !emitting {
         if let (Some(store), Some(key)) = (&store, &key) {
             match store.lookup(key, target) {
                 Ok(hit) => match cache::Cache::place(&hit, target) {

@@ -47,6 +47,27 @@ mod runtime;
 #[cfg(feature = "llvm")]
 mod timings;
 
+/// Whether this build prints where its time went (`KHORA_TIMINGS`, anything
+/// but `0`).
+///
+/// Read here, like [`unboxing_enabled`], so that the compiler and the build
+/// cache key cannot disagree about it: a timed build answered from the cache
+/// prints no phase, and the key is what keeps a timed build from being
+/// answered by an untimed one.
+pub fn timings_wanted() -> bool {
+    std::env::var_os("KHORA_TIMINGS").is_some_and(|v| v != "0")
+}
+
+/// Whether this build writes its LLVM IR beside the artifact
+/// (`KHORA_EMIT_LLVM`, set to anything).
+///
+/// Read here so that the build cache asks the same question the back end
+/// does: the `.ll` is written while compiling, so a build that asked for it
+/// must compile rather than be served from the cache.
+pub fn emit_llvm_wanted() -> bool {
+    std::env::var_os("KHORA_EMIT_LLVM").is_some()
+}
+
 /// Whether small values are laid out flat rather than behind a header.
 ///
 /// **On unless `KHORA_UNBOXED=0` says otherwise**, and the switch is here

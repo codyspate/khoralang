@@ -70,6 +70,8 @@ fn run_with(w: &World, compiler: &Path, env: &[(&str, &str)], args: &[&str]) -> 
         .env_remove("KHORA_PROFILE")
         .env_remove("KHORA_DEBUG")
         .env_remove("KHORA_TARGET")
+        .env_remove("KHORA_TIMINGS")
+        .env_remove("KHORA_EMIT_LLVM")
         .env_remove("KHORA_FIBERS");
     for (name, value) in env {
         command.env(name, value);
@@ -477,6 +479,76 @@ fn no_cache_rebuilds_the_test_runner() {
 
     let (ok, bench) = run_with(&w, &compiler(), &[], &["bench", ".", "--no-cache"]);
     assert!(ok && !reused(&bench), "and so must `bench --no-cache`: {}", w.story.borrow());
+}
+
+/// Every `.ll` file under `dir`, at any depth.
+fn ll_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return found };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(ll_files(&path));
+        } else if path.extension().is_some_and(|e| e == "ll") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// **What this prevents: asking for the IR and silently getting none.** The
+/// `.ll` is written while compiling, so a build answered from the cache wrote
+/// nothing, said `reused`, and left whatever `.ll` was there before -- or none
+/// -- for somebody to read as this build's code. Both commands, because `test`
+/// reaches the cache through the same door as `build`.
+#[test]
+fn asking_for_the_llvm_ir_compiles_rather_than_reuses() {
+    let w = world(&package(41, 41));
+    let build = |env: &[(&str, &str)]| run_with(&w, &compiler(), env, &["build", "."]);
+    let (ok, first) = build(&[]);
+    assert!(ok && !reused(&first), "{}", w.story.borrow());
+    let (ok, second) = build(&[]);
+    assert!(ok && reused(&second), "the program is cached: {}", w.story.borrow());
+
+    let (ok, output) = build(&[("KHORA_EMIT_LLVM", "1")]);
+    assert!(ok, "{}", w.story.borrow());
+    assert!(!reused(&output), "a build asked for its IR compiles: {}", w.story.borrow());
+    assert!(!ll_files(&w.project).is_empty(), "and writes the `.ll`: {}", w.story.borrow());
+
+    warmed(&w);
+    for ll in ll_files(&w.project) {
+        std::fs::remove_file(ll).expect("removing an old `.ll`");
+    }
+    let (ok, output) = test(&w, &[("KHORA_EMIT_LLVM", "1")]);
+    assert!(ok, "{}", w.story.borrow());
+    assert!(!reused(&output), "so does a test runner: {}", w.story.borrow());
+    assert!(!ll_files(&w.project).is_empty(), "and writes its `.ll`: {}", w.story.borrow());
+}
+
+/// **What this prevents: asking where the time goes and being told nothing.**
+/// A build answered from the cache prints no phase, so `KHORA_TIMINGS=1` after
+/// an ordinary build of the same sources printed `reused` and not one
+/// `khora-timing` line. Whether a build is timed is in the key: the first
+/// timed build compiles and reports, and a second timed build with nothing
+/// changed is reused, which is the true answer to "what did that cost".
+#[test]
+fn asking_for_timings_compiles_rather_than_reuses_an_untimed_build() {
+    let w = world(&package(41, 41));
+    let build = |env: &[(&str, &str)]| run_with(&w, &compiler(), env, &["build", "."]);
+    let (ok, first) = build(&[]);
+    assert!(ok && !reused(&first), "{}", w.story.borrow());
+
+    let (ok, timed) = build(&[("KHORA_TIMINGS", "1")]);
+    assert!(ok, "{}", w.story.borrow());
+    assert!(!reused(&timed), "the first timed build compiles: {}", w.story.borrow());
+    assert!(timed.contains("khora-timing"), "and says where the time went: {}", w.story.borrow());
+    let (ok, again) = build(&[("KHORA_TIMINGS", "1")]);
+    assert!(ok && reused(&again), "a second timed build is reused: {}", w.story.borrow());
+
+    warmed(&w);
+    let (ok, timed) = test(&w, &[("KHORA_TIMINGS", "1")]);
+    assert!(ok, "{}", w.story.borrow());
+    assert!(timed.contains("khora-timing"), "a test runner too: {}", w.story.borrow());
 }
 
 /// A dependency's source is part of the program, and so of the key.

@@ -1,84 +1,103 @@
 {
-  "platform": "win32",
-  "cores": 16,
+  "platform": "linux",
+  "cores": 10,
   "cold": {
-    "seconds": 12.123,
-    "peak_rss_kb": 192480,
+    "seconds": 7.155,
+    "peak_rss_kb": 194044,
     "phases": {
-      "check": 236.388,
-      "monomorphize": 7989.351,
-      "lower": 229.632,
-      "object": 2512.528,
-      "link": 475.329,
-      "total": 11516.928
+      "check": 452.285,
+      "monomorphize": 18.955,
+      "lower": 346.516,
+      "object": 4231.687,
+      "link": 783.587,
+      "total": 5983.273
     }
   },
   "warm": {
-    "seconds": 0.327,
-    "peak_rss_kb": 22292,
+    "seconds": 0.429,
+    "peak_rss_kb": 61332,
     "phases": {}
   },
   "check": {
-    "seconds": 0.599,
-    "peak_rss_kb": 18348,
+    "seconds": 0.548,
+    "peak_rss_kb": 103584,
     "phases": {}
+  },
+  "edit": {
+    "seconds": 5.999,
+    "peak_rss_kb": 0,
+    "phases": {
+      "check": 508.82,
+      "monomorphize": 23.375,
+      "lower": 487.677,
+      "object": 4326.287,
+      "link": 417.909,
+      "total": 5904.661
+    },
+    "runs": [
+      5.52,
+      6.327,
+      5.999,
+      5.958,
+      6.037
+    ]
   },
   "scaling": [
     {
       "instantiations": 10,
-      "seconds": 5.408,
-      "peak_rss_kb": 130980,
+      "seconds": 0.709,
+      "peak_rss_kb": 100488,
       "phases": {
-        "check": 127.797,
-        "monomorphize": 3003.46,
-        "lower": 117.849,
-        "object": 1398.578,
-        "link": 442.437,
-        "total": 5131.479
+        "check": 228.089,
+        "monomorphize": 2.618,
+        "lower": 7.703,
+        "object": 18.911,
+        "link": 388.918,
+        "total": 648.227
       },
-      "ms_each": 540.8
+      "ms_each": 70.9
     },
     {
       "instantiations": 50,
-      "seconds": 5.71,
-      "peak_rss_kb": 133644,
+      "seconds": 0.75,
+      "peak_rss_kb": 100948,
       "phases": {
-        "check": 127.26,
-        "monomorphize": 3073.448,
-        "lower": 157.317,
-        "object": 1398.74,
-        "link": 386.675,
-        "total": 5183.009
+        "check": 235.04,
+        "monomorphize": 2.961,
+        "lower": 11.093,
+        "object": 31.687,
+        "link": 400.81,
+        "total": 683.788
       },
-      "ms_each": 114.2
+      "ms_each": 15.0
     },
     {
       "instantiations": 200,
-      "seconds": 6.27,
-      "peak_rss_kb": 146588,
+      "seconds": 0.831,
+      "peak_rss_kb": 108400,
       "phases": {
-        "check": 138.953,
-        "monomorphize": 3349.103,
-        "lower": 177.431,
-        "object": 1558.889,
-        "link": 393.014,
-        "total": 5662.745
+        "check": 243.374,
+        "monomorphize": 4.911,
+        "lower": 31.016,
+        "object": 86.919,
+        "link": 387.461,
+        "total": 757.914
       },
-      "ms_each": 31.35
+      "ms_each": 4.155
     },
     {
       "instantiations": 400,
-      "seconds": 7.178,
-      "peak_rss_kb": 167880,
+      "seconds": 0.973,
+      "peak_rss_kb": 119160,
       "phases": {
-        "check": 147.987,
-        "monomorphize": 3930.424,
-        "lower": 188.956,
-        "object": 1882.769,
-        "link": 424.511,
-        "total": 6625.859
+        "check": 250.522,
+        "monomorphize": 8.468,
+        "lower": 64.717,
+        "object": 173.943,
+        "link": 393.138,
+        "total": 898.723
       },
-      "ms_each": 17.945
+      "ms_each": 2.432
     }
   ]
 }

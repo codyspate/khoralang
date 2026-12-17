@@ -1379,9 +1379,22 @@ it will behave differently now.
   and both `KHORA_FIBERS` backends. A second `khora test` of a two-test
   package with nothing changed: 8.12 s before, 0.04 s after. `khora test
   --no-cache` and `khora bench --no-cache` build without asking the cache,
-  as `khora build --no-cache` does. `KHORA_EMIT_LLVM` is not part of the
-  key, so a build served from the cache writes no `.ll`: pass `--no-cache`
-  to see a cached program's IR.
+  as `khora build --no-cache` does.
+- A build with `KHORA_EMIT_LLVM` set compiles rather than being served from
+  the cache, and says so; a build served from the cache wrote no `.ll`.
+  Whether `KHORA_TIMINGS` is on is part of the cache key, so a timed build
+  after an untimed one compiles and prints its phases; it printed `reused`
+  and no timings.
+- Monomorphization resolves a call through a trait without copying the
+  program's impls for each call, and computes the impls' associated types
+  once per build rather than once per function. What it emits is unchanged:
+  the LLVM IR of the 3,700-line example query tool `khq` and of four other
+  programs is byte-identical, debug and release. On `khq` after a one-line
+  edit (debug build, release compiler, medians of five, same machine and
+  sitting) the monomorphize phase went from 4.13 s to 0.02 s, and the build
+  from 10.4 s to 7.1 s. A generated program with 400 instantiations of one
+  generic function monomorphizes in 12 ms; it took 756 ms, about 1.9 ms more
+  for each instantiation.
 - `packages/postgres` draws its SCRAM client nonce from the operating
   system's cryptographic generator.
 - A trait written where a type goes -- `fn render_one(item: Show)`, or

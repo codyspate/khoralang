@@ -184,6 +184,8 @@ Print one line per compilation phase to standard error, and a total.
 
 It measures phases of the compiler, not of your program. There is no sampling profiler for Khora code; [Profiling your program](/docs/performance/your-program/) is what that question has instead.
 
+Whether it is on is part of the [build cache](/docs/internals/build/#the-build-cache)'s key. The first timed build after an untimed one compiles and prints its phases; a timed build with nothing changed since the last timed one is served from the cache and prints none, because nothing was compiled.
+
 ### `KHORA_EMIT_LLVM`
 
 Write the generated LLVM IR beside the executable.
@@ -193,6 +195,8 @@ Write the generated LLVM IR beside the executable.
 **Values:** any value, including the empty string — present or absent is what is read.
 
 The module is written as `.ll` *before* verification, so a module that fails to verify is still there to be read, which is exactly when it is wanted. A release build writes the optimized module as well, as `.opt.ll`, so the two can be diffed.
+
+A build with it set always compiles, as `--no-cache` does: the `.ll` is written while compiling, so a build served from the cache would have none to write. The result is filed in the cache as usual.
 
 This is for reporting a compiler bug. The IR is not an interface and its shape changes freely.
 

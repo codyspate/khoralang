@@ -20,9 +20,9 @@
 
 use std::time::Instant;
 
-/// Whether this build was asked for timings.
+/// Whether this build was asked for timings. See [`crate::timings_wanted`].
 pub fn wanted() -> bool {
-    std::env::var_os("KHORA_TIMINGS").is_some_and(|v| v != "0")
+    crate::timings_wanted()
 }
 
 /// A phase that reports how long it took when it is dropped.

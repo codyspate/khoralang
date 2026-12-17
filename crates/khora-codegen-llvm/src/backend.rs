@@ -715,7 +715,7 @@ impl<'ctx> Backend<'ctx> {
     ) -> Result<(), Vec<HirError>> {
         // Dumped before verification, so that a module which fails to verify is
         // still there to be read — that is precisely when it is wanted.
-        if std::env::var_os("KHORA_EMIT_LLVM").is_some() {
+        if crate::emit_llvm_wanted() {
             let _ = self.module.print_to_file(with_suffix(out, ".ll"));
         }
 
@@ -758,7 +758,7 @@ impl<'ctx> Backend<'ctx> {
 {e}"
                 ))]
             })?;
-            if std::env::var_os("KHORA_EMIT_LLVM").is_some() {
+            if crate::emit_llvm_wanted() {
                 let _ = self.module.print_to_file(with_suffix(out, ".opt.ll"));
             }
         }

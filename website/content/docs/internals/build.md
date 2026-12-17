@@ -59,6 +59,34 @@ requirement for the same reason.
 reproducible: a debug build embeds each source file's absolute path, so two
 checkouts of identical content produce different bytes.
 
+### Two faster debug builds, measured and not used
+
+A debug build runs no optimization passes, but LLVM still selects
+instructions and allocates registers as it would at `-O2`. Most of the time a
+one-line edit to a 3,700-line program waits for is that step: about 4.7 s of
+a 7 s rebuild on x86-64 Linux. Two ways to shorten it were measured, and
+neither is used:
+
+- **LLVM's fast instruction selector and register allocator** (`-O0`
+  instruction selection) cut that step to 1.1 s, and the rebuild to about
+  3.2 s. Every value then lives in a stack slot, so frames are larger and the
+  code slower: a function that matches a list cell and recurses on the tail
+  used about 290 bytes of stack a call instead of 80, and ran out of a
+  fiber's 8 MB stack about 29,000 calls deep instead of 104,000; on `main`,
+  a JSON document nested 2,600 levels deep was as far as `std::json` could
+  parse and write back, instead of 13,750. Debug code ran 1.5 to 3.5 times slower,
+  which `khora test` pays too. A program that recurses fine in release and
+  runs out of stack in debug at a third of the depth is the worse surprise,
+  so debug builds keep `-O2`'s instruction selection.
+- **`ld.lld` as the linker** linked the same program in 0.1 s instead of
+  0.5 s, but its executable differs from the platform linker's in which
+  symbols are local and how they are versioned. A second linker path, taken
+  only on machines that have `ld.lld`, is a difference between two users'
+  builds that saving 0.4 s does not pay for.
+
+Either is worth reopening with an answer to its cost: unoptimized code with
+the stack it needs, or one linker everywhere.
+
 ### What "reproducible" means here
 
 Two `--release` builds of the same source, with the same toolchain, produce
@@ -94,6 +122,7 @@ build is cached under a key covering everything that can change the output:
 | for a test or bench runner, the contents of the package's own files | which blocks run depends on where the package boundary falls, and the same source texts can fall on either side of it |
 | the `[build]` table's `link` names and `link-search` directories, and each archive found there by content | the linker is told them; a library found in a system directory is known only by its name |
 | the source *paths*, when debug information is on | because a debug build embeds them |
+| whether `KHORA_TIMINGS` is on | a build served from the cache prints no phase timings, so a timed build is never answered by an untimed one |
 
 Two things that change how a test run behaves are deliberately *not* in it.
 `--filter` is passed to the test runner when it starts, so one cached runner
@@ -102,9 +131,9 @@ starts, so one artifact runs on either fiber backend; which one it gets by
 default is decided by the runtime archive, which is in the key.
 
 `--no-cache` on `khora build`, `khora run`, `khora test` and `khora bench`
-builds without asking the cache, and files the result. It is how to see the
-IR of a cached program, because `KHORA_EMIT_LLVM` is not in the key and a
-build served from the cache writes no `.ll`.
+builds without asking the cache, and files the result. A build with
+`KHORA_EMIT_LLVM` set does the same without the flag: the `.ll` is written
+while compiling, so a build that asks for it always compiles, and says so.
 
 Fields are length-prefixed before hashing, so two adjacent ones cannot be run
 together into a different key with the same bytes. Sources are sorted by

@@ -361,6 +361,13 @@ impl Cache {
         // object's count is a locked read-modify-write or a plain add in
         // every function emitted, and nothing in the sources says which.
         field(&[u8::from(khora_codegen_llvm::local_counts_enabled())]);
+        // **Whether the build is timed.** Not because the artifact differs --
+        // it does not -- but because a build answered from the cache prints no
+        // phase, so `KHORA_TIMINGS=1` after an untimed build said `reused` and
+        // nothing about where the time went. Keyed rather than bypassed, so a
+        // second timed build with nothing changed is still reused: the cost
+        // of a build with nothing to do is a thing worth timing too.
+        field(&[u8::from(khora_codegen_llvm::timings_wanted())]);
         // Sorted, so the order files were walked in is not part of it.
         let mut own: Vec<&String> = inputs.own.iter().collect();
         own.sort();
