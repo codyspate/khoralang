@@ -213,20 +213,43 @@ registry — and anything else belongs in a database.
 ## Bound the resource that is actually constrained
 
 **The server has one capacity number, not two.** `Router::listen` runs its
-accept loop inside `bounded_nursery(256, ...)`, and an accepted connection is a
-fiber that is inside your handler for as long as the handler runs. There is no
+accept loop inside a bounded nursery, and an accepted connection is a fiber
+that is inside your handler for as long as the handler runs. There is no
 second, smaller pool that handlers queue for, so that one number is both the
 most connections served at once and the most handlers running at once. It is
-not configurable in this release.
+256 unless `Router::serving_at_most` sets another:
 
-That bound is not usually what limits throughput: a server saturates its cores
-well before it runs out of connection slots, and past saturation, raising a
-bound lengthens the queue while lowering it sheds load sooner — neither makes
-the server faster. Where the saturation point actually is for your handler on
-your machine is a measurement, and [Performance](/docs/performance/) sets out
-what a number has to carry before it is worth quoting: the ladder, the
-generator, the machine, the profile and the date. This page deliberately
-prints none, because it had one and it carried none of them.
+```khora
+Router::new()
+  |> Router::serving_at_most(1000)
+  |> Router::get("/events", SharedFn::of(events))
+  |> Router::listen("0.0.0.0", 8080)!
+```
+
+Past the limit a connection is not accepted until one being served ends. The
+operating system completes the handshake and holds it in the listening
+socket's queue — up to 511 connections, fewer where the system caps it lower,
+as macOS does at 128 by default — so the client sees a connection that opened
+and an answer that is late. Past that queue too, Linux drops new connections
+and the client retries; other systems may refuse them. A limit below 1 is a
+compile error when it is written as a number, and stops the program with
+status 134 when it is computed.
+
+That bound is not usually what limits throughput for handlers that answer at
+once: a server saturates its cores well before it runs out of connection
+slots, and past saturation, raising a bound lengthens the queue while lowering
+it sheds load sooner — neither makes the server faster. Where the saturation
+point actually is for your handler on your machine is a measurement, and
+[Performance](/docs/performance/) sets out what a number has to carry before it
+is worth quoting: the ladder, the generator, the machine, the profile and the
+date. This page deliberately prints none, because it had one and it carried
+none of them.
+
+The bound is what limits a service whose answers take a long time: slow
+handlers, long polls, and [streamed responses](/docs/cookbook/streaming-responses/),
+each of which holds its connection's fiber for as long as it runs. That is the
+case for raising it. Each connection costs a fiber and the request buffer
+below.
 
 So bound the thing that is actually scarce. If a handler waits on a database
 pool or a rate-limited API, put a smaller bound around *that* work rather than
@@ -247,9 +270,9 @@ Router::new()
 
 The default is a policy about how much an unauthenticated client may make a
 server hold, not a limit of the parser. The buffer is allocated once at that
-size per connection, so the number you choose multiplies by the 256 above when
-deciding what a full server costs — raise it to what the largest legitimate
-document needs and not further.
+size per connection, so the number you choose multiplies by the connection
+limit above when deciding what a full server costs — raise it to what the
+largest legitimate document needs and not further.
 
 ## Stopping a service
 

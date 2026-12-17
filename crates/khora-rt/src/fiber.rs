@@ -209,6 +209,21 @@ impl Completion {
         }
     }
 
+    /// Whether the fiber has closed its latch: its body has returned and
+    /// its answer is stored, though on the threads backend the thread may
+    /// still be on its way out.
+    ///
+    /// What a bounded nursery counts a child by, because the latch is what
+    /// the child closes *before* telling the nursery it has ended
+    /// ([`ChildHooks::on_end`]). Counting by the thread instead, a spawner
+    /// woken by that notice could find the thread not yet exited, count the
+    /// place as taken and wait again for a notice already given.
+    pub(crate) fn signaled(&self) -> bool {
+        match self {
+            Completion::Thread(_, done) | Completion::Fiber(done) => done.finished(),
+        }
+    }
+
     pub(crate) fn finished(&self) -> bool {
         match self {
             Completion::Thread(handle, _) => {
@@ -625,21 +640,28 @@ pub unsafe extern "C" fn khora_fiber_spawn(
     unsafe {
         spawn_with_failure(
             body, glue, call, plain, boxed, value_glue,
-            FailureHooks { error_glue, on_failure: None },
+            ChildHooks { error_glue, on_failure: None, on_end: None },
         )
     }
 }
 
-/// Failure cleanup and an optional nursery notification for a spawned fiber.
-pub(crate) struct FailureHooks {
+/// Failure cleanup, and optional notices to the nursery a child belongs to.
+pub(crate) struct ChildHooks {
     /// Drops an error payload after the answer is no longer needed.
     pub(crate) error_glue: Option<extern "C" fn(u32, u64)>,
     /// Tells the nursery about a stored error before the child signals done.
     pub(crate) on_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Tells a bounded nursery the child has ended, after it signals done.
+    ///
+    /// **After, not before**: a spawner woken by this counts the child's
+    /// place by [`Completion::signaled`], which has to be true by then, or
+    /// it counts the place as taken and waits for a notice already given.
+    pub(crate) on_end: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// The nursery hook runs after an error is stored, before completion is
-/// signaled, so a waiting parent cannot overlook a younger child's failure.
+/// The nursery hooks run around completion: `on_failure` after an error is
+/// stored and before completion is signaled, so a waiting parent cannot
+/// overlook a younger child's failure; `on_end` after it.
 ///
 /// # Safety
 ///
@@ -651,9 +673,9 @@ pub(crate) unsafe fn spawn_with_failure(
     plain: Option<PlainTrampoline1>,
     boxed: bool,
     value_glue: Option<extern "C" fn(*mut u8)>,
-    hooks: FailureHooks,
+    hooks: ChildHooks,
 ) -> *mut u8 {
-    let FailureHooks { error_glue, on_failure } = hooks;
+    let ChildHooks { error_glue, on_failure, on_end } = hooks;
     // The compiler said this program has one thread and emitted non-atomic
     // reference counting on the strength of it. Carrying on would race every
     // count in the program. See `SINGLE_THREADED`.
@@ -750,6 +772,9 @@ pub(crate) unsafe fn spawn_with_failure(
         // an error about to be caught as one nobody was waiting for.
         // Nursery children are reported through ChildFailed instead.
         closes.signal();
+        if let Some(ref ended) = on_end {
+            ended();
+        }
     };
 
     let completion = if on_the_scheduler() {

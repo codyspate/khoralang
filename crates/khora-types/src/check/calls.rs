@@ -178,29 +178,35 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// Refuses `bounded_nursery(0, ..)`, `Fibers::bounded(-1)` and `race([])`.
+    /// Refuses `bounded_nursery(0, ..)`, `Fibers::bounded(-1)`,
+    /// `Router::serving_at_most(router, 0)` and `race([])`.
     ///
     /// **A limit below 1 is a bug where it is written**, so where it is an
     /// integer literal it is refused here rather than at run time. A limit
     /// computed at run time is the runtime's to refuse, with a trap that names
     /// the value. `nursery` is the unbounded one. A `race` over a literal empty
-    /// list is the same bug: it would wait forever.
+    /// list is the same bug: it would wait forever. A router's connection
+    /// limit is a nursery's limit by another name, and is refused the same
+    /// way; its limit is the second argument, after the router.
     fn refuse_a_literal_limit_below_one(&mut self, callee: ExprId, args: &[ExprId]) {
         let in_core = |module: &khora_hir::ModulePath| module.segments() == ["std", "core"];
-        let (named, race) = match self.body.expr(callee) {
+        let (named, race, router) = match self.body.expr(callee) {
             Expr::Path(khora_hir::Resolution::Item { module, name, .. }) => (
                 name == "bounded_nursery" && in_core(module),
                 name == "race" && in_core(module),
+                false,
             ),
-            Expr::Path(khora_hir::Resolution::TraitItem { owner, name }) => {
-                (owner == FIBERS_TYPE && name == "bounded", false)
-            }
-            _ => (false, false),
+            Expr::Path(khora_hir::Resolution::TraitItem { owner, name }) => (
+                owner == FIBERS_TYPE && name == "bounded",
+                false,
+                owner == "Router" && name == "serving_at_most",
+            ),
+            _ => (false, false, false),
         };
-        if !named && !race {
+        if !named && !race && !router {
             return;
         }
-        let Some(&limit) = args.first() else { return };
+        let Some(&limit) = (if router { args.get(1) } else { args.first() }) else { return };
         if race {
             // `[]` desugars to the bare `List::Nil` path.
             if matches!(
@@ -220,7 +226,15 @@ impl<'a> Checker<'a> {
         let Some(value) = self.integer_literal(limit) else {
             return;
         };
-        if value < 1 {
+        if value < 1 && router {
+            self.error(
+                format!(
+                    "`Router::serving_at_most` needs a limit of at least 1, and this one is {value}. \
+                     A router serves 256 connections at once unless it is told otherwise"
+                ),
+                self.body.range(limit),
+            );
+        } else if value < 1 {
             self.error(
                 format!(
                     "`bounded_nursery` needs a limit of at least 1, and this one is {value}. \

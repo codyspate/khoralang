@@ -243,7 +243,7 @@ fn serve() -> ()
 bounded_nursery(128, serve)!
 ```
 
-**At most `limit` children run at once, exactly.** Spawning into a full bounded nursery waits for its oldest running child to finish, and only then starts the new one; `bounded_nursery(128, serve)` above never has a 129th request in flight. Use this for work whose arrival rate is controlled externally so overload becomes backpressure instead of unbounded growth.
+**At most `limit` children run at once, exactly.** Spawning into a full bounded nursery waits until any of its running children finishes, and only then starts the new one; `bounded_nursery(128, serve)` above never has a 129th request in flight, and a request that runs for an hour holds one place, not the queue. Use this for work whose arrival rate is controlled externally so overload becomes backpressure instead of unbounded growth.
 
 A fiber canceled while it waits for room stops there, and the body it was spawning never starts. The children already running are the nursery's: they are canceled when the nursery is released on the way out.
 

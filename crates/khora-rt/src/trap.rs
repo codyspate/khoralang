@@ -262,6 +262,30 @@ pub extern "C" fn khora_race_empty() -> ! {
     stop(contained)
 }
 
+/// Refuses a `Router` connection limit below 1, and stops.
+///
+/// A trap for the reason [`nursery_limit_fail`] gives, and at the builder
+/// rather than at `listen`: the limit is the nursery's, so a value below 1
+/// would otherwise stop the program with `bounded_nursery`'s message, naming
+/// a function the program never called, after the port was bound. A literal
+/// below 1 is refused at compile time; this is the value computed at run
+/// time.
+#[unsafe(no_mangle)]
+pub extern "C" fn khora_connection_limit_fail(most: i64) -> ! {
+    // The same block, for the same reason as `khora_overflow`.
+    let contained = {
+        let _ = std::io::stdout().flush();
+        let mut err = crate::print::stderr_locked();
+        let sentence = format!(
+            "`Router::serving_at_most` needs a limit of at least 1, and this one is {most}"
+        );
+        let _ = writeln!(err, "khora: {sentence}{}", on_which_fiber());
+        where_from(&mut err);
+        say_what_happens_next(&mut err, &sentence)
+    };
+    stop(contained)
+}
+
 /// Refuses a bounded nursery whose limit is below 1, and stops.
 ///
 /// A trap, not a raise: a limit of zero or less is a bug in the program or its
@@ -472,7 +496,7 @@ pub(crate) fn from_khora_down(captured: &str) -> &str {
     // `khora_overflow` and `khora_todo` also match their `_contain` forms,
     // which sit one frame below them when a site compiled to leave was not
     // inside a `contain`; `khora_bounds_contain` does not, so it is named.
-    const MINE: [&str; 7] = [
+    const MINE: [&str; 8] = [
         "khora_rt::trap::",
         "khora_rt::fibertrap::",
         "khora_overflow",
@@ -480,6 +504,7 @@ pub(crate) fn from_khora_down(captured: &str) -> &str {
         "khora_bounds_fail",
         "khora_bounds_contain",
         "khora_todo",
+        "khora_connection_limit_fail",
     ];
     let Some(last) = MINE.iter().filter_map(|m| captured.rfind(m)).max() else {
         return captured;

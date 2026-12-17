@@ -253,22 +253,28 @@ request be" — nothing in the parser recurses per byte or per line, and a
 `Router::holding` sets another; the buffer is allocated once at that size per
 connection, so it multiplies by the connection bound below when deciding what
 a full server costs. There is no multipart decoding, and a body must be UTF-8
-text. **Chunked transfer is read but not written:** `HttpClient` accepts a
-response framed by `Transfer-Encoding: chunked` and hands the handler the
-de-chunked body, so a service that answers that way can be called; the server
-never writes a chunked response. That is the split real traffic has — a
-response of unknown length is ordinary and a request of unknown length is not.
+text. **A response body can be streamed; a request body cannot.**
+`Response::streamed` writes a body while a producer produces it, chunked for an
+HTTP/1.1 client and ended by the close for an HTTP/1.0 one, and `Sse` writes
+server-sent events through it. A request body is read whole, up to the limit
+above, before the handler runs. `HttpClient` accepts a response framed by
+`Transfer-Encoding: chunked` and hands the caller the whole de-chunked body,
+so a streamed answer can be called but is not read as it arrives. A streamed
+producer learns that its client has gone only when it next writes, so one that
+waits a long time between writes holds its connection that long. There is no
+HTTP/2, no WebSocket, and no compression.
 
-**The server serves at most 256 connections at once, and the number is not
-configurable.** `Router::listen` and the TLS form wrap their accept loops in
-`bounded_nursery(256, ..)`, and an accepted connection is a fiber that is
-inside your handler for as long as the handler runs. There is no second,
+**The server serves 256 connections at once unless it is told otherwise.**
+`Router::serving_at_most(n)` sets another number for `Router::listen` and the
+TLS form; an accepted connection is a fiber that is inside your handler (or a
+streamed response's producer) for as long as it runs. There is no second,
 smaller pool that handlers queue for, so that one number is both the most
-connections served at once and the most handlers running at once; the next
-connection waits for one of them to finish. It is a property of the reference
-server rather than of the `Router` type, so it does not appear in the generated
-[`std::net::http` pages](/docs/stdlib/api/net/http/); [Serve HTTP
-requests](/docs/cookbook/http-service/) is where it is discussed.
+connections served at once and the most handlers running at once. A
+connection past it is not accepted until one ends: the operating system holds
+it in the listening socket's queue, up to 511 connections or the system's own
+lower cap, and past that queue Linux drops new connections and the client
+retries. [Serve HTTP requests](/docs/cookbook/http-service/) discusses
+choosing the number.
 
 **An `HttpClient` call with no deadline can wait forever on a peer that
 stops reading.** `HttpClient::within(0)` (or any value of zero or less) sets

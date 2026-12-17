@@ -191,9 +191,10 @@ those, because it has no way to know which origins a service trusts.
 
 ### What it does not have yet
 
-- **No chunked responses written and no multipart bodies** in `std::net::http`
-  (the client reads a chunked response), and a
-  body must be UTF-8 text. A request is capped at 8 KB by default, headers and
+- **No streamed request bodies and no multipart bodies** in `std::net::http`
+  (the client reads a chunked response), and a body must be UTF-8 text. A
+  response can be streamed (`Response::streamed`, and `Sse` for server-sent
+  events). A request is capped at 8 KB by default, headers and
   body together; `Router::holding` and `Connection::holding` each take another,
   and the cap is a policy about what an unauthenticated client may make a
   server hold rather than a limit of the parser. TLS is there, both ends.

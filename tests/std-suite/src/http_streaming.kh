@@ -1,0 +1,397 @@
+module std_suite::http_streaming;
+
+//! What a streamed `Response` puts on the wire, and when.
+//!
+//! A scripted transport stands in for the socket. Its reads are the
+//! requests; every write is kept, in order, in a `Shared` cell, so a
+//! producer can look at what has already gone out while it is still
+//! running -- which is the claim streaming makes and a whole-body response
+//! cannot. A transport can also be told to refuse writes after a number of
+//! them, which is a client that went away.
+
+import std::core::{Channel, List, Option, Region, Shared, SharedFn, Split, assert_that};
+import std::net::http::{BodyWriter, Connection, Header, Incoming, Response, Router, Sse, StreamError, Transport};
+
+/// What a scripted connection has written, newest first, and how many more
+/// writes it takes before it fails: negative for no end.
+type Wire = { mut pieces: List<String>, written: Shared<List<String>>, left: Shared<Int> };
+
+fn wire(pieces: List<String>, left: Int) -> Wire {
+  { pieces: pieces, written: Shared::of([]), left: Shared::of(left) }
+}
+
+fn scripted(wire: Wire) -> Transport {
+  {
+    receive: fn buffer => match wire.pieces {
+      List::Nil => 0,
+      List::Cons(piece, rest) => {
+        wire.pieces = rest;
+        let n = String::byte_length(piece);
+        String::copy_into(piece, 0, buffer, 0, n);
+        n
+      },
+    },
+    transmit: fn text => {
+      let left = Shared::get(wire.left);
+      if left == 0 {
+        -1
+      } else {
+        Shared::set(wire.left, left - 1);
+        let _ = Shared::update(wire.written, fn so_far => List::Cons(text, so_far));
+        String::byte_length(text)
+      }
+    },
+    shut: fn () => (),
+  }
+}
+
+/// Every write, oldest first.
+fn writes(wire: Wire) -> List<String> { List::reverse(Shared::get(wire.written)) }
+
+/// Every write, joined.
+fn sent(wire: Wire) -> String {
+  let mut all = "";
+  let mut rest = writes(wire);
+  let mut walking = true;
+  while walking {
+    match rest {
+      List::Nil => walking = false,
+      List::Cons(piece, more) => { all = all + piece; rest = more },
+    }
+  };
+  all
+}
+
+/// The body of `text`: what follows the first blank line.
+fn body_of(text: String) -> String {
+  match String::split_once(text, "\r\n\r\n") {
+    Option::Some(parts) => parts.rest,
+    Option::None => "<no blank line>",
+  }
+}
+
+/// The head of `text`: up to the first blank line.
+fn head_of(text: String) -> String {
+  match String::split_once(text, "\r\n\r\n") {
+    Option::Some(parts) => parts.head,
+    Option::None => text,
+  }
+}
+
+/// Reads one request off `connection` and replies with `response`; what
+/// `reply` answered.
+fn reply_to_one(connection: Connection, response: Response) -> Int {
+  match Connection::next(connection) {
+    Incoming::Arrived(_request, keep) => Connection::reply(connection, response, keep),
+    Incoming::Ended => -100,
+    Incoming::Rejected(_response) => -200,
+  }
+}
+
+const GET11: String = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+const GET10: String = "GET / HTTP/1.0\r\n\r\n";
+
+/// **Each write is on the wire before the producer goes on**, framed as a
+/// chunk of its own, after a head that has already gone. `seen` is how many
+/// writes the transport had taken when the producer looked, after each of
+/// its own: a response built whole and sent at the end would show 0 every
+/// time.
+test "a streamed body goes out a chunk per write, while the producer runs" {
+  let w = wire([GET11], -1);
+  let seen: Shared<List<Int>> = Shared::of([]);
+  let written = w.written;
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      body.write("hello")!;
+      let _ = Shared::update(seen, fn s => List::Cons(List::length(Shared::get(written)), s));
+      body.write("")!;
+      body.write("world!")!;
+      let _ = Shared::update(seen, fn s => List::Cons(List::length(Shared::get(written)), s));
+    });
+  let response = Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], producer);
+  let answered = reply_to_one(Connection::over(scripted(w)), response);
+  let all = sent(w);
+  assert_that(answered > 0, "reply answered ${Int::to_string(answered)}");
+  assert_that(List::reverse(Shared::get(seen)) == [2, 3], "writes seen by the producer: ${List::length(Shared::get(seen))}");
+  assert_that(List::length(writes(w)) == 4, "head, two chunks and the end, separately: ${all}");
+  assert_that(body_of(all) == "5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n", "the chunks: ${body_of(all)}");
+  let head = head_of(all);
+  assert_that(String::contains(head, "\r\nTransfer-Encoding: chunked\r\n"), "chunked: ${head}");
+  assert_that(String::contains(head, "\r\nContent-Type: text/plain\r\n"), "typed: ${head}");
+  assert_that(String::contains(head, "\r\nConnection: keep-alive"), "kept: ${head}");
+  assert_that(!String::contains(head, "Content-Length"), "no length: ${head}");
+  assert_that(String::starts_with(head, "HTTP/1.1 200 OK\r\n"), "status: ${head}");
+}
+
+/// A chunk's size line is hexadecimal: 300 bytes is `12c`, and 4096 is
+/// `1000`.
+test "a chunk's size is written in hexadecimal" {
+  let w = wire([GET11], -1);
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      body.write(String::repeat("a", 300))!;
+      body.write(String::repeat("b", 4096))!;
+      body.write("c")!;
+    });
+  reply_to_one(Connection::over(scripted(w)), Response::streamed(200, [], producer));
+  let chunks = body_of(sent(w));
+  assert_that(String::starts_with(chunks, "12c\r\naaa"), "300: ${String::slice(chunks, 0, 8)}");
+  assert_that(String::contains(chunks, "a\r\n1000\r\nbbb"), "4096 follows");
+  assert_that(String::ends_with(chunks, "b\r\n1\r\nc\r\n0\r\n\r\n"), "1, then the end");
+}
+
+/// **An HTTP/1.0 client is not sent chunks**: it cannot read them, so the
+/// sizes would arrive as text in its body. The bytes go as written, the
+/// head says the connection closes, and `reply` answers negative so the
+/// caller closes it -- the close is what ends the body.
+test "an HTTP/1.0 client is sent the bytes as written, ended by the close" {
+  let w = wire([GET10], -1);
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      body.write("hello ")!;
+      body.write("world")!;
+    });
+  let answered = reply_to_one(Connection::over(scripted(w)), Response::streamed(200, [], producer));
+  let all = sent(w);
+  assert_that(body_of(all) == "hello world", "raw: ${body_of(all)}");
+  assert_that(!String::contains(all, "Transfer-Encoding"), "not chunked: ${all}");
+  assert_that(String::contains(all, "Connection: close"), "closing: ${all}");
+  assert_that(answered < 0, "and the connection is not reused: ${Int::to_string(answered)}");
+}
+
+/// **A request line with no version is answered as HTTP/1.0 is.**
+test "a request line without a version is not sent chunks" {
+  let w = wire(["GET /\r\n\r\n"], -1);
+  let producer = SharedFn::of(fn (body: BodyWriter) => body.write("plain")!);
+  reply_to_one(Connection::over(scripted(w)), Response::streamed(200, [], producer));
+  assert_that(body_of(sent(w)) == "plain", "raw: ${body_of(sent(w))}");
+}
+
+/// **The client is gone at the second write.** That write raises `Closed`,
+/// the producer stops there -- the third write never runs -- and what it
+/// deferred runs on the way out. No end chunk is written, and `reply`
+/// answers negative so the connection is not read again.
+test "a write the connection refuses raises Closed and the producer's defers run" {
+  // The head and one chunk, then nothing.
+  let w = wire([GET11], 2);
+  let released = Shared::of(false);
+  let third = Shared::of(false);
+  let caught: Shared<Option<StreamError>> = Shared::of(Option::None);
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      let region = Region::open();
+      Region::defer(region, fn () => Shared::set(released, true));
+      body.write("one")!;
+      body.write("two")! catch {
+        StreamError::Closed => { Shared::set(caught, Option::Some(StreamError::Closed)); raise StreamError::Closed },
+        StreamError::Abandoned => raise StreamError::Abandoned,
+      };
+      Shared::set(third, true);
+      body.write("three")!;
+    });
+  let answered = reply_to_one(Connection::over(scripted(w)), Response::streamed(200, [], producer));
+  assert_that(Shared::get(caught) == Option::Some(StreamError::Closed), "the second write raised Closed");
+  assert_that(!Shared::get(third), "the producer stopped at the write that failed");
+  assert_that(Shared::get(released), "its deferred release ran");
+  assert_that(answered < 0, "reply answered ${Int::to_string(answered)}");
+  assert_that(!String::contains(sent(w), "0\r\n\r\n"), "no end chunk: ${sent(w)}");
+}
+
+/// **A producer that gives up ends the body unfinished**: no end chunk, so
+/// an HTTP/1.1 client reads it as cut off rather than as a short answer.
+test "a producer raising Abandoned ends the body without its last chunk" {
+  let w = wire([GET11], -1);
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      body.write("partial")!;
+      raise StreamError::Abandoned
+    });
+  let answered = reply_to_one(Connection::over(scripted(w)), Response::streamed(200, [], producer));
+  assert_that(body_of(sent(w)) == "7\r\npartial\r\n", "cut off: ${body_of(sent(w))}");
+  assert_that(answered < 0, "reply answered ${Int::to_string(answered)}");
+}
+
+/// A router answering `get` for this suite's streamed routes.
+fn streaming_router(ran: Shared<Int>) -> Router<{}> {
+  Router::new()
+    |> Router::get("/stream", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn (body: BodyWriter) => {
+            let _ = Shared::update(ran, fn n => n + 1);
+            body.write("abc")!;
+          }))))
+    |> Router::get("/plain", SharedFn::of(fn _request => Response::text(200, "plain")))
+    |> Router::get("/trap", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn (body: BodyWriter) => {
+            body.write("before")!;
+            let zero = String::byte_length(Int::to_string(0)) - 1;
+            body.write("${Int::to_string(1 / zero)}")!;
+          }))))
+    |> Router::get("/give-up", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn (body: BodyWriter) => {
+            body.write("before")!;
+            raise StreamError::Abandoned
+          }))))
+}
+
+/// **`HEAD` on a streamed route is the head alone**, and the producer is
+/// not run: nothing it would have written is wanted.
+test "HEAD on a streamed route sends the headers and runs no producer" {
+  let ran = Shared::of(0);
+  let w = wire(["HEAD /stream HTTP/1.1\r\n\r\n"], -1);
+  Router::answer_on(streaming_router(ran), scripted(w));
+  let all = sent(w);
+  assert_that(Shared::get(ran) == 0, "the producer ran ${Int::to_string(Shared::get(ran))} time(s)");
+  assert_that(String::contains(all, "Transfer-Encoding: chunked"), "the GET's headers: ${all}");
+  assert_that(String::ends_with(all, "\r\n\r\n") && body_of(all) == "", "and no body: ${all}");
+}
+
+/// **A streamed answer leaves the connection usable**: the end chunk says
+/// where the body ends, so the next pipelined request is read and answered
+/// on the same connection.
+test "a connection carries another request after a streamed body ends" {
+  let ran = Shared::of(0);
+  let w = wire(["GET /stream HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  Router::answer_on(streaming_router(ran), scripted(w));
+  let all = sent(w);
+  assert_that(String::contains(all, "3\r\nabc\r\n0\r\n\r\nHTTP/1.1 200 OK"), "the second answer follows the end chunk: ${all}");
+  assert_that(String::ends_with(all, "plain"), "and is the plain one: ${all}");
+}
+
+/// **A trap in a producer is contained like a trap in a handler**, except
+/// that the status has gone: the body ends unfinished and the connection is
+/// not read again, so the pipelined request after it is not answered.
+test "a producer that traps ends its body unfinished and its connection" {
+  let ran = Shared::of(0);
+  let w = wire(["GET /trap HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  Router::answer_on(streaming_router(ran), scripted(w));
+  let all = sent(w);
+  assert_that(String::ends_with(all, "6\r\nbefore\r\n"), "cut off after the first chunk: ${all}");
+  assert_that(!String::contains(all, "plain"), "the next request was not answered: ${all}");
+}
+
+/// The same for `Abandoned`, through the router.
+test "a router closes the connection after an abandoned body" {
+  let ran = Shared::of(0);
+  let w = wire(["GET /give-up HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  Router::answer_on(streaming_router(ran), scripted(w));
+  let all = sent(w);
+  assert_that(String::ends_with(all, "6\r\nbefore\r\n"), "cut off: ${all}");
+  assert_that(!String::contains(all, "plain"), "the next request was not answered: ${all}");
+}
+
+/// A producer is an ordinary function of a `BodyWriter`, so a test can run
+/// one without a connection at all.
+test "a producer runs against a BodyWriter a test builds" {
+  let kept: Shared<List<String>> = Shared::of([]);
+  let writer: BodyWriter = { write: fn chunk => { let _ = Shared::update(kept, fn k => List::Cons(chunk, k)); } };
+  let producer: SharedFn<BodyWriter, (), { StreamError: StreamError }> = SharedFn::of(fn (body: BodyWriter) => {
+      Sse::event(body, "tick", "1")!;
+      Sse::comment(body, "still here")!;
+    });
+  SharedFn::call(producer, writer)! catch {
+    StreamError::Closed => assert_that(false, "closed"),
+    StreamError::Abandoned => assert_that(false, "abandoned"),
+  };
+  assert_that(List::reverse(Shared::get(kept)) == ["event: tick\ndata: 1\n\n", ": still here\n\n"], "what was written");
+}
+
+/// **Every line of the data is a `data:` line of its own**, whichever of
+/// the three line breaks the format reads it used; a trailing break is an
+/// empty last line, which the browser keeps as a trailing `\n`.
+test "Sse::text splits data into a data line per line" {
+  assert_that(Sse::text("", "", "one") == "data: one\n\n", "one line: ${Sse::text("", "", "one")}");
+  assert_that(Sse::text("", "tick", "a\nb") == "event: tick\ndata: a\ndata: b\n\n", "LF");
+  assert_that(Sse::text("", "", "a\r\nb\rc") == "data: a\ndata: b\ndata: c\n\n", "CRLF and CR: ${Sse::text("", "", "a\r\nb\rc")}");
+  assert_that(Sse::text("", "", "a\n") == "data: a\ndata: \n\n", "trailing: ${Sse::text("", "", "a\n")}");
+  assert_that(Sse::text("7", "tick", "x") == "id: 7\nevent: tick\ndata: x\n\n", "with an id");
+}
+
+/// **A line break in a name or an id cannot start a field of its own.**
+/// Left in, `"tick\ndata: forged"` would be an event carrying data the
+/// caller never sent as data.
+test "Sse::text keeps a name and an id on one line" {
+  let forged = Sse::text("1\nretry: 0", "tick\ndata: forged", "real");
+  assert_that(forged == "id: 1retry: 0\nevent: tickdata: forged\ndata: real\n\n", "one line each: ${forged}");
+}
+
+test "Sse::response is a 200 event stream that is not cached" {
+  let response = Sse::response(SharedFn::of(fn body => Sse::event(body, "", "x")!));
+  let head = Response::rendered(response);
+  assert_that(response.status == 200, "status");
+  assert_that(Response::is_streamed(response), "streamed");
+  assert_that(String::contains(head, "Content-Type: text/event-stream\r\n"), "typed: ${head}");
+  assert_that(String::contains(head, "Cache-Control: no-cache\r\n"), "uncached: ${head}");
+}
+
+/// `rendered` has no connection to write a body to, so a streamed response
+/// renders as its head, framed as an HTTP/1.1 client is sent it.
+test "a streamed response renders as its head" {
+  let response = Response::streamed(201, [], SharedFn::of(fn body => body.write("never")!));
+  let rendered = Response::rendered(response);
+  assert_that(String::contains(rendered, "Transfer-Encoding: chunked\r\n"), "chunked: ${rendered}");
+  assert_that(!String::contains(rendered, "Content-Length"), "no length: ${rendered}");
+  assert_that(!String::contains(rendered, "Content-Type"), "no type was given: ${rendered}");
+  assert_that(String::ends_with(rendered, "\r\n\r\n"), "head only: ${rendered}");
+  assert_that(!Response::is_streamed(Response::text(200, "x")), "a text response is not streamed");
+}
+
+/// **A streamed response is still `Share`**: a program may cache one or
+/// send it to another fiber, as it can any other response. This compiling
+/// is the assertion.
+test "a streamed response can be sent down a channel" {
+  let answers: Channel<Response> = Channel::bounded(1);
+  Channel::send(answers, Response::with_header(Response::streamed(200, [], SharedFn::of(fn body => body.write("x")!)), "X-A", "b"));
+  match Channel::receive(answers) {
+    Option::Some(response) => assert_that(Response::is_streamed(response), "still streamed after with_header"),
+    Option::None => assert_that(false, "nothing arrived"),
+  }
+}
+
+/// How many times `name` starts a header line in `head`, in any case.
+fn header_count(head: String, name: String) -> Int {
+  let lines = String::split(String::lower(head), "\r\n");
+  List::length(List::filter(lines, fn line => String::starts_with(line, "${String::lower(name)}:")))
+}
+
+/// **A streamed body's framing is the connection's to write, not the
+/// caller's.** A `Content-Length` beside `Transfer-Encoding: chunked` is
+/// what RFC 9112 forbids a server to send, because a proxy that reads the
+/// length and a client that reads the chunks disagree about where the next
+/// answer starts; a second `Transfer-Encoding` is refused by a strict
+/// client. A handler passing on an upstream's headers sends both.
+test "a streamed response does not send the caller's own framing headers" {
+  let w = wire([GET11], -1);
+  let producer = SharedFn::of(fn (body: BodyWriter) => body.write("hello")!);
+  let headers: List<Header> = [
+    { name: "Content-Length", value: "5" },
+    { name: "transfer-encoding", value: "chunked" },
+    { name: "X-Kept", value: "yes" },
+  ];
+  reply_to_one(Connection::over(scripted(w)), Response::streamed(200, headers, producer));
+  let head = head_of(sent(w));
+  assert_that(header_count(head, "content-length") == 0, "no length: ${head}");
+  assert_that(header_count(head, "transfer-encoding") == 1, "one transfer encoding: ${head}");
+  assert_that(String::contains(head, "\r\nX-Kept: yes"), "the rest are sent: ${head}");
+  assert_that(body_of(sent(w)) == "5\r\nhello\r\n0\r\n\r\n", "chunked as before: ${body_of(sent(w))}");
+}
+
+/// A router whose routes answer 204 and 304 with a producer that writes.
+fn bodiless_router(ran: Shared<Int>) -> Router<{}> {
+  let producer = SharedFn::of(fn (body: BodyWriter) => {
+      let _ = Shared::update(ran, fn n => n + 1);
+      body.write("x")!;
+    });
+  Router::new()
+    |> Router::get("/204", SharedFn::of(fn _request => Response::streamed(204, [], producer)))
+    |> Router::get("/304", SharedFn::of(fn _request => Response::streamed(304, [], producer)))
+    |> Router::get("/plain", SharedFn::of(fn _request => Response::text(200, "plain")))
+}
+
+/// **A 204 or a 304 has no body, whatever its producer would write.** A
+/// client reads none after either, so chunks sent there are read as the
+/// start of the next answer on the connection. They are answered as `HEAD`
+/// is, and without `Transfer-Encoding`, which RFC 9112 forbids on a 204.
+test "a streamed 204 or 304 is sent without a body and keeps the connection usable" {
+  let ran = Shared::of(0);
+  let w = wire(["GET /204 HTTP/1.1\r\n\r\nGET /304 HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  Router::answer_on(bodiless_router(ran), scripted(w));
+  let all = sent(w);
+  assert_that(Shared::get(ran) == 0, "the producer ran ${Int::to_string(Shared::get(ran))} time(s)");
+  assert_that(header_count(all, "transfer-encoding") == 0, "no transfer encoding: ${all}");
+  assert_that(String::starts_with(all, "HTTP/1.1 204 No Content\r\n"), "the 204 first: ${all}");
+  assert_that(String::contains(all, "\r\n\r\nHTTP/1.1 304 Not Modified\r\n"), "the 304 straight after its head: ${all}");
+  assert_that(String::contains(all, "\r\n\r\nHTTP/1.1 200 OK\r\n"), "then the plain answer: ${all}");
+  assert_that(String::ends_with(all, "plain"), "which ends the conversation: ${all}");
+}

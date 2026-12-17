@@ -80,28 +80,136 @@ struct Children {
 /// bookkeeping than the handles it reclaims.
 const SWEEP_FLOOR: usize = 64;
 
-/// One nursery's children, behind their lock.
+/// One nursery's children, behind their lock, and its record of children
+/// ended.
 ///
-/// **A newtype so the thread-safety claim can be made about the crew itself.**
+/// **A struct so the thread-safety claim can be made about the crew itself.**
 /// `Children` holds `*mut u8` fiber handles, which makes it neither `Send` nor
 /// `Sync` by default, and an `Arc<Mutex<Children>>` is therefore an `Arc` of
 /// something that cannot cross a thread -- which is both a clippy error and a
 /// fair description of the problem. The claim belongs here, where the handles
 /// are, rather than on a wrapper around the `Arc`.
-struct Crew(Mutex<Children>);
+struct Crew {
+    children: Mutex<Children>,
+    /// Bumped by each child of a bounded nursery as it ends; what a spawner
+    /// waiting for room waits on. Outside `children`'s lock so that a child
+    /// ending never takes that lock to say so.
+    ended: Ended,
+}
 
 // SAFETY: the handles are only ever read under this mutex, and the one thing
 // done to one from another thread -- `crate::fiber::deliver`, with either stop,
 // which sets atomic bits and wakes -- is safe from any thread. Crossing threads
 // is the point: the fiber stopping a nursery is by definition not the fiber
-// that opened it.
+// that opened it. `ended` is a mutex and a condition variable, both `Sync`.
 unsafe impl Send for Crew {}
 unsafe impl Sync for Crew {}
 
 impl std::ops::Deref for Crew {
     type Target = Mutex<Children>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.children
+    }
+}
+
+/// How many of a bounded nursery's children have ended, and who is waiting
+/// to see that number move.
+///
+/// **What lets a full nursery admit the next child when any child ends.**
+/// The spawner waited on the completion latch of the *oldest* child still
+/// running, so a place freed by any younger child stayed empty until the
+/// oldest one ended. For a server that is one long-lived connection -- a
+/// stream, a subscriber to server-sent events -- stopping every connection
+/// past the limit for as long as it stays open: measured, none of five
+/// requests after a burst answered, on either backend. A count every child
+/// bumps on its way out is something to wait on that any of them moves.
+///
+/// What it costs: each child of a bounded nursery takes this lock once more
+/// as it ends, and wakes whoever waits; an unbounded nursery's children do
+/// not touch it. The condition variable is notified only when a thread is
+/// waiting on it, since a notify is a system call even with nobody there.
+#[derive(Default)]
+struct Ended {
+    state: Mutex<Tally>,
+    /// For a spawner that is a thread rather than a fiber; registered with
+    /// the spawner so a cancellation notifies it, as [`crate::fiber::Done`]'s is.
+    moved: Arc<std::sync::Condvar>,
+}
+
+#[derive(Default)]
+struct Tally {
+    count: u64,
+    /// Fibers to make runnable when `count` moves.
+    waiting: Vec<crate::scheduler::Waker>,
+    /// Threads blocked on `moved`.
+    threads: usize,
+}
+
+impl Ended {
+    /// How many children have ended so far.
+    fn count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).count
+    }
+
+    /// One more child has ended: wakes everyone waiting.
+    fn note(&self) {
+        let (waiting, threads) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.count += 1;
+            (std::mem::take(&mut state.waiting), state.threads)
+        };
+        if threads > 0 {
+            self.moved.notify_all();
+        }
+        for waker in waiting {
+            waker.wake();
+        }
+    }
+
+    /// Waits until the count is past `seen`, or `give_up` says stop, and
+    /// answers true when it gave up.
+    ///
+    /// [`crate::fiber::Done::wait_until`]'s two mechanisms, for its reasons:
+    /// a fiber enrolls a waker under the lock that reads the count and gives
+    /// its worker back; a thread blocks on `moved`, bounded by
+    /// [`crate::channel::LOOK_AGAIN`] so a cancellation that lands between
+    /// its check and its wait is seen.
+    fn wait_past(&self, seen: u64, give_up: &dyn Fn() -> bool) -> bool {
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.count != seen {
+                    return false;
+                }
+                if give_up() {
+                    return true;
+                }
+                match crate::scheduler::waker_for_current() {
+                    Some(waker) => state.waiting.push(waker),
+                    None => {
+                        crate::current::current(|fiber| fiber.park_on(&self.moved));
+                        state.threads += 1;
+                        let mut gave_up = false;
+                        while state.count == seen {
+                            let (held, _timed_out) = self
+                                .moved
+                                .wait_timeout(state, crate::channel::LOOK_AGAIN)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = held;
+                            if state.count == seen && give_up() {
+                                gave_up = true;
+                                break;
+                            }
+                        }
+                        state.threads -= 1;
+                        drop(state);
+                        crate::current::current(|fiber| fiber.unpark_from());
+                        return gave_up;
+                    }
+                }
+            }
+            crate::scheduler::park_current_for(crate::scheduler::Why::NurseryRoom, self as *const Ended as usize);
+        }
     }
 }
 
@@ -259,8 +367,8 @@ pub extern "C" fn khora_fibers_open() -> *mut u8 {
 /// operating-system thread today, so a server spawning one per connection
 /// spends about 33 KB apiece — measured — and an unbounded nursery meets its
 /// ceiling by exhausting memory, which is the worst way to meet one. With a
-/// bound, spawning a child past the limit *waits* for an older one to finish
-/// before the new one starts, the accept loop stops accepting, and the
+/// bound, spawning a child past the limit *waits* for any running one to
+/// finish before the new one starts, the accept loop stops accepting, and the
 /// connections pile up in the listening socket's backlog where the operating
 /// system already knows how to hold them. Overload becomes latency instead of
 /// collapse.
@@ -286,15 +394,18 @@ fn open_crew(limit: usize) -> *mut u8 {
     // **`Arc`, so `OPEN` can hold one too.** A cancellation reaches this crew
     // through the registry while the fiber that opened it is blocked in a join,
     // so the two references have to be able to outlive each other either way.
-    let list: Arc<Crew> = Arc::new(Crew(Mutex::new(Children {
-        limit,
-        sweep_at: SWEEP_FLOOR,
-        held: Vec::new(),
-        joining: Vec::new(),
-        all_told: true,
-        failed: 0,
-        reported: 0,
-    })));
+    let list: Arc<Crew> = Arc::new(Crew {
+        children: Mutex::new(Children {
+            limit,
+            sweep_at: SWEEP_FLOOR,
+            held: Vec::new(),
+            joining: Vec::new(),
+            all_told: true,
+            failed: 0,
+            reported: 0,
+        }),
+        ended: Ended::default(),
+    });
     opened(&list);
     // SAFETY: `khora_alloc` returned an object with one field's worth of
     // space, zeroed and aligned, and nothing else holds this pointer yet.
@@ -350,6 +461,10 @@ unsafe fn fiber_finished(fiber: *mut u8) -> bool {
 /// where the spawner unwinds. The children already running are left to the
 /// nursery's release, which cancels them, rather than being canceled here.
 ///
+/// **Room is any child ending**, not the oldest one: the wait is on the
+/// crew's [`Ended`] count, which every child of a bounded nursery bumps on
+/// its way out. See [`Ended`] for the failure that replaced.
+///
 /// # Safety
 ///
 /// `fibers` must be a live nursery; `body` a live closure with the matching
@@ -377,6 +492,12 @@ pub unsafe extern "C" fn khora_fibers_spawn(
             // Locked: a nursery exists to be spawned into from more than one
             // fiber, so this is the one place contention is expected.
             let mut crew = list.lock().unwrap_or_else(|e| e.into_inner());
+            // **Read before anything is counted.** A child counted below as
+            // running closes its latch after this read and bumps the count
+            // after that, so a count still at `seen` means none of them has
+            // ended since; read after the counting, a child ending in
+            // between would be counted as running and its notice missed.
+            let seen = list.ended.count();
             let crowded = crew.limit > 0 && crew.held.len() + crew.joining.len() >= crew.limit;
             let done: Vec<Handed> = if crowded || crew.held.len() >= crew.sweep_at {
                 // SAFETY: every handle in `held` is live and owned by the
@@ -390,28 +511,19 @@ pub unsafe extern "C" fn khora_fibers_spawn(
             } else {
                 Vec::new()
             };
-            // What is still running, oldest first: a `khora_fibers_wait`
-            // round's children are in `joining` and are still children.
-            let running = |handle: &*mut u8| {
+            // What is still running: a `khora_fibers_wait` round's children
+            // are in `joining` and are still children. Counted by the latch,
+            // which the child closes before it bumps `ended` (see
+            // `Completion::signaled`).
+            let running = |handle: &&*mut u8| {
                 // SAFETY: live while this lock is held; `held` and `joining`
                 // remove a handle under it before releasing it.
-                unsafe { fiber_state(*handle) }
-                    .filter(|s| !s.completion.finished())
-                    .map(|s| s.completion.latch())
+                unsafe { fiber_state(**handle) }.is_some_and(|s| !s.completion.signaled())
             };
-            let busy = if crew.limit == 0 {
-                None
-            } else {
-                let mut latches = crew
-                    .joining
-                    .iter()
-                    .chain(crew.held.iter().map(|Handed(f)| f))
-                    .filter_map(running);
-                let oldest = latches.next();
-                let occupied = usize::from(oldest.is_some()) + latches.count();
-                if occupied >= crew.limit { oldest } else { None }
-            };
-            if busy.is_none() {
+            let full = crew.limit > 0
+                && crew.joining.iter().chain(crew.held.iter().map(|Handed(f)| f)).filter(running).count()
+                    >= crew.limit;
+            if !full {
                 // **Spawned under the lock**, so the child is in `held` from
                 // its first instruction: a cancellation walking the crew
                 // cannot miss it, and a second spawner cannot count the slot
@@ -421,10 +533,15 @@ pub unsafe extern "C" fn khora_fibers_spawn(
                 let on_failure: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     record_failures(&nursery, 1);
                 });
+                // Only a bounded nursery has anybody to tell.
+                let on_end: Option<Arc<dyn Fn() + Send + Sync>> = (crew.limit > 0).then(|| {
+                    let nursery = Arc::clone(&list);
+                    Arc::new(move || nursery.ended.note()) as Arc<dyn Fn() + Send + Sync>
+                });
                 let child = unsafe {
                     crate::fiber::spawn_with_failure(
                         body, glue, call, plain, boxed, value_glue,
-                        crate::fiber::FailureHooks { error_glue, on_failure: Some(on_failure) },
+                        crate::fiber::ChildHooks { error_glue, on_failure: Some(on_failure), on_end },
                     )
                 };
                 crew.held.push(Handed(child));
@@ -432,7 +549,7 @@ pub unsafe extern "C" fn khora_fibers_spawn(
                 // failure walks again.
                 crew.all_told = false;
             }
-            (done, busy)
+            (done, full.then_some(seen))
         };
 
         // Released outside the lock: a drop routine can reach another
@@ -447,16 +564,16 @@ pub unsafe extern "C" fn khora_fibers_spawn(
             }
         }
 
-        let Some(latch) = busy else { return true };
-        // Waiting on a cloned latch, not on the handle: the handle stays in
-        // the list, where a cancellation of the nursery's owner reaches it and
-        // a `khora_fibers_wait` round may release it, and the latch outlives
-        // both.
-        let gave_up = latch.wait_until(&|| crate::current::current(|me| me.stops_here()));
+        let Some(seen) = busy else { return true };
+        // On the crew, not on a child: the handles stay in the list, where
+        // a cancellation of the nursery's owner reaches them and a
+        // `khora_fibers_wait` round may release them, and any one of them
+        // ending is room.
+        let gave_up = list.ended.wait_past(seen, &|| crate::current::current(|me| me.stops_here()));
         // **Woken by room is not the same as allowed to start.** Canceling
         // the spawner also reaches this nursery's children through `OPEN`,
-        // so the child being waited on can finish *because of* that cancel,
-        // and the latch then fires before the stop check above is asked.
+        // so a child can finish *because of* that cancel, and its notice
+        // then arrives before the stop check above is asked.
         // Taking the loop round from there spawned the body the cancel was
         // meant to discard. A stop seen after any wake starts nothing.
         let stopping = gave_up || crate::current::current(|me| me.stops_here());
@@ -1078,12 +1195,168 @@ mod tests {
         0
     }
 
-    /// Forced while blocked adopting into a full bounded nursery, waiting on
-    /// the oldest child, which is in neither `held` nor `joining`.
+    /// Forced while blocked adopting into a full bounded nursery, waiting for
+    /// room while its one child is in shielded cleanup.
     #[test]
     fn a_force_arriving_while_adopting_into_a_full_nursery_reaches_the_oldest_child() {
         cancel_then_force_inside(spawn(full_parent), &FULL_INSIDE, &FULL_ADOPTING, &FULL_OUTCOME);
         assert_eq!(FULL_OUTCOME.load(Ordering::SeqCst), STOPPED, "the force never reached the child");
+    }
+
+    // --- room in a full bounded nursery ------------------------------------
+
+    static ROOM_FIRST_GOES: AtomicUsize = AtomicUsize::new(0);
+    static ROOM_SECOND_GOES: AtomicUsize = AtomicUsize::new(0);
+    static ROOM_THIRD_STARTED: AtomicUsize = AtomicUsize::new(0);
+    static ROOM_SPAWNING_THIRD: AtomicUsize = AtomicUsize::new(0);
+
+    /// Runs until `go` is set or this fiber is canceled.
+    fn room_child_until(go: &AtomicUsize) {
+        let deadline = Instant::now() + PATIENCE;
+        while go.load(Ordering::SeqCst) == 0 && khora_canceled() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    extern "C" fn room_first(_code: *const u8, _body: *mut u8) -> u64 {
+        room_child_until(&ROOM_FIRST_GOES);
+        0
+    }
+
+    extern "C" fn room_second(_code: *const u8, _body: *mut u8) -> u64 {
+        room_child_until(&ROOM_SECOND_GOES);
+        0
+    }
+
+    extern "C" fn room_third(_code: *const u8, _body: *mut u8) -> u64 {
+        ROOM_THIRD_STARTED.store(1, Ordering::SeqCst);
+        0
+    }
+
+    extern "C" fn room_parent(_code: *const u8, _body: *mut u8) -> u64 {
+        let nursery = khora_fibers_open_bounded(2);
+        // SAFETY: a live nursery and live closures, whose references it
+        // takes; then the nursery's last reference.
+        unsafe {
+            spawn_into(nursery, room_first);
+            spawn_into(nursery, room_second);
+            ROOM_SPAWNING_THIRD.store(1, Ordering::SeqCst);
+            spawn_into(nursery, room_third);
+            khora_fibers_wait(nursery);
+            khora_drop(nursery, Some(release_nursery));
+        }
+        0
+    }
+
+    /// **A full bounded nursery admits the next child when any child ends,
+    /// not only its oldest.** Limit 2: the first child is held, the second
+    /// ends, and the third has to start while the first is still running.
+    /// Waiting on the oldest child's latch instead left the third waiting
+    /// for as long as the first ran, with a place free -- for a server, one
+    /// long-lived connection stopped every connection past the limit.
+    #[test]
+    fn a_full_nursery_admits_a_child_when_any_child_ends() {
+        let parent = spawn(room_parent);
+        until("the parent spawning the third child", || ROOM_SPAWNING_THIRD.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(ROOM_THIRD_STARTED.load(Ordering::SeqCst), 0, "a third child started in a nursery of 2");
+
+        ROOM_SECOND_GOES.store(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ROOM_THIRD_STARTED.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let admitted = ROOM_THIRD_STARTED.load(Ordering::SeqCst) == 1;
+
+        ROOM_FIRST_GOES.store(1, Ordering::SeqCst);
+        // Before the join: a nursery that never admits the third child never
+        // lets its parent finish, and a join would hang rather than fail.
+        assert!(admitted, "the second child ended and the third did not start while the first ran");
+        run_to_end(parent);
+        assert_eq!(ROOM_THIRD_STARTED.load(Ordering::SeqCst), 1, "the third child never ran");
+    }
+
+    // --- no lost wakeup for room -------------------------------------------
+
+    static STORM_LIMIT: AtomicUsize = AtomicUsize::new(0);
+    static STORM_SPAWNERS: AtomicUsize = AtomicUsize::new(0);
+    static STORM_EACH: AtomicUsize = AtomicUsize::new(0);
+    static STORM_NURSERY: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static STORM_LIVE: AtomicUsize = AtomicUsize::new(0);
+    static STORM_MOST: AtomicUsize = AtomicUsize::new(0);
+    static STORM_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Runs for a few microseconds, counting how many children run at once.
+    extern "C" fn storm_child(_code: *const u8, _body: *mut u8) -> u64 {
+        let now = STORM_LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        STORM_MOST.fetch_max(now, Ordering::SeqCst);
+        let which = STORM_STARTED.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_micros((which.wrapping_mul(2_654_435_761) % 40) as u64);
+        while Instant::now() < until {
+            std::thread::yield_now();
+        }
+        STORM_LIVE.fetch_sub(1, Ordering::SeqCst);
+        0
+    }
+
+    extern "C" fn storm_spawner(_code: *const u8, _body: *mut u8) -> u64 {
+        let nursery = STORM_NURSERY.load(Ordering::SeqCst);
+        for _ in 0..STORM_EACH.load(Ordering::SeqCst) {
+            // SAFETY: the parent holds the nursery until every spawner ends.
+            unsafe { spawn_into(nursery, storm_child) };
+        }
+        0
+    }
+
+    extern "C" fn storm_parent(_code: *const u8, _body: *mut u8) -> u64 {
+        let nursery = khora_fibers_open_bounded(STORM_LIMIT.load(Ordering::SeqCst) as i64);
+        STORM_NURSERY.store(nursery, Ordering::SeqCst);
+        let spawners: Vec<*mut u8> = (0..STORM_SPAWNERS.load(Ordering::SeqCst)).map(|_| spawn(storm_spawner)).collect();
+        for spawner in spawners {
+            run_to_end(spawner);
+        }
+        // SAFETY: a live nursery; then its last reference.
+        unsafe {
+            khora_fibers_wait(nursery);
+            khora_drop(nursery, Some(release_nursery));
+        }
+        0
+    }
+
+    /// **A spawner waiting for room is woken by every child that ends, and
+    /// never admits one past the limit.** Ten thousand short children through
+    /// a nursery of 1, then through a nursery of 2 with eight spawners at once.
+    /// What this catches is the order the wait rests on: the count of children
+    /// ended read before the running ones are counted, and each child's notice
+    /// given after its latch closes. Either one the other way round, or the
+    /// running ones counted by thread exit, leaves a spawner waiting for a
+    /// notice already given -- here, a storm that never finishes.
+    #[test]
+    fn a_full_nursery_never_misses_a_child_ending() {
+        for (limit, spawners, each) in [(1, 1, 10_000), (2, 8, 1_250)] {
+            STORM_LIMIT.store(limit, Ordering::SeqCst);
+            STORM_SPAWNERS.store(spawners, Ordering::SeqCst);
+            STORM_EACH.store(each, Ordering::SeqCst);
+            STORM_LIVE.store(0, Ordering::SeqCst);
+            STORM_MOST.store(0, Ordering::SeqCst);
+            STORM_STARTED.store(0, Ordering::SeqCst);
+            let parent = spawn(storm_parent);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            // SAFETY: a live handle from `spawn`.
+            while !unsafe { crate::fiber::khora_fiber_finished(parent) } {
+                assert!(
+                    Instant::now() < deadline,
+                    "a spawner into a nursery of {limit} stopped waking: {} of {} children started",
+                    STORM_STARTED.load(Ordering::SeqCst),
+                    spawners * each
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            run_to_end(parent);
+            assert_eq!(STORM_STARTED.load(Ordering::SeqCst), spawners * each, "not every child ran");
+            let most = STORM_MOST.load(Ordering::SeqCst);
+            assert!(most <= limit, "{most} children ran at once in a nursery of {limit}");
+        }
     }
 
     static DEEP_INSIDE: AtomicUsize = AtomicUsize::new(0);

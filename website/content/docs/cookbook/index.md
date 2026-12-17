@@ -27,6 +27,7 @@ Start with the recipe closest to the problem you are solving:
 - [Trace an operation](/docs/cookbook/tracing/) — implement a `Tracer`, wrap work with `around`, and keep span lifetime structured.
 - [Log, and correlate it with traces](/docs/cookbook/logging/) — emit one JSON object per line with `std::log`, and carry the trace and span identifiers onto every line inside a span.
 - [Sign and verify a webhook](/docs/cookbook/webhook-signatures/) — sign a timestamp and the body with HMAC-SHA-256, refuse old deliveries, verify in constant time, rotate the secret without dropping deliveries, and generate it with `SecureRandom`.
+- [Stream a response](/docs/cookbook/streaming-responses/) — write a body while the client reads it with `Response::streamed`, send server-sent events with `Sse`, and stop when the client leaves.
 
 ## How to read the examples
 

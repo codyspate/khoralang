@@ -28,9 +28,10 @@ import std::schema::{Encode, json_text};
 //!
 //! What neither does: content negotiation, multipart bodies, compression, or
 //! following a redirect. Each is absent deliberately rather than forgotten.
-//! Chunked transfer is *read* by the client and not written by the server,
-//! which is the split real traffic has: a response of unknown length is
-//! ordinary and a request of unknown length is not.
+//! Chunked transfer is *read* by the client, whole, and written by the server
+//! only for a streamed response (`Response::streamed`), which is the split
+//! real traffic has: a response of unknown length is ordinary and a request
+//! of unknown length is not.
 //!
 //! A connection is reached through a `Transport`, which is three closures, so
 //! that the serving path is written once, `Router::listen` and
@@ -210,6 +211,7 @@ pub type Header = {
 ///
 /// `json` and `text` build the two common ones. `with_header` adds to either,
 /// and returns a new response rather than changing the one it was given.
+/// `streamed` builds one whose body is written while it is being produced.
 pub type Response = {
   pub status: Int,
   pub body: String,
@@ -218,7 +220,54 @@ pub type Response = {
   /// map, because `Set-Cookie` may legitimately appear more than once and a
   /// map would silently keep only the last.
   pub headers: List<Header>,
+  /// What writes the body of a [`Response::streamed`] response, and `None`
+  /// for every other. Not public, so the only streamed response is one
+  /// `streamed` built: its `body` and `content_type` are empty, and its
+  /// content type, if it has one, is among its `headers`.
+  ///
+  /// **A `SharedFn` rather than a closure, so that `Response` stays `Share`.**
+  /// A record holding a plain closure can never cross to another fiber, and
+  /// a response is a value a program may cache or send down a channel.
+  stream: Option<SharedFn<BodyWriter, (), { StreamError: StreamError }>>,
 };
+
+/// Where a streamed response's body goes, handed to its producer.
+///
+/// **A record of one closure rather than an effect**, for the reason
+/// [`Transport`] is one: it belongs to a connection, not to a computation. An
+/// effect's handler must be safe to hand to another fiber, and this one
+/// holds the connection it writes to, which is not. A test builds one of
+/// its own, `{ write: fn chunk => .. }`, that keeps what was written, and
+/// calls the producer with it.
+pub type BodyWriter = {
+  /// Sends `chunk` to the client before it returns, rather than when the
+  /// producer is done. An empty chunk sends nothing.
+  ///
+  /// **Raises `StreamError::Closed` when the connection will not take it**:
+  /// the client went away, or the fiber serving the connection was
+  /// canceled. A client that disconnects while the producer is between
+  /// writes is found out at the next write, not before -- and that write can
+  /// succeed, because the operating system takes the bytes before it learns
+  /// the other end is gone, so it may be the write after that one that
+  /// raises. A producer that writes rarely learns late; one that must notice
+  /// sooner writes more often (an SSE comment is one way).
+  ///
+  /// It waits while the client is not reading, for as long as the client
+  /// holds the connection open: no deadline applies to it.
+  pub write: (String) -> () raises StreamError,
+};
+
+/// Why a streamed body ended before its producer finished it.
+derive(Show, Eq)
+pub type StreamError =
+  /// The connection would not take a write: the client is gone, or the
+  /// fiber serving it was canceled.
+  | Closed
+  /// The producer gave up, by raising this itself. The body ends without
+  /// its last chunk, so an HTTP/1.1 client reads it as incomplete rather
+  /// than as a short answer. An HTTP/1.0 client cannot tell: its body ends
+  /// when the connection closes, either way.
+  | Abandoned;
 
 impl Response {
   /// Encodes `body` as JSON and sends it with the given status.
@@ -242,12 +291,13 @@ impl Response {
       body: json_text(body),
       content_type: "application/json",
       headers: List::Nil,
+      stream: Option::None,
     }
   }
 
   /// `body` as `text/plain`, with the given status.
   pub fn text(status: Int, body: String) -> Response {
-    { status: status, body: body, content_type: "text/plain", headers: List::Nil }
+    { status: status, body: body, content_type: "text/plain", headers: List::Nil, stream: Option::None }
   }
 
   /// A body that is already serialized, with the content type you name.
@@ -264,7 +314,68 @@ impl Response {
   /// in the first place. Use this when the bytes come from somewhere that
   /// already serialized them.
   pub fn of(status: Int, content_type: String, body: String) -> Response {
-    { status: status, body: body, content_type: content_type, headers: List::Nil }
+    { status: status, body: body, content_type: content_type, headers: List::Nil, stream: Option::None }
+  }
+
+  /// A response whose body `producer` writes while the client is reading
+  /// it, for an answer that is long, slow or of unknown length: tokens from
+  /// a model as they arrive, server-sent events, a large export.
+  ///
+  /// ```khora
+  /// Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], SharedFn::of(fn body => {
+  ///   body.write("first\n")!;
+  ///   body.write("second\n")!;
+  /// }))
+  /// ```
+  ///
+  /// The producer runs after the handler has returned, on the fiber serving
+  /// the connection, once the status and `headers` have been sent. Each
+  /// [`BodyWriter::write`] goes to the client then. The producer returning
+  /// ends the body.
+  ///
+  /// **Framing.** An HTTP/1.1 client is sent `Transfer-Encoding: chunked`, a
+  /// chunk per write, and the connection can carry another request after
+  /// the body ends. An HTTP/1.0 client, which cannot read chunks, is sent
+  /// the bytes as they are and the connection is closed to end the body.
+  /// There is no `Content-Length`, and no `Content-Type` unless `headers`
+  /// carries one; a `Content-Length` or `Transfer-Encoding` in `headers` is
+  /// left out, since the framing is the connection's. A `HEAD` request is
+  /// sent the headers and the producer is not run, and so is every request
+  /// when `status` is one that has no body: a 1xx, 204 or 304.
+  ///
+  /// **Stopping.** The producer stops at its next `write` when the client
+  /// has gone (that write raises `StreamError::Closed`), and wherever it is
+  /// waiting when the fiber serving the connection is canceled, which is
+  /// what stopping the server does. Either way what it registered with
+  /// `Region::defer` or `acquire` runs. Nothing bounds how long it runs
+  /// but those and a `timeout` it writes itself. A producer that raises
+  /// `StreamError::Abandoned`, or traps in a router that contains traps,
+  /// ends the body unfinished and closes the connection. Nothing reaches
+  /// the client about why: the status went out before the first chunk.
+  ///
+  /// **What it costs.** The connection's fiber is held, and counts against
+  /// [`Router::serving_at_most`], for as long as the producer runs. Each
+  /// write is one write to the socket, a few bytes of framing on top.
+  ///
+  /// The producer raises nothing but `StreamError`, because a `Response`
+  /// has no type of its own for what a handler raises. A failure of
+  /// anything else it calls is caught inside it, and ended there: with a
+  /// last chunk saying so, or by raising `Abandoned`.
+  pub fn streamed(
+    status: Int,
+    headers: List<Header>,
+    producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>,
+  ) -> Response {
+    { status: status, body: "", content_type: "", headers: headers, stream: Option::Some(producer) }
+  }
+
+  /// Whether this response's body is written by a producer: see
+  /// [`Response::streamed`].
+  pub fn is_streamed(self) -> Bool {
+    match self.stream {
+      Option::None => false,
+      Option::Some(_producer) => true,
+    }
   }
 
   /// The same response with one more header on it.
@@ -277,10 +388,14 @@ impl Response {
       body: self.body,
       content_type: self.content_type,
       headers: List::Cons({ name: name, value: value }, self.headers),
+      stream: self.stream,
     }
   }
 
   /// The response, as bytes on the wire.
+  ///
+  /// A streamed response is its head alone: its body exists only while a
+  /// connection is writing it.
   pub fn rendered(self) -> String { Response::rendered_keeping(self, keep: false) }
 
   /// The same, saying whether the connection is staying open.
@@ -292,9 +407,10 @@ impl Response {
   /// server was never the bottleneck. That is also why comparing this to a
   /// server benchmarked with keep-alive was comparing two different questions.
   ///
-  /// `Content-Length` is on every response already, which is what makes this
-  /// safe: a client knows where the body ends and where the next answer
-  /// begins without the connection closing to tell it.
+  /// `Content-Length` is on every response but a streamed one, which is what
+  /// makes this safe: a client knows where the body ends and where the next
+  /// answer begins without the connection closing to tell it. A streamed
+  /// body's chunks say the same.
   pub fn rendered_keeping(self, keep: Bool) -> String {
     Response::head_keeping(self, keep) + self.body
   }
@@ -312,12 +428,44 @@ impl Response {
 
   /// `head_keeping`, with a `Date` line when `date` is not empty. What a
   /// [`Connection`] sends; see [`Connection::reply`].
+  ///
+  /// A streamed response's head is framed for an HTTP/1.1 client here; a
+  /// connection framing one for an older client calls `head_streaming`.
   fn head_dated(self, keep: Bool, date: String) -> String {
+    match self.stream {
+      Option::None =>
+        "HTTP/1.1 " + Int::to_string(self.status) + " " + Response::reason(self.status) + "\r\n"
+        + "Content-Type: " + self.content_type + "\r\n"
+        + "Content-Length: " + Int::to_string(String::byte_length(self.body)) + "\r\n"
+        + (if String::byte_length(date) == 0 { "" } else { "Date: ${date}\r\n" })
+        + Response::extra(self.headers)
+        + (if keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+        + "\r\n",
+      Option::Some(_producer) => Response::head_streaming(self, keep, date, chunked: true),
+    }
+  }
+
+  /// A streamed response's head: no `Content-Length`, a `Content-Type` only
+  /// when the caller's headers carry one, and `Transfer-Encoding: chunked`
+  /// when `chunked`.
+  ///
+  /// **Without `chunked` the body ends at the close**, which is the only
+  /// framing an HTTP/1.0 client can read, so `keep` must be false then: a
+  /// connection kept open would leave that client waiting for the end of a
+  /// body that has already ended.
+  ///
+  /// **The framing is this function's alone**: a `Content-Length` or a
+  /// `Transfer-Encoding` among the caller's headers is left out, because
+  /// either beside the one written here frames the body two ways, and a
+  /// proxy and a client that each believe a different one disagree about
+  /// where the next answer starts. A status that carries no body is sent
+  /// without `Transfer-Encoding`.
+  fn head_streaming(self, keep: Bool, date: String, chunked: Bool) -> String {
     "HTTP/1.1 " + Int::to_string(self.status) + " " + Response::reason(self.status) + "\r\n"
-    + "Content-Type: " + self.content_type + "\r\n"
-    + "Content-Length: " + Int::to_string(String::byte_length(self.body)) + "\r\n"
+    + (if String::byte_length(self.content_type) == 0 { "" } else { "Content-Type: ${self.content_type}\r\n" })
+    + (if chunked && carries_body(self.status) { "Transfer-Encoding: chunked\r\n" } else { "" })
     + (if String::byte_length(date) == 0 { "" } else { "Date: ${date}\r\n" })
-    + Response::extra(self.headers)
+    + Response::extra_unframed(self.headers)
     + (if keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
     + "\r\n"
   }
@@ -352,6 +500,23 @@ impl Response {
     match headers {
       List::Nil => "",
       List::Cons(h, rest) => "${h.name}: ${h.value}\r\n${Response::extra(rest)}",
+    }
+  }
+
+  /// `extra`, without a `Content-Length` or a `Transfer-Encoding`: what a
+  /// streamed response's head carries of the caller's headers. See
+  /// `head_streaming`.
+  fn extra_unframed(headers: List<Header>) -> String {
+    match headers {
+      List::Nil => "",
+      List::Cons(h, rest) => {
+        let name = lowered(h.name);
+        if name == "content-length" || name == "transfer-encoding" {
+          Response::extra_unframed(rest)
+        } else {
+          "${h.name}: ${h.value}\r\n${Response::extra_unframed(rest)}"
+        }
+      },
     }
   }
 
@@ -412,6 +577,100 @@ impl Response {
       _other => "Unknown",
     }
   }
+}
+
+/// Server-sent events: the `text/event-stream` a browser's `EventSource`
+/// reads, written through a streamed response.
+///
+/// ```khora
+/// Router::get(router, "/ticks", SharedFn::of(fn _request => Sse::response(SharedFn::of(fn events => {
+///   Sse::event(events, "tick", "one")!;
+///   Sse::event(events, "tick", "two\nlines")!;
+/// }))))
+/// ```
+///
+/// Each event is written when it is sent. The browser reconnects when the
+/// stream ends or drops, sending the last `id` it saw as `Last-Event-ID`,
+/// which a handler reads with `Request::header`.
+pub type Sse;
+
+impl Sse {
+  /// A 200 `text/event-stream` response whose events `producer` sends.
+  ///
+  /// `Cache-Control: no-cache` too, because a cache that held the stream
+  /// would hand a later client events that were sent to an earlier one.
+  pub fn response(producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>) -> Response {
+    Response::streamed(
+      200,
+      [{ name: "Content-Type", value: "text/event-stream" }, { name: "Cache-Control", value: "no-cache" }],
+      producer,
+    )
+  }
+
+  /// Sends one event named `name` carrying `data`; raises as
+  /// [`BodyWriter::write`] does.
+  ///
+  /// An empty `name` sends an unnamed event, which the browser delivers as
+  /// `message`. An empty `data` sends one empty `data:` line, which the
+  /// browser delivers as an event whose data is empty.
+  pub fn event(writer: BodyWriter, name: String, data: String) -> () raises StreamError {
+    writer.write(Sse::text("", name, data))!
+  }
+
+  /// The same, with an `id` the browser remembers and sends back as
+  /// `Last-Event-ID` when it reconnects.
+  pub fn event_with_id(writer: BodyWriter, id: String, name: String, data: String) -> ()
+    raises StreamError
+  {
+    writer.write(Sse::text(id, name, data))!
+  }
+
+  /// Sends a comment, which the browser ignores.
+  ///
+  /// **What it is for: noticing a client that has gone**, and keeping a
+  /// proxy from closing a connection it thinks is idle. A producer waiting a
+  /// long time between events learns the client left only when it writes,
+  /// so one that writes this every few seconds learns within a few seconds.
+  pub fn comment(writer: BodyWriter, text: String) -> () raises StreamError {
+    writer.write(": ${on_one_line(text)}\n\n")!
+  }
+
+  /// One event as the bytes the stream carries: an `id` line and an
+  /// `event` line when those are not empty, a `data` line per line of
+  /// `data`, and the blank line that ends the event.
+  ///
+  /// **Every line of `data` gets a `data:` of its own**, which is how the
+  /// format carries a line break: written as one line, the text after the
+  /// first break would be read as a field of its own, or dropped. A line
+  /// break is `\r\n`, `\n` or `\r`, as the format reads them, and the
+  /// browser joins the lines back with `\n`.
+  ///
+  /// **A line break in `id` or `name` is left out**, because it would end
+  /// that field and start another, which a client could be made to read as
+  /// an event nobody sent.
+  pub fn text(id: String, name: String, data: String) -> String {
+    let head =
+      (if String::byte_length(id) == 0 { "" } else { "id: ${on_one_line(id)}\n" })
+      + (if String::byte_length(name) == 0 { "" } else { "event: ${on_one_line(name)}\n" });
+    let mut lines = String::split(String::replace(String::replace(data, "\r\n", "\n"), "\r", "\n"), "\n");
+    let mut body = "";
+    let mut walking = true;
+    while walking {
+      match lines {
+        List::Nil => walking = false,
+        List::Cons(line, rest) => {
+          body = "${body}data: ${line}\n";
+          lines = rest
+        },
+      }
+    };
+    "${head}${body}\n"
+  }
+}
+
+/// `text` without its carriage returns and line feeds.
+fn on_one_line(text: String) -> String {
+  String::replace(String::replace(text, "\r", ""), "\n", "")
 }
 
 /// What can go wrong that is the *server's* problem rather than a client's.
@@ -799,6 +1058,20 @@ pub fn default_limit() -> Int { 8192 }
 
 fn limit() -> Int { default_limit() }
 
+/// How many connections a `Router` serves at once when
+/// `Router::serving_at_most` does not say: 256.
+///
+/// Enough that a server answering at once saturates below it (measured flat
+/// from 16 to 128 connections), and few enough that the fibers it can hold
+/// cost a few megabytes rather than whatever the clients choose. A server
+/// whose answers are slow or streamed holds a connection for as long as each
+/// takes, and is the one that wants a larger number.
+pub fn default_connections() -> Int { 256 }
+
+/// Stops the program with a message naming `most`, a connection limit below
+/// 1, as a `bounded_nursery` limit below 1 does.
+extern fn khora_connection_limit_fail(most: Int) -> Never;
+
 /// How many bytes to ask the socket for at a time.
 fn chunk() -> Int { 4096 }
 
@@ -1137,10 +1410,47 @@ pub type Connection = {
   /// opens a connection per request formats it every time, which is what a
   /// server writing its own date per request costs anyway.
   mut date: String,
+  /// The text of the request read last, until it is answered; empty once
+  /// it has been.
+  ///
+  /// **Kept so that a streamed answer can be framed for its client**, and
+  /// read only then: whether the client can read a chunked body is in its
+  /// request line, and reading that for every request would cost about 500
+  /// instructions a request (a search and nine compares, measured over a
+  /// scripted connection) that only a streamed answer needs. Holding it costs a
+  /// reference, not a copy, and nothing past the answer: the text is let go
+  /// when the answer is sent, whatever it was.
+  mut request: String,
 };
 
 /// Before any second a clock gives, so the first answer formats its date.
 fn smallest_second() -> Int { -9223372036854775807 - 1 }
+
+/// Whether a response with `status` has a body on the wire: not a 1xx, a
+/// 204 or a 304, after which a client reads the next answer's status line
+/// straight after the head (RFC 9112, section 6.3).
+///
+/// **What this prevents: a streamed body read as the next answer.** A
+/// producer's chunks sent after a 204 are where the client expects the
+/// next status line, so a streamed response with one of these statuses is
+/// sent as `HEAD` is, its producer not run.
+fn carries_body(status: Int) -> Bool {
+  status >= 200 && status != 204 && status != 304
+}
+
+/// Whether the request line at the start of `text` ends in ` HTTP/1.1`.
+///
+/// **What this prevents: a chunked body sent to a client that reads it as
+/// the body.** HTTP/1.0 has no chunked framing, so the hex sizes and blank
+/// lines would arrive as part of the text. A request line with no version,
+/// or another one, is answered as HTTP/1.0 is.
+///
+/// Asked once per streamed answer, and of nothing else: see
+/// `Connection::request`.
+fn reads_chunks(text: String) -> Bool {
+  let end = String::find(text, "\r\n", 0);
+  end >= 9 && String::matches_at(text, " HTTP/1.1", end - 9)
+}
 
 /// `second` (since 1970) as RFC 9110's IMF-fixdate, the one form a server
 /// may send: `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -1238,7 +1548,7 @@ impl Connection {
     let buffer: Array<U8> = Array::new(most, 0);
     {
       transport: transport, buffer: buffer, carried: 0, scratch: Array::new(chunk(), 0),
-      clock: clock, second: smallest_second(), date: "",
+      clock: clock, second: smallest_second(), date: "", request: "",
     }
   }
 
@@ -1294,7 +1604,9 @@ impl Connection {
         self.carried = filled - length;
         shift_down(self.buffer, length, self.carried);
         if Array::is_utf8(taken) {
-          Connection::understood(String::from_bytes(taken))
+          let text = String::from_bytes(taken);
+          self.request = text;
+          Connection::understood(text)
         } else {
           Incoming::Rejected(Response::text(400, "request was not text"))
         }
@@ -1341,9 +1653,18 @@ impl Connection {
   /// GMT`, formatted once a second per connection. A response with a `Date`
   /// header of its own, in any case, is sent with that one alone.
   /// `Response::rendered` has no connection and so no clock, and writes none.
+  ///
+  /// **A streamed response's producer runs here**, on this fiber, until it
+  /// returns: see [`Response::streamed`]. A trap in it is contained, ending
+  /// the body unfinished; `Router::uncontained` is how a router lets one end
+  /// the process instead.
+  ///
+  /// Answers the bytes written, or a negative number when this connection
+  /// cannot carry another request: a write failed, or a streamed body ended
+  /// unfinished or by closing the connection, which is how an HTTP/1.0
+  /// client's ends. For a streamed answer the count is of the head alone.
   pub fn reply(self, response: Response, keep: Bool) -> Int {
-    let date = Connection::date_for(self, response);
-    self.transport.transmit(Response::head_dated(response, keep, date) + response.body)
+    Connection::answer(self, response, keep, headless: false, contained: true)
   }
 
   /// The same, for a request whose answer carries no body.
@@ -1351,16 +1672,132 @@ impl Connection {
   /// `HEAD` only. The headers are the ones `GET` would have sent, including
   /// the `Content-Length` of the body that is not being sent -- which is the
   /// whole point of the method, and the reason this is decided here rather
-  /// than by clearing a field somewhere upstream.
+  /// than by clearing a field somewhere upstream. A streamed response's
+  /// producer is not run.
   pub fn reply_headless(self, response: Response, keep: Bool) -> Int {
+    Connection::answer(self, response, keep, headless: true, contained: true)
+  }
+
+  /// `reply` or `reply_headless`, with a producer's trap contained or not.
+  ///
+  /// What it costs a plain answer: one tag test, and on this build about
+  /// 100 instructions a request through `Router::answer_on` and 340 through
+  /// `reply` (measured over a scripted connection, against 31,000 and
+  /// 26,000). The 340 is the call to `answer_streamed` being in the function
+  /// at all: with that arm answering a number instead, it was gone, though
+  /// the arm never runs for a plain answer. The streamed half is a function
+  /// of its own so that this one stays small.
+  fn answer(self, response: Response, keep: Bool, headless: Bool, contained: Bool) -> Int {
+    match response.stream {
+      Option::None => {
+        self.request = "";
+        let date = Connection::date_for(self, response);
+        if headless {
+          self.transport.transmit(Response::head_dated(response, keep, date))
+        } else {
+          self.transport.transmit(Response::head_dated(response, keep, date) + response.body)
+        }
+      },
+      Option::Some(producer) => Connection::answer_streamed(self, response, producer, keep, headless, contained),
+    }
+  }
+
+  /// A streamed response's head, and unless `headless` its body.
+  fn answer_streamed(
+    self,
+    response: Response,
+    producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>,
+    keep: Bool,
+    headless: Bool,
+    contained: Bool,
+  ) -> Int {
+    let chunked = reads_chunks(self.request);
+    self.request = "";
     let date = Connection::date_for(self, response);
-    self.transport.transmit(Response::head_dated(response, keep, date))
+    if headless || !carries_body(response.status) {
+      self.transport.transmit(Response::head_streaming(response, keep, date, chunked))
+    } else {
+      let keeping = keep && chunked;
+      let head = self.transport.transmit(Response::head_streaming(response, keeping, date, chunked));
+      if head < 0 {
+        head
+      } else if Connection::streaming(self.transport, producer, chunked, contained) && chunked {
+        head
+      } else {
+        -1
+      }
+    }
+  }
+
+  /// Runs `producer` against `transport`, and says whether the body ended
+  /// whole: the producer returned and, for a chunked body, its last chunk
+  /// was written.
+  ///
+  /// **`contain_with`, for the reason `Router::response_to` gives**: the
+  /// writer holds the transport, which a trap leaves where nothing reads it
+  /// again, because a body that ended unfinished ends the connection.
+  fn streaming(
+    transport: Transport,
+    producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>,
+    chunked: Bool,
+    contained: Bool,
+  ) -> Bool {
+    let writer: BodyWriter = { write: fn chunk => written(transport, chunked, chunk)! };
+    let finished =
+      if contained {
+        match contain_with(writer, fn w => produced(producer, w)) {
+          Result::Ok(done) => done,
+          Result::Err(_trapped) => false,
+        }
+      } else {
+        produced(producer, writer)
+      };
+    finished && (!chunked || transport.transmit("0\r\n\r\n") >= 0)
   }
 
   /// Ends the conversation and releases the transport.
   pub fn shut(self) -> () {
     self.transport.shut()
   }
+}
+
+/// Writes one chunk of a streamed body, framed when `chunked`; raises
+/// `Closed` when the transport would not take it.
+///
+/// **An empty chunk is not written**, because a chunk of size zero is how a
+/// chunked body says it has ended: a producer that wrote `""` would end its
+/// own body early, and the client would read the rest as the next answer.
+fn written(transport: Transport, chunked: Bool, chunk: String) -> () raises StreamError {
+  let length = String::byte_length(chunk);
+  if length == 0 {
+  } else {
+    let framed = if chunked { "${in_hex(length)}\r\n${chunk}\r\n" } else { chunk };
+    if transport.transmit(framed) < 0 { raise StreamError::Closed } else {}
+  }
+}
+
+/// Runs `producer` to its end, and says whether it got there: false when it
+/// raised, for either reason.
+fn produced(producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>, writer: BodyWriter) -> Bool {
+  let mut finished = true;
+  SharedFn::call(producer, writer)! catch {
+    StreamError::Closed => finished = false,
+    StreamError::Abandoned => finished = false,
+  };
+  finished
+}
+
+/// `n`, at least 1, in lowercase hexadecimal: a chunk's size line.
+fn in_hex(n: Int) -> String {
+  let digits = "0123456789abcdef";
+  let mut out = "";
+  let mut left = n;
+  while left > 0 {
+    let digit = left % 16;
+    out = String::slice(digits, digit, digit + 1) + out;
+    left = left / 16
+  };
+  out
 }
 
 /// Whether `path` matches `pattern`, and what its `:name` segments bound.
@@ -1487,6 +1924,9 @@ pub unstable type Router<'er> = {
   /// after it are answered. `Router::uncontained` turns it off, for a
   /// service that would rather a supervisor restart it on the first bug.
   pub contained: Bool,
+  /// The most connections `listen`, `listen_quietly` and `listen_tls` serve
+  /// at once. `Router::serving_at_most` sets it; 256 unless it does.
+  pub connections: Int,
 };
 
 /// `<address>:<port>` as a reader and a `listen` grant write it: an IPv6
@@ -1512,7 +1952,9 @@ fn bound_name(address: String, port: Int) -> String {
 /// made a REST service unwritable.
 impl Router {
   /// A router with no routes. The start of the pipeline.
-  pub fn new<'er>() -> Router<'er> { { routes: List::Nil, limit: default_limit(), contained: true } }
+  pub fn new<'er>() -> Router<'er> {
+    { routes: List::Nil, limit: default_limit(), contained: true, connections: default_connections() }
+  }
 
   /// The same router, holding at most `most` bytes per request.
   ///
@@ -1531,7 +1973,44 @@ impl Router {
   ///   |> Router::post("/documents", SharedFn::of(store))
   /// ```
   pub fn holding<'er>(router: Router<'er>, most: Int) -> Router<'er> {
-    { routes: router.routes, limit: most, contained: router.contained }
+    { routes: router.routes, limit: most, contained: router.contained, connections: router.connections }
+  }
+
+  /// The same router, serving at most `most` connections at once.
+  ///
+  /// ```khora
+  /// Router::new()
+  ///   |> Router::serving_at_most(1000)
+  ///   |> Router::get("/events", SharedFn::of(events))
+  /// ```
+  ///
+  /// **One number for connections and handlers.** Each connection the
+  /// server takes is served on a fiber of its own, and that fiber is inside
+  /// a handler (or a streamed response's producer) for as long as it runs,
+  /// so `most` is also the most handlers running at once. 256 when this is
+  /// not called. It applies to `listen`, `listen_quietly` and `listen_tls`;
+  /// a caller of `serve_forever` or `serve_secured` bounds its own nursery.
+  ///
+  /// **Past the limit, a connection is not accepted until one ends.** The
+  /// operating system completes the handshake and holds the connection in
+  /// the listening socket's queue -- 511 connections long, or shorter where
+  /// the system caps it lower, as macOS does at 128 by default -- and the
+  /// server takes it from there when a fiber is free. The client sees a
+  /// connection that opened and an answer that is late. Past the queue too,
+  /// a new connection is not completed: Linux drops it and the client tries
+  /// again, other systems may refuse it.
+  ///
+  /// What it costs: a fiber per connection, measured at about 33 KB each,
+  /// plus the request buffer `Router::holding` sizes. Up to four of the
+  /// `most` are fibers waiting to accept while the server is idle.
+  ///
+  /// **`most` must be at least 1**, as `bounded_nursery`'s limit must: an
+  /// integer literal below 1 is a compile error, and a value computed at run
+  /// time that comes out below 1 stops the program here, at status 134, with
+  /// a message naming the value.
+  pub fn serving_at_most<'er>(router: Router<'er>, most: Int) -> Router<'er> {
+    if most < 1 { khora_connection_limit_fail(most) } else {};
+    { routes: router.routes, limit: router.limit, contained: router.contained, connections: most }
   }
 
   /// The same router, with a trap in a handler ending the process.
@@ -1543,7 +2022,7 @@ impl Router {
   /// orchestrator -- has to start it again. Worth choosing when a process
   /// that has hit a bug should not be trusted to serve the next request.
   pub fn uncontained<'er>(router: Router<'er>) -> Router<'er> {
-    { routes: router.routes, limit: router.limit, contained: false }
+    { routes: router.routes, limit: router.limit, contained: false, connections: router.connections }
   }
 
   /// Mounts `handler` at `route` for `method`.
@@ -1573,6 +2052,7 @@ impl Router {
       routes: List::Cons({ method: method, pattern: route, handler: handler }, router.routes),
       limit: router.limit,
       contained: router.contained,
+      connections: router.connections,
     }
   }
 
@@ -1830,24 +2310,27 @@ impl Router {
     // nursery here would meet its ceiling by exhausting memory; this one
     // meets it by accepting more slowly, and the backlog holds the rest.
     //
-    // **256 is a connection bound, not a concurrency bound**, and the two
-    // are one number here deliberately. A connection that has been accepted
-    // is a fiber, and that fiber is inside the handler for as long as the
-    // handler runs; there is no second, smaller pool that handlers queue
-    // for. So `256` is the most connections served at once *and* the most
-    // handlers running at once. Up to `acceptors()` of the 256 are fibers
-    // waiting in `accept`, and each serves the connection it takes, so all
-    // 256 can be serving at once; while the server is waiting for more, at
-    // most 256 less the waiting acceptors are being answered.
+    // **The bound is a connection bound, not a concurrency bound**, and the
+    // two are one number here deliberately. A connection that has been
+    // accepted is a fiber, and that fiber is inside the handler for as long
+    // as the handler runs; there is no second, smaller pool that handlers
+    // queue for. So `router.connections` (256 unless
+    // `Router::serving_at_most` set it) is the most connections served at
+    // once *and* the most handlers running at once. Up to `acceptors()` of
+    // them are fibers waiting in `accept`, and each serves the connection it
+    // takes, so all of them can be serving at once; while the server is
+    // waiting for more, the bound less the waiting acceptors are being
+    // answered.
     //
-    // Measured 2026-09-02: the server saturates well below it. Throughput
-    // is flat from 16 connections to 128 — 176k, 180k, 177k, 176k requests
-    // a second — while the median request takes 70, 159, 344 and 724
-    // microseconds. Constant throughput with latency proportional to the
+    // Measured 2026-09-02, at 256: the server saturates well below it.
+    // Throughput is flat from 16 connections to 128 — 176k, 180k, 177k, 176k
+    // requests a second — while the median request takes 70, 159, 344 and
+    // 724 microseconds. Constant throughput with latency proportional to the
     // queue is a saturated server, so past about 16 connections this bound
-    // is not what limits the rate; raising it would lengthen the queue and
-    // lower it would shed load sooner. It costs about 33 KB per fiber, and
-    // 400 concurrent connections were measured at 13 MB.
+    // is not what limits the rate for requests that are answered at once;
+    // it is what limits a server whose answers are slow or streamed, which
+    // hold their connection's fiber for as long as they take. It costs about
+    // 33 KB per fiber, and 400 concurrent connections were measured at 13 MB.
     //
     // A handler that waits on something scarcer than the server — a
     // database pool, a rate-limited API — wants its own smaller bound
@@ -1879,7 +2362,7 @@ impl Router {
     // Announced before the loop rather than after it, because after never
     // comes: the loop returns when the process stops.
     if announce { print("listening on ${bound_name(address, local_port(held))}") } else {};
-    bounded_nursery(256, fn () => Router::serve_forever(router, held)!)!
+    bounded_nursery(router.connections, fn () => Router::serve_forever(router, held)!)!
   }
 
   /// The same, over TLS.
@@ -1922,7 +2405,7 @@ impl Router {
     let settings = tls_server(certificate, key)!;
     let server = Router::bound(address, port)!;
     print("listening on ${bound_name(address, local_port(server))}, over TLS");
-    bounded_nursery(256, fn () => Router::serve_secured(router, server, settings)!)!
+    bounded_nursery(router.connections, fn () => Router::serve_secured(router, server, settings)!)!
   }
 
   /// A socket listening on `port` at `address`, closed when the caller's
@@ -2301,12 +2784,8 @@ impl Router {
         Incoming::Arrived(request, keep) => {
           let headless = Method::same(request.method, Method::Head);
           let response = Router::response_to(router, request)!;
-          if headless {
-            Connection::reply_headless(connection, response, keep);
-          } else {
-            Connection::reply(connection, response, keep);
-          };
-          going = keep
+          let sent = Connection::answer(connection, response, keep, headless, router.contained);
+          going = keep && sent >= 0
         },
       }
     }
@@ -2410,7 +2889,7 @@ impl Router {
       Response::text(404, "no route for ${path}")
     } else {
       Response::with_header(
-        { status: 204, body: "", content_type: "text/plain", headers: List::Nil },
+        { status: 204, body: "", content_type: "text/plain", headers: List::Nil, stream: Option::None },
         "Allow",
         allowed,
       )

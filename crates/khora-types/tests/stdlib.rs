@@ -868,6 +868,39 @@ fn a_literal_nursery_limit_below_one_is_a_compile_error() {
     }
 }
 
+/// **A router's connection limit below 1 is refused where it is written**,
+/// as a nursery's is: it is the limit of the nursery the router serves in.
+/// Written called or piped; a limit computed at run time compiles, and the
+/// runtime traps on it.
+#[test]
+fn a_literal_connection_limit_below_one_is_a_compile_error() {
+    let program = |call: &str| {
+        format!(
+            "module program;\n\
+             import std::net::http::{{Router}};\n\
+             fn limit() -> Int {{ 0 }}\n\
+             pub fn main() -> Int {{\n  let _ = {call};\n  0\n}}\n"
+        )
+    };
+    for call in [
+        "Router::serving_at_most(Router::new(), 0)",
+        "Router::new() |> Router::serving_at_most(-3)",
+    ] {
+        let found = errors_with_std(&program(call));
+        assert!(
+            found.iter().any(|m| m.contains("`Router::serving_at_most` needs a limit of at least 1")),
+            "`{call}` should be refused: {found:?}"
+        );
+    }
+    for call in [
+        "Router::serving_at_most(Router::new(), 1)",
+        "Router::new() |> Router::serving_at_most(limit())",
+    ] {
+        let found = errors_with_std(&program(call));
+        assert!(found.is_empty(), "`{call}` should compile: {found:?}");
+    }
+}
+
 /// **`race([])` is refused where it is written.** A race over no branches
 /// has no answer to wait for. A list built at run time compiles; the runtime
 /// traps on an empty one.

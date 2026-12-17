@@ -24,9 +24,10 @@ way after the first.
 
 What neither does: content negotiation, multipart bodies, compression, or
 following a redirect. Each is absent deliberately rather than forgotten.
-Chunked transfer is *read* by the client and not written by the server,
-which is the split real traffic has: a response of unknown length is
-ordinary and a request of unknown length is not.
+Chunked transfer is *read* by the client, whole, and written by the server
+only for a streamed response (`Response::streamed`), which is the split
+real traffic has: a response of unknown length is ordinary and a request
+of unknown length is not.
 
 A connection is reached through a `Transport`, which is three closures, so
 that the serving path is written once, `Router::listen` and
@@ -159,6 +160,7 @@ pub type Response = {
   pub body: String,
   pub content_type: String,
   pub headers: List<Header>,
+  stream: Option<SharedFn<BodyWriter, (), { StreamError: StreamError }>>,
 };
 ```
 
@@ -167,6 +169,7 @@ headers.
 
 `json` and `text` build the two common ones. `with_header` adds to either,
 and returns a new response rather than changing the one it was given.
+`streamed` builds one whose body is written while it is being produced.
 
 #### headers
 
@@ -177,6 +180,110 @@ pub headers: List<Header>
 Anything beyond the three a response always carries. A list rather than a
 map, because `Set-Cookie` may legitimately appear more than once and a
 map would silently keep only the last.
+
+#### stream
+
+```khora
+stream: Option<SharedFn<BodyWriter, (), { StreamError: StreamError }>>
+```
+
+What writes the body of a [`Response::streamed`](#streamed) response, and `None`
+for every other. Not public, so the only streamed response is one
+`streamed` built: its `body` and `content_type` are empty, and its
+content type, if it has one, is among its `headers`.
+
+**A `SharedFn` rather than a closure, so that `Response` stays `Share`.**
+A record holding a plain closure can never cross to another fiber, and
+a response is a value a program may cache or send down a channel.
+
+### BodyWriter
+
+```khora
+pub type BodyWriter = {
+  pub write: (String) -> () raises StreamError,
+};
+```
+
+Where a streamed response's body goes, handed to its producer.
+
+**A record of one closure rather than an effect**, for the reason
+[`Transport`](#transport) is one: it belongs to a connection, not to a computation. An
+effect's handler must be safe to hand to another fiber, and this one
+holds the connection it writes to, which is not. A test builds one of
+its own, `{ write: fn chunk => .. }`, that keeps what was written, and
+calls the producer with it.
+
+#### write
+
+```khora
+pub write: (String) ->() raises StreamError
+```
+
+Sends `chunk` to the client before it returns, rather than when the
+producer is done. An empty chunk sends nothing.
+
+**Raises `StreamError::Closed` when the connection will not take it**:
+the client went away, or the fiber serving the connection was
+canceled. A client that disconnects while the producer is between
+writes is found out at the next write, not before -- and that write can
+succeed, because the operating system takes the bytes before it learns
+the other end is gone, so it may be the write after that one that
+raises. A producer that writes rarely learns late; one that must notice
+sooner writes more often (an SSE comment is one way).
+
+It waits while the client is not reading, for as long as the client
+holds the connection open: no deadline applies to it.
+
+### StreamError
+
+```khora
+derive(Show, Eq)
+pub type StreamError =
+  | Closed
+  | Abandoned;
+```
+
+Why a streamed body ended before its producer finished it.
+
+#### Closed
+
+```khora
+| Closed
+```
+
+The connection would not take a write: the client is gone, or the
+fiber serving it was canceled.
+
+#### Abandoned
+
+```khora
+| Abandoned
+```
+
+The producer gave up, by raising this itself. The body ends without
+its last chunk, so an HTTP/1.1 client reads it as incomplete rather
+than as a short answer. An HTTP/1.0 client cannot tell: its body ends
+when the connection closes, either way.
+
+### Sse
+
+```khora
+pub type Sse;
+```
+
+Server-sent events: the `text/event-stream` a browser's `EventSource`
+reads, written through a streamed response.
+
+```khora
+Router::get(router, "/ticks", SharedFn::of(fn _request => Sse::response(SharedFn::of(fn events => {
+  Sse::event(events, "tick", "one")!;
+  Sse::event(events, "tick", "two\nlines")!;
+}))))
+```
+
+Each event is written when it is sent. The browser reconnects when the
+stream ends or drops, sending the last `id` it saw as `Last-Event-ID`,
+which a handler reads with `Request::header`.
 
 ### HttpError
 
@@ -313,6 +420,7 @@ pub type Connection = {
   clock: Clock,
   mut second: Int,
   mut date: String,
+  mut request: String,
 };
 ```
 
@@ -397,6 +505,23 @@ answers, and one clock read and one compare per answer. A client that
 opens a connection per request formats it every time, which is what a
 server writing its own date per request costs anyway.
 
+#### request
+
+```khora
+mut request: String
+```
+
+The text of the request read last, until it is answered; empty once
+it has been.
+
+**Kept so that a streamed answer can be framed for its client**, and
+read only then: whether the client can read a chunked body is in its
+request line, and reading that for every request would cost about 500
+instructions a request (a search and nine compares, measured over a
+scripted connection) that only a streamed answer needs. Holding it costs a
+reference, not a copy, and nothing past the answer: the text is let go
+when the answer is sent, whatever it was.
+
 ### Incoming
 
 ```khora
@@ -472,6 +597,7 @@ pub unstable type Router<'er> = {
   pub routes: List<Route<'er>>,
   pub limit: Int,
   pub contained: Bool,
+  pub connections: Int,
 };
 ```
 
@@ -513,6 +639,15 @@ is serving.** With it, a handler that traps -- an overflow, an index
 out of range, a `todo()` -- answers 500 and the requests beside it and
 after it are answered. `Router::uncontained` turns it off, for a
 service that would rather a supervisor restart it on the first bug.
+
+#### connections
+
+```khora
+pub connections: Int
+```
+
+The most connections `listen`, `listen_quietly` and `listen_tls` serve
+at once. `Router::serving_at_most` sets it; 256 unless it does.
 
 ### Url
 
@@ -887,6 +1022,66 @@ the hand-written escaping that is the usual reason a body is a `String`
 in the first place. Use this when the bytes come from somewhere that
 already serialized them.
 
+#### streamed
+
+```khora
+pub fn streamed(status: Int, headers: List<Header>, producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>) -> Response
+```
+
+A response whose body `producer` writes while the client is reading
+it, for an answer that is long, slow or of unknown length: tokens from
+a model as they arrive, server-sent events, a large export.
+
+```khora
+Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], SharedFn::of(fn body => {
+  body.write("first\n")!;
+  body.write("second\n")!;
+}))
+```
+
+The producer runs after the handler has returned, on the fiber serving
+the connection, once the status and `headers` have been sent. Each
+[`BodyWriter::write`](#write) goes to the client then. The producer returning
+ends the body.
+
+**Framing.** An HTTP/1.1 client is sent `Transfer-Encoding: chunked`, a
+chunk per write, and the connection can carry another request after
+the body ends. An HTTP/1.0 client, which cannot read chunks, is sent
+the bytes as they are and the connection is closed to end the body.
+There is no `Content-Length`, and no `Content-Type` unless `headers`
+carries one; a `Content-Length` or `Transfer-Encoding` in `headers` is
+left out, since the framing is the connection's. A `HEAD` request is
+sent the headers and the producer is not run, and so is every request
+when `status` is one that has no body: a 1xx, 204 or 304.
+
+**Stopping.** The producer stops at its next `write` when the client
+has gone (that write raises `StreamError::Closed`), and wherever it is
+waiting when the fiber serving the connection is canceled, which is
+what stopping the server does. Either way what it registered with
+`Region::defer` or `acquire` runs. Nothing bounds how long it runs
+but those and a `timeout` it writes itself. A producer that raises
+`StreamError::Abandoned`, or traps in a router that contains traps,
+ends the body unfinished and closes the connection. Nothing reaches
+the client about why: the status went out before the first chunk.
+
+**What it costs.** The connection's fiber is held, and counts against
+[`Router::serving_at_most`](#serving_at_most), for as long as the producer runs. Each
+write is one write to the socket, a few bytes of framing on top.
+
+The producer raises nothing but `StreamError`, because a `Response`
+has no type of its own for what a handler raises. A failure of
+anything else it calls is caught inside it, and ended there: with a
+last chunk saying so, or by raising `Abandoned`.
+
+#### is_streamed
+
+```khora
+pub fn is_streamed(self) -> Bool
+```
+
+Whether this response's body is written by a producer: see
+[`Response::streamed`](#streamed).
+
 #### with_header
 
 ```khora
@@ -906,6 +1101,9 @@ pub fn rendered(self) -> String
 
 The response, as bytes on the wire.
 
+A streamed response is its head alone: its body exists only while a
+connection is writing it.
+
 #### rendered_keeping
 
 ```khora
@@ -921,9 +1119,10 @@ handshake, the teardown and the port churn were the whole cost; the
 server was never the bottleneck. That is also why comparing this to a
 server benchmarked with keep-alive was comparing two different questions.
 
-`Content-Length` is on every response already, which is what makes this
-safe: a client knows where the body ends and where the next answer
-begins without the connection closing to tell it.
+`Content-Length` is on every response but a streamed one, which is what
+makes this safe: a client knows where the body ends and where the next
+answer begins without the connection closing to tell it. A streamed
+body's chunks say the same.
 
 #### head_keeping
 
@@ -970,6 +1169,78 @@ something a reader can see rather than something they have to search for.
 Large". That is a wire string somebody may be matching on, and changing
 it is a decision of its own rather than something to slip into a list of
 additions.
+
+### Sse
+
+```khora
+impl Sse
+```
+
+#### response
+
+```khora
+pub fn response(producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>) -> Response
+```
+
+A 200 `text/event-stream` response whose events `producer` sends.
+
+`Cache-Control: no-cache` too, because a cache that held the stream
+would hand a later client events that were sent to an earlier one.
+
+#### event
+
+```khora
+pub fn event(writer: BodyWriter, name: String, data: String) ->() raises StreamError
+```
+
+Sends one event named `name` carrying `data`; raises as
+[`BodyWriter::write`](#write) does.
+
+An empty `name` sends an unnamed event, which the browser delivers as
+`message`. An empty `data` sends one empty `data:` line, which the
+browser delivers as an event whose data is empty.
+
+#### event_with_id
+
+```khora
+pub fn event_with_id(writer: BodyWriter, id: String, name: String, data: String) ->() raises StreamError
+```
+
+The same, with an `id` the browser remembers and sends back as
+`Last-Event-ID` when it reconnects.
+
+#### comment
+
+```khora
+pub fn comment(writer: BodyWriter, text: String) ->() raises StreamError
+```
+
+Sends a comment, which the browser ignores.
+
+**What it is for: noticing a client that has gone**, and keeping a
+proxy from closing a connection it thinks is idle. A producer waiting a
+long time between events learns the client left only when it writes,
+so one that writes this every few seconds learns within a few seconds.
+
+#### text
+
+```khora
+pub fn text(id: String, name: String, data: String) -> String
+```
+
+One event as the bytes the stream carries: an `id` line and an
+`event` line when those are not empty, a `data` line per line of
+`data`, and the blank line that ends the event.
+
+**Every line of `data` gets a `data:` of its own**, which is how the
+format carries a line break: written as one line, the text after the
+first break would be read as a field of its own, or dropped. A line
+break is `\r\n`, `\n` or `\r`, as the format reads them, and the
+browser joins the lines back with `\n`.
+
+**A line break in `id` or `name` is left out**, because it would end
+that field and start another, which a client could be made to read as
+an event nobody sent.
 
 ### Connection
 
@@ -1054,6 +1325,16 @@ GMT`, formatted once a second per connection. A response with a `Date`
 header of its own, in any case, is sent with that one alone.
 `Response::rendered` has no connection and so no clock, and writes none.
 
+**A streamed response's producer runs here**, on this fiber, until it
+returns: see [`Response::streamed`](#streamed). A trap in it is contained, ending
+the body unfinished; `Router::uncontained` is how a router lets one end
+the process instead.
+
+Answers the bytes written, or a negative number when this connection
+cannot carry another request: a write failed, or a streamed body ended
+unfinished or by closing the connection, which is how an HTTP/1.0
+client's ends. For a streamed answer the count is of the head alone.
+
 #### reply_headless
 
 ```khora
@@ -1065,7 +1346,8 @@ The same, for a request whose answer carries no body.
 `HEAD` only. The headers are the ones `GET` would have sent, including
 the `Content-Length` of the body that is not being sent -- which is the
 whole point of the method, and the reason this is decided here rather
-than by clearing a field somewhere upstream.
+than by clearing a field somewhere upstream. A streamed response's
+producer is not run.
 
 #### shut
 
@@ -1124,6 +1406,45 @@ Router::new()
   |> Router::holding(1048576)
   |> Router::post("/documents", SharedFn::of(store))
 ```
+
+#### serving_at_most
+
+```khora
+pub fn serving_at_most<'er>(router: Router<'er>, most: Int) -> Router<'er>
+```
+
+The same router, serving at most `most` connections at once.
+
+```khora
+Router::new()
+  |> Router::serving_at_most(1000)
+  |> Router::get("/events", SharedFn::of(events))
+```
+
+**One number for connections and handlers.** Each connection the
+server takes is served on a fiber of its own, and that fiber is inside
+a handler (or a streamed response's producer) for as long as it runs,
+so `most` is also the most handlers running at once. 256 when this is
+not called. It applies to `listen`, `listen_quietly` and `listen_tls`;
+a caller of `serve_forever` or `serve_secured` bounds its own nursery.
+
+**Past the limit, a connection is not accepted until one ends.** The
+operating system completes the handshake and holds the connection in
+the listening socket's queue -- 511 connections long, or shorter where
+the system caps it lower, as macOS does at 128 by default -- and the
+server takes it from there when a fiber is free. The client sees a
+connection that opened and an answer that is late. Past the queue too,
+a new connection is not completed: Linux drops it and the client tries
+again, other systems may refuse it.
+
+What it costs: a fiber per connection, measured at about 33 KB each,
+plus the request buffer `Router::holding` sizes. Up to four of the
+`most` are fibers waiting to accept while the server is idle.
+
+**`most` must be at least 1**, as `bounded_nursery`'s limit must: an
+integer literal below 1 is a compile error, and a value computed at run
+time that comes out below 1 stops the program here, at status 134, with
+a message naming the value.
 
 #### uncontained
 
@@ -1741,6 +2062,21 @@ others allow, because the question it answers changed rather than
 disappeared. It is no longer "how much can we survive" but "how much may an
 unauthenticated client make a server hold", and that is a smaller number
 than the one the stack would now permit.
+
+### default_connections
+
+```khora
+pub fn default_connections() -> Int
+```
+
+How many connections a `Router` serves at once when
+`Router::serving_at_most` does not say: 256.
+
+Enough that a server answering at once saturates below it (measured flat
+from 16 to 128 connections), and few enough that the fibers it can hold
+cost a few megabytes rather than whatever the clients choose. A server
+whose answers are slow or streamed holds a connection for as long as each
+takes, and is the one that wants a larger number.
 
 ### over_socket
 

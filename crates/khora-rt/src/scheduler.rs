@@ -930,6 +930,9 @@ pub(crate) enum Why {
     BlockingResult,
     /// Another fiber finishing; `on` is its completion latch.
     Join,
+    /// Room in a full bounded nursery: any of its children ending; `on` is
+    /// the nursery's record of children ended.
+    NurseryRoom,
     /// A `Shared` cell another fiber holds; `on` is the cell.
     Cell,
 }

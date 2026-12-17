@@ -19,6 +19,12 @@ fn a_minute() -> Grant {
     Grant::new(1 << 20, Duration::from_secs(60)).expect("a grant")
 }
 
+/// How soon after the stop a stopped call must end. **Not a speed claim**:
+/// the deadline is 60 s, so ending inside this bound can only be the stop's
+/// doing, and 2 s holds on a loaded machine where 100 ms did not (a call
+/// that ended 278 ms after the stop, under load, failed the old bound).
+const SOON: Duration = Duration::from_secs(2);
+
 /// Runs `work` on another thread, stops `stop` after 50 ms, and gives up
 /// waiting 10 s later: a stop that is not seen fails the test rather than
 /// holding it for the minute.
@@ -50,7 +56,7 @@ fn a_spinning_call_ends_when_it_is_stopped() {
         panic!("a stopped call ran on for 10 s");
     };
     assert!(matches!(answer, Err(Error::Stopped)), "{answer:?}");
-    assert!(after < Duration::from_millis(100), "the call ended {after:?} after the stop");
+    assert!(after < SOON, "the call ended {after:?} after the stop");
 }
 
 /// **A stop that comes before the call is not lost**, and costs the
@@ -83,7 +89,7 @@ fn a_spinning_start_function_ends_when_the_load_is_stopped() {
         panic!("a stopped load ran on for 10 s");
     };
     assert!(matches!(answer, Err(Error::Stopped)), "{answer:?}");
-    assert!(after < Duration::from_millis(100), "the load ended {after:?} after the stop");
+    assert!(after < SOON, "the load ended {after:?} after the stop");
 }
 
 /// **A call that finishes is not touched by a stop that never comes**, and

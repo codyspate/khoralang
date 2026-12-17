@@ -487,6 +487,14 @@ it will behave differently now.
   A dependency called `std` declared `std.core` itself and replaced the
   standard library, and the build failed with hundreds of errors, none of
   which named the dependency.
+- `std::net::http`'s `Response` has a field that is not public, so a
+  `Response` cannot be written as a record literal outside `std`; build one
+  with `Response::text`, `json`, `of` or `streamed`. `Router` has a
+  `connections` field, so a `Router` written as a record literal needs it.
+- `Connection::reply` answers a negative number when the connection cannot
+  carry another request: a write failed, or a streamed body ended unfinished
+  or was sent to an HTTP/1.0 client, whose body ends at the close. A
+  framework calling it reads that answer before reading the next request.
 
 ### Security
 
@@ -528,6 +536,14 @@ it will behave differently now.
 
 ### Fixed
 
+- Spawning into a full bounded nursery waited for its oldest running child
+  to finish, though a younger one had already freed a place, so one
+  long-running child held back every spawn past the limit. A server, whose
+  connections are a bounded nursery's children, stopped accepting
+  connections until its oldest open connection closed: with one connection
+  held open and a burst past the limit, none of the requests after the burst
+  was answered. Spawning into a full bounded nursery waits until any of its
+  running children finishes.
 - A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
   with methods of its own shape. Each of `std::core`'s impls of the trait of
   that name on a builtin type was checked against the program's trait: ten
@@ -1302,6 +1318,25 @@ it will behave differently now.
   that builds it. It reports the two that reached CI, a Linux-only helper
   with x86-64-or-musl callers and an ungated constant with an `llvm`-only
   caller.
+- `Router::serving_at_most(n)` sets how many connections `Router::listen`,
+  `listen_quietly` and `listen_tls` serve at once; 256 when it is not called.
+  A connection past the limit waits in the listening socket's queue until one
+  ends. A literal below 1 is a compile error, and a computed one stops the
+  program at status 134 with a message naming the value.
+- `Response::streamed(status, headers, producer)`: a response whose body a
+  producer writes while the client reads it, through a `BodyWriter`. An
+  HTTP/1.1 client is sent `Transfer-Encoding: chunked`, a chunk per write; an
+  HTTP/1.0 client is sent the bytes as they are, ended by the close; `HEAD`
+  is sent the headers and the producer does not run, as is a 1xx, 204 or 304,
+  which have no body. A `Content-Length` or `Transfer-Encoding` among the
+  caller's headers is left out. A write to a client
+  that has gone raises `StreamError::Closed`, a server stopping cancels the
+  producer where it waits, and either way its `Region::defer`s run.
+  `StreamError::Abandoned`, or a trap, ends the body without its last chunk.
+- `Sse`, server-sent events over a streamed response: `Sse::response`,
+  `Sse::event`, `Sse::event_with_id`, `Sse::comment` and `Sse::text`. Each
+  line of an event's data is a `data:` line of its own, and a line break in
+  a name or an id is left out.
 
 ### Fixed
 
@@ -1564,6 +1599,11 @@ it will behave differently now.
   `plugin_host` package; it said a host could not be linked into a Khora
   program. Known limitations counts five first-party packages, `plugin_host`
   among them; it said four.
+- The cookbook has a page on streaming a response: `Response::streamed`,
+  server-sent events with `Sse`, when a producer stops, what each open stream
+  costs against the connection limit, and testing a producer without a
+  server. "Build an HTTP service" says how to set the connection limit and
+  what happens past it.
 
 ### Editor
 
