@@ -101,6 +101,42 @@ impl Store {
         }
     }
 
+    /// Records that `commit` of `url` is stored under `hash`.
+    ///
+    /// **What this prevents: a resolution with no lockfile having to fetch
+    /// what the store already holds.** The store is keyed by content, and a
+    /// commit id says nothing about content until it has been fetched, so
+    /// without this index an offline resolution could not find a commit an
+    /// earlier one fetched. One small file per commit under
+    /// `$KHORA_HOME/commits`, beside the store, written after the contents
+    /// are in place; failing to write it costs a later fetch and nothing
+    /// else, so a failure is not an error.
+    pub fn remember(&self, url: &str, commit: &str, hash: &ContentHash) {
+        let file = self.commit_file(url, commit);
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(file, hash.as_str());
+    }
+
+    /// The hash [`Store::remember`] recorded for `commit` of `url`, if any.
+    ///
+    /// Only an index: the caller still checks [`Store::contains`], and a
+    /// file that does not hold a hash's shape is no answer.
+    pub fn recall(&self, url: &str, commit: &str) -> Option<ContentHash> {
+        let text = std::fs::read_to_string(self.commit_file(url, commit)).ok()?;
+        let hex = text.trim();
+        (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| ContentHash::from_hex(hex))
+    }
+
+    fn commit_file(&self, url: &str, commit: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(url.as_bytes());
+        let repository: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let commit: String = commit.chars().filter(char::is_ascii_hexdigit).collect();
+        self.root.with_file_name("commits").join(repository).join(commit)
+    }
+
     /// A fresh directory to build a package in before [`Store::insert`].
     ///
     /// Named for the operation rather than randomly, and inside the store so

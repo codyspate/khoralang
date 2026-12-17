@@ -16,8 +16,12 @@ the ones maintained in the Khora repository.
 
 ## Naming one in a manifest
 
-**There is no registry yet.** A dependency names where it lives — a
-repository, a revision, and the directory the package's own manifest sits in:
+A dependency names where it lives — a repository, and the directory the
+package's own manifest sits in — and which release or commit to take. A
+package released with version tags is named by `version`; see
+[versions](/docs/reference/modules-and-packages/#versions). The packages
+below carry no version tags, so they are named by `rev`, at the tag of the
+toolchain release they came with:
 
 ```toml
 [dependencies]
@@ -25,17 +29,17 @@ postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", sub
 ```
 
 `khora.lock` records the commit each dependency resolved to, so a build stays
-reproducible even when the revision is a branch name. **Pin a tag when the
-dependency lives in the compiler's own repository** — `rev = "v0.4.0"` for
-a published 0.4.0 toolchain, or `rev = "v0.4.0-rc.2"` for that published
-candidate — because `main` moves ahead of the compiler you have, and a package
-from a newer commit may use `std` that yours lacks. These tags must exist on
-the release page before the corresponding example can be installed.
-`khora install <url> --rev <tag> --subdir <dir>` writes the line for you. The full set of
-dependency keys is in [the manifest reference](/docs/reference/manifest/).
+reproducible even when the revision is a branch name. **Pin the tag of your
+toolchain's release** — `rev = "v0.4.0"` for a published 0.4.0 toolchain, or
+`rev = "v0.4.0-rc.2"` for that published candidate — because `main` moves
+ahead of the compiler you have, and a package from a newer commit may use
+`std` that yours lacks. These tags must exist on the release page before the
+corresponding example can be installed. `khora install <url> --rev <tag>
+--subdir <dir>` writes the line for you. The full set of dependency keys is in
+[the manifest reference](/docs/reference/manifest/).
 
-A registry is a 1.0 question. Until there is one, `git` and `subdir` are the
-whole mechanism, and a monorepo of packages works because `subdir` exists.
+There is no registry server: a repository is the source, and its tags are the
+versions. A monorepo of packages works because `subdir` exists.
 
 ## What is here
 

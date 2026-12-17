@@ -175,6 +175,7 @@ static DEPENDENCY: Schema = Schema::Fields(&[
     ("rev", &OPEN),
     ("tag", &OPEN),
     ("subdir", &OPEN),
+    ("package", &OPEN),
 ]);
 
 static BUILD: Schema = Schema::Fields(&[

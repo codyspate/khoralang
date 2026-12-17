@@ -239,7 +239,10 @@ pub fn why(path: &Path, name: &str) -> Result<()> {
         bail!("`{name}` is not in this build. What is: {}", known.join(", "));
     };
 
-    println!("{} ({})", target.name, target.source);
+    match &target.version {
+        Some(version) => println!("{} {version} ({})", target.name, target.source),
+        None => println!("{} ({})", target.name, target.source),
+    }
     // Every path back, breadth-first, so the shortest explanation comes first.
     // A package reached three ways has three reasons and printing one of them
     // is how somebody removes a dependency and finds it still there.
@@ -467,14 +470,18 @@ fn branch(
     }
 }
 
-/// Where a package comes from, as the lockfile records it.
+/// Where a package comes from, as the lockfile records it: the version
+/// first for one a `version` requirement selected.
 fn source_of(entry: Option<&khora_pkg::LockedPackage>) -> String {
     let Some(entry) = entry else { return String::new() };
     match (entry.source.as_str(), &entry.url, &entry.path) {
         ("git", Some(url), inner) => {
-            let at = entry.rev.clone().or_else(|| entry.revision.as_ref().map(|r| r.chars().take(12).collect()));
+            let short = || entry.revision.as_ref().map(|r| r.chars().take(12).collect::<String>());
             let inner = inner.as_ref().map(|i| format!(" in {i}")).unwrap_or_default();
-            format!("git {url}{inner} at {}", at.unwrap_or_default())
+            match &entry.version {
+                Some(version) => format!("{version}  git {url}{inner} at {}", short().unwrap_or_default()),
+                None => format!("git {url}{inner} at {}", entry.rev.clone().or_else(short).unwrap_or_default()),
+            }
         }
         (_, _, Some(path)) => format!("path {path}"),
         (source, _, None) => source.to_string(),

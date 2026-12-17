@@ -130,7 +130,7 @@ fn every_key_the_schema_documents_is_recognized() {
         tabled = { level = "deny" }
 
         [dependencies]
-        "acme.effect" = { version = "1.0.0" }
+        "acme.effect" = { git = "https://example.com/e.git", version = "1.0.0" }
         inner = { git = "https://example.com/z.git", rev = "abc", subdir = "packages/inner" }
 
         [build]
@@ -290,7 +290,7 @@ license = \"MIT\"
 gpu = [\"allow-gpu\"]
 
 [dependencies]
-\"acme.effect\" = { version = \"1.0.0\", registry = \"internal\" }
+\"acme.effect\" = { git = \"https://example.com/e.git\", version = \"1.0.0\", registry = \"internal\" }
 
 [tasks.ci]
 description = \"CI\"
@@ -543,6 +543,55 @@ fn a_dependency_named_std_or_khora_is_refused() {
     parse("[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\nstdlib = { path = \"../x\" }\nkhoras = { path = \"../y\" }\n");
 }
 
+fn with_dependency(entry: &str) -> String {
+    format!("[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n{entry}\n")
+}
+
+/// **A `version` resolves against a repository's tags, so it needs the
+/// repository.** Checked when the manifest is read, so `check`, a build and
+/// the editor refuse it alike, before anything is fetched.
+#[test]
+fn a_version_needs_git_and_takes_no_rev_tag_or_path() {
+    let error = parse_error(&with_dependency("colors = { version = \"1.2\" }")).to_string();
+    assert!(error.contains("has a `version` and no `git`"), "{error}");
+    for other in ["rev = \"main\"", "tag = \"v1\"", "path = \"../c\""] {
+        let error = parse_error(&with_dependency(&format!(
+            "colors = {{ git = \"https://example.com/c.git\", version = \"1.2\", {other} }}"
+        )))
+        .to_string();
+        assert!(error.contains("together with"), "{other}: {error}");
+    }
+    let parsed = parse(&with_dependency(
+        "colors = { git = \"https://example.com/c.git\", version = \">=0.5, <0.7\" }",
+    ));
+    assert_eq!(parsed.manifest.dependencies["colors"].version.as_deref(), Some(">=0.5, <0.7"));
+}
+
+/// A requirement that does not parse is refused at load, naming the entry,
+/// rather than at the first resolution.
+#[test]
+fn a_version_requirement_is_checked_when_the_manifest_is_read() {
+    let error = parse_error(&with_dependency(
+        "colors = { git = \"https://example.com/c.git\", version = \"~1.2\" }",
+    ))
+    .to_string();
+    assert!(error.contains("`dependencies.colors.version`"), "names the key: {error}");
+    assert!(error.contains("\">=1.2, <1.3\""), "says what to write: {error}");
+}
+
+/// **`package = ".."` is reserved.** Read and ignored, it would build the
+/// package the key names under the name the entry gives, which is the
+/// rename the compiler cannot do.
+#[test]
+fn a_renamed_dependency_is_refused_as_not_yet() {
+    let error = parse_error(&with_dependency(
+        "pg = { git = \"https://example.com/p.git\", version = \"1\", package = \"postgres\" }",
+    ))
+    .to_string();
+    assert!(error.contains("`dependencies.pg.package`"), "{error}");
+    assert!(error.contains("not yet"), "{error}");
+}
+
 /// A dotted name in quotes is one key, not a tree of tables. TOML will happily
 /// read `[dependencies.std.net.http]` as three nested tables, and a dependency
 /// called `std.net.http` is one thing.
@@ -554,7 +603,7 @@ name = \"p\"
 version = \"0.1.0\"
 
 [dependencies]
-\"acme.json\" = { version = \"1.0.0\" }
+\"acme.json\" = { git = \"https://example.com/j.git\", version = \"1.0.0\" }
 \"acme.http\" = { path = \"../http\" }
 ",
     )

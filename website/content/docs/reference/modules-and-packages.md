@@ -151,64 +151,150 @@ package's source; there are no binary artifacts to publish or to trust.
 
 ```toml
 [dependencies]
-# From a git repository, at a version-matched, immutable tag.
+# A release: the highest of the minimums anybody asks for, on the 1.x line.
+colors = { git = "https://github.com/someone/colors", version = "1.2" }
+
+# A package inside a larger repository, released as `packages/shapes/v0.3.0`.
+shapes = { git = "https://github.com/someone/monorepo", subdir = "packages/shapes", version = "0.3" }
+
+# One commit: a tag, a branch or a commit id.
 postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
 
 # From a directory on this machine, for a package you are also editing.
 shared = { path = "../shared" }
 ```
 
-The example above is for the published 0.4.0 toolchain. For a release
+The `postgres` line above is for the published 0.4.0 toolchain. For a release
 candidate, pin `[toolchain]` to its version (`0.4.0-rc.2`) and the
 dependency's `rev` to its tag (`v0.4.0-rc.2`).
 `subdir` is for a repository holding more than one package — a git URL names a
 repository, and the two are the same thing only in the simplest layout.
 
-There is no registry yet, so `version = "..."` has nothing to resolve against.
-Use `git` for anything you did not write and `path` for anything you did.
+### Versions
+
+A release of a package is a git tag: `v1.2.3` for a package at the root of its
+repository, `<subdir>/v1.2.3` for one in a subdirectory. There is no registry
+server; the repository is the source, and its tags are the versions. A
+`version` requirement is a minimum: `"1.2"` means 1.2.0 or a later release on
+the 1.x line, and before 1.0 each minor is a line of its own, so `"0.5"` never
+selects 0.6.0. `=` and ranges (`">=0.5, <0.7"`) are written as in the
+[manifest reference](/docs/reference/manifest/#dependencies--other-packages).
+
+**The version built is the highest minimum anybody asks for, never the newest
+release.** In this program
+
+```text
+app -> a, b
+a   -> c  version = "^1.1"
+b   -> c  version = "^1.3"
+```
+
+`c` 1.3.0 is built, even when 1.4.0 is out. The answer is a function of the
+manifests, so it does not change because somebody published a release, and
+the lockfile records it so that it does not change because a tag moved
+either. **One program holds one version of each package**: if `a` asked for
+`c` 1.x and `b` for 2.x, the build stops and names both. Only the versions
+built are held to this: if `b` raises `a` from 1.0.0 to 1.2.0, what a 1.0.0
+asked for can still raise another package's minimum, but it conflicts with
+nothing. A package whose new major has to live beside its old one is
+published under a new name.
+
+The packages in Khora's own repository carry no version tags, and are named by
+`rev`, at the tag of the toolchain release they came with:
+
+```toml
+postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
+```
+
+`main` moves ahead of the compiler you have, and a package from a newer commit
+may use `std` that yours lacks.
+
+### Adding and updating
 
 `khora build` resolves what it needs, so there is no fetch step to remember. To
 add a dependency without editing the manifest by hand:
 
 ```bash
+khora install https://github.com/someone/colors
+khora install https://github.com/someone/monorepo --subdir packages/shapes --version 0.3
 khora install https://github.com/codyspate/khoralang --rev v0.4.0 --subdir packages/postgres
 ```
 
-For a candidate, use its tag (`--rev v0.4.0-rc.2`) with the matching
-`[toolchain]` pin. Omitting `--rev` chooses moving
-`main`, which can resolve to a package newer than your compiler even though
-the resulting lockfile freezes that commit.
+For a candidate of Khora's own packages, use its tag (`--rev v0.4.0-rc.2`)
+with the matching `[toolchain]` pin.
+With neither `--version` nor `--rev`, the entry asks for the newest release
+that is not a pre-release, as its minimum; a repository with no version tags
+is refused, and `--rev` names a commit, tag or branch instead. Either way the
+package's real name and whether it offers itself at all are found out
+*before* the entry is written — two things a line typed into `[dependencies]`
+cannot check. With no URL, `khora install` fetches and locks whatever the
+manifest already declares, which is the command to run after cloning a
+project.
 
-That finds out the package's real name and whether it offers itself at all
-*before* writing the entry — two things a line typed into `[dependencies]`
-cannot check. `--rev` takes a branch, tag or commit and defaults to `main`.
-With no URL, `khora install` fetches and locks whatever the manifest already
-declares, which is the command to run after cloning a project.
+`khora update` raises requirements:
+
+```bash
+khora update          # every dependency in khora.toml
+khora update colors   # one; a dependency of a dependency gains a requirement
+```
+
+Each requirement is raised in `khora.toml` to the newest release on its own
+line, and the dependencies are resolved again. A newer release on another
+line is named and not taken, since moving to it can break code:
+
+```text
+colors: version "1.2" -> "1.4.0" in khora.toml
+colors: 2.0.0 is out, on another line; `khora update` stays on 1.x. Moving lines can break code: change the requirement to "2" in khora.toml when ready
+  colors 1.2.0 -> 1.4.0
+```
+
+The manifest is what changes, not only the lockfile, because a library's
+manifest is what the programs that depend on it read: raising a minimum there
+is how a fix reaches them. A `rev` that names a branch moves to the branch's
+head. A project pinned to a toolchain older than 0.5 has `khora update`
+refused, since there `update` meant the toolchain's own update; move the pin
+to update its dependencies. **Updating is not approving**: a dependency already in `khora.lock`
+whose new version [reaches more](#what-each-dependency-reaches) is refused,
+and the refusal gives the `khora approve` to run.
 
 `khora why <package>` explains what pulled something in, `khora graph` draws
-the whole thing, and `khora tree` shows each package with [what it
-reaches](#what-each-dependency-reaches).
+the whole thing, and `khora tree` shows each package, its version, and [what
+it reaches](#what-each-dependency-reaches).
 
 ### The lockfile
 
-Resolution writes `khora.lock`, and a locked build never asks the network
-again:
+Resolution writes `khora.lock`:
 
 ```toml
+version = 2
+
 [[package]]
-name = "postgres"
+name = "colors"
+version = "1.4.0"
 source = "git"
-url = "https://github.com/codyspate/khoralang"
-rev = "v0.4.0"
+url = "https://github.com/someone/colors"
 revision = "0fcf6d65a2cf8c1b1636da586ed47839152c315c"
-path = "packages/postgres"
 checksum = "001bf5bf28448ba94bd6c08d2a8a3c55535692be5c61113fbfd94df74ff1ff55"
+reach = []
 ```
+
+**A lockfile that still meets every requirement is used as it is**: no tag is
+listed, and nothing is fetched while the package store holds what it names. On
+a machine whose store does not hold it yet (a fresh clone, a CI runner), the
+commits the lockfile records are fetched by id and checked against its
+checksums, so `--locked` works there too. When a requirement is raised or a
+dependency is added, versions are selected again, and the versions the
+lockfile records are kept as floors, so nothing moves down unless a
+requirement moved away from it.
+
+**A moved tag stops the resolution.** If a tag the lockfile recorded now
+points at another commit, a build from the lockfile keeps using the recorded
+commit; a resolution that reads the tag again stops, names both commits, and
+says how to accept the new one.
 
 A branch name resolves to the commit it pointed at, and the commit is what is
 recorded. That makes a lockfile reproducible after resolution, but `rev = "main"`
-may already select an incompatible package when first added. Use a release tag
-matching the project's toolchain pin for packages in Khora's repository.
+may already select an incompatible package when first added.
 
 **`rev` records what the manifest asked for, and the commit answers only that.**
 Change `rev` in `khora.toml` and the next build resolves it again, records the
@@ -221,6 +307,19 @@ the repository cannot be asked.
 arrived and compares it against the lockfile. If the same commit id ever
 produces different bytes, the build stops and says so rather than compiling
 what turned up.
+
+**`--offline`** (or `KHORA_OFFLINE=1`) resolves without the network: version
+tags from the listings an earlier resolution kept, commits from the package
+store. With a lockfile that needs nothing new, a build is offline anyway; with
+no lockfile, `--offline` works when this machine has resolved the same
+requirements before, and otherwise says what is missing. When a repository
+cannot be reached without `--offline`, the last listing of its tags is used,
+with a warning.
+
+The lockfile format is `version = 2`. Format 1, written by Khora 0.4, still
+reads, and the next resolution writes it as format 2 with nothing dropped; a
+toolchain that reads only format 1 refuses format 2 rather than reading it
+and losing the versions and reach it does not know.
 
 Commit the lockfile for applications and anywhere else reproducible builds
 matter, and review a lockfile change like any other dependency change.
@@ -309,8 +408,11 @@ approved: growth is refused, and under `--locked` the entry itself is an
 error. Under `--locked` nothing is written, and growth is still refused.
 
 A git dependency's `rev` that names a branch keeps the commit the lockfile
-pins, however far the branch has moved, until the `rev` is edited or the
-entry is removed from `khora.lock`. When the repository cannot be asked what
+pins, however far the branch has moved, until `khora update` moves it, the
+`rev` is edited, or the entry is removed from `khora.lock`. A `rev` naming a
+tag is not moved by `khora update`: if the tag now names another commit than
+the one recorded, the update stops and names both. When the
+repository cannot be asked what
 an entry's `rev` names -- offline, or moved -- the build uses the pinned
 commit from the package store and says so in one line.
 
@@ -366,6 +468,20 @@ unfinished experiment, because it happened to sit in a repository you fetched.
 A path dependency is a directory you already chose to point at, usually inside
 your own workspace, and refusing it would only mean editing a manifest you
 control to say what you have already said by writing the path.
+
+**Releasing a version is tagging it.** Commit with `version` in `[package]`
+set to the release, then tag that commit `v<version>` (`<subdir>/v<version>`
+for a package in a subdirectory) and push the tag:
+
+```bash
+git tag -a packages/shapes/v0.3.0 -m "shapes 0.3.0"
+git push origin packages/shapes/v0.3.0
+```
+
+The tag and the manifest have to agree: a resolution that finds a tag whose
+commit's `khora.toml` says another version refuses it. A published tag is not
+moved; a dependent whose lockfile recorded the old commit has its next
+resolution stopped, by design. Release a new version instead.
 
 ### Writing a library
 

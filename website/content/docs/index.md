@@ -19,8 +19,8 @@ practice, stated here so nobody has to discover it:
 - Recent bug-hunting sessions still turn up **silent-wrongness bugs**, most
   recently in trait dispatch and structured concurrency. That is the specific
   reason 1.0 has not been called.
-- There is **no public package registry** yet; dependencies are paths and
-  pinned git revisions.
+- There is **no package index** to search yet; dependencies are paths, git
+  revisions, and versions tagged in git repositories.
 - Structured concurrency is the least finished part of the language.
   `timeout`, `race` and `Select` stop work only at its next cancellation
   point, and there is no bounded parallel map. [Known

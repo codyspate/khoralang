@@ -1529,10 +1529,9 @@ pub struct Toolchain {
 
 /// One entry of the `[dependencies]` table.
 ///
-/// Exactly one of `version` and `path` says where the package comes from. A
-/// `path` is resolved relative to the manifest, and needs no version because
-/// the source is right there; a `version` is resolved through the registry,
-/// which does not exist until phase 10.
+/// Either `path`, a directory relative to the manifest, or `git` with one of
+/// `rev` (a commit, tag or branch) or `version` (a requirement resolved
+/// against the repository's version tags).
 ///
 /// **`std` is not among these.** The standard library is found beside the
 /// compiler, the way `rustc` finds its sysroot, so a program that has never
@@ -1540,9 +1539,20 @@ pub struct Toolchain {
 /// package repeats and no package can get wrong.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Dependency {
-    /// The requested version, for a package from the registry.
+    /// A version requirement on a `git` dependency, resolved against the
+    /// repository's `v<semver>` tags (`<subdir>/v<semver>` for a package in a
+    /// subdirectory). Checked when the manifest is read: see
+    /// [`crate::Requirement`].
     #[serde(default)]
     pub version: Option<String>,
+    /// Reserved: a dependency named differently from the package it is.
+    ///
+    /// Read only to be refused. Two majors of one package under two names
+    /// would need the compiler to mount a package's module tree under a root
+    /// other than its own name, which it cannot; a manifest that wrote it
+    /// and had it ignored would build the other name's package.
+    #[serde(default)]
+    pub package: Option<String>,
     /// Where the package is, relative to this manifest.
     #[serde(default)]
     pub path: Option<String>,

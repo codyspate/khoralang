@@ -504,7 +504,8 @@ pub fn main() -> Int { Option::unwrap_or(Option::Some(41), 0) + 1 }
     assert!(out.status.success(), "no manifest, and `std` is still there:\n{text}");
 }
 
-/// A version needs a registry, which does not exist. Saying so beats resolving
+/// A version is a tag in a repository, so a `version` with no `git` is
+/// refused, and the message says what is missing. Saying so beats resolving
 /// to nothing and failing somewhere further along.
 #[test]
 fn a_version_dependency_says_what_is_missing() {
@@ -533,7 +534,7 @@ version = \"0.1.0\"
         + &String::from_utf8_lossy(&out.stderr);
 
     assert!(!out.status.success(), "{text}");
-    assert!(text.contains("registry"), "expected the missing registry to be named:\n{text}");
+    assert!(text.contains("has a `version` and no `git`"), "expected the missing repository to be named:\n{text}");
 }
 
 /// The manifest audit reaches a person.

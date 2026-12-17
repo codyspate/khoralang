@@ -198,6 +198,43 @@ fn a_build_hands_over_to_the_pinned_toolchain() {
     assert!(output.contains("no errors"), "{output}");
 }
 
+/// **A dependency `khora update` is not handed to a toolchain older than
+/// 0.5**, where `update` is the toolchain's own update: asking for newer
+/// dependencies would install the newest Khora and make it the machine's
+/// default. It is refused before any handover, installed pin or not, and
+/// the refusal names both ways forward.
+///
+/// The pinned "0.3.0" is this very executable, linked under that name, so
+/// without the refusal the handover would run it and the update would
+/// succeed. A build in the same project is still handed over, and a pin of
+/// 0.5 or later still takes `update`.
+#[test]
+fn a_dependency_update_is_not_handed_to_a_toolchain_where_update_meant_the_toolchain() {
+    let w = world(Some("0.3.0"));
+    link(&w, "0.3.0");
+    for args in [&["update"][..], &["update", "colors"][..]] {
+        let (ok, output) = khora(&w, &w.project, args);
+        assert!(!ok, "{args:?} was handed to 0.3.0:\n{output}");
+        assert!(
+            output.contains("this project pins khora 0.3.0, where `update` updated the toolchain")
+                && output.contains("`khora toolchain update`")
+                && output.contains("move the pin to 0.5"),
+            "{output}"
+        );
+    }
+    let (ok, output) = khora(&w, &w.project, &["check", "src/main.kh"]);
+    assert!(ok && output.contains("no errors"), "a build is still handed over: {output}");
+
+    let missing = world(Some("0.4.0-rc.2"));
+    let (ok, output) = khora(&missing, &missing.project, &["update"]);
+    assert!(!ok && output.contains("pins khora 0.4.0-rc.2, where `update`"), "{output}");
+
+    let newer = world(Some("0.99.0"));
+    link(&newer, "0.99.0");
+    let (ok, output) = khora(&newer, &newer.project, &["update"]);
+    assert!(ok, "0.99.0 has the dependency update: {output}");
+}
+
 /// The situation the feature exists for is also the one it could make
 /// unrecoverable: standing in a project whose pinned version is missing, unable
 /// to run the command that installs it.

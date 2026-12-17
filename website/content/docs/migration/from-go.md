@@ -213,7 +213,12 @@ and a small number of runtime concepts visible in application code. `khora fmt`
 is `gofmt`'s idea — canonical formatting, not a style argument — and `khora
 test .` compiles and runs the package's tests one fiber each.
 
-The thing that is genuinely missing rather than different: there is no package
-registry, so a dependency is a `git` URL, and `khora install` fetches and locks
-what `khora.toml` declares. [Modules and packages](/docs/reference/modules-and-packages/)
+There is no package registry server, which is Go's own arrangement: a
+dependency is a `git` URL, a version is a tag (`v1.2.3`, or
+`packages/shapes/v1.2.3` in a subdirectory, as Go tags a module in one), and
+the version built is the highest minimum anybody asks for, which is Go's
+Minimal Version Selection. `khora install` adds a dependency, `khora update`
+raises one, and `khora.lock` records the commits, since Khora has no checksum
+database to ask. A new major that has to sit beside its old one is published
+under a new package name, where Go adds `/v2` to the module path. [Modules and packages](/docs/reference/modules-and-packages/)
 is the page for that.

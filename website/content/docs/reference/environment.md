@@ -136,6 +136,16 @@ Refuse to change the lockfile — resolve exactly what it pins, and fail rather 
 
 The `--locked` flag does the same thing for one command. Setting the variable is for CI, where every command in the job should behave that way and adding a flag to each is how one gets forgotten.
 
+### `KHORA_OFFLINE`
+
+Resolve dependencies without the network: version tags come from the listings an earlier resolution cached, and commits from the package store. A dependency that needs something neither has is an error naming it, not a download.
+
+**Default:** unset, and a resolve may ask each dependency's repository for its tags and fetch commits it doesn't have.
+
+**Values:** any value except `0` turns it on; `KHORA_OFFLINE=0` and unset leave it off.
+
+The global `--offline` flag does the same thing for one command.
+
 ### `KHORA_RELEASE_REPO`
 
 Where `khora toolchain install` looks for releases.

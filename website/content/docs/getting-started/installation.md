@@ -217,7 +217,7 @@ The installer checks for a usable linker and tells you if one is missing.
 Use `khora` itself to install and switch compiler versions:
 
 ```bash
-khora update                      # install the newest release and use it
+khora toolchain update            # install the newest release and use it
 khora toolchain install 0.4.0     # install a particular release
 khora toolchain default 0.1.0     # select an installed release as the default
 khora toolchain list              # list installed toolchains
@@ -225,6 +225,15 @@ khora toolchain which             # show the version selected here and why
 ```
 
 Updating does not remove the version it replaces, so rolling back is a toolchain selection rather than a reinstall.
+
+`khora update` on its own updates a project's dependencies, not the toolchain;
+see [adding and updating](/docs/reference/modules-and-packages/#adding-and-updating).
+Run with `--pre`, or outside any project, it updates the toolchain and
+prints a note naming `khora toolchain update`. In a project pinned to a
+toolchain older than 0.5, where `update` meant the toolchain's update,
+`khora update` is refused rather than handed to that toolchain: run
+`khora toolchain update`, or move the pin to 0.5 or later to update
+dependencies.
 
 ## Pin a project to a compiler version
 
@@ -301,7 +310,7 @@ After a Khora toolchain is installed, the normal toolchain commands can also inc
 
 ```bash
 khora toolchain install --pre
-khora update --pre
+khora toolchain update --pre
 ```
 
 `--pre` means prereleases are eligible; it does not prevent the tool from selecting a newer stable release. Release candidates have their own immutable version numbers such as `0.2.0-rc.1` and are not promoted in place.

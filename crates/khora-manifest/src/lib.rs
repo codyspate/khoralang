@@ -51,6 +51,7 @@ mod error;
 pub(crate) mod inherit;
 mod model;
 mod policy;
+pub mod requirement;
 mod semver;
 mod warning;
 mod workspace;
@@ -60,6 +61,7 @@ pub use crate::error::{Location, ManifestError};
 pub use crate::model::{
     Build, Category, Default_, Dependency, Fmt, FsGrants, IndentStyle, Lint, LintLevel, Lints, Manifest, Package, Permissions, Policy, Task, Toolchain, WorkspacePackage, granted_host, granted_listen, granted_name, granted_path,
 };
+pub use crate::requirement::Requirement;
 pub use crate::semver::Version;
 
 /// A canonical path without Windows' `\\?\` prefix.
@@ -288,8 +290,64 @@ impl Manifest {
             }
         }
 
+        for (name, dependency) in &manifest.dependencies {
+            check_dependency(name, dependency)?;
+        }
+
         // Second read: the typed one above cannot report what it ignored.
         let warnings = audit::unknown_keys(text)?;
         Ok(Parsed { manifest, warnings })
     }
+}
+
+/// Refuses a dependency entry that cannot mean what it says.
+///
+/// **What this prevents: a `version` resolved against the wrong thing, or not
+/// at all.** A version is a tag in a repository, so without `git` there is
+/// nothing to read tags from; beside `rev`, `tag` or `path` one of the two
+/// would be silently dropped. Here rather than in the resolver so that
+/// `check`, every build and the editor refuse it alike, before anything is
+/// fetched.
+fn check_dependency(name: &str, dependency: &crate::model::Dependency) -> Result<(), ManifestError> {
+    if dependency.package.is_some() {
+        return Err(ManifestError::invalid_value(
+            &format!("dependencies.{name}.package"),
+            "`package` is reserved, and naming a dependency differently from its package is \
+             not yet supported: a package's modules are imported under its own name. A new \
+             major that has to sit beside an old one is published under a new name"
+                .to_string(),
+        ));
+    }
+    let Some(text) = dependency.version.as_deref() else { return Ok(()) };
+    if dependency.git.is_none() {
+        return Err(ManifestError::invalid_value(
+            &format!("dependencies.{name}"),
+            format!(
+                "`{name}` has a `version` and no `git`. A version is a tag in a repository, so \
+                 the repository has to be named: `{name} = {{ git = \"<url>\", version = \
+                 \"{text}\" }}`"
+            ),
+        ));
+    }
+    let others: Vec<&str> = [
+        dependency.rev.is_some().then_some("`rev`"),
+        dependency.tag.is_some().then_some("`tag`"),
+        dependency.path.is_some().then_some("`path`"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !others.is_empty() {
+        return Err(ManifestError::invalid_value(
+            &format!("dependencies.{name}"),
+            format!(
+                "`{name}` gives `version` together with {}. A version already names a tag: \
+                 keep `version`, or drop it to pin a commit with `rev`",
+                others.join(" and ")
+            ),
+        ));
+    }
+    crate::requirement::Requirement::parse(text)
+        .map(|_| ())
+        .map_err(|why| ManifestError::invalid_value(&format!("dependencies.{name}.version"), why))
 }

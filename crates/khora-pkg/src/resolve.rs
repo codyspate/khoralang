@@ -4,19 +4,37 @@
 //! manifest, so a dependency's dependencies are found without anybody
 //! restating them.
 //!
-//! # What this deliberately does not do
+//! # Two kinds of git dependency
 //!
-//! **There is no version solving.** Every source names exactly one thing — a
-//! commit id, or a directory — so there is nothing to choose between. Two
-//! packages asking for different revisions of a third is therefore an error
-//! here rather than a resolution problem, and the error names both askers,
-//! which is the thing a person needs in order to fix it. When a registry
-//! arrives this is where the solver goes, and the diamond case is exactly what
-//! it will have to answer.
+//! **`rev` names one commit**, a commit id, a tag or a branch, and there is
+//! nothing to choose: two packages asking for different revisions of a third
+//! is an error naming both askers.
 //!
-//! **Nothing is fetched twice.** A package is keyed by name, and a second
-//! request for a name already resolved is checked for agreement rather than
-//! re-fetched.
+//! **`version` names a requirement**, and the version is chosen by Minimal
+//! Version Selection: for each package, the highest of the minimums anybody
+//! in the graph asked for, rounded up to the lowest tag that is accepted.
+//! Never the newest tag, so a release published tomorrow changes nothing
+//! until somebody raises a requirement, and the answer is a function of the
+//! manifests alone. Selection reads the manifest of every version anybody
+//! asked for, not only of the one finally chosen. One package name means one
+//! version per program: requirements on two lines (`1.x` and `2.x`) are an
+//! error naming who asked for which. [`crate::versions`] has the tags.
+//!
+//! # The lockfile first
+//!
+//! If every requirement reachable from the manifests is met by the version
+//! `khora.lock` records, that is the answer, with no tag listed: the reason
+//! an offline rebuild works, and the reason a release elsewhere changes
+//! nothing here. What the store lacks is fetched by the commit the lockfile
+//! records and checked against its hash, so a fresh machine builds a
+//! committed lockfile under `--locked` too; offline, a missing commit sends
+//! the resolution to selection, which says what is missing.
+//! Otherwise selection runs, with the locked versions as floors, so a
+//! re-resolution never quietly moves a package down.
+//!
+//! **Each commit is fetched once.** The walk that selects versions also
+//! acquires every `rev` dependency it passes, and the walk that builds the
+//! graph from the selection reads what the first one acquired.
 //!
 //! # One lock for a workspace
 //!
@@ -36,17 +54,18 @@
 //! What comes *back* is still only what the asking member reaches. The lock
 //! covers the workspace; the compilation does not.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use khora_manifest::Manifest;
+use khora_manifest::{Manifest, Requirement, Version};
 
 use crate::fetch;
 use crate::hash::ContentHash;
 use crate::lock::{self, Lockfile};
 use crate::source::Source;
 use crate::store::Store;
+use crate::versions::{self, Tag};
 
 /// One package, resolved to a directory on disk.
 #[derive(Debug, Clone)]
@@ -66,6 +85,9 @@ pub struct Resolved {
     /// The `rev` the manifest wrote, for a git package; `source` holds the
     /// commit it resolved to.
     pub requested: Option<String>,
+    /// The version a `version = "..."` requirement selected, for showing;
+    /// `source` holds its commit. `None` for a `rev` or `path` dependency.
+    pub version: Option<Version>,
     /// Whether the lockfile that was read had no entry for it: the first
     /// resolution, a dependency just added, or a new transitive one.
     ///
@@ -73,7 +95,8 @@ pub struct Resolved {
     /// nothing to compare what it reaches with, and has it written down and
     /// shown. One that was there is held to what was approved however it was
     /// resolved this time -- an edited `rev`, a parent that moved it, a new
-    /// `subdir` -- since choosing a version is not reading what it reaches.
+    /// `subdir`, `khora update` -- since choosing a version is not reading
+    /// what it reaches.
     pub new_to_lock: bool,
 }
 
@@ -122,12 +145,37 @@ impl Resolution {
     }
 }
 
+/// Which `rev` pins a resolution moves to the commit their `rev` names now.
+///
+/// **A branch keeps its pin** in every resolution but `khora update`'s: the
+/// commit a branch was at when it was locked is what the lockfile means by
+/// it, and the branch having moved since is not a request to move.
+#[derive(Debug, Clone, Copy)]
+pub enum Moving<'a> {
+    /// None: the lockfile's pins stand.
+    Nothing,
+    /// These packages, wherever they are in the graph.
+    These(&'a [String]),
+    /// Every `rev` dependency.
+    All,
+}
+
+impl Moving<'_> {
+    fn includes(&self, name: &str) -> bool {
+        match self {
+            Moving::Nothing => false,
+            Moving::These(names) => names.iter().any(|n| n == name),
+            Moving::All => true,
+        }
+    }
+}
+
 /// Resolves the dependencies of the manifest at `manifest_path`.
 ///
 /// `locked` refuses to change the lockfile, which is what CI wants: a build
 /// that would need a new resolution is a build whose lockfile was not committed.
 pub fn resolve(manifest_path: &Path, store: &Store, locked: bool) -> Result<Resolution> {
-    resolve_inner(manifest_path, store, locked, false)
+    resolve_inner(manifest_path, store, locked, false, Moving::Nothing)
 }
 
 /// Reads a locked graph using only packages already in the store.
@@ -135,7 +183,13 @@ pub fn resolve(manifest_path: &Path, store: &Store, locked: bool) -> Result<Reso
 /// A missing git checkout is an error, rather than a fetch that could stall an
 /// editor during startup. This never changes a lockfile or manifest.
 pub fn resolve_cached(manifest_path: &Path, store: &Store) -> Result<Resolution> {
-    resolve_inner(manifest_path, store, true, true)
+    resolve_inner(manifest_path, store, true, true, Moving::Nothing)
+}
+
+/// [`resolve`], moving the `rev` pins `moving` names to the commits their
+/// `rev` names now: what `khora update` does for a branch.
+pub fn resolve_moving(manifest_path: &Path, store: &Store, moving: Moving<'_>) -> Result<Resolution> {
+    resolve_inner(manifest_path, store, false, false, moving)
 }
 
 fn resolve_inner(
@@ -143,6 +197,7 @@ fn resolve_inner(
     store: &Store,
     locked: bool,
     cached: bool,
+    moving: Moving<'_>,
 ) -> Result<Resolution> {
     // **An empty parent is the working directory, not nowhere.**
     // `Path::new("khora.toml").parent()` is `Some("")` rather than `None`, so
@@ -159,33 +214,21 @@ fn resolve_inner(
     //
     // `workspace.rs`'s `absolute` has a long comment about the same trap one
     // file over, which is the argument for fixing it here rather than adding a
-    // third place that has to remember.
-    let root_dir = match manifest_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-
-    // The workspace this manifest belongs to, if it belongs to one. Being
-    // *under* a root is not being *in* it, which is the same rule inheritance
-    // uses: a directory the root does not list keeps its own lockfile.
-    let workspace = khora_manifest::enclosing(&root_dir)
-        .filter(|found| same(&found.root, &root_dir) || found.members.iter().any(|m| same(m, &root_dir)));
-
-    let lock_dir = workspace.as_ref().map_or_else(|| root_dir.clone(), |found| found.root.clone());
+    // third place that has to remember. `locate` has the fix.
+    let (root_dir, workspace, lock_dir) = locate(manifest_path);
     let lock_path = lock_dir.join(lock::LOCKFILE);
     let existing =
         if lock_path.is_file() { Lockfile::read(&lock_path)? } else { Lockfile::default() };
+    // **A lockfile in an older format is rewritten in this one**, so that an
+    // older toolchain refuses it rather than reading it and dropping what it
+    // does not know (`version`, `reach`) on its next write.
+    let older_format = lock_path.is_file() && existing.version < lock::FORMAT_VERSION;
 
     let root = read_manifest(manifest_path)?;
     let root_name = holder_name(&root, &root_dir);
+    let mut roots: Vec<Node> = vec![(root_name.clone(), root, root_dir.clone())];
 
-    let mut resolved: BTreeMap<String, Resolved> = BTreeMap::new();
-    let mut notes: Vec<String> = Vec::new();
-    let mut edges: BTreeMap<String, BTreeMap<String, ()>> = BTreeMap::new();
-    let mut queue: VecDeque<(String, Manifest, PathBuf)> =
-        VecDeque::from([(root_name.clone(), root, root_dir.clone())]);
-
-    // Every member seeds the queue, so the lock describes the workspace rather
+    // Every member seeds the walk, so the lock describes the workspace rather
     // than whichever member happened to be built.
     let mut stray_locks = Vec::new();
     if let Some(found) = &workspace {
@@ -205,55 +248,65 @@ fn resolve_inner(
                     found.root.display()
                 )
             })?;
-            queue.push_back((holder_name(&parsed, member), parsed, member.clone()));
+            roots.push((holder_name(&parsed, member), parsed, member.clone()));
         }
     }
 
+    let mut walk = Walk {
+        store,
+        existing: &existing,
+        locked,
+        cached,
+        moving,
+        notes: Vec::new(),
+        acquired: BTreeMap::new(),
+        tag_lists: BTreeMap::new(),
+    };
+    let picks = match walk.explore(&roots, Mode::FromLock)? {
+        Some(picks) => picks,
+        None if locked => bail!(
+            "khora.lock does not meet the manifests' version requirements (or a version it \
+             records is missing from the package store), and `--locked` says not to change \
+             it. Resolve without `--locked` and commit the result"
+        ),
+        None => walk.explore(&roots, Mode::Select)?.expect("selection always answers"),
+    };
+
+    // The graph, from the roots, through the selected versions only.
+    let mut resolved: BTreeMap<String, Resolved> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeMap<String, ()>> = BTreeMap::new();
+    let mut queue: VecDeque<Node> = roots.into_iter().collect();
     while let Some((holder, manifest, base)) = queue.pop_front() {
         for (name, dependency) in &manifest.dependencies {
-            let source = Source::of(name, dependency, &base)?;
             edges.entry(holder.clone()).or_default().insert(name.clone(), ());
+            let (package, child) = match dependency.version {
+                Some(_) => {
+                    let pick = picks.get(name).expect("every versioned dependency has a pick");
+                    (pick.resolved(name), Some(pick.visit.manifest.clone()))
+                }
+                None => {
+                    let source = Source::of(name, dependency, &base)?;
+                    walk.acquired.get(&(name.clone(), source)).cloned().expect("acquired while exploring")
+                }
+            };
 
             if let Some(before) = resolved.get_mut(name) {
-                if before.source != source {
+                if before.source != package.source {
                     bail!(
                         "`{name}` is asked for twice and differently:\n  \
                          {} wants {}\n  {holder} wants {}\n\
-                         There is no version solver yet, so the two have to agree",
+                         A name means one package in a program, so the two have to agree",
                         before.requested_by.join(", "),
-                        before.source,
-                        source
+                        described(before),
+                        described(&package)
                     );
                 }
                 before.requested_by.push(holder.clone());
                 continue;
             }
-
-            let package = acquire(name, &source, store, &existing, locked, cached, &mut notes)
-                .with_context(|| format!("resolving `{name}`, asked for by `{holder}`"))?;
-
-            // Its own manifest is what says what *it* needs.
-            let child = package.directory.join("khora.toml");
-            if child.is_file() {
-                let parsed = read_manifest(&child)?;
-                let Some(declared) = parsed.package() else {
-                    bail!(
-                        "`{holder}` asks for `{name}`, but {} is a workspace root rather \
-                         than a package. Point at one of its members with `subdir`",
-                        package.directory.display()
-                    );
-                };
-                if declared.name != *name {
-                    bail!(
-                        "`{holder}` asks for `{name}`, but the package at {} calls itself \
-                         `{}`. A dependency's name has to be the name it answers to",
-                        package.directory.display(),
-                        declared.name
-                    );
-                }
-                queue.push_back((name.clone(), parsed, package.directory.clone()));
+            if let Some(child) = child {
+                queue.push_back((name.clone(), child, package.directory.clone()));
             }
-
             resolved.insert(name.clone(), Resolved { requested_by: vec![holder.clone()], ..package });
         }
     }
@@ -268,6 +321,7 @@ fn resolve_inner(
             edges.get(name).cloned().unwrap_or_default(),
             &lock_dir,
         );
+        entry.version = package.version.as_ref().map(Version::to_string);
         // Reach is the reach pass's to change, after the program is read; a
         // resolution keeps what was approved.
         entry.reach = existing.get(name).and_then(|before| before.reach.clone());
@@ -279,15 +333,16 @@ fn resolve_inner(
         package.new_to_lock = existing.get(name).is_none();
     }
 
-    let mut before = existing;
+    let mut before = existing.clone();
     before.normalize();
-    let mut changed = before != lockfile;
+    let mut changed = before != lockfile || older_format;
 
     // **A lockfile from before `rev` was recorded is not out of date for
     // lacking it.** Recording it is a rewrite, and refusing that rewrite under
     // `--locked` would fail every CI build on a lockfile that still pins
     // exactly what the manifest asks for. So `--locked` compares as if the
     // new entries had no `rev` where the old ones had none, and leaves them so.
+    // An older format alone is no difference either: `--locked` writes nothing.
     if changed && locked {
         for entry in &mut lockfile.packages {
             if before.get(&entry.name).is_some_and(|old| old.rev.is_none()) {
@@ -315,7 +370,555 @@ fn resolve_inner(
     let packages =
         resolved.into_iter().filter(|(name, _)| wanted.contains(name)).map(|(_, p)| p).collect();
 
-    Ok(Resolution { packages, lockfile, changed, stray_locks, lock_path, notes })
+    Ok(Resolution { packages, lockfile, changed, stray_locks, lock_path, notes: walk.notes })
+}
+
+/// Where the lockfile governing the manifest at `manifest_path` is: beside
+/// it, or at the root of the workspace that lists it as a member.
+pub fn lock_path_for(manifest_path: &Path) -> PathBuf {
+    locate(manifest_path).2.join(lock::LOCKFILE)
+}
+
+/// The manifest's directory, the workspace it is in if one lists it, and the
+/// directory of the lockfile that governs it.
+fn locate(manifest_path: &Path) -> (PathBuf, Option<khora_manifest::WorkspaceLayout>, PathBuf) {
+    let root_dir = match manifest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // The workspace this manifest belongs to, if it belongs to one. Being
+    // *under* a root is not being *in* it, which is the same rule inheritance
+    // uses: a directory the root does not list keeps its own lockfile.
+    let workspace = khora_manifest::enclosing(&root_dir)
+        .filter(|found| same(&found.root, &root_dir) || found.members.iter().any(|m| same(m, &root_dir)));
+    let lock_dir = workspace.as_ref().map_or_else(|| root_dir.clone(), |found| found.root.clone());
+    (root_dir, workspace, lock_dir)
+}
+
+/// A package's source as an error message shows it: the version beside the
+/// commit when it has one.
+fn described(package: &Resolved) -> String {
+    match &package.version {
+        Some(version) => format!("{version} ({})", package.source),
+        None => package.source.to_string(),
+    }
+}
+
+/// A manifest to walk: who it is, as an asker is named, what it says, and
+/// the directory its relative paths are relative to.
+type Node = (String, Manifest, PathBuf);
+
+/// Who "asks" for a version the lockfile already holds.
+const FLOOR: &str = "khora.lock (the version already locked)";
+
+/// One `version = "..."` requirement, and who wrote it.
+#[derive(Debug, Clone)]
+struct Wanted {
+    name: String,
+    url: String,
+    subdir: Option<String>,
+    requirement: Requirement,
+    /// The package and version that asked, `shapes 0.2.0`, or a root's name.
+    asked_by: String,
+    /// The package and version that asked, when that is a version a
+    /// requirement chose; `None` for a root, a `rev` or `path` dependency,
+    /// and the lock's floor. Whether the asker is in the build decides
+    /// whether this can conflict with anything.
+    from: Option<(String, Version)>,
+}
+
+impl Wanted {
+    fn of(holder: &str, name: &str, dependency: &khora_manifest::Dependency) -> Result<Wanted> {
+        let text = dependency.version.as_deref().unwrap_or_default();
+        // The manifest was checked when it was read, so neither of these
+        // fails on one that loaded; each says where if it somehow does.
+        let requirement = Requirement::parse(text)
+            .map_err(|why| anyhow::anyhow!("`{name}`'s version in `{holder}`: {why}"))?;
+        let Some(url) = dependency.git.clone() else {
+            bail!("`{name}` (in `{holder}`) has a `version` and no `git`");
+        };
+        Ok(Wanted {
+            name: name.to_string(),
+            url,
+            subdir: dependency.subdir.clone(),
+            requirement,
+            asked_by: holder.to_string(),
+            from: None,
+        })
+    }
+
+    fn same_package(&self, other: &Wanted) -> bool {
+        self.url == other.url && self.subdir == other.subdir
+    }
+}
+
+/// One version whose manifest has been read.
+#[derive(Debug, Clone)]
+struct Visit {
+    tag: Tag,
+    checksum: ContentHash,
+    directory: PathBuf,
+    manifest: Manifest,
+}
+
+/// One package's selected version, already in the store.
+#[derive(Debug, Clone)]
+struct Pick {
+    url: String,
+    subdir: Option<String>,
+    visit: Visit,
+}
+
+impl Pick {
+    fn resolved(&self, name: &str) -> Resolved {
+        Resolved {
+            name: name.to_string(),
+            source: Source::Git {
+                url: self.url.clone(),
+                rev: self.visit.tag.commit.clone(),
+                subdir: self.subdir.clone(),
+            },
+            directory: self.visit.directory.clone(),
+            checksum: Some(self.visit.checksum.clone()),
+            requested_by: Vec::new(),
+            requested: None,
+            version: Some(self.visit.tag.version.clone()),
+            new_to_lock: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Every version from the lockfile, or `None`.
+    FromLock,
+    /// Minimal Version Selection, the lockfile's versions as floors.
+    Select,
+}
+
+/// What one resolution has acquired, shared by its walks.
+struct Walk<'a> {
+    store: &'a Store,
+    existing: &'a Lockfile,
+    locked: bool,
+    cached: bool,
+    moving: Moving<'a>,
+    notes: Vec<String>,
+    /// Every `rev` or `path` dependency acquired, by name and source as the
+    /// manifest wrote it, with its manifest: so no walk acquires one twice.
+    acquired: BTreeMap<(String, Source), (Resolved, Option<Manifest>)>,
+    /// Each repository's version tags, listed once per resolution.
+    tag_lists: BTreeMap<(String, Option<String>), Vec<Tag>>,
+}
+
+impl Walk<'_> {
+    /// Walks the graph from `roots`, choosing a version for every `version`
+    /// dependency, and acquiring every other one on the way.
+    ///
+    /// `None` only from [`Mode::FromLock`]: some requirement is not met by
+    /// what the lockfile records, or a version it records is not in the store
+    /// and cannot be fetched now (offline, or the editor's cached read).
+    fn explore(&mut self, roots: &[Node], mode: Mode) -> Result<Option<BTreeMap<String, Pick>>> {
+        let mut wanted: Vec<Wanted> = Vec::new();
+        // Each (package, version) whose manifest has been read. Selection
+        // reads the requirements of every version anybody asked for.
+        let mut visited: BTreeMap<(String, String), Visit> = BTreeMap::new();
+        let mut walked: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut floored: BTreeSet<String> = BTreeSet::new();
+        // Which walked manifest is which chosen version: `a 1.2.0` -> (a, 1.2.0).
+        let mut versions_of: BTreeMap<String, (String, Version)> = BTreeMap::new();
+        let mut queue: VecDeque<Node> = roots.iter().cloned().collect();
+
+        loop {
+            while let Some((holder, manifest, base)) = queue.pop_front() {
+                for (name, dependency) in &manifest.dependencies {
+                    if dependency.version.is_some() {
+                        let mut want = Wanted::of(&holder, name, dependency)?;
+                        want.from = versions_of.get(&holder).cloned();
+                        let visit = match mode {
+                            Mode::FromLock => match self.locked_visit(&want)? {
+                                Some(visit) => visit,
+                                None => return Ok(None),
+                            },
+                            Mode::Select => self.visit(&want)?,
+                        };
+                        note_visit(&want.name, visit, &mut visited, &mut queue, &mut versions_of);
+                        wanted.push(want);
+                        continue;
+                    }
+                    let source = Source::of(name, dependency, &base)?;
+                    let (package, child) = self
+                        .acquire_once(name, &source, &holder)
+                        .with_context(|| format!("resolving `{name}`, asked for by `{holder}`"))?;
+                    if let Some(child) = child {
+                        if walked.insert(package.directory.clone()) {
+                            queue.push_back((name.clone(), child, package.directory));
+                        }
+                    }
+                }
+            }
+            if mode == Mode::FromLock {
+                break;
+            }
+
+            // The lock's versions are floors: a re-resolution keeps what was
+            // locked unless a requirement moved it up, or moved away from it.
+            let mut more = Vec::new();
+            for entry in &self.existing.packages {
+                let Some(version) = entry.version.as_deref().and_then(|t| Version::parse(t).ok()) else {
+                    continue;
+                };
+                if floored.contains(&entry.name) {
+                    continue;
+                }
+                let asks: Vec<&Wanted> = wanted
+                    .iter()
+                    .filter(|w| {
+                        w.name == entry.name
+                            && entry.url.as_deref() == Some(w.url.as_str())
+                            && entry.path == w.subdir
+                    })
+                    .collect();
+                if asks.is_empty() || !asks.iter().all(|w| w.requirement.accepts(&version)) {
+                    continue;
+                }
+                floored.insert(entry.name.clone());
+                let requirement = Requirement::parse(&format!("={version}"))
+                    .map_err(|why| anyhow::anyhow!("the locked version of `{}`: {why}", entry.name))?;
+                more.push(Wanted { requirement, asked_by: FLOOR.to_string(), from: None, ..asks[0].clone() });
+            }
+            for want in more {
+                let visit = self.visit(&want)?;
+                note_visit(&want.name, visit, &mut visited, &mut queue, &mut versions_of);
+                wanted.push(want);
+            }
+            if queue.is_empty() {
+                break;
+            }
+        }
+
+        match mode {
+            Mode::FromLock => {
+                let mut picks = BTreeMap::new();
+                for want in &wanted {
+                    // Every requirement on this name accepted the one locked
+                    // version, so there is exactly one visit of it.
+                    let found = visited.iter().find(|((name, _), _)| *name == want.name);
+                    if let (false, Some((_, visit))) = (picks.contains_key(&want.name), found) {
+                        let pick = Pick { url: want.url.clone(), subdir: want.subdir.clone(), visit: visit.clone() };
+                        picks.insert(want.name.clone(), pick);
+                    }
+                }
+                Ok(Some(picks))
+            }
+            Mode::Select => choose(&wanted, &visited, &self.tag_lists).map(Some),
+        }
+    }
+
+    /// The version the lockfile records for `want`, if it meets the
+    /// requirement and is in the store. Reads nothing from the network.
+    fn locked_visit(&self, want: &Wanted) -> Result<Option<Visit>> {
+        let Some(entry) = self.existing.get(&want.name) else { return Ok(None) };
+        if entry.url.as_deref() != Some(want.url.as_str()) || entry.path != want.subdir {
+            return Ok(None);
+        }
+        let Some(version) = entry.version.as_deref().and_then(|t| Version::parse(t).ok()) else {
+            return Ok(None);
+        };
+        if !want.requirement.accepts(&version) {
+            return Ok(None);
+        }
+        let (Some(commit), Some(sum)) = (entry.revision.clone(), entry.checksum.as_deref()) else {
+            return Ok(None);
+        };
+        let checksum = ContentHash::from_hex(sum);
+        // **A recorded commit the store lacks is fetched by its id**, and
+        // checked against the recorded hash: a fresh machine with a
+        // committed lockfile, `--locked` in CI. Listing the tags instead
+        // would ask again what the lockfile already answers. Offline, and in
+        // the editor's cached read, nothing is fetched.
+        let directory = if self.store.contains(&checksum) {
+            let directory = within(self.store.path_of(&checksum), want.subdir.as_deref());
+            published(&want.name, &directory)?;
+            directory
+        } else if self.cached || versions::offline() {
+            return Ok(None);
+        } else {
+            let (_, directory) = materialize(
+                &want.name,
+                &want.url,
+                &commit,
+                want.subdir.as_deref(),
+                self.store,
+                self.existing,
+                self.cached,
+            )
+            .with_context(|| format!("fetching `{}` {version}, the commit khora.lock records", want.name))?;
+            directory
+        };
+        let manifest = package_manifest(&want.asked_by, &want.name, &directory)?;
+        let name = format!("{}v{version}", versions::tag_prefix(want.subdir.as_deref()));
+        Ok(Some(Visit { tag: Tag { version, name, commit }, checksum, directory, manifest }))
+    }
+
+    /// Lists `want`'s tags, takes the lowest it accepts, and reads that
+    /// version's manifest.
+    fn visit(&mut self, want: &Wanted) -> Result<Visit> {
+        let key = (want.url.clone(), want.subdir.clone());
+        if !self.tag_lists.contains_key(&key) {
+            let cache_dir = self.store.root().with_file_name("tags");
+            let tags = versions::tags(&want.url, want.subdir.as_deref(), &cache_dir)
+                .with_context(|| format!("resolving `{}`, asked for by `{}`", want.name, want.asked_by))?;
+            self.tag_lists.insert(key.clone(), tags);
+        }
+        let tags = &self.tag_lists[&key];
+        let Some(tag) = versions::lowest_accepted(tags, &want.requirement).cloned() else {
+            let offered: Vec<String> = tags.iter().map(|t| t.version.to_string()).collect();
+            bail!(
+                "`{}` asks for `{}` {}, and {} has no such tag (looked for `{}v*`). It has: {}",
+                want.asked_by,
+                want.name,
+                want.requirement.describe(),
+                want.url,
+                versions::tag_prefix(want.subdir.as_deref()),
+                if offered.is_empty() { "no version tags at all".to_string() } else { offered.join(", ") }
+            );
+        };
+
+        // A moved tag: the lock says this version was another commit.
+        if let Some(entry) = self.existing.get(&want.name) {
+            if entry.url.as_deref() == Some(want.url.as_str())
+                && entry.version.as_deref() == Some(tag.version.to_string().as_str())
+                && entry.revision.as_deref().is_some_and(|locked| locked != tag.commit)
+            {
+                bail!(
+                    "`{}` {}: the tag `{}` in {} now points at {}, but khora.lock recorded {} for \
+                     that version.\nSomebody moved a published tag. Builds from the lockfile keep \
+                     using the recorded commit; this resolution stops rather than choose between \
+                     them. Ask the maintainer why the tag moved. To accept the new commit, delete \
+                     `{}`'s entry from khora.lock and resolve again",
+                    want.name,
+                    tag.version,
+                    tag.name,
+                    want.url,
+                    tag.commit,
+                    entry.revision.as_deref().unwrap_or_default(),
+                    want.name
+                );
+            }
+        }
+
+        let (checksum, directory) = materialize(
+            &want.name,
+            &want.url,
+            &tag.commit,
+            want.subdir.as_deref(),
+            self.store,
+            self.existing,
+            self.cached,
+        )
+        .with_context(|| format!("fetching `{}` {} ({})", want.name, tag.version, tag.name))?;
+        let manifest = package_manifest(&want.asked_by, &want.name, &directory)?;
+        // The tag names a version, and the manifest at that commit has to
+        // agree, or the version recorded is not the one built.
+        let declared = manifest.package().map(|p| p.version.clone()).unwrap_or_default();
+        if Version::parse(&declared).map(|v| v.cmp(&tag.version)) != Ok(std::cmp::Ordering::Equal) {
+            bail!(
+                "the tag `{}` in {} points at a commit whose khora.toml says version `{declared}`. \
+                 A version tag and the version it tags have to agree, or the version recorded is \
+                 not the one built; ask the maintainer to tag the right commit",
+                tag.name,
+                want.url,
+            );
+        }
+        Ok(Visit { tag, checksum, directory, manifest })
+    }
+
+    /// [`acquire`], once per name and source in a resolution.
+    fn acquire_once(&mut self, name: &str, source: &Source, holder: &str) -> Result<(Resolved, Option<Manifest>)> {
+        let key = (name.to_string(), source.clone());
+        if let Some(found) = self.acquired.get(&key) {
+            return Ok(found.clone());
+        }
+        let package =
+            acquire(name, source, self.store, self.existing, self.locked, self.cached, self.moving, &mut self.notes)?;
+        let child = if package.directory.join("khora.toml").is_file() {
+            Some(package_manifest(holder, name, &package.directory)?)
+        } else {
+            None
+        };
+        self.acquired.insert(key, (package.clone(), child.clone()));
+        Ok((package, child))
+    }
+}
+
+/// Records a version read, and queues its manifest the first time.
+fn note_visit(
+    name: &str,
+    visit: Visit,
+    visited: &mut BTreeMap<(String, String), Visit>,
+    queue: &mut VecDeque<Node>,
+    versions_of: &mut BTreeMap<String, (String, Version)>,
+) {
+    let key = (name.to_string(), visit.tag.version.to_string());
+    if let std::collections::btree_map::Entry::Vacant(slot) = visited.entry(key) {
+        let holder = format!("{name} {}", visit.tag.version);
+        versions_of.insert(holder.clone(), (name.to_string(), visit.tag.version.clone()));
+        queue.push_back((holder, visit.manifest.clone(), visit.directory.clone()));
+        slot.insert(visit);
+    }
+}
+
+/// For each package, the version Minimal Version Selection takes.
+///
+/// **Selection reads every version anybody asked for; conflicts only the
+/// versions in the build.** The highest minimum counts every requirement
+/// read, as Go's MVS does: a requirement of a version that is not chosen
+/// can only raise another package, never lower it. But whether two
+/// requirements disagree -- two lines, an `=` or a range bound -- is asked
+/// only of requirements written by a root, or by the chosen version of a
+/// package the build reaches. A version nobody builds does not get to
+/// refuse a program: `a = "1.0"` raised to a 1.2.0 by another package
+/// leaves a 1.0.0's wish for an older line of `c` out of it.
+fn choose(
+    wanted: &[Wanted],
+    visited: &BTreeMap<(String, String), Visit>,
+    tag_lists: &BTreeMap<(String, Option<String>), Vec<Tag>>,
+) -> Result<BTreeMap<String, Pick>> {
+    let mut by_name: BTreeMap<&str, Vec<&Wanted>> = BTreeMap::new();
+    for want in wanted {
+        by_name.entry(want.name.as_str()).or_default().push(want);
+    }
+
+    // The selection, from every requirement read.
+    let mut chosen: BTreeMap<&str, (&Wanted, Tag)> = BTreeMap::new();
+    for (name, asks) in &by_name {
+        let first = asks[0];
+        if let Some(other) = asks.iter().find(|w| !w.same_package(first)) {
+            let place = |w: &Wanted| {
+                format!("{}{}", w.url, w.subdir.as_deref().map(|s| format!(" ({s})")).unwrap_or_default())
+            };
+            bail!(
+                "`{name}` is asked for from two different places:\n  {} wants {}\n  {} wants {}\n\
+                 A name means one package in a program",
+                first.asked_by,
+                place(first),
+                other.asked_by,
+                place(other),
+            );
+        }
+        // A floor from the lock is not somebody asking, and never listed as
+        // one: it is not somebody to go and upgrade.
+        let people: Vec<&Wanted> = asks.iter().copied().filter(|w| w.asked_by != FLOOR).collect();
+        // A floor stands only where every person asking accepts it.
+        let counted = asks.iter().copied().filter(|w| {
+            w.asked_by != FLOOR || people.iter().all(|p| p.requirement.accepts(&w.requirement.minimum))
+        });
+        let highest = counted
+            .max_by(|a, b| a.requirement.minimum.cmp(&b.requirement.minimum))
+            .expect("at least one asker");
+        let tags = &tag_lists[&(highest.url.clone(), highest.subdir.clone())];
+        let tag = versions::lowest_accepted(tags, &highest.requirement).expect("visited, so it has a tag");
+        chosen.insert(name, (highest, tag.clone()));
+    }
+
+    // Which packages the build reaches, through chosen versions only.
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let before = reached.len();
+        for want in wanted.iter().filter(|w| w.asked_by != FLOOR) {
+            if asked_in_build(want, &reached, &chosen) {
+                reached.insert(want.name.as_str());
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+
+    let mut picks = BTreeMap::new();
+    for (name, asks) in by_name {
+        let (highest, tag) = &chosen[name];
+        let people: Vec<&Wanted> = asks
+            .iter()
+            .copied()
+            .filter(|w| w.asked_by != FLOOR && asked_in_build(w, &reached, &chosen))
+            .collect();
+
+        // Lines first: two of them is the conflict a person most needs
+        // explained, and it is known before any tag is compared.
+        let mut lines: BTreeMap<String, Vec<&Wanted>> = BTreeMap::new();
+        for want in &people {
+            if let Some(line) = want.requirement.line() {
+                lines.entry(line).or_default().push(want);
+            }
+        }
+        if lines.len() > 1 {
+            let mut text = format!("`{name}` is asked for on {} incompatible lines:\n", lines.len());
+            for want in lines.values().flatten() {
+                text.push_str(&format!("  {} wants {}\n", want.asked_by, want.requirement.describe()));
+            }
+            text.push_str(
+                "A program holds one version of each package, and versions on different lines \
+                 are not promised to be compatible. Move the askers onto one line: upgrade the \
+                 one that is behind, or ask its maintainer to.",
+            );
+            bail!(text);
+        }
+
+        if people.iter().any(|w| !w.requirement.accepts(&tag.version)) {
+            let mut text = format!(
+                "`{name}` has no version every asker accepts: the highest minimum is {}, and\n",
+                tag.version
+            );
+            for want in &people {
+                text.push_str(&format!("  {} wants {}\n", want.asked_by, want.requirement.describe()));
+            }
+            text.push_str(
+                "A program holds one version of each package, chosen as the highest minimum \
+                 anybody asked for. Change the requirement that stops short of it, or ask its \
+                 maintainer to.",
+            );
+            bail!(text);
+        }
+        let visit = visited[&(name.to_string(), tag.version.to_string())].clone();
+        picks.insert(name.to_string(), Pick { url: highest.url.clone(), subdir: highest.subdir.clone(), visit });
+    }
+    Ok(picks)
+}
+
+/// Whether `want` was written by a root, or by the chosen version of a
+/// package the build reaches.
+fn asked_in_build(want: &Wanted, reached: &BTreeSet<&str>, chosen: &BTreeMap<&str, (&Wanted, Tag)>) -> bool {
+    match &want.from {
+        None => true,
+        Some((asker, version)) => {
+            reached.contains(asker.as_str())
+                && chosen.get(asker.as_str()).is_some_and(|(_, tag)| tag.version == *version)
+        }
+    }
+}
+
+/// The manifest of the package `name` at `directory`, refusing a workspace
+/// root and a package that answers to another name.
+fn package_manifest(holder: &str, name: &str, directory: &Path) -> Result<Manifest> {
+    let parsed = read_manifest(&directory.join("khora.toml"))?;
+    let Some(declared) = parsed.package() else {
+        bail!(
+            "`{holder}` asks for `{name}`, but {} is a workspace root rather \
+             than a package. Point at one of its members with `subdir`",
+            directory.display()
+        );
+    };
+    if declared.name != *name {
+        bail!(
+            "`{holder}` asks for `{name}`, but the package at {} calls itself \
+             `{}`. A dependency's name has to be the name it answers to",
+            directory.display(),
+            declared.name
+        );
+    }
+    Ok(parsed)
 }
 
 /// The name a manifest goes by when saying who asked for a dependency.
@@ -358,7 +961,9 @@ fn same(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Gets one package's files onto disk, verifying anything the lockfile pins.
+/// Gets one `rev` or `path` package's files onto disk, verifying anything the
+/// lockfile pins.
+#[allow(clippy::too_many_arguments)]
 fn acquire(
     name: &str,
     source: &Source,
@@ -366,6 +971,7 @@ fn acquire(
     locked_to: &Lockfile,
     locked: bool,
     cached: bool,
+    moving: Moving<'_>,
     notes: &mut Vec<String>,
 ) -> Result<Resolved> {
     match source {
@@ -383,10 +989,12 @@ fn acquire(
                 checksum: None,
                 requested_by: Vec::new(),
                 requested: None,
+                version: None,
                 new_to_lock: false,
             })
         }
         Source::Git { url, rev, subdir } => {
+            let offline = versions::offline();
             // A lockfile's revision wins over the manifest's, which is the
             // whole point of having one: `rev = "main"` must keep meaning the
             // commit it meant when it was locked.
@@ -394,12 +1002,49 @@ fn acquire(
             // **But only for the `rev` it was locked for.** Taken by URL alone,
             // the pin also answered an edited `rev`, so `v0.1.0` changed to
             // `v0.2.0` resolved as unchanged and built v0.1.0.
+            //
+            // **Nor is a pin for a `version` one for a `rev`.** That entry
+            // answered a requirement, and taking it as an unrecorded `rev`'s
+            // pin built the version's commit for `rev = "main"`, and recorded
+            // it as what `main` names.
             let mut asked_for = Some(rev.clone());
-            let wanted = match (locked_to.pinned_revision(name, url), locked_to.requested(name)) {
+            let pinned = locked_to
+                .pinned_revision(name, url)
+                .filter(|_| locked_to.get(name).is_some_and(|entry| entry.version.is_none()));
+            let wanted = match (pinned, locked_to.requested(name)) {
+                // `khora update`: the commit the `rev` names now. **A branch
+                // moves; a tag or commit id that names another commit than the
+                // one recorded for it was moved by somebody**, and is refused
+                // as a moved version tag is, rather than shown as one more
+                // line of what the update changed.
+                _ if moving.includes(name) => {
+                    if offline {
+                        bail!(
+                            "`{name}` cannot be moved to what `rev = \"{rev}\"` names now while \
+                             offline: that needs {url}"
+                        );
+                    }
+                    let named = fetch::resolve_ref(url, rev)?;
+                    match (pinned, locked_to.requested(name)) {
+                        (Some(pinned), Some(asked)) if asked == rev && !named.branch && named.id != pinned => {
+                            bail!(
+                                "`{name}`: `rev = \"{rev}\"` in {url} now names {}, but khora.lock \
+                                 recorded {pinned} for it, and it is not a branch.\nSomebody moved \
+                                 a published tag. Builds from the lockfile keep using the recorded \
+                                 commit; `khora update` stops rather than choose between them. Ask \
+                                 the maintainer why the tag moved. To accept the new commit, delete \
+                                 `{name}`'s entry from khora.lock and resolve again",
+                                named.id
+                            )
+                        }
+                        _ => named.id,
+                    }
+                }
                 (Some(pinned), Some(asked)) if asked == rev => pinned.to_string(),
                 // A lockfile that did not record what its pin answered. The
-                // editor's cached read asks nobody, and keeps the pin.
-                (Some(pinned), None) if cached => pinned.to_string(),
+                // editor's cached read and an offline one ask nobody, and keep
+                // the pin.
+                (Some(pinned), None) if cached || offline => pinned.to_string(),
                 (Some(pinned), None) => match fetch::resolve_ref(url, rev) {
                     // **A branch keeps its pin**, as in 0.4: the commit it was
                     // at when locked is what the lockfile means by it, and
@@ -417,13 +1062,12 @@ fn acquire(
                         }
                         named.id
                     }
-                    // **Nobody to ask** -- offline, or the repository moved or
-                    // went away. The pin is what this lockfile has been
-                    // building, and the store may hold it: keep it, as 0.4
-                    // did, and leave `rev` unrecorded so that the next build
-                    // that can ask checks it. Said, because the build is
-                    // taking the lockfile's word for a `rev` it could not
-                    // check.
+                    // **Nobody to ask** -- the repository moved or went away.
+                    // The pin is what this lockfile has been building, and the
+                    // store may hold it: keep it, as 0.4 did, and leave `rev`
+                    // unrecorded so that the next build that can ask checks
+                    // it. Said, because the build is taking the lockfile's
+                    // word for a `rev` it could not check.
                     Err(_) => {
                         asked_for = None;
                         notes.push(format!(
@@ -440,80 +1084,89 @@ fn acquire(
                 (None, _) if locked => bail!(
                     "`{name}` is not in the lockfile and `--locked` says not to add it"
                 ),
+                (Some(_), Some(_)) | (None, _) if offline && !is_commit_id(rev) => bail!(
+                    "`{name}` asks for `rev = \"{rev}\"`, and which commit that names is a \
+                     question for {url}, which an offline resolution does not ask. Resolve \
+                     once with the network, or name a full commit id"
+                ),
                 (Some(_), Some(_)) | (None, _) => fetch::resolve_revision(url, rev)?,
             };
 
-            // Already in the store under a hash the lockfile pins? Then there
-            // is nothing to fetch, and this is the common case.
-            if let Some(pinned) = locked_to.pinned(name, &Source::Git {
-                url: url.clone(),
-                rev: wanted.clone(),
-                subdir: subdir.clone(),
-            }) {
-                if store.contains(&pinned) {
-                    let root = within(store.path_of(&pinned), subdir.as_deref());
-                    published(name, &root)?;
-                    return Ok(Resolved {
-                        name: name.to_string(),
-                        source: Source::Git {
-                            url: url.clone(),
-                            rev: wanted,
-                            subdir: subdir.clone(),
-                        },
-                        directory: root,
-                        checksum: Some(pinned),
-                        requested_by: Vec::new(),
-                        requested: asked_for,
-                        new_to_lock: false,
-                    });
-                }
-            }
-
-            if cached {
-                bail!("`{name}` is missing from the package store");
-            }
-            let staged = store.staging(name)?;
-
-            fetch::checkout(url, &wanted, &staged)?;
-            let (checksum, directory) = store.insert(&staged)?;
-
-            // The commit id says what the server claimed. This says what
-            // arrived. They disagreeing is the case the lockfile exists for.
-            if let Some(pinned) = locked_to.pinned(
-                name,
-                &Source::Git {
-                    url: url.clone(),
-                    rev: wanted.clone(),
-                    subdir: subdir.clone(),
-                },
-            ) {
-                if pinned != checksum {
-                    bail!(
-                        "`{name}` at {wanted} does not hash to what the lockfile records.\n  \
-                         locked:   {pinned}\n  arrived:  {checksum}\n\
-                         The same commit id produced different bytes, which should be \
-                         impossible. Do not build this until you know why"
-                    );
-                }
-            }
-
-            let root = within(directory, subdir.as_deref());
-            published(name, &root)?;
+            let (checksum, root) = materialize(name, url, &wanted, subdir.as_deref(), store, locked_to, cached)?;
             Ok(Resolved {
                 name: name.to_string(),
-                source: Source::Git {
-                    url: url.clone(),
-                    rev: wanted,
-                    subdir: subdir.clone(),
-                },
+                source: Source::Git { url: url.clone(), rev: wanted, subdir: subdir.clone() },
                 directory: root,
                 checksum: Some(checksum),
                 requested_by: Vec::new(),
                 requested: asked_for,
+                version: None,
                 new_to_lock: false,
             })
         }
     }
+}
+
+fn is_commit_id(rev: &str) -> bool {
+    rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Puts `commit` of `url` in the store unless it is there already, and
+/// returns its hash and the package's directory inside it.
+///
+/// **Found without a fetch** when the lockfile pins this commit to a hash the
+/// store holds, or when the store's commit index knows it. The second is what
+/// lets a resolution with no lockfile find, offline, what an earlier one
+/// fetched: the store is keyed by content, and a commit id says nothing about
+/// content until the commit has been fetched once.
+pub(crate) fn materialize(
+    name: &str,
+    url: &str,
+    commit: &str,
+    subdir: Option<&str>,
+    store: &Store,
+    locked_to: &Lockfile,
+    cached: bool,
+) -> Result<(ContentHash, PathBuf)> {
+    let source = Source::Git { url: url.to_string(), rev: commit.to_string(), subdir: subdir.map(str::to_string) };
+    let pinned = locked_to.pinned(name, &source);
+    let known = pinned.clone().or_else(|| store.recall(url, commit));
+    if let Some(hash) = known.filter(|hash| store.contains(hash)) {
+        let root = within(store.path_of(&hash), subdir);
+        published(name, &root)?;
+        return Ok((hash, root));
+    }
+
+    if cached {
+        bail!("`{name}` is missing from the package store");
+    }
+    if versions::offline() {
+        bail!(
+            "`{name}` at {commit} is not in the package store, and an offline resolution \
+             fetches nothing. Resolve once with the network"
+        );
+    }
+    let staged = store.staging(name)?;
+    fetch::checkout(url, commit, &staged)?;
+    let (checksum, directory) = store.insert(&staged)?;
+
+    // The commit id says what the server claimed. This says what arrived.
+    // They disagreeing is the case the lockfile exists for.
+    if let Some(pinned) = pinned {
+        if pinned != checksum {
+            bail!(
+                "`{name}` at {commit} does not hash to what the lockfile records.\n  \
+                 locked:   {pinned}\n  arrived:  {checksum}\n\
+                 The same commit id produced different bytes, which should be \
+                 impossible. Do not build this until you know why"
+            );
+        }
+    }
+    store.remember(url, commit, &checksum);
+
+    let root = within(directory, subdir);
+    published(name, &root)?;
+    Ok((checksum, root))
 }
 
 /// The manifest at `path`, read for what a resolution needs from it.
@@ -553,7 +1206,7 @@ fn within(checkout: std::path::PathBuf, subdir: Option<&str>) -> std::path::Path
 /// right shape there.
 ///
 /// A `path` dependency never reaches this. That is your own working copy.
-fn published(name: &str, root: &Path) -> Result<()> {
+pub(crate) fn published(name: &str, root: &Path) -> Result<()> {
     let manifest = root.join("khora.toml");
     if !manifest.is_file() {
         bail!(

@@ -41,7 +41,7 @@ There are no ranges. A range needs a resolver, and a resolver reintroduces the t
 
 **They are deliberately not reproducible.** They resolve when they are read, so the same commit builds under a different compiler the moment anything new is installed, and under a different one again on a colleague's machine. Write a version for a project you want built the same way twice; the channels are for testing against whatever you have.
 
-Both resolve against installed toolchains and never over the network. Asking a server which release is newest would put a request in front of every command, including the ones your editor makes while you type. `khora update` is what makes a new toolchain available; a channel only decides which of the ones already present to run.
+Both resolve against installed toolchains and never over the network. Asking a server which release is newest would put a request in front of every command, including the ones your editor makes while you type. `khora toolchain update` is what makes a new toolchain available; a channel only decides which of the ones already present to run.
 
 ### Where the pin is written
 
@@ -248,12 +248,44 @@ table.
 
 ```toml
 [dependencies]
-serde = { version = "1.2.0" }
+colors = { git = "https://example.com/colors.git", version = "1.2" }
 shared = { path = "../shared" }
 tools = { git = "https://example.com/tools.kh", tag = "v1.4.0", subdir = "core" }
 ```
 
-Exactly one of `version`, `path` and `git` says where a package comes from. A `path` is resolved relative to this manifest and needs no version, because the source is right there. A `git` dependency takes `rev` or `tag`, and `subdir` when the package is not at the repository root.
+A dependency comes from a `path` or from `git`. A `path` is resolved relative to this manifest and needs nothing else, because the source is right there. A `git` dependency takes exactly one of `version`, `rev` or `tag`, and `subdir` when the package is not at the repository root.
+
+**`version` is a requirement, resolved against the repository's version
+tags.** A package at the root of its repository is released as a tag
+`v1.2.3`; one in a subdirectory as `<subdir>/v1.2.3`, so
+`packages/postgres/v0.5.0`. The forms:
+
+| `version` | accepts |
+| --- | --- |
+| `"1.2"`, `"^1.2"` | 1.2.0 or a later release on the 1.x line |
+| `"0.5"` | 0.5.0 or a later 0.5.x; before 1.0, each minor is its own line |
+| `"1.3.0-rc.1"` | that pre-release, a later one of 1.3.0, or 1.3.0 and later 1.x |
+| `"=1.2.3"` | 1.2.3 only |
+| `">=0.5, <0.7"` | anything in the range, across lines |
+
+`~`, `*`, a range with no minimum and a strict `>` are refused, each with
+what to write instead, and so is a `+build` suffix. A pre-release is chosen
+only when a requirement names one of the same release. Tags with build
+metadata, and tags that are not `<prefix>v<version>`, are ignored.
+
+**The version chosen is the highest minimum anybody in the program asks
+for**, never the newest release (Minimal Version Selection). If `app` asks
+for `colors` 1.0 and a dependency of `app` asks for 1.1, `colors` 1.1.0 is
+built, even when 1.4.0 exists: a release published tomorrow changes nothing
+until somebody raises a requirement, which is what [`khora
+update`](/docs/reference/modules-and-packages/#versions) does. A program holds
+one version of each package, so requirements on two lines (`1.x` and `2.x`)
+are an error naming who asked for which; so is a version some asker's `=` or
+range does not accept.
+
+`version` together with `rev`, `tag` or `path` is refused, and so is a
+`version` with no `git`. `package = "..."`, naming a dependency differently
+from the package it is, is reserved and refused.
 
 **`std` and `khora` are not dependency names**, and neither is a dotted name
 that starts with one (`"std.net"`). A package owns the modules under its name,
@@ -261,18 +293,13 @@ that starts with one (`"std.net"`). A package owns the modules under its name,
 back for the toolchain; the manifest is refused when it loads, naming the
 entry.
 
-`khora.lock` records the exact source each dependency resolved to, and [what
+`khora.lock` records the exact source each dependency resolved to -- for a
+`version`, the version, its commit and the hash of its contents -- and [what
 each one's code
 reaches](/docs/reference/modules-and-packages/#what-each-dependency-reaches):
 the capabilities it names, raw sockets and `extern fn`. A build refuses a
 dependency that comes to reach more than the lockfile approved, until
 `khora approve` records it.
-
-**`version` has nothing to resolve against yet.** There is no public registry,
-so the key is accepted and reserved rather than usable; today a dependency comes
-from a `path` or a `git` URL. [Modules and
-packages](/docs/reference/modules-and-packages/#dependencies) is the same point
-from the other side.
 
 ## `[fmt]` — how `khora fmt` writes
 

@@ -39,6 +39,11 @@ use test_report::TestFormat;
     about = "The Khora language toolchain"
 )]
 struct Cli {
+    /// Resolve dependencies without the network: version tags from the
+    /// listings cached by an earlier resolution, commits from the package
+    /// store. `KHORA_OFFLINE=1` says the same.
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -258,15 +263,21 @@ enum Command {
     /// A git URL is the whole address; there is no registry to look a name up
     /// in. Over editing `khora.toml` by hand, this finds out the package's real
     /// name and whether it offers itself at all *before* writing the entry.
+    /// With neither `--version` nor `--rev`, the entry asks for the newest
+    /// release, the newest `v<version>` tag that is not a pre-release, as
+    /// its minimum.
     Install {
         /// The git URL of the repository holding the package.
         ///
         /// Left out, this fetches and locks whatever `khora.toml` already
         /// declares -- the thing to run after cloning a project.
         url: Option<String>,
-        /// The branch, tag or commit to depend on.
-        #[arg(long, default_value = "main")]
-        rev: String,
+        /// A version requirement: `"1.2"`, `"=1.2.3"`, `">=1.2, <1.5"`.
+        #[arg(long, value_name = "REQUIREMENT", conflicts_with = "rev")]
+        version: Option<String>,
+        /// A branch, tag or commit to depend on instead of a release.
+        #[arg(long)]
+        rev: Option<String>,
         /// Where in the repository the package is, if it is not the root.
         #[arg(long)]
         subdir: Option<String>,
@@ -433,14 +444,32 @@ enum Command {
         #[arg(long)]
         clear: bool,
     },
-    /// Get the newest Khora and make it the default.
+    /// Raise dependencies' version requirements to their newest releases.
     ///
-    /// `khora toolchain install` plus `khora toolchain default`, which is what
-    /// somebody wants almost every time. The version this replaces stays
-    /// installed, so going back is `khora toolchain default <old>`.
+    /// Each named dependency, or every one in `khora.toml`, is raised to the
+    /// newest release on the line it is on (the same major, or the same
+    /// `0.minor` before 1.0), the manifest is rewritten, and the dependencies
+    /// are resolved again. A newer release on another line is named, not
+    /// taken. A `rev` dependency on a branch moves to the branch's head.
+    ///
+    /// A dependency already in `khora.lock` that now reaches more than was
+    /// approved is refused until `khora approve`, as in a build: updating
+    /// is not approving.
+    ///
+    /// The toolchain's own update is `khora toolchain update`. Run with
+    /// `--pre`, or outside any project, this still updates the toolchain,
+    /// and says so.
     Update {
-        /// Consider release candidates too.
-        #[arg(long)]
+        /// The dependencies to update. Left out, every one the manifest
+        /// declares. A dependency of a dependency may be named too: the
+        /// manifest gains a requirement for it.
+        dependencies: Vec<String>,
+        /// The package or workspace whose dependencies these are.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// The toolchain's update, with release candidates: moved to `khora
+        /// toolchain update --pre`.
+        #[arg(long, hide = true)]
         pre: bool,
     },
 }
@@ -556,6 +585,16 @@ enum ToolchainCommand {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Get the newest Khora and make it the default.
+    ///
+    /// `khora toolchain install` plus `khora toolchain default`, which is what
+    /// somebody wants almost every time. The version this replaces stays
+    /// installed, so going back is `khora toolchain default <old>`.
+    Update {
+        /// Consider release candidates too.
+        #[arg(long)]
+        pre: bool,
+    },
 }
 
 /// Runs the command, and says what to exit with.
@@ -565,6 +604,9 @@ enum ToolchainCommand {
 /// and is mapped at the bottom; only the one that needs a number returns one.
 fn dispatch() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if cli.offline {
+        khora_pkg::set_offline(true);
+    }
     let worked = match cli.command {
         Command::Check { paths, since, fix } => check(&paths, since.as_deref(), fix),
         Command::Fmt { paths, check, since } => fmt(&paths, check, since.as_deref()),
@@ -609,8 +651,13 @@ fn dispatch() -> Result<ExitCode> {
             let (paths, out) = doc_targets(paths, out)?;
             doc(&paths, &out, check)
         }
-        Command::Install { url, rev, subdir, path } => {
-            install(url.as_deref(), &rev, subdir.as_deref(), &path).map(|()| true)
+        Command::Install { url, version, rev, subdir, path } => {
+            let asked = match (&version, &rev) {
+                (Some(version), _) => khora_pkg::Asked::Version(version),
+                (None, Some(rev)) => khora_pkg::Asked::Rev(rev),
+                (None, None) => khora_pkg::Asked::NewestRelease,
+            };
+            install(url.as_deref(), asked, subdir.as_deref(), &path).map(|()| true)
         }
         Command::Lsp { stdio: _ } => lsp().map(|()| true),
         Command::Mcp => mcp().map(|()| true),
@@ -645,7 +692,19 @@ fn dispatch() -> Result<ExitCode> {
             workspace_cmds::approve(&path, (!all).then_some(names.as_slice())).map(|()| true)
         }
         Command::Tree { path } => workspace_cmds::tree(&path).map(|()| true),
-        Command::Update { pre } => update(pre),
+        Command::Update { dependencies, path, pre } => {
+            if toolchain_update_spelled_old(&dependencies, &path, pre) {
+                eprintln!(
+                    "note: `khora update` updates a project's dependencies; the toolchain's own \
+                     update is `khora toolchain update{}`. This spelling updates the toolchain \
+                     when given `--pre` or run outside a project, for this release only.",
+                    if pre { " --pre" } else { "" }
+                );
+                toolchain_update(pre)
+            } else {
+                update_dependencies(&path, &dependencies).map(|()| true)
+            }
+        }
         Command::Test { path, filter, no_cache, format } => test(&path, filter.as_deref(), no_cache, format),
         Command::Bench { path, filter, no_cache } => bench(&path, filter.as_deref(), no_cache),
     }?;
@@ -1404,6 +1463,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
             }
             Ok(true)
         }
+        ToolchainCommand::Update { pre } => toolchain_update(pre),
         ToolchainCommand::Which { path } => {
             // Every half, and which one answered: "0.2.0 because this project
             // says so", "because the workspace above says so" and "because you
@@ -1488,12 +1548,12 @@ fn pins_here(path: &Path, manifest: &Path) -> bool {
     manifest.parent().is_some_and(|directory| real(&here) == real(directory))
 }
 
-/// `khora update`.
+/// `khora toolchain update`, and the old spelling `khora update`.
 ///
 /// The newest release, installed and made the default. The version it replaces
 /// is left on disk: an update that deletes the thing you were using is one you
 /// cannot undo at the moment you discover you need to.
-fn update(pre: bool) -> Result<bool> {
+fn toolchain_update(pre: bool) -> Result<bool> {
     let wanted = if pre {
         khora_toolchain::install::Wanted::Newest
     } else {
@@ -1583,15 +1643,20 @@ fn hand_over_if_pinned() {
     // missing, the pin would refuse to let the command that installs it run.
     // `which` would also report on the toolchain that answered rather than on
     // the decision being asked about.
-    // `khora update` is the other one, for the same reason: it is how a broken
-    // default gets replaced.
+    // `khora toolchain update`, and the old spelling `khora update` while it
+    // still means it, are the other ones, for the same reason: they are how a
+    // broken default gets replaced. `khora update` of a project's
+    // dependencies is project work and is handed over like a build: the
+    // pinned toolchain is the one that writes that project's lockfile --
+    // unless that toolchain is older than 0.5, where it is refused below.
     // `khora new` is the third: it runs *before* there is a project, so there
     // is nothing for it to be dispatched by, and the pin it is about to write
     // should be the version somebody chose to run.
-    if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("toolchain") | Some("update") | Some("new")
-    ) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Outside a project there is no pin to hand over to, so `--pre` is the
+    // only old spelling this has to recognize.
+    let toolchain_update = args.first().map(String::as_str) == Some("update") && args.iter().any(|a| a == "--pre");
+    if toolchain_update || matches!(args.first().map(String::as_str), Some("toolchain") | Some("new")) {
         return;
     }
 
@@ -1681,6 +1746,29 @@ fn hand_over_if_pinned() {
         &installed,
     );
 
+    // **A dependency `update` is never handed to a toolchain where `update`
+    // meant the toolchain's own update.** Handed to 0.4, a request for newer
+    // dependencies would install the newest Khora and make it this machine's
+    // default, with nothing said about why. `--pre` returned above, so
+    // `update` here is the dependency spelling. Refused for a pin that is not
+    // installed too: installing it would only lead here.
+    if args.first().map(String::as_str) == Some("update") {
+        let older = match &decision {
+            khora_toolchain::Decision::Proceed => None,
+            khora_toolchain::Decision::Handover(target) => Some(target.version.as_str()),
+            // A machine default that is missing runs this binary instead.
+            khora_toolchain::Decision::Missing { wanted, .. } => from_pin.then_some(wanted.as_str()),
+        };
+        if let Some(version) = older.filter(|version| update_meant_the_toolchain(version)) {
+            eprintln!(
+                "khora: this project pins khora {version}, where `update` updated the toolchain: \
+                 run `khora toolchain update` for that, or move the pin to 0.5 to update \
+                 dependencies"
+            );
+            std::process::exit(1);
+        }
+    }
+
     match decision {
         khora_toolchain::Decision::Proceed => {}
         khora_toolchain::Decision::Missing { wanted, .. } if !from_pin => {
@@ -1720,6 +1808,17 @@ fn hand_over_if_pinned() {
             }
         }
     }
+}
+
+/// Whether `version` predates the split of `khora update` into the
+/// dependencies' update and `khora toolchain update`.
+///
+/// A 0.5 pre-release counts as having the split: every 0.5 candidate is cut
+/// after it. A version that does not parse -- a toolchain linked under a
+/// name of somebody's own -- is taken as having it, which hands `update`
+/// over as before rather than refusing a toolchain nobody can describe.
+fn update_meant_the_toolchain(version: &str) -> bool {
+    khora_manifest::Version::parse(version).is_ok_and(|v| (v.major, v.minor) < (0, 5))
 }
 
 /// Runs the language server over stdin and stdout.
@@ -4487,6 +4586,96 @@ fn prune_empty(out: &Path) {
     }
 }
 
+/// Whether `khora update ...` is the toolchain's update in its old spelling.
+///
+/// `--pre` belongs only to the toolchain's update, and outside any project
+/// there are no dependencies to update. Anything else is the dependencies'.
+fn toolchain_update_spelled_old(dependencies: &[String], path: &Path, pre: bool) -> bool {
+    pre || (dependencies.is_empty() && nearest_manifest(path).is_none())
+}
+
+/// `khora update [<dependency>...]`: raise requirements, resolve again, and
+/// hold what each dependency reaches to what was approved.
+///
+/// **Updating is not approving.** A dependency already in `khora.lock` whose
+/// new version reaches more is refused exactly as a build refuses it, and the
+/// refusal names the `khora approve` to run; the manifest and the lockfile
+/// keep the new versions, so the next build refuses the same way until then.
+fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
+    let manifest_path = nearest_manifest(path).with_context(|| {
+        format!("no `khora.toml` in {} or any directory above it", path.display())
+    })?;
+    let store = khora_pkg::Store::open()?;
+    let lock_before = khora_pkg::lock_path_for(&manifest_path);
+    let before = khora_pkg::Lockfile::read(&lock_before).unwrap_or_default();
+
+    let updated = khora_pkg::update(&manifest_path, &store, names)?;
+    // `./khora.toml` reads as `khora.toml`: the file in the directory the
+    // command ran in.
+    let shown = |path: &Path| path.strip_prefix(".").unwrap_or(path).display().to_string();
+    for raised in &updated.raised {
+        match &raised.from {
+            Some(from) => println!("{}: version \"{from}\" -> \"{}\" in {}", raised.name, raised.to, shown(&raised.manifest)),
+            None => println!(
+                "{}: added version \"{}\" to {}, since it is a dependency of a dependency",
+                raised.name,
+                raised.to,
+                shown(&raised.manifest)
+            ),
+        }
+    }
+    for (name, newest) in &updated.newest_already {
+        println!("{name}: {newest} is the newest release its requirement's line has");
+    }
+    for elsewhere in &updated.other_lines {
+        println!(
+            "{}: {} is out, on another line; `khora update` stays on {}. Moving lines can break \
+             code: change the requirement to \"{}\" in khora.toml when ready",
+            elsewhere.name, elsewhere.newest, elsewhere.line, elsewhere.suggested
+        );
+    }
+
+    // A workspace root depends on nothing itself: each member is resolved,
+    // and held to its approvals, against the one lockfile.
+    let members = khora_manifest::read_workspace(&manifest_path).ok().flatten().map(|w| w.members).unwrap_or_default();
+    let manifests: Vec<PathBuf> = if members.is_empty() {
+        vec![manifest_path.clone()]
+    } else {
+        members.iter().map(|m| m.join("khora.toml")).collect()
+    };
+    let moving = if names.is_empty() { khora_pkg::Moving::All } else { khora_pkg::Moving::These(names) };
+    let mut lock_path = lock_before;
+    for manifest in &manifests {
+        let resolution = khora_pkg::resolve_moving(manifest, &store, moving)?;
+        for note in &resolution.notes {
+            note_once(note.clone());
+        }
+        lock_path = resolution.lock_path.clone();
+        let settled = khora_pkg::reach::settle(&resolution, khora_pkg::reach::Approval::Build { locked: false })?;
+        report_reach(&settled, &resolution.lock_path);
+    }
+
+    let after = khora_pkg::Lockfile::read(&lock_path).unwrap_or_default();
+    let mut moved = 0;
+    for entry in &after.packages {
+        let old = before.get(&entry.name);
+        let was = old.and_then(|o| o.version.clone().or_else(|| o.revision.as_ref().map(|r| r.chars().take(12).collect())));
+        let now = entry.version.clone().or_else(|| entry.revision.as_ref().map(|r| r.chars().take(12).collect()));
+        if was != now {
+            moved += 1;
+            match (was, now) {
+                (Some(was), Some(now)) => println!("  {} {was} -> {now}", entry.name),
+                (None, Some(now)) => println!("  {} {now} (new)", entry.name),
+                _ => {}
+            }
+        }
+    }
+    if moved == 0 {
+        println!("khora.lock is unchanged: every dependency is at the version its requirements select");
+    }
+    Ok(())
+}
+
 /// `khora install [url]` -- add a dependency, or fetch the declared ones.
 ///
 /// Two commands sharing a name, and they belong together: both end at "the
@@ -4497,7 +4686,7 @@ fn prune_empty(out: &Path) {
 /// there is nothing that could turn `postgres` into an address, and inventing
 /// a table of well-known names here would be a registry with none of the parts
 /// that make one trustworthy.
-fn install(url: Option<&str>, rev: &str, subdir: Option<&str>, path: &Path) -> Result<()> {
+fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>, path: &Path) -> Result<()> {
     let manifest_path = nearest_manifest(path).with_context(|| {
         format!(
             "no `khora.toml` in {} or any directory above it, and installing is about a \
@@ -4517,7 +4706,7 @@ fn install(url: Option<&str>, rev: &str, subdir: Option<&str>, path: &Path) -> R
                  add `--subdir <directory>`"
             );
         }
-        let done = khora_pkg::install(&manifest_path, url, rev, subdir, &store)?;
+        let done = khora_pkg::install(&manifest_path, url, asked, subdir, &store)?;
         let verb = done.outcome.verb();
         println!(
             "{verb} {} {} in {}",
@@ -4525,7 +4714,10 @@ fn install(url: Option<&str>, rev: &str, subdir: Option<&str>, path: &Path) -> R
             done.version,
             manifest_path.display()
         );
-        println!("  {url} at {}", done.revision);
+        match &done.requirement {
+            Some(requirement) => println!("  {url}, version \"{requirement}\""),
+            None => println!("  {url} at {}", done.revision),
+        }
         println!("  import {}::...", done.name);
     }
 

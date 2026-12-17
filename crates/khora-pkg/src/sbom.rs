@@ -235,6 +235,7 @@ mod tests {
 
     fn git(name: &str, revision: &str, deps: &[&str]) -> LockedPackage {
         LockedPackage {
+            version: None,
             name: name.to_string(),
             source: "git".to_string(),
             url: Some(format!("https://example.invalid/{name}.git")),
@@ -300,6 +301,7 @@ mod tests {
     #[test]
     fn a_path_package_says_it_is_unpinned() {
         let package = LockedPackage {
+            version: None,
             name: "local".to_string(),
             source: "path".to_string(),
             url: None,

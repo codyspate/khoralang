@@ -101,13 +101,29 @@ pub struct Lockfile {
 }
 
 /// The version this toolchain writes.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// **2: `version` and `reach` on an entry.** Both are read by a toolchain
+/// that knows format 1 and dropped on its next write -- the floors a
+/// re-resolution keeps, and the reach a build holds a dependency to -- so a
+/// lockfile that has them says 2, and that toolchain refuses it rather than
+/// losing them. Format 1 still reads, and is written as 2 by the next
+/// resolution, with nothing it held dropped.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// One resolved package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedPackage {
     /// The name its own manifest declares, not the one that asked for it.
     pub name: String,
+    /// The version a `version = "..."` requirement selected, read from the
+    /// tag it was resolved through. Absent for a `rev` or `path` dependency.
+    ///
+    /// **What this prevents: a re-resolution quietly moving a package down.**
+    /// Recorded versions are floors when the graph changes and selection
+    /// runs again, and the reason a lockfile that still satisfies every
+    /// requirement is used as it is, with no network at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// `git`, or `path`.
     pub source: String,
     /// The repository URL, for a git package.
@@ -247,6 +263,7 @@ pub fn entry(
 ) -> LockedPackage {
     match source {
         Source::Git { url, rev, subdir } => LockedPackage {
+            version: None,
             name: name.to_string(),
             source: "git".into(),
             url: Some(url.clone()),
@@ -261,6 +278,7 @@ pub fn entry(
             reach: None,
         },
         Source::Path(p) => LockedPackage {
+            version: None,
             name: name.to_string(),
             source: "path".into(),
             url: None,

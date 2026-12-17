@@ -532,6 +532,33 @@ it will behave differently now.
   carry another request: a write failed, or a streamed body ended unfinished
   or was sent to an HTTP/1.0 client, whose body ends at the close. A
   framework calling it reads that answer before reading the next request.
+- `khora update` updates a project's dependencies (see Added). The
+  toolchain's update is `khora toolchain update` (`--pre` for release
+  candidates). `khora update --pre`, and `khora update` outside any project,
+  still update the toolchain and print a note naming `khora toolchain
+  update`; inside a project, `khora update` with no `--pre` updates its
+  dependencies. A project pinned with `[toolchain]` has `khora update` run by
+  the pinned toolchain, as a build is, unless that toolchain is older than
+  0.5, where `update` updated the toolchain: there `khora update` is refused
+  before the pinned toolchain runs, naming `khora toolchain update` and the
+  pin to move.
+- `version = "..."` on a dependency is a requirement on a `git` dependency,
+  resolved against the repository's version tags. It was refused with a
+  message about a registry. `version` with no `git` is refused, naming the
+  `git` key to add; `version` together with `rev`, `tag` or `path` is
+  refused; a requirement that does not parse is refused when the manifest
+  loads, naming the key. `package = "..."` in a dependency is refused as not
+  yet supported.
+- `khora install <url>` with neither `--rev` nor `--version` writes
+  `version = "<newest release>"`, the newest `v<version>` tag that is not a
+  pre-release, and refuses a repository with no such tag, naming `--rev`.
+  It followed `main`, which moves ahead of the compiler. `khora install <url>
+  --rev main` writes what it did.
+- `khora.lock` is format 2: an entry records the `version` a requirement
+  selected. A format-1 lockfile reads, and the next resolution writes it as
+  format 2 with every entry and its `reach` kept; `--locked` reads it and
+  writes nothing. A toolchain that reads only format 1 refuses a format-2
+  lockfile rather than reading it and dropping `version` and `reach`.
 
 ### Security
 
@@ -1432,6 +1459,41 @@ it will behave differently now.
   `Sse::event`, `Sse::event_with_id`, `Sse::comment` and `Sse::text`. Each
   line of an event's data is a `data:` line of its own, and a line break in
   a name or an id is left out.
+- Versions for git dependencies. `colors = { git = "...", version = "1.2" }`
+  resolves against the repository's tags: `v1.2.3` for a package at the
+  repository root, `<subdir>/v1.2.3` for one in a subdirectory
+  (`packages/postgres/v0.5.0`); tags that are not version tags, and tags with
+  build metadata, are ignored. `"1.2"` and `"^1.2"` accept 1.2.0 or later on
+  the 1.x line (before 1.0 each minor is a line), `"=1.2.3"` that version,
+  `">=0.5, <0.7"` the range; a pre-release only when one of the same
+  release is named. The version built is the highest minimum anybody in the
+  program asks for (Minimal Version Selection), never the newest tag. One
+  program holds one version of a package: requirements on two lines, a
+  version some `=` or range refuses, and one name from two repositories are
+  errors naming every asker; a requirement written by a version that is not
+  the one chosen, and so is not built, conflicts with nothing. A lockfile
+  that meets every requirement is used without listing any tag, fetching by
+  commit id only what the package store lacks, so `--locked` works on a
+  fresh machine; otherwise the locked versions are floors. A tag
+  that moved since it was locked stops the resolution, naming both commits;
+  a tag whose commit's manifest names another version is refused.
+- `khora update [<dependency>...]` raises each `version` requirement in
+  `khora.toml` to the newest release on its line and resolves again; a newer
+  release on another line is named and not taken. Naming a dependency of a
+  dependency adds a requirement for it. A `rev` that names a branch moves to
+  the branch's head; one naming a tag that now names another commit than
+  the lockfile recorded stops the update, naming both commits. A dependency
+  already in `khora.lock` whose new version
+  reaches more than was approved is refused until `khora approve`, and the
+  refusal names the command.
+- `khora install <url> --version <requirement>` writes a `version`
+  requirement.
+- `--offline` (or `KHORA_OFFLINE=1`) resolves without the network: tags from
+  the listings an earlier resolution kept under `KHORA_HOME`, commits from
+  the package store, found through an index of the commits it holds. A
+  repository that cannot be reached without `--offline` has its last listing
+  used, with a warning.
+- `khora tree` and `khora why` show the version a requirement selected.
 
 ### Fixed
 

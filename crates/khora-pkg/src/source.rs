@@ -1,9 +1,9 @@
 //! Where a package comes from.
 //!
-//! Three kinds, and only two of them work today. A `path` is a directory on
-//! this machine; a `git` dependency is a repository and a revision inside it; a
-//! `version` needs a registry, which does not exist, and says so in a sentence
-//! rather than resolving to nothing.
+//! A `path` is a directory on this machine; a `git` dependency with `rev` is
+//! a repository and a revision inside it. A `git` dependency with `version`
+//! is a requirement rather than a source until a version is selected, which
+//! [`crate::resolve`] does before anything here sees it.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ pub enum Source {
 }
 
 impl Source {
-    /// Reads a `[dependencies]` entry.
+    /// Reads a `[dependencies]` entry that names a `rev` or a `path`.
     ///
     /// `base` is the directory holding the manifest, so a relative `path` means
     /// what it looks like it means.
@@ -52,9 +52,14 @@ impl Source {
         let version = dependency.version.as_deref();
 
         match (git, path, version) {
-            (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => bail!(
-                "`{name}` gives more than one source. Say exactly one of `git`, `path` \
-                 or `version`"
+            // A version is selected, not read off the entry; the manifest
+            // refuses it beside `path` when it is read.
+            (_, _, Some(_)) => bail!(
+                "`{name}` asks for a version, which names no single commit until one is \
+                 selected"
+            ),
+            (Some(_), Some(_), None) => bail!(
+                "`{name}` gives more than one source. Say exactly one of `git` or `path`"
             ),
             (Some(url), None, None) => {
                 // A git dependency with no revision is not reproducible, and
@@ -63,8 +68,8 @@ impl Source {
                 // resolved to a commit id before it reaches a lockfile.
                 let Some(rev) = dependency.rev.as_deref().or(dependency.tag.as_deref()) else {
                     bail!(
-                        "`{name}` is a git dependency with no `rev` or `tag`, so what it \
-                         resolves to would change under you. Name one"
+                        "`{name}` is a git dependency with no `rev`, `tag` or `version`, so \
+                         what it resolves to would change under you. Name one"
                     )
                 };
                 Ok(Source::Git {
@@ -74,10 +79,6 @@ impl Source {
                 })
             }
             (None, Some(relative), None) => Ok(Source::Path(here(&base.join(relative)))),
-            (None, None, Some(_)) => bail!(
-                "`{name}` is declared with a version, and resolving one needs a registry \
-                 that does not exist yet. Point it at a `git` or `path` source for now"
-            ),
             (None, None, None) => bail!(
                 "`{name}` says none of `git`, `path` or `version`, so there is nothing \
                  to resolve"

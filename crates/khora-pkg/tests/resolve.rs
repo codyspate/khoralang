@@ -565,11 +565,13 @@ fn a_git_dependency_without_a_revision_is_refused() {
     );
 
     let error = resolve(&w.root.join("khora.toml"), &w.store, false).expect_err("should refuse");
-    assert!(format!("{error:#}").contains("no `rev` or `tag`"), "{error:#}");
+    assert!(format!("{error:#}").contains("no `rev`, `tag` or `version`"), "{error:#}");
 }
 
+/// A version is a tag in a repository, so a `version` with nowhere to read
+/// tags from is refused, and says what is missing.
 #[test]
-fn a_version_dependency_says_there_is_no_registry() {
+fn a_version_dependency_needs_a_repository() {
     let w = world();
     write(
         &w.root.join("khora.toml"),
@@ -578,7 +580,7 @@ fn a_version_dependency_says_there_is_no_registry() {
     );
 
     let error = resolve(&w.root.join("khora.toml"), &w.store, false).expect_err("should refuse");
-    assert!(format!("{error:#}").contains("registry"), "{error:#}");
+    assert!(format!("{error:#}").contains("has a `version` and no `git`"), "{error:#}");
 }
 
 /// A package answering to a different name than it was asked for means every
