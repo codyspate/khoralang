@@ -14,40 +14,24 @@ problem; reading them is usually faster than searching these pages.
 
 ## 1. Install Khora
 
-The ordinary installer selects the latest **published stable** version.
-To follow this 0.4 walkthrough before the stable release, first use the
-[0.4 release-candidate installer](/docs/getting-started/installation/#release-candidates)
-once that candidate is published. Check `khora --version` before continuing:
-`khora new` pins that exact version, and a plain install during the RC period
-still creates a 0.3 project. The manifest examples below show stable 0.4.0;
-for the candidate, use `0.4.0-rc.2` in every `[toolchain]` pin.
+The installer selects the newest **published stable** version. These `next`
+pages describe the compiler being written after 0.4.0, the newest stable
+release, and a few things below are not in 0.4.0 — the `[lints]` table
+`khora new` writes, for one. The v0.4 pages, in the version menu, describe
+0.4.0 exactly. To try a release candidate once one is on the release page, use
+the [release-candidate installer](/docs/getting-started/installation/#release-candidates).
 
-For the current published stable version on macOS or Linux:
+On macOS or Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh
 ```
 
-For the 0.4 candidate, once it is published, **use this instead**:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.4.0-rc.2
-```
-
-On Windows, the ordinary stable installer is:
+On Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/codyspate/khoralang/main/install.ps1 | iex
 ```
-
-For the published 0.4 candidate on Windows, run the prerelease installer
-instead (PowerShell cannot pass a flag through `iex`):
-
-```powershell
-irm https://raw.githubusercontent.com/codyspate/khoralang/main/installrc.ps1 | iex
-```
-
-Verify that `khora --version` reports `0.4.0-rc.2` before proceeding.
 
 Verify the toolchain is available:
 
@@ -90,14 +74,11 @@ version = "0.4.0"
 discarded-result = "deny"
 ```
 
-The example pin is for the stable 0.4.0 release. On the candidate path above,
-`khora new` writes `version = "0.4.0-rc.2"` instead; keep it, and use a
-package dependency tagged `v0.4.0-rc.2` if the project adds one.
-
 `[package]` and `[toolchain]` are required. `[toolchain]` is what makes "this project builds the
 same way on your machine" true by default rather than by convention, so a
 project without one stops with the two lines to add. `khora new` writes it for
-you with the version you are running.
+you with the version you are running, a release candidate's full name included
+(`0.4.0-rc.2`).
 
 `[lints]` is optional. The scaffold turns a dropped `Result` into an error, because a failure
 nobody looks at is a failure nobody hears about; [Lints](/docs/reference/lints/)

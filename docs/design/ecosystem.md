@@ -117,14 +117,19 @@ while":
 | Compression | Decades of tuned code behind an API with nothing to improve. |
 | The operating system | It *is* the C ABI. There is no alternative. |
 | Numeric kernels (BLAS and similar) | Nobody hand-writes GEMM. There is no tensor type in the tree to promise them against, though: `std::ai` declared one and it was deleted unused -- `docs/design/std-surface.md`. |
-| An embedded database | SQLite, compiled into the runtime the way `rustls` is. A storage engine is a specialist matter for the same reason crypto is, and a program that cannot persist anything is a demo. |
+| An embedded database | SQLite, bound in a first-party package rather than compiled into the runtime -- below. A storage engine is a specialist matter for the same reason crypto is. |
 
-**A database goes in `std` only if it is embedded.** SQLite belongs there: it is
-a file format and a library, it has no wire protocol, no authentication and no
-server to be a version behind. Postgres is a package — it brings connection
-pooling, an authentication mechanism that is itself crypto (SCRAM-SHA-256), and
-a compatibility surface that moves on somebody else's schedule. Those are
-decisions an application should be able to pin, which is what a package is for.
+**No database engine goes in `std`.** SQLite was the candidate, on the
+argument that it is a file format and a library, with no wire protocol, no
+authentication and no server to be a version behind. That argument is answered
+below ("SQLite in `std` would be the mistake `std::net::http` avoided"), and
+the decision is a **first-party package**, `packages/sqlite`, whose native
+half is to ship the way `plugin_host`'s does: an archive attached to each release,
+which the program unpacks and names in `[build] link`. Postgres is a package too — it
+brings connection pooling, an authentication mechanism that is itself crypto
+(SCRAM-SHA-256), and a compatibility surface that moves on somebody else's
+schedule. Those are decisions an application should be able to pin, which is
+what a package is for.
 
 Note also which half of that is *written* rather than bound: a wire protocol is
 a protocol, so a Postgres driver's framing belongs in Khora beside HTTP and

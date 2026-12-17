@@ -200,7 +200,7 @@ That is the reason this document unblocks Phase 2.1 without settling everything.
   it from outside without a typeclass. That is the price of an autocomplete list
   that means something, and of one error instead of a precedence rule.
 - **A name goes one way only: path first, projection after.**
-  `std::net::http::Router::new().listen(8080)` is legal;
+  `std::net::http::Router::new().listen("0.0.0.0", 8080)` is legal;
   `router.new::listen` is not, because once `.` has produced a value there is no
   compile-time namespace left to enter. That is a cheap rule to state and it
   makes every dotted name in the language readable left to right.

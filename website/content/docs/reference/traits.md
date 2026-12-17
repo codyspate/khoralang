@@ -285,6 +285,13 @@ pub fn main() -> Int {
 Operators follow the same rule: `==` is `Eq::eq`, and it works on any type that
 implements `Eq` without the name being brought in.
 
+A module with an `Eq`, `Ord`, `Show` or `Hash` trait of its own, declared there
+or imported, has its operators, `${..}` holes and bounds of that name call its
+own trait. On numbers, `Bool` and `String` the operators keep their built-in
+meaning. A value whose type answers only to `std::core`'s trait — `[1] == [1]`
+in a module with its own `Eq` — is refused rather than compared by the wrong
+trait, and the message says to rename the module's trait.
+
 What an import buys is the **name**. `Show` has to be imported wherever the word
 `Show` is written — as a bound in `<A: Show>`, in a `derive(Show)` clause, or as
 the prefix of a trait-qualified call. `for` needs `Iterator` and `Step` in scope

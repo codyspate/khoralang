@@ -48,7 +48,7 @@ promised. Failures are a `raises` row the compiler propagates rather than a
 convention. What Rust has that Khora does not: a stable language, a decade of
 libraries, a registry, and predictable performance without a reference-count
 cost. Khora's HTTP server answers about 174,000 requests a second in 8.4 MB —
-mid-table on rate and first on memory in [the
+mid-table on rate and second on memory, behind only the Rust control, in [the
 comparison](/docs/performance/) — which is a real number but not a Rust-beating
 one.
 

@@ -22,8 +22,10 @@ change nobody wrote down is a bug in the release, separately from whether the
 change was right.
 
 **The mechanics**, in `.github/workflows/release.yml`: create a draft release
-with a new tag, the workflow builds a toolchain per platform and uploads to the
-draft, a person looks at it and presses Publish. Candidates go out the same way
+with a new tag, then start the workflow by hand with that tag
+(`workflow_dispatch`; saving a draft fires no release event), and it builds a
+toolchain per platform and uploads to the draft; a person looks at it and
+presses Publish. Candidates go out the same way
 with the pre-release box ticked, as versions of their own — `v0.2.0-rc.1`, then
 `v0.2.0` cut from the same commit as the last candidate. Nothing is ever
 promoted in place.

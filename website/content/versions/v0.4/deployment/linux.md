@@ -21,10 +21,9 @@ That downloads the release for this platform, checks it against the published
 `~/.profile`, `~/.bashrc` and `~/.zshrc` already exist. Nothing is compiled,
 nothing needs root, and `rm -rf ~/.khora` undoes it.
 
-For a build machine, pin the version and leave the shell profiles alone.
-The 0.4.0 example works after the stable release is published; for a published
-candidate, substitute its full version (`0.4.0-rc.2`) in both this command and
-your project's pin:
+For a build machine, pin the version and leave the shell profiles alone. For a
+published candidate, substitute its full version (`0.4.0-rc.2`) in both this
+command and your project's pin:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh \
@@ -101,6 +100,8 @@ WorkingDirectory=/var/lib/myservice
 User=myservice
 Group=myservice
 Restart=on-failure
+# A clean stop after SIGTERM exits 130; without this, systemd records it as a failure.
+SuccessExitStatus=130
 
 [Install]
 WantedBy=multi-user.target
@@ -127,8 +128,9 @@ file to rotate unless you make one.
 
 **A `SIGTERM` from `systemctl stop` becomes a cancellation at the root of the
 program.** Nursery cancellation runs, `scoped` finalizers run, in-flight
-requests unwind, and the process exits 130. `systemd` already reports that as a
-clean stop, and `TimeoutStopSec` stays the deadline: the runtime has no grace
+requests unwind, and the process exits 130. `systemd` counts only 0 and a
+death by `SIGTERM` as a clean stop unless told otherwise, which is what
+`SuccessExitStatus=130` in the unit above does. `TimeoutStopSec` stays the deadline: the runtime has no grace
 period of its own, so the number in your unit file is the only one. A second
 `SIGTERM` — or `TimeoutStopSec` expiring into `SIGKILL` — ends it at once.
 

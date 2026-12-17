@@ -63,19 +63,21 @@ the shorter route.
 
 The installer checks before downloading anything and says so.
 
-**On Linux the published build needs glibc 2.39 or newer.** It is compiled on
+**On Linux the glibc build needs glibc 2.39 or newer.** It is compiled on
 Ubuntu 24.04, and a glibc program cannot run against a library older than the
 one it was linked against — so Ubuntu 24.04 and Debian 13 run it, and Debian 12
-(2.36), Ubuntu 22.04 (2.35), RHEL 9 (2.34) and anything on musl do not. The
+(2.36), Ubuntu 22.04 (2.35) and RHEL 9 (2.34) do not. The
 installer checks `ldd --version` before downloading and refuses rather than
 leaving you a `khora` that fails on every command; if you are below the line,
 use a newer distribution or build from source, which links against the glibc
-you have. `sh scripts/check-install.sh` is what checks that claim, by
+you have. A static musl toolchain is published from 0.5.0: the installer picks
+it on Alpine and anything else on musl, and `--target
+x86_64-unknown-linux-musl` installs it on an older glibc. `sh scripts/check-install.sh` is what checks that claim, by
 installing the published release inside each of those images.
 
 ### Release candidates
 
-**Before there is a stable release, this is the install.** A candidate is
+**To test a candidate before its release.** A candidate is
 published as a GitHub pre-release, and the plain command above takes only the
 newest release that is not one — so it cannot reach a candidate, and says so
 rather than failing oddly.
@@ -138,17 +140,16 @@ Two profiles: `khora build` is unoptimized with debug information, and
 is bit-for-bit reproducible — object and executable both.
 `docs/design/profiles.md`.
 
-It is **pre-1.0 and pre-release.** There is no registry, no editions, and no
-stability promise yet — `docs/design/compatibility.md` decides what the
-promise will be and names what 1.0 is still waiting on.
+It is **pre-1.0.** There is no registry, no editions, and no source
+compatibility promise across releases yet — `docs/design/compatibility.md`
+says what a `0.x` release promises and names what 1.0 is still waiting on.
 
 **Platforms.** Developed on Windows, and green on Windows, Linux and macOS —
 the whole suite and the baseline, including a Khora HTTP server binding a real
-socket and answering `curl`. `.github/workflows/ci.yml` runs all three, **on
-demand rather than on every push**: this repository is private, macOS minutes
-bill at ten times wall clock, and one full run costs around two hours of
-billed time. `sh scripts/baseline.sh` is the gate; run the workflow before a
-release or a change to the runtime or code generation.
+socket and answering `curl`. `.github/workflows/ci.yml` runs on every push to
+`main` and every pull request that touches more than `website/` or `editors/`,
+on Linux (x86-64 and arm64), macOS and Windows; `docs.yml` checks the site.
+`sh scripts/baseline.sh` is the local gate.
 
 Two tests keep it that way from a laptop, and the reason they exist is worth a
 sentence. `khora-types/tests/portability.rs` type-checks `std` for every target
@@ -190,17 +191,19 @@ those, because it has no way to know which origins a service trusts.
 
 ### What it does not have yet
 
-- **No chunked transfer and no multipart bodies** in `std::net::http`, and a
+- **No chunked responses written and no multipart bodies** in `std::net::http`
+  (the client reads a chunked response), and a
   body must be UTF-8 text. A request is capped at 8 KB by default, headers and
   body together; `Router::holding` and `Connection::holding` each take another,
   and the cap is a policy about what an unauthenticated client may make a
   server hold rather than a limit of the parser. TLS is there, both ends.
 - **No HTTP/2 and no WebSockets**, so no upgrade path.
-- **`[permissions]` is still not a sandbox**, though the largest hole in it is
-  closed. `[permissions] extern` now decides which packages may declare a
-  foreign function, so nothing reaches outside Khora except through signatures
-  carrying capability rows. What it does *not* do is confine a program at run
-  time: the compile-time gate is a gate, not a jail.
+- **`[permissions]` is not a sandbox.** `[permissions] extern` decides which
+  packages may declare a foreign function, a dependency cannot make a real
+  capability, and `khora.lock` records what each dependency reaches and
+  refuses growth until `khora approve`. The grants are checked by the program
+  itself, at run time, where each access happens: a limit on a program you
+  trust, not a jail for one you do not.
 - **No registry.** A dependency names a git repository and a revision.
   `khora.lock` pins both the commit and the SHA-256 of what arrived, and the
   content-addressed store means two packages with identical contents are one
@@ -210,8 +213,8 @@ those, because it has no way to know which origins a service trusts.
   completion, go-to-definition, references, rename, document symbols, inlay
   hints, code actions, signature help, semantic tokens and formatting — each
   answered by the same query `khora check` uses, so the editor and the build
-  cannot disagree. What it does not do is anything cross-package, because
-  packages resolve by path.
+  cannot disagree. It reads a dependency's files the way the build does; a
+  rename does not edit code outside the opened folder.
 - **The linter has 21 lints**, each deliberately narrow and each
   declining the interesting cases rather than guessing: `dangling-expression`,
   `discarded-result`, `inconsistent-constructor`, `misplaced-main`,
@@ -271,11 +274,12 @@ that version's compiler answering.
 
 ### Two things worth knowing about the implementation
 
-**A fiber is an OS thread today.** `Fiber::spawn` starts a real thread;
-nurseries bound how many run at once. The design intends stackful coroutines
-later and `docs/design/fibers.md` states the property that makes the swap legal
-— a program cannot tell which it got — but *today* the answer is threads, and a
-fiber costs what a thread costs.
+**A fiber is an OS thread by default.** `Fiber::spawn` starts a real thread;
+nurseries bound how many run at once. Stackful coroutines on a worker pool are
+built and opt-in with `KHORA_FIBERS=scheduler`, and `docs/design/fibers.md`
+states the property that makes the two interchangeable — a program cannot tell
+which it got, beyond scheduling order — but by default a fiber costs what a
+thread costs.
 
 **Compilation is whole-program.** Generics are monomorphized with no dictionary
 passing, so a generic function does not exist as code until something calls it
@@ -302,7 +306,7 @@ the `extern` boundary.
 | `khora-lsp` | A language server over the same queries. |
 | `khora-toolchain` | Several Khora versions on one machine, and which one a project wants. |
 | `khora-mcp` | A Model Context Protocol server, so an agent can ask the compiler. |
-| `khora-cli` | `check`, `fmt`, `doc`, `install`, `lex`, `parse`, `lsp`, `mcp`, `toolchain`, `test`, `bench`, and `build` with `--features llvm`. |
+| `khora-cli` | `new`, `check`, `fmt`, `doc`, `install`, `approve`, `tree`, `lex`, `parse`, `lsp`, `mcp`, `toolchain`, `test`, `bench`, and `build` and `run` with `--features llvm`; `khora --help` lists the rest. |
 
 `cargo nextest run --workspace` is the count that matters and prints it; at the
 time of writing it is a little over 2,600 Rust tests, alongside 72 `test` blocks
@@ -336,7 +340,7 @@ build, 32 connections, six-second runs, mean of five:
 On the same machine in the same sitting: Go's `net/http` answers 185,670 in
 21.8 MB, ASP.NET Core on Kestrel 266,267 in 240 MB, the JDK's `HttpServer` more
 than 114,200 in 699 MB, and Node's `node:http` 39,184 in 86.8 MB. **Mid-table
-on rate, and between three and eighty times less memory than any of them** --
+on rate, and between two and eighty times less memory than any of them** --
 which is what "no VM, no tracing GC" is worth in the one column where it can be
 checked.
 
@@ -444,7 +448,7 @@ scripts/
                        checks the binary runs; skips without Docker
   tsan.sh              the runtime under ThreadSanitizer; see soundness.md
 .github/workflows/
-  ci.yml               the three-platform matrix
+  ci.yml               Linux (x86-64, arm64), macOS and Windows
 ```
 
 `docs/errata.md` is the most useful file for understanding why the compiler is
@@ -503,15 +507,15 @@ Operator precedence, loosest to tightest: `=` (right-associative, so
 Phase 9 is done — reuse analysis and FBIP, so `map` over a uniquely-owned list
 allocates nothing, and an HTTP request parse went from 2,440ns to 1,555.
 
-Phase 9.5 closes the gaps a stranger hits in their first afternoon: tuples and
+Phase 9.5 closed the gaps a stranger hits in their first afternoon: tuples and
 irrefutable `let` destructuring, string interpolation, a one-command LLVM
-install, and macOS. All four are written; the last waits on a green CI run for
-a Mac to have actually executed it.
+install, and macOS, which CI builds and tests on every push.
 
 Phase 10 is largely done: `khora.lock` and a content-addressed store, the
-`extern` allow-list, two lints, and a language server that reports diagnostics
-and answers hover. What is left of it is a registry, cross-compilation targets,
-and the sandboxed WASM build plugins — plus the rest of the editor surface.
+`extern` allow-list, each dependency's reach recorded and approved, the lints,
+and a language server over the compiler's own queries. What is left of it is a
+registry, cross-compilation beyond static musl executables, and the sandboxed
+WASM build plugins.
 Then phase 11, the scheduler. The M:N backend — stackful coroutines on a worker
 pool — is built and opt-in with `KHORA_FIBERS=scheduler`; the default is still
 one operating-system thread per fiber, because threads are faster at the

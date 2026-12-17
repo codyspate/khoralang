@@ -7,11 +7,9 @@ sidebar:
 A Khora package has a `khora.toml` manifest and source files, conventionally under `src/`. This walkthrough adds a small function and a test, then formats, checks, tests, builds, and runs the package with the installed `khora` toolchain.
 
 If `khora --version` does not work yet, start with [Installation](/docs/getting-started/installation/).
-For the 0.4 release candidate, use its [explicit candidate install](/docs/getting-started/installation/#release-candidates)
-after publication rather than the plain stable installer. `khora new` pins
-whichever compiler ran it: keep `0.4.0-rc.2` in a candidate project, and pin
-Khora-repository dependencies to `v0.4.0-rc.2`. The manifest below shows the
-stable 0.4.0 release, which is installable only after it is published.
+`khora new` pins whichever compiler ran it, so a project made with a release
+candidate keeps the candidate's full version (`0.4.0-rc.2`), and a dependency
+from the Khora repository is pinned to the same release's tag.
 
 ## Package structure
 
@@ -41,7 +39,7 @@ manifest's directory**, not `src/` alone: every `.kh` file beside `khora.toml`
 or under any directory below it is compiled. A scratch file dropped at the
 package root is part of the package and its errors are reported against it.
 
-Three directories are left out of that walk: `target/`, `.git/`, and any
+Left out of that walk are `build/`, `target/`, `.git/`, and any
 directory with a `khora.toml` of its own — so a nested package or a vendored
 copy stays its own package rather than being absorbed into its parent. `src/bin/`
 is left out too, but only of the package's own compilation: each file there is

@@ -6,11 +6,11 @@ sidebar:
 
 Install the Khora toolchain once, then use `khora` to manage compiler versions for all of your projects. There is no separate version manager to install.
 
-These `next` pages describe 0.4.0. Until its stable release is published,
-the ordinary installer still selects the latest published stable version.
-For 0.4 candidate testing, use the [release-candidate instructions](#release-candidates)
-*after* the candidate appears on the release page; examples pinned to 0.4.0
-require the stable artifact and do not install an unpublished release.
+These `next` pages describe the compiler being written after 0.4.0, the
+newest stable release, which the installer selects. The v0.4 pages, in the
+version menu, describe 0.4.0 exactly. To test a release candidate, use the
+[release-candidate instructions](#release-candidates) once the candidate is on
+the release page.
 
 Reading this as an AI agent? [/llms.txt](/llms.txt) is the index and [/llms-full.txt](/llms-full.txt) is the whole documentation in one file.
 
@@ -277,18 +277,18 @@ khora toolchain link 0.4.0 target/debug/khora
 
 ## Release candidates
 
-If you intentionally want to test a release candidate, opt into prerelease versions explicitly. **These `next` documentation pages describe 0.4.0, but candidate artifacts are published only after the release page lists them.** Check that page for the current candidate before using a pinned command.
+If you intentionally want to test a release candidate, opt into prerelease versions explicitly. **A candidate can be installed only once the release page lists it.** Check that page for the current candidate before using a pinned command.
 
-On macOS or Linux, choose the newest published version including candidates, or select the 0.4 candidate by name once published:
+On macOS or Linux, choose the newest published version including candidates, or select a candidate by name:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.4.0-rc.2
 ```
 
-The 0.4 candidate has its own version and pin, `0.4.0-rc.2`: replace
-`version = "0.4.0"` with `version = "0.4.0-rc.2"` in an application
-manifest for candidate testing, and pin packages from the same release tag.
+A candidate has its own version and pin, such as `0.4.0-rc.2`: use it in an
+application manifest's `[toolchain] version` for candidate testing, and pin
+packages from the same release tag.
 `--version` takes the version without the leading `v`, and works for any published release, candidate or not.
 
 On Windows PowerShell, `installrc.ps1` is `install.ps1` with prereleases allowed — PowerShell cannot pass an argument to a script piped into `iex`, so the option is a second file rather than a flag:

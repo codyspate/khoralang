@@ -145,7 +145,10 @@ the evidence agree now; before, they only appeared to.
 **Nothing is given up by waiting.** A program cannot tell which it has -- this
 section's own premise -- so the default is not a compatibility commitment and
 can move in a patch release once Linux is measured and the harness can measure
-a ceiling.
+a ceiling. **That premise no longer holds in full:** the backends answer alike
+under cancellation but schedule differently, and `/docs/limitations/` says a
+program depending on an unpromised order can tell them apart, so the default
+cannot change without a breaking-change note.
 
 #### Two lessons, both about numbers
 

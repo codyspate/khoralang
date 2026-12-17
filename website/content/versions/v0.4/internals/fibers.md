@@ -21,11 +21,11 @@ blocks only the fiber that made it.
 coroutine on a pool of worker threads, with work stealing. Suspending is a
 stack switch in user space, and a fiber can move between workers.
 
-They behave identically except under cancellation: a fiber inside
-`clock.sleep` is woken by a cancellation under the scheduler, but runs the
-sleep to completion under threads. [Known
+They answer alike under cancellation: a fiber in `clock.sleep`, on a channel, a
+socket read or another fiber is woken by a cancellation on either. What
+differs is scheduling, which fiber runs when and how many at once. [Known
 limitations](/docs/limitations/#the-two-fiber-backends-are-distinguishable)
-has the measurements.
+says what that means for a program.
 
 Threads are the default because they are faster at the connection counts a
 service actually runs at; the scheduler exists for programs that need far more

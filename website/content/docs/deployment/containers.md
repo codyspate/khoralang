@@ -12,8 +12,8 @@ single file.
 
 ## A Dockerfile
 
-This example pins the stable 0.4.0 release and builds after it is published.
-For a published release candidate, set `KHORA_VERSION=0.4.0-rc.2` and pin
+This example pins the stable 0.4.0 release. For a published release
+candidate, set `KHORA_VERSION` to its full version (`0.4.0-rc.2`) and pin
 the application and its Khora-repository dependencies to the same candidate.
 
 ```dockerfile
@@ -247,11 +247,11 @@ would be the one number nobody configured. A second `SIGTERM` restores the
 default disposition and re-raises, so an operator who means it is not waiting
 on a slow finalizer.
 
-Two shapes are **not** covered and a drain at the layer above is still the
-answer for them: a `main` that reaches no cancellation point at all -- no
+One shape is **not** covered, and a drain at the layer above is still the
+answer for it: a `main` that reaches no cancellation point at all -- no
 loop, no blocking call, no call to a function with one -- has nowhere to stop,
-so the runtime kills the process outright; and a fiber inside a blocking
-`connect_to` reaches no cancellation point until the kernel gives up. Writing
+so the runtime kills the process outright. A fiber dialing out is not that
+case: a cancel ends a `connect_to` wherever it is waiting. Writing
 handlers so that being killed between two instructions is recoverable at the
 next start remains worth doing — `SIGKILL` at the end of the grace period has
 not gone anywhere.

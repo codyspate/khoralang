@@ -6,15 +6,19 @@ The decision for D4: what in `[permissions]` is actually enforced, and when.
 > decides what may be done with it.** The first is compile-time and total. The
 > second is run-time, written in Khora, and enforced at the point of use.
 
-**It is not a sandbox, and should not be described as one yet.** The gate is
-total over Khora code — every requirement row in the program, transitively —
-and it has a hole underneath it: `extern fn` reaches the operating system
-without a capability row to be gated on. Closing it needs an allow-list on
-which *packages* may declare one, and packages do not exist until phase 10. So
-what the manifest gives you today is an honest account of what a program's own
-code can reach, and no defense against a dependency that goes around it. The
-whole argument is at the end of this file, under "The hole this does not close yet"; it
-is repeated here because a reader should not have to reach the end to find out.
+**The compile-time half was decided and never built**; "What is enforced at
+compile time", below, says what exists in its place.
+
+**It is not a sandbox, and should not be described as one.** The run-time
+checks are made by the program itself, and `extern fn` reaches the operating
+system without a capability row to be
+gated on. The `extern` key is the allow-list on which *packages* may declare
+one ("The hole this closes, as of 10.2", below), and `khora.lock` records each
+dependency's `extern` declarations as part of its reach, refusing growth until
+`khora approve`. What an allowed foreign function does is still unchecked, so
+the manifest is an honest account of what a program's code can reach, not a
+defense against a dependency the root has let declare one. This is repeated
+here because a reader should not have to reach the end to find out.
 
 ## Why the line falls there
 
@@ -47,8 +51,18 @@ they are separated, and each is put where it can actually be kept.
 
 ## What is enforced at compile time
 
-A program may not require a capability the manifest does not grant. The error
-names the capability, the function that needed it, and what to add:
+**Decided, not built.** The rule below is what D4 decided. No check makes
+it: `Permissions::grants` has no caller outside `khora-manifest`, and a
+program under `default = "deny"` with no `fs` grant that installs
+`FsRead::real()` and reads a file passes `khora check`, builds, and has each
+read refused at run time with `IoError::Denied`. What is refused at compile
+time is narrower: an `extern fn` in a package the `extern` key does not list,
+and a real capability made outside the package being built
+(`crates/khora-types/src/forging.rs`). Whether to build the rule or retire it
+is open.
+
+The decided rule: a program may not require a capability the manifest does not grant. The error
+would name the capability, the function that needed it, and what to add:
 
 ```
 error: this program needs the `fs` capability, which khora.toml does not grant
@@ -67,7 +81,7 @@ there are not many:
 | --- | --- | --- |
 | `fs` | `std::fs::FsRead`, `std::fs::FsWrite` | **enforced** |
 | `network` | `std::net::HttpClient`; `std::net::socket::connect_to`/`connect_by` and `std::net::tls::connect`/`connect_by` check the same grant before dialing | **enforced** (outbound) |
-| `listen` | `std::net::socket::listen_on`, and every `Router::listen*` and `Router::bound` through it; checked against `0.0.0.0:<port>` before anything is bound. Entries are ports, ranges, `0` or `*`; an interface entry is refused at load, because std binds every interface | **enforced** (inbound) |
+| `listen` | `std::net::socket::listen_on`, and every `Router::listen*` and `Router::bound` through it; checked against the address as bound (`127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`) before anything is bound. Entries are ports, ranges, `0` or `*`, alone or after an address (`127.0.0.1:8080`, `[::1]:*`); an entry with no address covers every address, and a wildcard bind needs a wildcard or bare-port grant | **enforced** (inbound) |
 | `env` | `std::env::Env` | **enforced** |
 | `process` | `std::process::Process`; matched by program name with `granted_name`, `*` spanning everything | **enforced** |
 | `extern` | — | **enforced**, at build time |
@@ -319,27 +333,29 @@ say the hole is no *wider* than documented: `std` is never refused, and a
 project that has never thought about this -- no table, or `default = "allow"`
 -- is not punished for it.
 
-Two smaller things also wait for packages:
+Two smaller things are still not done:
 
 - A dependency's own `[permissions]` becomes a **declaration** — what it says it
   needs — that the resolver can show you before you install it. The root
-  package's manifest stays the only **grant**.
+  package's manifest stays the only **grant**. What exists instead is read
+  from the code rather than declared: `khora.lock` records each dependency's
+  reach (capabilities, raw network imports, `listen`, `extern`, `export`), and
+  `khora tree` prints it.
 - Whether a dependency may be granted more than the root has is a question with
   an obvious answer (no) and no way to ask it today.
 
-## What exists today
+## Where it is enforced
 
 `khora-manifest` parses the table above and answers both questions:
 `Permissions::grants(category)` for the compile-time half, and
 `granted_path`, `granted_host`, `granted_name` for the run-time half. The
 matching rules have tests; `crates/khora-manifest/tests/permissions.rs`.
 
-**Nothing enforces them yet**, and that is on purpose rather than unfinished.
-The compile-time gate needs the compiler to read a manifest at all — it does
-not today, and `khora build` does not even take enough paths to build the
-reference application. The run-time half needs `Net` and `Env` to exist. Both
-arrive with phase 8, and the rules being decided and tested first is what stops
-them being decided twice.
+The compiler reads the root manifest and compiles the grants into the
+program; the real handlers of `FsRead`, `FsWrite`, `Env`, `Process` and
+`HttpClient`, and `connect_to`, `connect_by`, `listen_on` and the TLS
+connects, check them at the point of use. `crates/khora-cli/tests/permissions.rs`
+and `crates/khora-codegen-llvm/tests/permissions.rs` hold the two halves.
 
 ## A workspace caps its members
 

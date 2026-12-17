@@ -116,7 +116,7 @@ It prints `served 0, requeued 1, queued 2`: the job that was in the worker's han
 ## What a claim does not cover
 
 - **SIGKILL, running out of memory, power loss.** No cleanup runs, and a job in an in-memory channel is gone. Only an external queue with leases survives this.
-- **A trap** (overflow, `todo()`, an index out of range). It ends the process at status 134 without running cleanup.
+- **A trap with no `contain` to take it** (overflow, `todo()`, an index out of range, on a fiber with no `contain` of its own, or past the trap budget). It ends the process at status 134 without running cleanup. A trap that a [`contain`](/docs/reference/traps/#containing-a-trap-with-contain) takes, including one in a `Router` handler, leaves the way a cancellation does, and the claim's abandon handler runs.
 - **A long handler under `abort`.** See above: the handler starts, and anything past its first loop trip, `!` or wait may not run.
 - **A foreign call that never returns.** It is not a cancellation point. The claim is abandoned at the next one after the call returns, so if it never does, nothing runs.
 - **A claim kept somewhere long-lived.** One stored in a list or a record is abandoned when its last reference goes, which can be much later. One held by a reference cycle is never abandoned.

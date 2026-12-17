@@ -53,6 +53,9 @@ set -eu
 # disabled. It fills when a correction lands in `next` that readers of the
 # released tree are being misled without.
 corrections=$(cat <<'PHRASES'
+SuccessExitStatus=130|a clean SIGTERM stop exits 130, which systemd counts as a failure unless the unit says otherwise; true of every release with the SIGTERM cancellation
+second on memory, behind only the Rust control|the performance table has the Rust control below Khora on memory; the overview said first
+They answer alike under cancellation: a fiber in `clock.sleep`|the thread backend's sleep wakes on a cancel too; the internals page said it ran to completion
 PHRASES
 )
 

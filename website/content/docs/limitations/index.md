@@ -150,9 +150,9 @@ What is left is ordinary recursion that somebody writes. A function that calls i
 
 Dependencies can be pinned reproducibly to git revisions, but there is not yet a public package registry or broad third-party ecosystem.
 
-**Four packages are maintained in the Khora repository**, and they are what "the ecosystem" means today: [`postgres`](/docs/packages/postgres/), `ai` — the effect a caller names when it wants model inference — `otlp`, an exporter for `std::trace` over OTLP/HTTP JSON, and [`prometheus`](/docs/packages/prometheus/), counters, gauges and histograms served for Prometheus to scrape. [Packages](/docs/packages/) lists all four and gives the manifest line each is depended on with. Beyond those there is nothing to install: no registry to search and no third-party publishing.
+**Five packages are maintained in the Khora repository**, and they are what "the ecosystem" means today: [`postgres`](/docs/packages/postgres/), `ai` — the effect a caller names when it wants model inference — `otlp`, an exporter for `std::trace` over OTLP/HTTP JSON, [`plugin_host`](/docs/packages/plugin-host/), which loads and calls sandboxed plugins, and [`prometheus`](/docs/packages/prometheus/), counters, gauges and histograms served for Prometheus to scrape. [Packages](/docs/packages/) lists all five and gives the manifest line each is depended on with. Beyond those there is nothing to install: no registry to search and no third-party publishing.
 
-**One database driver is published: `postgres`.** `std::db` defines `Db`, transaction semantics and cancellation behavior, and [`packages/postgres`](/docs/packages/postgres/) satisfies that interface — it speaks the wire protocol directly, authenticates with `scram-sha-256`, and supplies the `Db` handler. Depend on it with a git revision and a `subdir`; there is no registry yet. **SQLite and D1 have no driver**, and a program that needs one writes its own handler — `Db` is a record of closures, so that is a day's work and a test double is a few lines — over a native client it links with [`build.link`](/docs/reference/manifest/#build--what-to-produce).
+**One database driver is published: `postgres`.** `std::db` defines `Db`, transaction semantics and cancellation behavior, and [`packages/postgres`](/docs/packages/postgres/) satisfies that interface — it speaks the wire protocol directly, authenticates with `scram-sha-256`, and supplies the `Db` handler. Depend on it with a git revision and a `subdir`; there is no registry yet. **SQLite and D1 have no driver yet.** SQLite is to be a first-party package beside `postgres`, not part of `std`. Until then a program that needs one writes its own handler — `Db` is a record of closures, so that is a day's work and a test double is a few lines — over a native client it links with [`build.link`](/docs/reference/manifest/#build--what-to-produce).
 
 **`postgres` connects to a remote host over TLS, verified.** A connection
 to anything but a loopback address asks the server for TLS before it sends
@@ -320,7 +320,11 @@ has the whole model. What it leaves open:
   root package's table grants, and a dependency's own table is not read. A
   dependency cannot make a real capability for itself (only the package being
   built may call `FsRead::real()` and the like), so every capability it holds
-  was handed to it; within that, it holds the whole program's grants.
+  was handed to it; within that, it holds the whole program's grants. What
+  each dependency reaches is recorded per package in `khora.lock`, and a build
+  refuses one that comes to reach more until `khora approve` ([What each
+  dependency reaches](/docs/reference/modules-and-packages/#what-each-dependency-reaches));
+  that is a change to review, not a limit on what the approved reach does.
 - **A dependency's signature is not a full account of what it reaches.** Raw
   sockets (`std::net::socket`, `std::net::tls`) need no capability row, and
   are limited only by `[permissions] network` and `listen` at run time; under
@@ -332,7 +336,9 @@ has the whole model. What it leaves open:
   the table says applies to what it does. Under the default `allow` every
   package may, so a dependency can reach anything through one: use
   `default = "deny"` and an `extern` list to hold dependencies to their
-  signatures.
+  signatures. A dependency's `extern fn`s are part of its recorded reach, so
+  one that starts declaring a new one is refused until approved; what the
+  approved one does is still unchecked.
 - **A symbolic link that changes between the check and the open.** `std::fs`
   follows the links on a path, checks where they lead, and then opens the path
   — which follows the links as they are at that moment. Something else on the

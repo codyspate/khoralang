@@ -172,6 +172,11 @@ the trait is never named in the source. The value's *type* does have to be
 imported, though: a hole over a `List<Int>` in a module that never wrote `List`
 reports the same "has no `Show`" error even though `List` implements it.
 
+A module with a `Show` trait of its own, declared there or imported, has its
+holes call that trait. A hole whose value would reach `std::core`'s `Show`
+instead — `${1}` in such a module — is refused, and the message says to rename
+the module's trait.
+
 **A quote inside a hole is written unescaped.** `${...}` is scanned as source,
 not as string content, so the inner literal's quotes stand as they are:
 

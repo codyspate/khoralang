@@ -22,9 +22,11 @@ program with it, and then runs the produced binary directly rather than through
 `khora run`, because what has to hold is that the *binary* stands on its own
 (`.github/workflows/release.yml`).
 
-What it still expects from the host is the platform C library it was linked
-against, and the machine's certificate trust store if it opens a TLS client
-connection ([`std::net::tls`](/docs/stdlib/api/net/tls/) verifies against it).
+What a default build still expects from the host is the platform C library it
+was linked against, and the machine's certificate trust store if it opens a TLS
+client connection ([`std::net::tls`](/docs/stdlib/api/net/tls/) verifies
+against it). A [static executable](/docs/deployment/supported-targets/#static-executables-musl)
+needs no C library at all.
 [Supported targets](/docs/deployment/supported-targets/) says which triples are
 built and what each expects.
 

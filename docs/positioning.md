@@ -41,13 +41,15 @@ Rust's ownership complexity:
 - programs compile to native executables without a tracing garbage collector.
 
 Two of those are true today with a qualification worth stating wherever the
-list is quoted. **A fiber is an OS thread**, so "concurrent work has an owner
-and a defined lifetime" is about structure rather than cost — a server holds
-thousands of connections and not hundreds of thousands. Stackful coroutines are
-what a fiber is *defined* to be and they are Phase 11 of `docs/roadmap.md`,
-which states the cost rather than leaving it here as an aside. And **the manifest is not a sandbox**
-— the compile-time gate over Khora code is total, `extern fn` goes around it,
-and closing that needs package identity. `docs/design/permissions.md`.
+list is quoted. **A fiber is an OS thread by default**, so "concurrent work has
+an owner and a defined lifetime" is about structure rather than cost — a server
+holds thousands of connections and not hundreds of thousands. Stackful
+coroutines are built and opt-in (`KHORA_FIBERS=scheduler`), and Phase 11 of
+`docs/roadmap.md` states what making them the default costs rather than leaving
+it here as an aside. And **the manifest is not a sandbox** — its grants are
+checked in-process at run time, and `extern fn` goes around them. The `extern`
+allow-list and the reach `khora.lock` records per dependency make that door
+visible and reviewed, not closed. `docs/design/permissions.md`.
 
 These properties are valuable in finance, but none belongs only to finance.
 They apply equally to healthcare, logistics, security, infrastructure,
@@ -90,8 +92,9 @@ The concise product statement is:
 ## Finance is the proving ground
 
 **This section is intent, not status.** There is no reconciliation reference
-application in the repository today, and several things it names — decimal
-correctness, durable decisions, replay, database access — do not exist. What
+application in the repository today, and two things it names — durable
+decisions and replay — do not exist; decimal arithmetic (`Decimal`) and
+database access (`std::db` and the `postgres` package) do. What
 follows is the argument for building it, and it should not be read as a
 description of what has been built.
 
@@ -120,8 +123,8 @@ general purpose and make it approachable to engineers with no finance
 background.
 
 A reference application is **evidence that the pieces compose**, and nothing
-more. The three in the repository show capabilities, handlers, typed failure,
-shared state, JSON and HTTP working together; none of them is a claim that the
+more. The five in the repository show capabilities, handlers, typed failure,
+shared state, JSON, HTTP and a database working together; none of them is a claim that the
 language is production-complete, and the README's list of what is missing
 applies to all of them.
 
@@ -178,10 +181,11 @@ the caveats, and the numbers do not travel without them.
   none of it, and that quarter is where the work has been. It is mid-table on
   rate against other languages: a little under Go's `net/http`, a third under
   Kestrel, about four times Node.
-- The column it leads is **memory**. 8.4 MB of peak resident memory serving
+- The column it leads among the managed runtimes is **memory**. 8.4 MB of peak resident memory serving
   that load, against Go's 21.8, Node's 86.8, Kestrel's 240 and the JDK's 699 —
-  between three and eighty times less than any of them, which is what "no VM,
+  between two and eighty times less than any of them, which is what "no VM,
   no tracing garbage collector" is worth in the one place it can be checked.
+  The Rust control holds 5.5 MB.
 - Parsing one 80-byte HTTP request went from **2,440ns to 1,555ns** over phase
   9, and a browser's fourteen-header request from 14,560ns to 7,345ns.
 
@@ -208,8 +212,9 @@ method, `bench/measure.json`. The shape holds and one number does not.
   ladder ran out, Go and Node were not, so the comparison flatters neither
   side cleanly -- and Bun and Node's spread was over 1.14x, which is noise
   worth more than the gap to Go on a bad day.
-- Memory leads again, and by more than rate does: a seventh of Node's, a third
-  of Bun's, roughly half of Go's.
+- Memory leads the managed runtimes again, and by more than rate does: about a
+  thirteenth of Node's, a quarter of Bun's, a little over half of Go's. The
+  Rust control holds 3.4 MB, half of Khora's.
 
 `bench/peers/bun_health.ts` is new here and uses `Bun.serve` rather than the
 `node:http` shim Bun also runs, on the same principle as the Go peer: the
@@ -244,8 +249,11 @@ anything below it.
 
 **Claims that must be true before they are repeated**
 
-- The manifest is not a sandbox until package identity closes the `extern`
-  hole. Designed, partly enforced, not a guarantee. `docs/design/permissions.md`.
+- The manifest is not a sandbox: its grants are checked in-process, and an
+  `extern fn` a package is allowed to declare reaches the operating system
+  unchecked. The `extern` allow-list and per-dependency reach in `khora.lock`
+  (refused until `khora approve`) are enforced; they are not a guarantee.
+  `docs/design/permissions.md`.
 - ~~A type must know which declaration it came from.~~ Done in 8.5.2: a type
   carries its declaring module, so two modules may each have a `Point`. It was
   worse than "one type" — the second one was handed the first's *layout*, and
@@ -259,22 +267,25 @@ anything below it.
   The policy is decided — `docs/design/compatibility.md` — and nothing applies
   it yet.
 - Dependable HTTP, TLS, database, messaging and serialization libraries.
-  HTTP, JSON and TLS exist. **A database driver does not**, and that is now the
-  gap of this kind that matters most — almost every service is one. Decided:
-  SQLite in `std`, because it is embedded and a program that cannot persist
-  anything is a demo; Postgres as a package, because pooling, authentication
-  and version compatibility are things an application should pin.
-  `docs/design/ecosystem.md`.
-- Straightforward interoperability with existing Rust and C libraries.
+  HTTP, JSON and TLS exist, and so does one database driver: `postgres`, a
+  package, over `std::db`'s `Db` contract. Decided: SQLite is a **first-party
+  package** (`packages/sqlite`), not `std` — an engine with its own release
+  cycle and a C library is a package. Its native half is to ship the way
+  `plugin_host`'s does: an archive attached to each release, which the
+  program unpacks and names in `[build] link`. Postgres is a package for the same reason: pooling,
+  authentication and version compatibility are things an application should
+  pin. `docs/design/ecosystem.md`. Messaging has nothing yet.
+- Straightforward interoperability with existing C libraries. First-class
+  Rust interop was dropped by decision; `docs/vision.md` says why.
 - Load, soak, cancellation, recovery and malformed-input testing.
 
 **Everything else, which is ordinary work**
 
 - Familiar surface syntax and documentation that does not require type theory.
 - Editor support, debugging, profiling. Diagnostics and formatting exist and
-  are held to a standard from phase 2 by decision A7; `editors/vscode` does
-  syntax highlighting and nothing else, because everything past that wants the
-  language server in 10.4.
+  are held to a standard from phase 2 by decision A7; `khora lsp` is the
+  language server, and the VS Code extension, Helix and Neovim configurations
+  in `editors/` start it. There is no profiler.
 - Logging, metrics and distributed tracing.
 - Conventional container and cloud deployment.
 - Editions, when something first needs one.
@@ -285,13 +296,17 @@ the documentation. If that is difficult, the language or its tooling still has
 work to do. Engineers should not need to understand row unification, effect
 evidence or Perceus before writing useful programs.
 
-**That test still cannot be run**, but the reason has narrowed. Building the
-compiler from a clone is now two commands on any of three platforms
-(`scripts/setup-llvm.sh`), and phase 9.5 closed the surface holes a newcomer
-hit in the first hour. What is left is that there is no released binary and no
-package manager, so "deploy a small service" means building the toolchain from
-source and vendoring every dependency by hand. Until that changes, every claim
-about adoption on this page is a prediction.
+**That test has been run by agents and not yet by an engineer**: the
+newcomer trials in `docs/audits/` built services from the published
+documentation alone. Nothing in the toolchain stops a person running it.
+There are published releases with checksums and build
+provenance, installed by `install.sh` or `install.ps1` and switched with
+`khora toolchain`; a project pins its compiler in `khora.toml`. Dependencies
+are paths or git repositories at a pinned revision, added by `khora install`,
+locked by commit and content hash in `khora.lock`, and held to what each one
+was approved to reach (`khora approve`). There is no registry, so a package is
+found by its repository. Until a newcomer has done it, every claim about
+adoption on this page is a prediction.
 
 ## The goal
 

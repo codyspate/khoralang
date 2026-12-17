@@ -1,6 +1,12 @@
 # A library with a test in `src/lib.kh` cannot be imported
 
-Status: **live regression on `main`, caused by `de51379`.** Reverted my three
+Status: **fixed by `4564b381`** ("A package owns the module tree rooted at its
+name"), which is option 3 below. Re-checked 2026-12-15 at `1d9c6754`: a
+`khora new --lib` package with a `test` block in `src/lib.kh`, depended on by
+path, checks and runs from the consumer. The rest of this note is the
+diagnosis as it stood.
+
+Status when written: **live regression on `main`, caused by `de51379`.** Reverted my three
 attempted fixes because each was a different guess; the choice below is yours.
 
 ## What happens

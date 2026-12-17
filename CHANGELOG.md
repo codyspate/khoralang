@@ -1474,6 +1474,41 @@ it will behave differently now.
   The packages page of the 0.4 and current documentation advised pinning a
   tag and then showed `khora install` without one, which writes
   `rev = "main"`; it shows `khora install <url> --rev <tag> --subdir <dir>`.
+- The systemd unit on the Linux deployment page sets `SuccessExitStatus=130`.
+  The page said systemd reported a stop by `SIGTERM` as clean; a Khora
+  program stopped that way exits 130, which systemd records as a failure
+  without that line.
+- The deployment pages say that a cancellation ends a `connect_to` wherever it
+  is waiting. They listed a fiber in a blocking `connect_to` as one that only
+  stopped once the connect gave up.
+- The installation, getting started and package pages describe 0.4.0 as the
+  released version and a release candidate in general terms. They told the
+  reader to wait for 0.4.0 and its candidate to be published.
+- The overview says the HTTP server is second on memory in the performance
+  comparison, behind the Rust control. It said first.
+- The fiber internals page and `KHORA_FIBERS` say that the two fiber
+  backends answer alike under cancellation and differ in scheduling. They
+  said a sleeping fiber ignored a cancellation under threads, and that a
+  program could not tell the backends apart.
+- The work-queue recipe says that a trap taken by `contain`, including one in
+  a `Router` handler, runs the claim's abandon handler. It said every trap
+  ended the process without cleanup.
+- The 0.4 documentation carries the corrections above that are true of 0.4.0:
+  the systemd unit, the memory ranking, the fiber backends under cancellation
+  and the release-candidate wording.
+- Traits and lexical structure say what an operator and a `${..}` hole call in
+  a module that declares its own `Eq`, `Ord`, `Show` or `Hash`.
+- Known limitations says that a dependency's `extern fn`s and recorded reach
+  are reviewed with `khora approve`; the FFI reference says what a static musl
+  build for another architecture links and that a dynamically linked cross
+  build is not supported; the deployment overview says a static executable
+  needs no C library; the compatibility page says what measuring the
+  scheduler on Linux found, and drops a count of `unsafe` blocks that had gone
+  stale.
+- Supported targets says that a Khora program hosts plugins through the
+  `plugin_host` package; it said a host could not be linked into a Khora
+  program. Known limitations counts five first-party packages, `plugin_host`
+  among them; it said four.
 
 ### Editor
 

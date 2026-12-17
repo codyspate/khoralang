@@ -101,8 +101,10 @@ links can be read off its own manifest.
 
 - **wasm.** A WebAssembly module's imports are resolved by its host, so there is
   nothing for `-l` to resolve against; `build.link` is refused for that target.
-- **Cross-compilation.** Linking for another triple needs a sysroot story that
-  does not exist yet — see [Supported targets](/docs/deployment/supported-targets/).
+- **Cross-compilation.** A static musl build, for either architecture, takes
+  each `link` library only from a `link-search` directory, as an archive built
+  for musl and that architecture. A dynamically linked program for another
+  triple is not supported — see [Supported targets](/docs/deployment/supported-targets/).
 
 `pub extern fn` — exporting *out* of Khora — is unaffected either way, because
 there the symbol is one this program defines.

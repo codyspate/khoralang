@@ -60,7 +60,7 @@ the detail.
 
 ## Editions
 
-There is no editions mechanism, and there will not be one until something needs it. An edition is a promise to maintain two languages at once, and a `0.x` with three release candidates has no evidence that it is the right shape of promise.
+There is no editions mechanism, and there will not be one until something needs it. An edition is a promise to maintain two languages at once, and a `0.x` with four releases has no evidence that it is the right shape of promise.
 
 `khora.toml` has no `edition` key. The question it looks like it would answer — *which Khora builds this?* — is answered by [the `toolchain` table](/docs/reference/manifest/#toolchain--which-khora-builds-this), which names a version that exists and selects the binary that runs.
 
@@ -69,8 +69,8 @@ There is no editions mechanism, and there will not be one until something needs 
 1.0 means the surfaces in the table above stop changing without a major version. It is waiting on four things, none of which is a feature:
 
 1. **A bug-discovery rate that has flattened.** The honest signal is not a feature list; it is how often a session aimed at known issues turns up something new. Recent sessions have still produced silent-wrongness bugs in trait dispatch and structured concurrency. Until that stops, a stability promise would be a promise to keep bugs.
-2. **The formal soundness review finished.** All 282 `unsafe` blocks now name the invariant that makes them sound, and a gate step keeps it that way. What is missing is the other half: which *test* protects each invariant. The load-bearing ones say so; most do not. [The soundness design note](https://github.com/codyspate/khoralang/blob/main/docs/design/soundness.md) is where that lives.
-3. **The scheduler measured on Linux.** Fibers are OS threads by default and the M:N scheduler is opt-in; that choice is settled for 0.3.0 and written up in [the fibers design note](https://github.com/codyspate/khoralang/blob/main/docs/design/fibers.md). What is not settled is whether it should stay that way, and the missing evidence is the density claim on Linux — the reason the scheduler exists. The I/O backends underneath it are the other half of that question, and Linux now has `epoll` -- a backend rather than a rewrite, with a `poll` fallback where the kernel will not open one. macOS wants `kqueue`, which is the same shape; Windows wants IOCP, which is not a backend swap because it is completion-based.
+2. **The formal soundness review finished.** Every `unsafe` block names the invariant that makes it sound, and a gate step keeps it that way. What is missing is the other half: which *test* protects each invariant. The load-bearing ones say so; most do not. [The soundness design note](https://github.com/codyspate/khoralang/blob/main/docs/design/soundness.md) is where that lives.
+3. **The scheduler measured on Linux.** Fibers are OS threads by default and the M:N scheduler is opt-in; that choice is written up in [the fibers design note](https://github.com/codyspate/khoralang/blob/main/docs/design/fibers.md). What is not settled is whether it should stay that way. The density the scheduler exists for has been measured on Linux as on Windows, about 4 KB a waiting fiber, and on Linux it meets `vm.max_map_count` past about 32,000 fibers ([The fiber scheduler](/docs/limitations/#the-fiber-scheduler)). The I/O backends underneath it are the other half of that question, and Linux has `epoll` -- a backend rather than a rewrite, with a `poll` fallback where the kernel will not open one. macOS wants `kqueue`, which is the same shape; Windows wants IOCP, which is not a backend swap because it is completion-based.
 4. **Use by people who did not write it.** Nothing else substitutes for it, and it has not happened yet.
 
 The [known limitations](/docs/limitations/) page tracks the shorter-term version of the same list.
