@@ -594,3 +594,289 @@ pub fn main() -> Int {
 ";
     check("aliased_generic_beside_std_pair", &[("zz.kh", ZZ_PAIR), ("main.kh", main)], "5 five\n");
 }
+
+/// The trait every `Entry` below implements, with a default method, and two
+/// generic functions bounded by it.
+const DESCRIBE: &str = "module ns::shared;
+pub trait Describe {
+  fn describe(self) -> String;
+  fn twice(self) -> String { \"default twice\" }
+}
+pub fn show_all<T: Describe>(x: T) -> String { \"<${x.describe()}|${x.twice()}>\" }
+pub fn depth<A: Describe>(n: Int, x: A) -> String {
+  if n == 0 { x.describe() } else { depth(n - 1, x) }
+}
+";
+
+/// Module `ns::{module}` with its own `Entry` over a `{ty}`, an
+/// `impl Describe` and an inherent `tag`.
+fn entry_module(module: &str, ty: &str) -> String {
+    format!(
+        "module ns::{module};
+import ns::shared::{{Describe}};
+pub type Entry = {{ v: {ty} }};
+impl Describe for Entry {{
+  fn describe(self) -> String {{ \"{module}::Entry(${{self.v}})\" }}
+}}
+impl Entry {{
+  pub fn tag(self) -> String {{ \"{module}-tag\" }}
+}}
+pub fn make(x: {ty}) -> Entry {{ {{ v: x }} }}
+"
+    )
+}
+
+/// **Each of four types named `Entry` runs its own methods.** Three
+/// imported under aliases and one of `main`'s own: through a bound, a
+/// method, a recursive generic, an inherent method and the type's name. The
+/// checker refused every use of the imported three -- which of them varied
+/// from run to run -- and the build has to call each type's body, not the
+/// first `Describe#Entry::describe` or `#Entry::tag` it finds.
+#[test]
+fn four_types_named_entry_each_run_their_own_methods() {
+    let a = entry_module("a", "Int");
+    let b = entry_module("b", "String");
+    let c = entry_module("c", "Bool");
+    let main = "module ns::main;
+import std::core::{print};
+import ns::shared::{Describe, show_all, depth};
+import ns::a::{Entry as AEntry, make as make_a};
+import ns::b::{Entry as BEntry, make as make_b};
+import ns::c::{Entry as CEntry, make as make_c};
+pub type Entry = { e: Bool };
+impl Describe for Entry {
+  fn describe(self) -> String { \"main::Entry(${self.e})\" }
+  fn twice(self) -> String { \"main twice\" }
+}
+impl Entry {
+  pub fn tag(self) -> String { \"main-tag\" }
+}
+pub fn main() -> Int {
+  let ea: AEntry = make_a(1);
+  let eb: BEntry = make_b(\"two\");
+  let ec: CEntry = make_c(false);
+  let em: Entry = { e: true };
+  print(\"${show_all(ea)} ${show_all(eb)} ${show_all(ec)} ${show_all(em)}\");
+  print(\"${ea.describe()} ${eb.describe()} ${ec.describe()} ${em.describe()}\");
+  print(\"${depth(3, ea)} ${depth(2, eb)} ${depth(1, ec)} ${depth(4, em)}\");
+  print(\"${ea.tag()} ${eb.tag()} ${ec.tag()} ${em.tag()}\");
+  print(\"${AEntry::describe(ea)} ${BEntry::tag(eb)} ${CEntry::describe(ec)} ${Entry::tag(em)}\");
+  0
+}
+";
+    check(
+        "type_namesakes_four_entries",
+        &[("main.kh", main), ("a.kh", &a), ("b.kh", &b), ("c.kh", &c), ("shared.kh", DESCRIBE)],
+        "<a::Entry(1)|default twice> <b::Entry(two)|default twice> \
+         <c::Entry(false)|default twice> <main::Entry(true)|main twice>\n\
+         a::Entry(1) b::Entry(two) c::Entry(false) main::Entry(true)\n\
+         a::Entry(1) b::Entry(two) c::Entry(false) main::Entry(true)\n\
+         a-tag b-tag c-tag main-tag\n\
+         a::Entry(1) b-tag c::Entry(false) main-tag\n",
+    );
+}
+
+/// **Generic namesakes nest, each with its own conditional impl.**
+/// `a::Cell`, `b::Cell` and `main::Cell` implement `Describe` when what they
+/// hold does, and every layer prints its own module.
+#[test]
+fn generic_namesakes_each_run_their_own_impl() {
+    let cell = |module: &str| {
+        format!(
+            "module ns::{module};
+import ns::shared::{{Describe}};
+pub type Cell<A> = {{ v: A }};
+impl<A: Describe> Describe for Cell<A> {{
+  fn describe(self) -> String {{ \"{module}::Cell[${{self.v.describe()}}]\" }}
+}}
+pub fn wrap<A>(x: A) -> Cell<A> {{ {{ v: x }} }}
+"
+        )
+    };
+    let (a, b) = (cell("a"), cell("b"));
+    let main = "module ns::main;
+import std::core::{print};
+import ns::shared::{Describe, show_all};
+import ns::a::{Cell as ACell, wrap as wrap_a};
+import ns::b::{Cell as BCell, wrap as wrap_b};
+pub type Cell<A> = { v: A };
+impl<A: Describe> Describe for Cell<A> {
+  fn describe(self) -> String { \"main::Cell[${self.v.describe()}]\" }
+}
+type Leaf = { n: Int };
+impl Describe for Leaf {
+  fn describe(self) -> String { \"leaf${self.n}\" }
+}
+pub fn main() -> Int {
+  let l: Leaf = { n: 1 };
+  let x: ACell<Leaf> = wrap_a(l);
+  let y: BCell<ACell<Leaf>> = wrap_b(x);
+  let z: Cell<BCell<ACell<Leaf>>> = { v: y };
+  print(show_all(y));
+  print(z.describe());
+  print(show_all(wrap_a(wrap_b(l))));
+  0
+}
+";
+    check(
+        "type_namesakes_generic",
+        &[("main.kh", main), ("a.kh", &a), ("b.kh", &b), ("shared.kh", DESCRIBE)],
+        "<b::Cell[a::Cell[leaf1]]|default twice>\nmain::Cell[b::Cell[a::Cell[leaf1]]]\n\
+         <a::Cell[b::Cell[leaf1]]|default twice>\n",
+    );
+}
+
+/// **Two traits named `Describe`, each implemented for its module's `Entry`
+/// and for `Int`.** `b`'s impl for `Int` was a second impl of `a`'s trait to
+/// the coherence check, and to impl selection it was whichever came first.
+#[test]
+fn namesake_traits_each_run_their_own_impl() {
+    let module = |m: &str| {
+        format!(
+            "module ns::{m};
+pub trait Describe {{
+  fn describe(self) -> String;
+}}
+pub type Entry = {{ n: Int }};
+impl Describe for Entry {{
+  fn describe(self) -> String {{ \"{m} for {m}::Entry\" }}
+}}
+impl Describe for Int {{
+  fn describe(self) -> String {{ \"{m} for Int\" }}
+}}
+pub fn show<T: Describe>(x: T) -> String {{ \"{m}.show(${{x.describe()}})\" }}
+pub fn make(n: Int) -> Entry {{ {{ n: n }} }}
+"
+        )
+    };
+    let (a, b) = (module("a"), module("b"));
+    // A third module calls `b`'s trait from a generic of its own, so the
+    // mention is written neither beside the trait nor beside the impl.
+    let c = "module ns::c;
+import ns::b::{Describe};
+pub fn via<T: Describe>(x: T) -> String { \"c.via(${x.describe()})\" }
+";
+    let main = "module ns::main;
+import std::core::{print};
+import ns::a::{Entry as AEntry, make as make_a, show as show_a};
+import ns::b::{Entry as BEntry, make as make_b, show as show_b};
+import ns::c::{via};
+pub fn main() -> Int {
+  let x: AEntry = make_a(1);
+  let y: BEntry = make_b(2);
+  print(\"${show_a(x)} ${show_b(y)} ${show_a(3)} ${show_b(4)}\");
+  print(\"${via(5)} ${via(y)}\");
+  0
+}
+";
+    check(
+        "type_namesakes_traits",
+        &[("main.kh", main), ("a.kh", &a), ("b.kh", &b), ("c.kh", c)],
+        "a.show(a for a::Entry) b.show(b for b::Entry) a.show(a for Int) b.show(b for Int)\n\
+         c.via(b for Int) c.via(b for b::Entry)\n",
+    );
+}
+
+/// **An associated type is its own type's.** `a::Bag` and `b::Bag` implement
+/// `Source` with different `Item`s, and `first_of` returns each one's.
+#[test]
+fn namesakes_associated_types_run_as_their_own() {
+    let shared = "module ns::shared;
+pub trait Source {
+  type Item;
+  fn first(self) -> Self::Item;
+}
+pub fn first_of<S: Source>(s: S) -> S::Item { s.first() }
+";
+    let bag = |module: &str, ty: &str| {
+        format!(
+            "module ns::{module};
+import ns::shared::{{Source}};
+pub type Bag = {{ v: {ty} }};
+impl Source for Bag {{
+  type Item = {ty};
+  fn first(self) -> {ty} {{ self.v }}
+}}
+pub fn make(x: {ty}) -> Bag {{ {{ v: x }} }}
+"
+        )
+    };
+    let (a, b) = (bag("a", "Int"), bag("b", "String"));
+    let main = "module ns::main;
+import std::core::{print};
+import ns::shared::{first_of};
+import ns::a::{Bag as ABag, make as make_a};
+import ns::b::{Bag as BBag, make as make_b};
+pub fn main() -> Int {
+  let n: Int = first_of(make_a(7));
+  let s: String = first_of(make_b(\"eight\"));
+  print(\"${n + 1} ${s}\");
+  0
+}
+";
+    check(
+        "type_namesakes_assoc",
+        &[("main.kh", main), ("b.kh", &b), ("a.kh", &a), ("shared.kh", shared)],
+        "8 eight\n",
+    );
+}
+
+/// **A trait's default method is its own trait's.** `a` and `b` each declare
+/// a `Describe` whose `twice` has a default body, of one signature, and their
+/// impls take it. A third module calls `b`'s `twice` from a generic of its
+/// own, so the mention is written in a module that declares neither trait:
+/// the default's key, `Describe::twice`, names no module, and a search by it
+/// took the first module holding a body of that name -- `a`'s -- and printed
+/// `a` for `b`'s `Entry` with nothing reported.
+#[test]
+fn namesake_traits_each_run_their_own_default_method() {
+    let module = |m: &str| {
+        format!(
+            "module ns::{m};
+pub trait Describe {{
+  fn describe(self) -> String;
+  fn twice(self) -> String {{ \"{m} default\" }}
+}}
+pub type Entry = {{ n: Int }};
+impl Describe for Entry {{
+  fn describe(self) -> String {{ \"{m}::Entry\" }}
+}}
+pub fn own<T: Describe>(x: T) -> String {{ \"{m}.own(${{x.twice()}})\" }}
+pub fn make(n: Int) -> Entry {{ {{ n: n }} }}
+"
+        )
+    };
+    let (a, b) = (module("a"), module("b"));
+    let via = |m: &str| {
+        format!(
+            "module ns::via_{m};
+import ns::{m}::{{Describe}};
+pub fn via<T: Describe>(x: T) -> String {{ \"via_{m}(${{x.twice()}})\" }}
+"
+        )
+    };
+    let (via_a, via_b) = (via("a"), via("b"));
+    let main = "module ns::main;
+import std::core::{print};
+import ns::a::{Entry as AEntry, make as make_a, own as own_a};
+import ns::b::{Entry as BEntry, make as make_b, own as own_b};
+import ns::via_a::{via as via_a};
+import ns::via_b::{via as via_b};
+pub fn main() -> Int {
+  print(\"${own_a(make_a(1))} ${own_b(make_b(2))} ${via_a(make_a(3))} ${via_b(make_b(4))}\");
+  0
+}
+";
+    // `a` before `b` and `b` before `a`: a search by the key finds whichever
+    // module comes first, so one of the two orders loses either way.
+    check(
+        "type_namesakes_default_ab",
+        &[("main.kh", main), ("a.kh", &a), ("b.kh", &b), ("via_a.kh", &via_a), ("via_b.kh", &via_b)],
+        "a.own(a default) b.own(b default) via_a(a default) via_b(b default)\n",
+    );
+    check(
+        "type_namesakes_default_ba",
+        &[("main.kh", main), ("b.kh", &b), ("a.kh", &a), ("via_b.kh", &via_b), ("via_a.kh", &via_a)],
+        "a.own(a default) b.own(b default) via_a(a default) via_b(b default)\n",
+    );
+}

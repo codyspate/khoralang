@@ -470,7 +470,7 @@ fn after_dot(db: &dyn Db, file: SourceFile, dot: &SyntaxToken) -> Option<Vec<Can
     let receiver_type = receiver_type?;
     let head = head_of(&receiver_type)?;
     let mut out = fields_on(db, file, &receiver_type);
-    out.extend(methods_on(db, file, &head));
+    out.extend(methods_on(db, file, &head, Some(&receiver_type)));
     Some(out)
 }
 
@@ -508,7 +508,19 @@ fn after_colons(
     let segments = path_before(colons);
     let owner = segments.last()?.clone();
 
-    let mut out = methods_on(db, file, &owner);
+    // The type the owner names here, so an alias -- `AEntry` for `a`'s
+    // `Entry` -- offers that type's methods and not a namesake's.
+    let named = {
+        let homes = &khora_types::type_map(db, file).homes;
+        match homes.of(&owner) {
+            Some((home, declared)) if !homes.is_trait(&owner) => {
+                Some(khora_types::Type::Adt { name: declared, home: Some(home), args: Vec::new() })
+            }
+            _ => None,
+        }
+    };
+    let head = named.as_ref().and_then(head_of).unwrap_or_else(|| owner.clone());
+    let mut out = methods_on(db, file, &head, named.as_ref());
 
     // A module path offers what the module exports; a type offers its cases.
     if let Ok(khora_hir::Resolution::Item { .. }) =
@@ -704,7 +716,16 @@ fn described(db: &dyn Db, file: SourceFile, item: &khora_hir::Item) -> Candidate
 /// an inherent one — because that is where the *types* crate records them.
 /// `khora_hir` does not collect impl members at all, which is the absence
 /// go-to-definition and the reference generator both work around.
-fn methods_on(db: &dyn Db, file: SourceFile, head: &str) -> Vec<Candidate> {
+///
+/// **The methods of `ty`, when it is known, and not of its name.** `a::Entry`
+/// and this file's own `Entry` share every key, and a method only one of them
+/// declares was offered on both.
+fn methods_on(
+    db: &dyn Db,
+    file: SourceFile,
+    head: &str,
+    ty: Option<&khora_types::Type>,
+) -> Vec<Candidate> {
     let map = khora_types::type_map(db, file);
     let mut out = Vec::new();
     for (key, signature) in &map.signatures {
@@ -713,6 +734,13 @@ fn methods_on(db: &dyn Db, file: SourceFile, head: &str) -> Vec<Candidate> {
         if self_name != head {
             continue;
         }
+        let signature = match ty {
+            Some(ty) => match map.method_of(key, ty) {
+                Some(own) => own,
+                None => continue,
+            },
+            None => signature,
+        };
         out.push(Candidate::plain(
             method.to_string(),
             CompletionItemKind::METHOD,
@@ -723,7 +751,12 @@ fn methods_on(db: &dyn Db, file: SourceFile, head: &str) -> Vec<Candidate> {
             }),
         ));
     }
-    out.sort_by(|a, b| a.label.cmp(&b.label));
+    // By label and then by what it names, so the one `dedup` keeps is the same
+    // every time: two traits declaring one method give one label, and
+    // `signatures` is a `HashMap`, so which of them came first changed from run
+    // to run. An inherent method's detail starts with `(` and sorts first,
+    // which is also the one a call takes.
+    out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.detail.cmp(&b.detail)));
     dedup(out)
 }
 

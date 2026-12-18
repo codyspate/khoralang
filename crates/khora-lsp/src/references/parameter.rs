@@ -227,5 +227,8 @@ fn labels_naming(db: &dyn Db, file: SourceFile, owner: &Owner, name: &str, index
             }
         }
     }
+    // In source order: `body.labels` is a `HashMap`, and walked as it is the
+    // edits of one rename could come back in another order on each run.
+    out.sort_by_key(|range| (range.start(), range.end()));
     out
 }

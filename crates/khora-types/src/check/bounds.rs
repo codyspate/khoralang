@@ -115,14 +115,22 @@ impl<'a> Checker<'a> {
     /// a *solved* type argument, and asking it while the argument is still a
     /// variable would report whichever call happened to be visited first.
     pub(crate) fn check_bounds(&mut self) {
-        let mentions: Vec<(ExprId, String, Vec<Type>)> = self
+        // In source order. `instantiations` is a `HashMap`, and the errors
+        // below came out in a different order on every run.
+        let mut mentions: Vec<(ExprId, String, Vec<Type>)> = self
             .instantiations
             .iter()
             .map(|(id, (name, args))| (*id, name.clone(), args.clone()))
             .collect();
+        mentions.sort_by_key(|(id, _, _)| {
+            let range = self.body.range(*id);
+            (range.start(), range.end(), *id)
+        });
 
         for (id, name, args) in mentions {
-            let Some(signature) = self.types.signatures.get(name.as_str()) else { continue };
+            let Some(signature) = self.types.method_signature_in(&name, self.static_homes.get(&id)) else {
+                continue;
+            };
             let bounds = signature.bounds.clone();
             // A bound's arguments are written in terms of the signature's own
             // parameters — `fn f<T: Convert<U>, U>` — so they mean nothing
@@ -155,7 +163,7 @@ impl<'a> Checker<'a> {
                         self.error(message, range);
                         continue;
                     }
-                    if !self.satisfies_at(&wanted.name, &at, &arg) {
+                    if !self.satisfies_bound(wanted, &at, &arg) {
                         let called = traits::readable_key(&name);
                         // The bound *as the instantiation makes it*, not as it
                         // was written: `Convert<U>` names no type the reader
@@ -190,10 +198,13 @@ impl<'a> Checker<'a> {
     /// either side resolved nothing.
     fn namesake_bound(&self, called: &str, wanted: &Bound, arg: &Type) -> Option<String> {
         let theirs = wanted.home.as_ref()?;
-        let here = match self.types.homes.of(&wanted.name) {
-            Some((module, _)) => module,
-            None => self.types.traits.traits.get(&wanted.name)?.home.clone()?,
-        };
+        // **Only a name this file writes can mean another trait.** One it
+        // holds without writing arrived with an impl of another module's
+        // type, and two modules may each declare a `Describe`: `main` held
+        // `a`'s, met `b::show`'s bound on `b`'s, and refused a program that
+        // never names either. Such a bound is asked about its own trait's
+        // impls (`satisfies_bound`).
+        let (here, _) = self.types.homes.of(&wanted.name)?;
         if &here == theirs {
             return None;
         }
@@ -236,6 +247,25 @@ impl<'a> Checker<'a> {
         self.satisfies_at(wanted, &[], ty)
     }
 
+    /// Whether `ty` meets the bound `wanted` at `args`: the trait the bound
+    /// was written against, when this file holds another of that name
+    /// without writing it. A name the file writes is `namesake_bound`'s
+    /// question, and answered there.
+    fn satisfies_bound(&self, wanted: &Bound, args: &[Type], ty: &Type) -> bool {
+        let held = self.types.traits.home_of_trait(&wanted.name);
+        let rigid_or_open =
+            matches!(ty, Type::Unknown | Type::Var(_) | Type::Never | Type::Param(_) | Type::Assoc { .. });
+        let unwritten = self.types.homes.of(&wanted.name).is_none();
+        match &wanted.home {
+            Some(theirs)
+                if unwritten && held.as_ref() != Some(theirs) && wanted.name != SHARE && !rigid_or_open =>
+            {
+                self.types.traits.satisfies_in(&wanted.name, Some(theirs), args, ty)
+            }
+            _ => self.satisfies_at(&wanted.name, args, ty),
+        }
+    }
+
     /// The same question about a trait used at particular arguments.
     ///
     /// An empty `args` is the wide question — "does this implement `Convert` at
@@ -272,13 +302,13 @@ impl<'a> Checker<'a> {
     /// file where `Iterable` is `std::core`'s.
     ///
     /// **What this prevents: a loop over `std`'s `Vector` refused in a file
-    /// with a `Vector` of its own.** `std`'s impl does not join such a file's
-    /// impls -- there, `Vector` is the program's type and the impl would be
-    /// judged against it -- so the bound the loop's `Iterable::iter` carries
-    /// found nothing for the `Vector` a call handed back, and the loop that
-    /// `cursor_of` had just resolved was refused as "`Vector<Int>` does not
-    /// implement `Iterable`". Matched by the type's declaring module, as
-    /// `cursor_of` matches it, so a namesake never qualifies.
+    /// with a `Vector` of its own.** `std`'s `Iterable` impls travel with
+    /// the trait and never with their type, so in a file that does not import
+    /// `Iterable` the bound the loop's `Iterable::iter` carries found nothing
+    /// for the `Vector` a call handed back, and the loop that `cursor_of` had
+    /// just resolved was refused as "`Vector<Int>` does not implement
+    /// `Iterable`". Matched by the type's declaring module, as `cursor_of`
+    /// matches it, so a namesake never qualifies.
     fn core_iterable_answers(&self, ty: &Type) -> bool {
         let core = khora_hir::ModulePath::new(vec!["std".to_string(), "core".to_string()]);
         let iterable_is_cores =

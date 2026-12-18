@@ -2775,7 +2775,7 @@ impl<'a> Checker<'a> {
             .find(|imp| fits(imp))
             .and_then(|imp| {
                 let own = traits::method_key(&imp.trait_key, &imp.head()?, "iter");
-                self.types.signatures.get(own.as_str()).cloned()
+                self.types.method_signature(&own, &imp.self_type).cloned()
             });
         in_view.or_else(|| {
             self.types

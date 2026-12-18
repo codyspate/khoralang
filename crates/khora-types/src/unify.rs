@@ -238,6 +238,24 @@ pub struct AssocBinding {
     pub value: Type,
 }
 
+impl AssocBinding {
+    /// Whether this is `owner::name`, for an owner whose head is `head`.
+    ///
+    /// **The owner's module as well as its head.** `a::Bag` and `b::Bag` may
+    /// each implement `Source` with another `Item`, and a search by head
+    /// projected both through whichever impl came first: `first_of` on a
+    /// `b::Bag` returned `a`'s `Int` where `b`'s `String` was. Either side
+    /// without a recorded module matches by head, as before.
+    fn binds(&self, head: &str, owner: &Type, name: &str) -> bool {
+        self.head == head
+            && self.name == name
+            && match (crate::traits::home_of(&self.self_type), crate::traits::home_of(owner)) {
+                (Some(theirs), Some(wanted)) => theirs == wanted,
+                _ => true,
+            }
+    }
+}
+
 impl Unifier {
     pub fn new() -> Unifier {
         Unifier::default()
@@ -256,7 +274,7 @@ impl Unifier {
     /// projects to `Int` rather than to a rigid `A`.
     fn normalize_assoc(&self, owner: &Type, name: &str) -> Option<Type> {
         let head = head_name(owner)?;
-        let binding = self.assoc.iter().find(|b| b.head == head && b.name == name)?;
+        let binding = self.assoc.iter().find(|b| b.binds(&head, owner, name))?;
 
         let mut mapping = HashMap::new();
         match_type(&binding.self_type, owner, &binding.generics, &mut mapping);
@@ -957,7 +975,7 @@ fn normalize_projections_to(ty: &Type, assoc: &[AssocBinding], depth: u32) -> Ty
             let owner = go(owner);
             let unresolved = || Type::Assoc { owner: Box::new(owner.clone()), name: name.clone() };
             let Some(head) = head_name(&owner) else { return unresolved() };
-            let Some(binding) = assoc.iter().find(|b| b.head == head && b.name == *name) else {
+            let Some(binding) = assoc.iter().find(|b| b.binds(&head, &owner, name)) else {
                 return unresolved();
             };
             // The impl's own parameters come from the owner, so

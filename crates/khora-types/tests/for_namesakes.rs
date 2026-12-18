@@ -397,9 +397,9 @@ fn an_impl_riding_in_with_its_type_is_not_judged_against_a_namesake_trait() {
 
 /// **Both `Vector`s walked in one file.** The program's own, through its
 /// own impl of `std`'s `Iterable`, and `std`'s, handed back by another
-/// module. `std`'s impl does not join this file's impls, because here
-/// `Vector` names the program's type; the loop over `std`'s one has to find
-/// it by module anyway, for its cursor and for the bound its `iter` carries.
+/// module. Both impls are in this file's view under one key,
+/// `Iterable#Vector::iter`; the loop over `std`'s one has to find `std`'s by
+/// module, for its cursor and for the bound its `iter` carries.
 #[test]
 fn an_own_vector_and_stds_are_both_walked_in_one_file() {
     assert_clean(&[

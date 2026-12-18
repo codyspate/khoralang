@@ -856,9 +856,14 @@ impl Server {
     /// and computing it would put the whole workspace on the keystroke
     /// path. Salsa memoizes the ones that did not change, so the cost is
     /// the files that actually moved.
+    ///
+    /// In order of address, so the notifications of one edit are the same
+    /// sequence every time; `lines` is a `HashMap`.
     fn publish_open(&self) -> Vec<Value> {
         let mut out = Vec::new();
-        for url in self.lines.keys() {
+        let mut open: Vec<&Url> = self.lines.keys().collect();
+        open.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for url in open {
             let Ok(path) = url.to_file_path() else { continue };
             if self.is_dependency(&path) { continue; }
             let Some(file) = self.files.get(&path).copied() else { continue };
@@ -1427,9 +1432,12 @@ impl Server {
             return None;
         }
         let mut copy = KhoraDatabase::new();
-        let files: Vec<SourceFile> = self
-            .files
-            .iter()
+        // By path, as every other root is built: what a root holds first wins
+        // wherever two of its files answer to one name.
+        let mut open: Vec<(&PathBuf, &SourceFile)> = self.files.iter().collect();
+        open.sort_by(|a, b| a.0.cmp(b.0));
+        let files: Vec<SourceFile> = open
+            .into_iter()
             .map(|(path, open)| SourceFile::new(&copy, path.clone(), open.text(&self.db).to_string()))
             .collect();
         SourceRoot::new(&copy, files.clone());
@@ -1498,7 +1506,7 @@ impl Server {
             .as_ref()
             .map(|m| m.to_string())
             .unwrap_or_default();
-        let known: Vec<SourceFile> = self.files.values().copied().collect();
+        let known: Vec<SourceFile> = self.files_in_order();
 
         let mut out = Vec::new();
         for name in names {
@@ -1630,7 +1638,7 @@ impl Server {
         let root = khora_db::source_root(&self.db)?;
 
         let index = LineIndex::new(file.text(&self.db));
-        let known: Vec<SourceFile> = self.files.values().copied().collect();
+        let known: Vec<SourceFile> = self.files_in_order();
 
         let items: Vec<Value> = completion::at(&self.db, root, file, offset, &known)
             .into_iter()
@@ -1756,6 +1764,18 @@ impl Server {
         let path = canonical_with_missing_tail(root);
         *cache = Some((stamp, path.clone()));
         path
+    }
+
+    /// Every file the server holds, by path.
+    ///
+    /// **By path, because what is built from it is output.** `files` is a
+    /// `HashMap`, and the quick fixes offering an import, and completions
+    /// gathered from other files, followed its order: one request could be
+    /// answered in another order on each run of the server.
+    fn files_in_order(&self) -> Vec<SourceFile> {
+        let mut all: Vec<(&PathBuf, SourceFile)> = self.files.iter().map(|(p, f)| (p, *f)).collect();
+        all.sort_by(|a, b| a.0.cmp(b.0));
+        all.into_iter().map(|(_, file)| file).collect()
     }
 
     /// A package checkout cannot be edited through a consuming project, even

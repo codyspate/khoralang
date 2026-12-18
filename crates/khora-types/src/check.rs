@@ -635,7 +635,9 @@ impl<'a> Checker<'a> {
             // it. A parameter with a bound is the opposite -- the bound is how
             // the body reaches an impl, and not knowing the type means not
             // having one.
-            let Some(signature) = self.types.signatures.get(name.as_str()) else { continue };
+            let Some(signature) = self.types.method_signature_in(name, self.static_homes.get(id)) else {
+                continue;
+            };
             let bounded = args.iter().enumerate().any(|(at, arg)| {
                 signature.bounds.get(at).is_some_and(|traits| !traits.is_empty())
                     && undetermined(&self.unifier.zonk(arg))

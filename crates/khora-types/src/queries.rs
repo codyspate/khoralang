@@ -126,9 +126,19 @@ impl BodyTypes {
         self.call_rows.get(&id)
     }
 
-    /// Every call site that asked for something, in no particular order.
+    /// Every call site that asked for something, in the order lowering made
+    /// them.
+    ///
+    /// **Ordered here so that no caller can leak a hash order.** These maps
+    /// are `HashMap`s, and walking one hands its entries out in an order that
+    /// changes from run to run; what monomorphization queues, and what a
+    /// caller reports, followed it. Each accessor below that walks one sorts
+    /// by the expression's id, which is the order lowering made them. What it
+    /// costs: a sort of one body's entries per call.
     pub fn calls_with_rows(&self) -> impl Iterator<Item = (ExprId, &CallRows)> {
-        self.call_rows.iter().map(|(id, rows)| (*id, rows))
+        let mut out: Vec<(ExprId, &CallRows)> = self.call_rows.iter().map(|(id, rows)| (*id, rows)).collect();
+        out.sort_by_key(|(id, _)| *id);
+        out.into_iter()
     }
 
     pub fn local(&self, id: LocalId) -> &Type {
@@ -163,10 +173,12 @@ impl BodyTypes {
         self.caught.get(&arm)
     }
 
-    /// Every error type a named `catch` arm in this body handles, in no
-    /// particular order.
+    /// Every error type a named `catch` arm in this body handles, in the
+    /// order lowering made the arms; see [`BodyTypes::calls_with_rows`].
     pub fn caught_types(&self) -> impl Iterator<Item = &Type> {
-        self.caught.values()
+        let mut out: Vec<(&PatId, &Type)> = self.caught.iter().collect();
+        out.sort_by_key(|(id, _)| **id);
+        out.into_iter().map(|(_, ty)| ty)
     }
 
     /// Whether the `catch` over `operand` handles, by named arms alone,
@@ -175,14 +187,23 @@ impl BodyTypes {
         self.total_catches.contains(&operand)
     }
 
+    /// Every generic mention in this body, in the order lowering made them;
+    /// see [`BodyTypes::calls_with_rows`].
     pub fn instantiations(&self) -> impl Iterator<Item = (&ExprId, &(String, Vec<Type>))> {
-        self.instantiations.iter()
+        let mut out: Vec<(&ExprId, &(String, Vec<Type>))> = self.instantiations.iter().collect();
+        out.sort_by_key(|(id, _)| **id);
+        out.into_iter()
     }
 
-    /// Every type an expression or a binding in this body has, in no
-    /// particular order and with repeats.
+    /// Every type an expression or a binding in this body has, with
+    /// repeats: the expressions', then the bindings', each in the order
+    /// lowering made them.
     pub fn all_types(&self) -> impl Iterator<Item = &Type> {
-        self.exprs.values().chain(self.locals.values())
+        let mut exprs: Vec<(&ExprId, &Type)> = self.exprs.iter().collect();
+        exprs.sort_by_key(|(id, _)| **id);
+        let mut locals: Vec<(&LocalId, &Type)> = self.locals.iter().collect();
+        locals.sort_by_key(|(id, _)| **id);
+        exprs.into_iter().map(|(_, ty)| ty).chain(locals.into_iter().map(|(_, ty)| ty))
     }
 
     /// The types of a [`khora_hir::body::Body::forwarding`] body, given the
@@ -624,20 +645,22 @@ pub fn trait_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
 pub fn impl_homes(
     db: &dyn Db,
     root: khora_db::SourceRoot,
-) -> HashMap<(String, String, Option<khora_hir::ModulePath>), SourceFile> {
+) -> HashMap<(String, Option<khora_hir::ModulePath>, String, Option<khora_hir::ModulePath>), SourceFile> {
     // Keyed by the trait *as written* -- `Convert<String>`, not `Convert`.
     // `impl Convert<String> for Int` and `impl Convert<Bool> for Int` are two
     // impls a program is entitled to both of, and keying by the trait's name
     // alone reported the second as a duplicate of the first. Two impls at the
     // same arguments share a key and still collide, which is the case this
-    // check exists for.
+    // check exists for. And by the trait's module: `a`'s `impl Describe for
+    // Int` and `b`'s, of two traits each called `Describe`, were reported as
+    // one trait implemented twice.
     let mut files: Vec<SourceFile> = root.files(db).to_vec();
     files.sort_by_key(|file| file.path(db).clone());
     let mut homes = HashMap::new();
     for file in files {
         for imp in type_map(db, file).traits.impls.iter().filter(|imp| imp.local) {
             let Some((head, home)) = imp.target() else { continue };
-            homes.entry((imp.trait_key.clone(), head, home)).or_insert(file);
+            homes.entry((imp.trait_key.clone(), imp.trait_home.clone(), head, home)).or_insert(file);
         }
     }
     homes
@@ -656,7 +679,7 @@ pub fn coherence_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     let mut errors = Vec::new();
     for imp in type_map(db, file).traits.impls.iter().filter(|imp| imp.local) {
         let Some((head, home)) = imp.target() else { continue };
-        let key = (imp.trait_key.clone(), head.clone(), home);
+        let key = (imp.trait_key.clone(), imp.trait_home.clone(), head.clone(), home);
         let Some(kept) = homes.get(&key) else { continue };
         if *kept == file {
             continue;

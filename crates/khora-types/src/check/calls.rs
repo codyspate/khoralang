@@ -499,7 +499,11 @@ impl<'a> Checker<'a> {
     /// `x.show()` are labeled alike however the impl named its parameters.
     pub(super) fn names_of_callee(&self, callee: ExprId) -> Vec<Option<String>> {
         let Some((key, _)) = self.instantiations.get(&callee) else { return Vec::new() };
-        self.types.signatures.get(key.as_str()).map(|s| s.names.clone()).unwrap_or_default()
+        // The namesake's own, for a method whose key two `Entry`s share.
+        self.types
+            .method_signature_in(key, self.static_homes.get(&callee))
+            .map(|s| s.names.clone())
+            .unwrap_or_default()
     }
 
     /// Checks a call whose callee is an ordinary value of function type.
@@ -644,19 +648,20 @@ impl<'a> Checker<'a> {
     /// part of `std`'s public API".
     ///
     /// Every signature in scope is searched for a requires-row field carrying
-    /// this effect, and the first label found wins. Signatures are a `HashMap`,
-    /// so "first" is not deterministic where two callees disagree -- but a
-    /// suggestion that names one real label beats one that names no real label,
-    /// and `std` is consistent within an effect.
+    /// this effect, and the first label found wins -- first by key, so that
+    /// where two callees disagree the suggestion is the same on every run;
+    /// `signatures` is a `HashMap`, and walked as it is it named either. A
+    /// suggestion that names one real label beats one that names no real
+    /// label, and `std` is consistent within an effect.
     ///
     /// Falls back to [`lowercase_start`] when nothing in scope requires the
     /// effect at all, which is the only case where there is no declared label
     /// to read.
     fn label_for(&self, effect: &str) -> String {
-        self.types
-            .signatures
-            .values()
-            .find_map(|signature| label_in_row(&signature.requires, effect))
+        let mut keys: Vec<&String> = self.types.signatures.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .find_map(|key| label_in_row(&self.types.signatures[key].requires, effect))
             .unwrap_or_else(|| lowercase_start(effect))
     }
 
@@ -787,6 +792,13 @@ impl<'a> Checker<'a> {
         // must not silently change what an existing call does.
         if let Some(own) = self.types.traits.inherent_method(&self_ty, method) {
             let key = traits::method_key("", &own.head, method);
+            // **Which module's body, for code generation.** The key names the
+            // type by its bare name, and two modules' `Entry`s each have a
+            // `tag` under it: without the type's module the build took
+            // whichever unit came first. See `BodyTypes::static_home`.
+            if let Some(home) = traits::home_of(&self_ty) {
+                self.static_homes.insert(callee, home);
+            }
             return Some(self.call_signature(callee, &key, &self_ty, args, range));
         }
         // There, and not for this file. Reported here rather than falling
@@ -1016,8 +1028,8 @@ impl<'a> Checker<'a> {
         *ret
     }
 
-    pub(super) fn signature_for(&self, key: &str, _self_ty: &Type) -> Option<Signature> {
-        self.types.signatures.get(key).cloned()
+    pub(super) fn signature_for(&self, key: &str, self_ty: &Type) -> Option<Signature> {
+        self.types.method_signature(key, self_ty).cloned()
     }
 
     /// What to say about a method that exists and is not this file's to call.
@@ -1047,6 +1059,12 @@ impl<'a> Checker<'a> {
         // `Type::adt` for a builtin gives an ADT that shares its name, which
         // is all `inherent_method` looks at — it compares head constructors,
         // and `Int`'s is `Int` however the type was spelled.
+        //
+        // **A declared type is the declaration the name means here**, with
+        // its module: `AEntry` imported as `a::{Entry as AEntry}` is `a`'s
+        // `Entry`, whose impls are filed under `Entry`, and beside `b`'s
+        // `Entry` the name alone is two types. Looked up as written,
+        // `AEntry::describe(x)` found nothing at all.
         let self_ty = match owner {
             "Int" | "I64" => Type::Int,
             "Float" => Type::Float,
@@ -1055,7 +1073,12 @@ impl<'a> Checker<'a> {
             "Ptr" => Type::Ptr,
             other => match IntKind::parse(other) {
                 Some(kind) => Type::Fixed(kind),
-                None => Type::adt(other),
+                None => match self.types.homes.of(other) {
+                    Some((home, declared)) if !self.types.homes.is_trait(other) => {
+                        Type::Adt { name: declared, home: Some(home), args: Vec::new() }
+                    }
+                    _ => Type::adt(other),
+                },
             },
         };
         if self.types.traits.inherent_hidden(&self_ty, name).is_some() {
@@ -1065,7 +1088,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(own) = self.types.traits.inherent_method(&self_ty, name) {
             let key = traits::method_key("", &own.head, name);
-            let Some(signature) = self.types.signatures.get(key.as_str()).cloned() else {
+            let Some(signature) = self.types.method_signature(&key, &self_ty).cloned() else {
                 return Type::Unknown;
             };
             // No demand here: the rows are in the type now, and are charged
@@ -1073,6 +1096,9 @@ impl<'a> Checker<'a> {
             let (ty, type_args) =
                 self.unifier.instantiate_with(&signature.generics, &signature.as_fn());
             self.instantiations.insert(at, (key, type_args));
+            if let Some(home) = traits::home_of(&self_ty) {
+                self.static_homes.insert(at, home);
+            }
             return ty;
         }
 
@@ -1092,8 +1118,16 @@ impl<'a> Checker<'a> {
         // falls through to the trait lookup below, which is what `Show::show`
         // and a bounded type parameter both need.
         {
+            let head = traits::head_of(&self_ty);
+            let wanted = traits::home_of(&self_ty);
+            // By the type the owner names, module included: `a`'s and `b`'s
+            // `Entry` each have a `describe` under the head `Entry`.
             let names_it = |i: &&traits::ImplDef| {
-                traits::head_of(&i.self_type).as_deref() == Some(owner)
+                traits::head_of(&i.self_type) == head
+                    && match (traits::home_of(&i.self_type), &wanted) {
+                        (Some(theirs), Some(wanted)) => &theirs == wanted,
+                        _ => true,
+                    }
                     && i.methods.iter().any(|m| m == name)
             };
             let mut found: Vec<&traits::ImplDef> =
@@ -1136,21 +1170,26 @@ impl<'a> Checker<'a> {
             if let Some(chosen) = found.first() {
                 // The trait *as the impl wrote it*: `Convert<String>#Int::convert`
                 // is the key its body and signature are recorded under.
-                let key = traits::method_key(&chosen.trait_key, owner, name);
-                let Some(signature) = self.types.signatures.get(key.as_str()).cloned() else {
+                let head = chosen.head().unwrap_or_else(|| owner.to_string());
+                let key = traits::method_key(&chosen.trait_key, &head, name);
+                let Some(signature) = self.types.method_signature(&key, &self_ty).cloned() else {
                     return Type::Unknown;
                 };
                 let (ty, type_args) =
                     self.unifier.instantiate_with(&signature.generics, &signature.as_fn());
                 self.instantiations.insert(at, (key, type_args));
-                // **And the module of the type the owner names.** The key
-                // names the type by its bare head, and two modules may each
-                // declare a `Vector` with an `impl Show` -- so the key is the
-                // name of two bodies, and code generation took whichever unit
-                // came first. With a project's files ahead of `std`'s,
+                // **And the module that wrote the impl.** The key names the
+                // type by its bare head, and two modules may each declare a
+                // `Vector` with an `impl Show` -- so the key is the name of
+                // two bodies, and code generation took whichever unit came
+                // first. With a project's files ahead of `std`'s,
                 // `Vector::show(v)` on `std`'s `Vector` printed the other
                 // module's answer, and `Vector::iter(v)` was invalid IR.
-                if let Some((home, _)) = self.types.homes.of(owner) {
+                if let Some(home) = chosen
+                    .written_in
+                    .clone()
+                    .or_else(|| self.types.homes.of(owner).map(|(home, _)| home))
+                {
                     self.static_homes.insert(at, home);
                 }
                 return ty;

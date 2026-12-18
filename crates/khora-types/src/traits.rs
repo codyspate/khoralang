@@ -183,6 +183,14 @@ pub struct ImplDef {
     /// is legitimate in `std::core` and would be a forgery anywhere else, so
     /// the same impl has two answers depending on which file is looking.
     pub local: bool,
+    /// The module whose source holds this impl, and so its method bodies.
+    ///
+    /// **The type's module is not always it.** `impl Describe for Int` is
+    /// written beside `Describe`, and two modules with a `Describe` each may
+    /// both write one: guessed from the type, which has no module, the
+    /// build called whichever body it found first. `None` only for a file with
+    /// no `module` line.
+    pub written_in: Option<khora_hir::ModulePath>,
 }
 
 impl ImplDef {
@@ -361,11 +369,43 @@ impl Traits {
     /// decided yet" into "no impl", which is a different diagnostic pointing at
     /// a different line.
     pub fn find_at(&self, trait_name: &str, args: &[Type], ty: &Type) -> Option<&ImplDef> {
+        self.find_in(trait_name, self.home_of_trait(trait_name).as_ref(), args, ty)
+    }
+
+    /// The module that declares the trait this file holds under `name`.
+    ///
+    /// `None` for a name that is not a trait here, or one with no module.
+    pub fn home_of_trait(&self, name: &str) -> Option<khora_hir::ModulePath> {
+        self.traits.get(name).and_then(|def| def.home.clone())
+    }
+
+    /// [`Traits::find_at`] for the trait `trait_name` declared in
+    /// `trait_home`, which need not be the one this file holds by that name.
+    ///
+    /// **A trait's name is not the trait, here either.** Two modules may each
+    /// declare a `Describe` and implement it for `Int`; a file holding both
+    /// impls -- one rode in with each module's type -- answered a question
+    /// about one trait with the other's impl. A bound carries the home of the
+    /// trait it was written against, and that is what this asks about.
+    ///
+    /// `None` asks about any trait of the name, which is the answer for an
+    /// impl or trait that recorded no home.
+    pub fn find_in(
+        &self,
+        trait_name: &str,
+        trait_home: Option<&khora_hir::ModulePath>,
+        args: &[Type],
+        ty: &Type,
+    ) -> Option<&ImplDef> {
         let head = head_of(ty)?;
         let named = self
             .impls
             .iter()
             .filter(|i| i.trait_name == trait_name && i.head().as_deref() == Some(head.as_str()))
+            .filter(|i| match (&i.trait_home, trait_home) {
+                (Some(theirs), Some(wanted)) => theirs == wanted,
+                _ => true,
+            })
             .filter(|i| i.answers_at(args));
 
         // **The first impl whose type is the receiver's, not the first whose
@@ -426,7 +466,7 @@ impl Traits {
     /// the far end with `Show::show has no body` -- a message about the trait
     /// rather than about the type, pointing at no line in particular.
     pub fn satisfies(&self, trait_name: &str, ty: &Type) -> bool {
-        self.satisfied_within(trait_name, &[], ty, 0)
+        self.satisfies_at(trait_name, &[], ty)
     }
 
     /// The same question about a trait used at particular arguments.
@@ -436,7 +476,19 @@ impl Traits {
     /// narrower answer. [`Traits::satisfies`] is the wider one, which is what a
     /// bound written as a bare name asks for.
     pub fn satisfies_at(&self, trait_name: &str, args: &[Type], ty: &Type) -> bool {
-        self.satisfied_within(trait_name, args, ty, 0)
+        self.satisfied_within(trait_name, self.home_of_trait(trait_name).as_ref(), args, ty, 0)
+    }
+
+    /// The same question about the trait declared in `trait_home`; see
+    /// [`Traits::find_in`].
+    pub fn satisfies_in(
+        &self,
+        trait_name: &str,
+        trait_home: Option<&khora_hir::ModulePath>,
+        args: &[Type],
+        ty: &Type,
+    ) -> bool {
+        self.satisfied_within(trait_name, trait_home, args, ty, 0)
     }
 
     /// The same question, with a depth to stop a cycle.
@@ -445,9 +497,16 @@ impl Traits {
     /// since a bound is on a parameter of the head just matched -- but a
     /// malformed one should get an error rather than a stack overflow, and this
     /// runs on every hole in every file.
-    fn satisfied_within(&self, trait_name: &str, args: &[Type], ty: &Type, depth: usize) -> bool {
+    fn satisfied_within(
+        &self,
+        trait_name: &str,
+        trait_home: Option<&khora_hir::ModulePath>,
+        args: &[Type],
+        ty: &Type,
+        depth: usize,
+    ) -> bool {
         const DEEPEST: usize = 32;
-        let Some(found) = self.find_at(trait_name, args, ty) else { return false };
+        let Some(found) = self.find_in(trait_name, trait_home, args, ty) else { return false };
         if depth >= DEEPEST || found.bounds.is_empty() {
             return true;
         }
@@ -461,7 +520,17 @@ impl Traits {
                 Type::Unknown | Type::Var(_) | Type::Never | Type::Param(_) => true,
                 // A bound on an impl's parameter is written as a bare trait
                 // name, so there are no arguments to carry into the recursion.
-                settled => self.satisfied_within(w, &[], settled, depth + 1),
+                // The impl's own trait, named again in its bounds, is the one
+                // it was written against rather than whichever this file holds
+                // by the name: `impl<A: Describe> Describe for Cell<A>`.
+                settled => {
+                    let home = if w == &found.trait_name {
+                        found.trait_home.clone()
+                    } else {
+                        self.home_of_trait(w)
+                    };
+                    self.satisfied_within(w, home.as_ref(), &[], settled, depth + 1)
+                }
             })
         })
     }
@@ -472,10 +541,7 @@ impl Traits {
     /// the same name, which is the rule that keeps adding a trait from silently
     /// changing what an existing call does.
     pub fn inherent_method(&self, ty: &Type, method: &str) -> Option<&InherentImpl> {
-        let head = head_of(ty)?;
-        self.inherent
-            .iter()
-            .find(|i| i.head == head && i.methods.iter().any(|m| m == method) && i.visible(method))
+        self.inherent_for(ty, method, true)
     }
 
     /// A method that is there and that this file may not call.
@@ -484,10 +550,29 @@ impl Traits {
     /// it is not exported" send a reader to two different places, and the
     /// second is a one-word fix in a file they may not have thought to open.
     pub fn inherent_hidden(&self, ty: &Type, method: &str) -> Option<&InherentImpl> {
+        self.inherent_for(ty, method, false)
+    }
+
+    /// The inherent impl of `ty` declaring `method`, callable here or not.
+    ///
+    /// **The impl of the type, not of its name.** `a::Entry` and `b::Entry`
+    /// may each declare a `tag`, and a search by head found whichever impl was
+    /// imported first: `b`'s value was then checked against `a`'s receiver
+    /// and refused, "expected `ns::a::Entry`, found `ns::b::Entry`". An impl
+    /// for a type with another recorded home is never the answer; one with no
+    /// home recorded on either side is, as it always was.
+    fn inherent_for(&self, ty: &Type, method: &str, visible: bool) -> Option<&InherentImpl> {
         let head = head_of(ty)?;
-        self.inherent
-            .iter()
-            .find(|i| i.head == head && i.methods.iter().any(|m| m == method) && !i.visible(method))
+        let wanted = home_of(ty);
+        self.inherent.iter().find(|i| {
+            i.head == head
+                && match (home_of(&i.self_type), &wanted) {
+                    (Some(theirs), Some(wanted)) => &theirs == wanted,
+                    _ => true,
+                }
+                && i.methods.iter().any(|m| m == method)
+                && i.visible(method) == visible
+        })
     }
 }
 
@@ -626,6 +711,8 @@ pub fn collect(source: &ast::SourceFile, homes: &crate::TypeHomes) -> Traits {
                     assoc_types,
                     range: i.syntax().text_range(),
                     local: true,
+                    // Filled in by `type_map`, which knows the module.
+                    written_in: None,
                 });
             }
             _ => {}
@@ -1026,23 +1113,21 @@ pub fn method_source<'a>(
     ty: &Type,
     method: &str,
 ) -> Result<(&'a TraitDef, &'a ImplDef), MethodError> {
-    let candidates: Vec<(&TraitDef, &ImplDef)> = traits
-        .traits
-        .values()
-        .filter(|t| t.method(method).is_some())
-        .filter_map(|t| traits.find(&t.name, ty).map(|i| (t, i)))
+    // In name order: the traits are a `HashMap`, and the names below reach a
+    // diagnostic, which came out in a different order on each run.
+    let mut declaring: Vec<&TraitDef> =
+        traits.traits.values().filter(|t| t.method(method).is_some()).collect();
+    declaring.sort_by(|a, b| a.name.cmp(&b.name));
+    let candidates: Vec<(&TraitDef, &ImplDef)> = declaring
+        .iter()
+        .filter_map(|t| traits.find(&t.name, ty).map(|i| (*t, i)))
         .collect();
 
     match candidates.len() {
         0 => {
             // Distinguish "no such method anywhere" from "the method exists but
             // this type does not implement its trait": the fixes are different.
-            let owners: Vec<String> = traits
-                .traits
-                .values()
-                .filter(|t| t.method(method).is_some())
-                .map(|t| t.name.clone())
-                .collect();
+            let owners: Vec<String> = declaring.iter().map(|t| t.name.clone()).collect();
             if owners.is_empty() {
                 Err(MethodError::Unknown)
             } else {
@@ -1105,11 +1190,12 @@ pub fn check(
 
     for (i, own) in traits.inherent.iter().enumerate() {
         // Two impls may cover one type — splitting methods across blocks is
-        // ordinary — but one name may not be declared twice for it.
+        // ordinary — but one name may not be declared twice for it. For *it*:
+        // an imported namesake's `tag` is another type's.
         for method in &own.methods {
             let declared = traits.inherent[..=i]
                 .iter()
-                .filter(|o| o.head == own.head)
+                .filter(|o| o.head == own.head && home_of(&o.self_type) == home_of(&own.self_type))
                 .flat_map(|o| o.methods.iter())
                 .filter(|m| *m == method)
                 .count();
@@ -1123,6 +1209,16 @@ pub fn check(
     }
 
     for (i, imp) in traits.impls.iter().enumerate() {
+        // **An impl is judged where it is written, and only there.** One
+        // imported was judged again here against whatever this file calls its
+        // trait and its type, and a file may call another type `Entry` or
+        // another trait `Describe`: `std`'s `impl Iterable for Map<K, V>`, in
+        // a file whose `Map` is `{ n: Int }`, was told "`Map` takes 0 type
+        // argument(s), but 2 were given". Its own file has the declarations
+        // it was written against, and is checked like every other.
+        if !imp.local {
+            continue;
+        }
         let Some(def) = traits.traits.get(&imp.trait_name) else {
             errors.push(HirError {
                 message: format!("`{}` is not a trait in scope", imp.trait_name),

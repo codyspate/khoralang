@@ -2769,6 +2769,62 @@ fn after_a_dot_the_methods_of_the_receiver() {
     );
 }
 
+/// **The methods of the receiver's type, not of its name.** `a::Entry` and
+/// `main`'s own `Entry` each declare a method the other does not: offered by
+/// the name `Entry`, each was offered on both. And after the alias,
+/// `AEntry::`, nothing was offered at all.
+#[test]
+fn completion_offers_a_namesake_s_methods_only_on_it() {
+    let a = "module a;\n\npub type Entry = { n: Int };\n\nimpl Entry {\n  pub fn only_a(self) -> Int { self.n }\n}\n\n\
+             pub fn make() -> Entry { { n: 1 } }\n";
+    let text = "module main;\n\nimport std::core::{print};\nimport a::{Entry as AEntry, make};\n\n\
+                type Entry = { e: Bool };\n\nimpl Entry {\n  pub fn only_main(self) -> Bool { self.e }\n}\n\n\
+                fn go() -> Int {\n  let x: AEntry = make();\n  x.\n}\n\nfn other() -> Int {\n  AEntry::\n}\n";
+    let w = workspace(&[("src/a.kh", a), ("src/main.kh", text)]);
+    let file = w.root.join("src/main.kh");
+
+    let replies = session(&[
+        initialize(&w.root),
+        did_open(&file, text),
+        // Line 13 is `  x.`, line 17 is `  AEntry::`; the cursor after each.
+        completion(&file, 13, 4, 2),
+        completion(&file, 17, 10, 3),
+        exit(),
+    ]);
+    for (id, place) in [(2, "after `x.`"), (3, "after `AEntry::`")] {
+        let offered = labels(&replies, id);
+        assert!(offered.iter().any(|l| l == "only_a"), "{place}: {offered:?}");
+        assert!(!offered.iter().any(|l| l == "only_main"), "{place}: {offered:?}");
+    }
+}
+
+/// **One method offered for two traits answers the same way every time.**
+/// `T` implements `Alpha` and `Beta`, which both declare `show`, and the list
+/// keeps one entry per label: which trait it named followed the order of a
+/// hash map, and changed from one run of the server to the next.
+#[test]
+fn completion_names_one_trait_for_a_method_two_declare_every_time() {
+    let text = "module main;\n\npub trait Alpha {\n  fn show(self) -> String;\n}\n\n\
+                pub trait Beta {\n  fn show(self) -> Int;\n}\n\npub type T = { n: Int };\n\n\
+                impl Alpha for T {\n  fn show(self) -> String { \"a\" }\n}\n\n\
+                impl Beta for T {\n  fn show(self) -> Int { 2 }\n}\n\n\
+                fn go() -> Int {\n  let t: T = { n: 1 };\n  t.\n}\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let file = w.root.join("src/main.kh");
+    let detail = || {
+        // Line 22 is `  t.`; the cursor after the dot.
+        let replies = session(&[initialize(&w.root), did_open(&file, text), completion(&file, 22, 4, 2), exit()]);
+        let items = result_of(&replies, 2).as_array().cloned().unwrap_or_default();
+        let show = items.iter().find(|i| i.get("label").and_then(Value::as_str) == Some("show"));
+        show.and_then(|i| i.get("detail")?.as_str().map(str::to_string)).expect("`show` is offered")
+    };
+    // A server per run, so each walks its maps in a fresh order.
+    let first = detail();
+    for _ in 0..7 {
+        assert_eq!(detail(), first, "a second server offered `show` from the other trait");
+    }
+}
+
 /// **A private field is not offered outside its module**, because completing
 /// to it writes a read the checker refuses. The `pub` one is offered, and so
 /// is the getter that stands in for the private one.

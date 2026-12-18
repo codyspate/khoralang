@@ -2718,3 +2718,98 @@ fn a_generic_lend_beside_branching_polymorphic_recursion_is_checked() {
     assert!(run.code.is_some(), "killed after {:.1}s:\n{}", run.secs, run.output);
     assert!(run.output.contains("an `Array<String>` holds reference-counted objects"), "{}", run.output);
 }
+/// A program refused for many things at once, across two files, using two
+/// imported `Entry`s and one of its own.
+const REFUSED_SHARED: &str = "module ns::shared;
+pub trait Describe {
+  fn describe(self) -> String;
+}
+pub fn show_all<T: Describe>(x: T) -> String { \"<${x.describe()}>\" }
+";
+
+const REFUSED_A: &str = "module ns::a;
+import ns::shared::{Describe};
+pub type Entry = { n: Int };
+impl Describe for Entry {
+  fn describe(self) -> String { \"a\" }
+}
+pub fn make(n: Int) -> Entry { { n: n } }
+fn wrong() -> Bool { 1 }
+";
+
+const REFUSED_B: &str = "module ns::b;
+pub type Entry = { label: String };
+pub fn make(s: String) -> Entry { { label: s } }
+";
+
+const REFUSED_MAIN: &str = "module ns::main;
+import std::core::{print};
+import ns::shared::{Describe, show_all};
+import ns::a::{Entry as AEntry, make as make_a};
+import ns::b::{Entry as BEntry, make as make_b};
+type Entry = { e: Bool };
+type Plain = { p: Int };
+fn one() -> Int { show_all(make_a(1)) }
+fn five() -> Bool { 1 }
+pub fn main() -> Int {
+  let p: Plain = { p: 1 };
+  let e: Entry = { e: true };
+  print(show_all(make_b(\"x\")));
+  print(show_all(p));
+  print(p.describe());
+  print(show_all(e));
+  print(e.describe());
+  print(make_a(1).nothing());
+  print(show_all(p));
+  print(show_all(make_a(2)));
+  print(show_all(e));
+  0
+}
+";
+
+/// **A refused program reports the same way every time.** Its errors were
+/// found by passes that walk hash maps, and printed in that order: one
+/// program, four runs of `khora check`, four different outputs. Ordered by
+/// file and then by position, the output is a function of the program.
+#[test]
+fn a_refused_program_reports_the_same_way_every_time() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("refused_in_order");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (relative, contents) in [
+        ("khora.toml", MANIFEST),
+        ("src/shared.kh", REFUSED_SHARED),
+        ("src/a.kh", REFUSED_A),
+        ("src/b.kh", REFUSED_B),
+        ("src/main.kh", REFUSED_MAIN),
+    ] {
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a fixture directory");
+        std::fs::write(&path, contents).expect("a fixture");
+    }
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .arg("check")
+            .arg(&dir)
+            .output()
+            .expect("could not run `khora`");
+        assert!(!out.status.success(), "the program is wrong in eleven places");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let first = run();
+    for _ in 0..7 {
+        assert_eq!(run(), first, "a second run reported differently");
+    }
+    // In file order, and within a file by line: `a.kh`'s one error, then
+    // `main.kh`'s, top to bottom.
+    let lines: Vec<&str> = first.1.lines().filter(|l| l.trim_start().starts_with("-->")).collect();
+    let mut sorted = lines.clone();
+    sorted.sort_by_key(|l| {
+        let at = l.trim_start().trim_start_matches("--> ");
+        let mut parts = at.rsplitn(3, ':');
+        let column: usize = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let line: usize = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+        (parts.next().unwrap_or("").to_string(), line, column)
+    });
+    assert_eq!(lines, sorted, "{}", first.1);
+    assert_eq!(lines.len(), 11, "{}", first.1);
+}

@@ -117,9 +117,93 @@ pub struct TypeMap {
     /// `std` compiled; the second is ambiguous and refused, because the
     /// program meant one of the two and nothing says which.
     pub(crate) shadowed_core_impls: Vec<traits::ImplDef>,
+    /// The signature of an impl method whose key [`Self::signatures`] holds
+    /// for another type: by the key and the module of the type the impl is
+    /// for.
+    ///
+    /// **A method key names a type by its bare name**, `#Entry::tag` or
+    /// `Describe#Entry::describe`, so a file holding `a::Entry` and
+    /// `b::Entry` has two methods and one key. `signatures` keeps the file's
+    /// own under the key, or the first imported; the second import overwrote
+    /// the file's own, and a value of one `Entry` was then checked against the
+    /// other's receiver: "expected `ns::a::Entry`, found `ns::b::Entry`".
+    /// [`Self::method_signature`] reads this first.
+    ///
+    /// Only the namesakes that lost the key are here, and
+    /// [`Self::method_homes`] says whose the key is: a copy of every method
+    /// signature cost a sixth more memory on a program with no namesakes.
+    pub(crate) methods_in: HashMap<(String, khora_hir::ModulePath), Signature>,
+    /// For a method key that `signatures` holds for a declared type, that
+    /// type's module.
+    pub(crate) method_homes: HashMap<String, khora_hir::ModulePath>,
 }
 
 impl TypeMap {
+    /// The signature of the method `key` of the impl for `ty`.
+    ///
+    /// `key` is a method key (`#Entry::tag`, `Describe#Entry::describe`) or
+    /// any other signature key, which has one meaning and is read from
+    /// [`Self::signatures`] as always. See [`Self::methods_in`] for why a
+    /// method key needs the type as well.
+    pub fn method_signature(&self, key: &str, ty: &Type) -> Option<&Signature> {
+        self.method_signature_in(key, traits::home_of(ty).as_ref())
+    }
+
+    /// [`Self::method_signature`] for the type declared in `home`.
+    pub(crate) fn method_signature_in(
+        &self,
+        key: &str,
+        home: Option<&khora_hir::ModulePath>,
+    ) -> Option<&Signature> {
+        home.and_then(|home| self.methods_in.get(&(key.to_string(), home.clone())))
+            .or_else(|| self.signatures.get(key))
+    }
+
+    /// [`Self::method_signature`], or `None` when `key` is a method only of
+    /// another type of `ty`'s name.
+    ///
+    /// For a reader listing what `ty` offers -- an editor's completions --
+    /// rather than resolving a call that has already found its impl: a
+    /// method `main`'s `Entry` declares is not one `a::Entry` has.
+    pub fn method_of(&self, key: &str, ty: &Type) -> Option<&Signature> {
+        let Some(home) = traits::home_of(ty) else { return self.signatures.get(key) };
+        if let Some(own) = self.methods_in.get(&(key.to_string(), home.clone())) {
+            return Some(own);
+        }
+        match self.method_homes.get(key) {
+            Some(holder) if holder != &home => None,
+            _ => self.signatures.get(key),
+        }
+    }
+
+    /// Files the signatures of an impl's methods, read from `exported`, under
+    /// their keys -- or, where a key is another type's already, under the
+    /// impl's type's module.
+    ///
+    /// The plain key keeps what it holds: this file's own impl, or the
+    /// first imported. Overwriting it handed this file's own methods a
+    /// namesake's signature to be checked against.
+    fn take_methods(
+        &mut self,
+        exported: &TypeMap,
+        keys: impl IntoIterator<Item = String>,
+        home: Option<&khora_hir::ModulePath>,
+    ) {
+        for key in keys {
+            let Some(signature) = exported.method_signature_in(&key, home) else { continue };
+            if !self.signatures.contains_key(&key) {
+                if let Some(home) = home {
+                    self.method_homes.insert(key.clone(), home.clone());
+                }
+                self.signatures.insert(key, signature.clone());
+                continue;
+            }
+            let Some(home) = home else { continue };
+            if self.method_homes.get(&key) != Some(home) {
+                self.methods_in.entry((key, home.clone())).or_insert_with(|| signature.clone());
+            }
+        }
+    }
 
     pub(crate) fn variants_of(
         &self,
@@ -617,8 +701,10 @@ impl TypeMap {
                 // something you have to be trusted to write.
                 // `traits::check` refuses an impl the module was not allowed
                 // to write, and a refused program is not compiled, so trusting
-                // one here cannot outlive the diagnostic.
-                if self.traits.find(SHARE, ty).is_some() {
+                // one here cannot outlive the diagnostic. By the name alone:
+                // `Share` is the compiler's marker, the same one whichever
+                // module's declaration of it a file holds.
+                if self.traits.find_in(SHARE, None, &[], ty).is_some() {
                     return true;
                 }
                 if self.is_opaque(ty) {
@@ -791,18 +877,20 @@ pub fn merged_types(db: &dyn Db, files: &[SourceFile]) -> TypeMap {
             //
             // And by the trait's arguments, for the same reason on the other
             // side: `Convert<String>` and `Convert<Bool>` for one type are two
-            // impls, and merging them by the trait's name kept one.
-            if !out
-                .traits
-                .impls
-                .iter()
-                .any(|o| o.trait_key == imp.trait_key && o.target() == imp.target())
-            {
+            // impls, and merging them by the trait's name kept one. And by the
+            // trait's module: `a`'s `Describe` and `b`'s are two traits.
+            if !out.traits.impls.iter().any(|o| {
+                o.trait_key == imp.trait_key && o.trait_home == imp.trait_home && o.target() == imp.target()
+            }) {
                 out.traits.impls.push(imp.clone());
             }
         }
         for own in &map.traits.inherent {
-            if !out.traits.inherent.iter().any(|o| o.head == own.head && o.methods == own.methods) {
+            if !out.traits.inherent.iter().any(|o| {
+                o.head == own.head
+                    && traits::home_of(&o.self_type) == traits::home_of(&own.self_type)
+                    && o.methods == own.methods
+            }) {
                 out.traits.inherent.push(own.clone());
             }
         }
@@ -1067,6 +1155,33 @@ pub fn type_map(db: &dyn Db, file: SourceFile) -> TypeMap {
     }
     map.traits.impls.append(&mut generated.impls);
 
+    // Every impl so far is this file's: where its bodies are, and whose
+    // methods' signatures the keys in `signatures` are -- an imported
+    // namesake's go to `methods_in` instead of overwriting them.
+    for imp in &mut map.traits.impls {
+        imp.written_in = here.clone();
+    }
+    let own: Vec<(Vec<String>, Option<khora_hir::ModulePath>)> = map
+        .traits
+        .impls
+        .iter()
+        .map(|imp| (trait_method_keys(imp), traits::home_of(&imp.self_type)))
+        .chain(
+            map.traits
+                .inherent
+                .iter()
+                .map(|imp| (inherent_method_keys(imp, &imp.methods), traits::home_of(&imp.self_type))),
+        )
+        .collect();
+    for (keys, home) in own {
+        let Some(home) = home else { continue };
+        for key in keys {
+            if map.signatures.contains_key(&key) {
+                map.method_homes.insert(key, home.clone());
+            }
+        }
+    }
+
     // What this file imported, under the names it uses for them. Without this
     // a cross-module call resolves and then type checks against nothing, which
     // is a *false pass* — strictly worse than the unresolved-name error it
@@ -1126,49 +1241,68 @@ fn is_builtin_head(head: &str) -> bool {
             && head[1..].parse::<u32>().is_ok()
 }
 
+/// The signature keys of a trait impl's own methods: `Describe#Entry::describe`.
+fn trait_method_keys(imp: &traits::ImplDef) -> Vec<String> {
+    let Some(head) = imp.head() else { return Vec::new() };
+    imp.methods.iter().map(|m| traits::method_key(&imp.trait_key, &head, m)).collect()
+}
+
+/// The signature keys of `methods` of an inherent impl: `#Entry::tag`.
+fn inherent_method_keys(imp: &traits::InherentImpl, methods: &[String]) -> Vec<String> {
+    methods.iter().map(|m| traits::method_key("", &imp.head, m)).collect()
+}
+
+/// Whether `map` already holds `imp`: the same trait, at the same
+/// arguments, for the same type.
+///
+/// **The type and the trait, each with its module.** Compared by the
+/// type's name, the second of two imported `Entry`s was taken for the first
+/// and its impl dropped, and every use of it refused as "`Entry` does not
+/// implement `Describe`".
+fn holds_impl(map: &TypeMap, imp: &traits::ImplDef) -> bool {
+    map.traits.impls.iter().any(|i| {
+        i.trait_key == imp.trait_key && i.trait_home == imp.trait_home && i.target() == imp.target()
+    })
+}
+
 /// Whether an impl from another module may join this file's impls.
 ///
-/// **What this prevents: an impl judged against a declaration it was not
-/// written for.** Impls are carried between files by bare name, and a file is
-/// entitled to declare a `Map` or a `trait Iterable` of its own. `std`'s
-/// `impl<K, V> Iterable for Map<K, V>`, carried into a file whose `Map` is
-/// `{ n: Int }`, was checked against that record: "`Map` takes 0 type
-/// argument(s), but 2 were given", at the end of a file with no loop in it.
-/// Carried into a file with its own `trait Iterable`, `std`'s four impls were
-/// checked against that trait instead, eight errors about cursors.
+/// **What this prevents: a `${..}` hole, operator or bound calling a trait it
+/// does not mean.** `std::core`'s `impl Show for Int` reaches every file, and
+/// in a module that declares a `Show` of its own the name means the module's
+/// trait: joined, `std`'s impl answered for it, and `Show::show(n, 1, 2)` on
+/// an `Int` would call `std`'s one-parameter `show`. So an impl of
+/// `std::core`'s trait stays out where the trait's name means another one --
+/// it is kept in [`TypeMap::shadowed_core_impls`], where the checker asks
+/// whether it would have answered.
 ///
-/// Refused exactly when the name means a different declaration of the same
-/// kind here: its head is a type this file resolves to another module, or its
-/// trait is a trait this file resolves to another module. A name this file
-/// cannot write at all -- `Iterator for MapEntries` -- means nothing else
-/// here and is let through, as it always was; so is a head that is a *trait*
-/// here, which no impl can be for. What it costs: nothing a program could
-/// use, since an impl for somebody else's `Map` cannot apply to this one.
+/// Every other impl joins, a namesake's included. `a::Entry`'s impl in a
+/// file with an `Entry` of its own is the impl of a type that file can hold
+/// under an alias or from a call, and keeping it out refused every use of
+/// one: "`Entry` does not implement `Describe`". What keeps it from
+/// answering for the file's own `Entry`, or for the file's own `Describe`,
+/// is that every lookup compares modules ([`traits::Traits::find_in`]), and
+/// what keeps it from being judged against them is that an impl is judged
+/// where it is written ([`traits::check`]).
 fn belongs_here(map: &TypeMap, imp: &traits::ImplDef) -> bool {
-    let head_is_another = imp.head().is_some_and(|head| {
-        !map.homes.is_trait(&head)
-            && match (map.homes.of(&head), traits::home_of(&imp.self_type)) {
-                (Some((here, _)), Some(theirs)) => here != theirs,
-                _ => false,
-            }
-    });
+    let core = khora_hir::ModulePath::new(vec!["std".to_string(), "core".to_string()]);
+    if imp.trait_home.as_ref() != Some(&core) {
+        return true;
+    }
     let trait_is_another = map.homes.is_trait(&imp.trait_name)
-        && match (map.homes.of(&imp.trait_name), &imp.trait_home) {
-            (Some((here, _)), Some(theirs)) => &here != theirs,
-            _ => false,
+        && match map.homes.of(&imp.trait_name) {
+            Some((here, _)) => here != core,
+            None => false,
         };
     // **A trait this file holds without writing its name.** `std::core`'s
     // `Show` arrives with its impls on the builtins, so a `${..}` hole can
-    // reach it, and a module's own `impl Show for Sq` -- of its own `Show`
-    // -- then rode in with `Sq` and was judged against `std`'s: "`show`
-    // takes 1 parameter(s) in `Show`, but this impl declares 2", in a file
-    // that never wrote `Show`. Past the error, a hole over an `Sq` would
-    // have called the module's two-parameter `show` with one argument.
-    let held_is_another = match (map.traits.traits.get(&imp.trait_name), &imp.trait_home) {
-        (Some(held), Some(theirs)) => held.home.as_ref().is_some_and(|home| home != theirs),
-        _ => false,
-    };
-    !head_is_another && !trait_is_another && !held_is_another
+    // reach it; one of another module's arrives with that module's type.
+    let held_is_another = map
+        .traits
+        .traits
+        .get(&imp.trait_name)
+        .is_some_and(|held| held.home.as_ref().is_some_and(|home| home != &core));
+    !trait_is_another && !held_is_another
 }
 
 /// Copies `std::core`'s trait impls **on builtin types** into `map`.
@@ -1230,12 +1364,7 @@ pub(crate) fn import_builtin_impls(exported: &TypeMap, map: &mut TypeMap) {
         note_kept_out(map, &imp);
     }
     for imp in arriving {
-        let known = map
-            .traits
-            .impls
-            .iter()
-            .any(|i| i.trait_key == imp.trait_key && i.head() == imp.head());
-        if known {
+        if holds_impl(map, &imp) {
             continue;
         }
         let mut imp = imp;
@@ -1366,12 +1495,8 @@ pub(crate) fn import_inherent(exported: &TypeMap, map: &mut TypeMap) {
         if map.traits.inherent.contains(&imp) {
             continue;
         }
-        for method in &imp.exported {
-            let key = crate::traits::method_key("", &imp.head, method);
-            if let Some(signature) = exported.signatures.get(key.as_str()) {
-                map.signatures.insert(key, signature.clone());
-            }
-        }
+        let keys = inherent_method_keys(&imp, &imp.exported);
+        map.take_methods(exported, keys, traits::home_of(&imp.self_type).as_ref());
         map.traits.inherent.push(imp);
     }
 }
@@ -1507,32 +1632,40 @@ pub(crate) fn import_types(
                 // derived impl useless outside its own module.
                 //
                 // So: visible if either half is.
+                //
+                // **This type's impls, not its name's.** `exported` holds what
+                // its module imported as well as what it wrote, and an `Entry`
+                // it imported from a third module is another type.
+                let declared_in = map.homes.of(local).map(|(module, _)| module);
                 for extra in exported
                     .traits
                     .impls
                     .iter()
                     .filter(|i| i.head().as_deref() == Some(name.as_str()))
+                    .filter(|i| match (traits::home_of(&i.self_type), &declared_in) {
+                        (Some(theirs), Some(wanted)) => &theirs == wanted,
+                        _ => true,
+                    })
                     .filter(|i| !is_core_iterable(i))
                 {
-                    let known = map
-                        .traits
-                        .impls
-                        .iter()
-                        .any(|i| i.trait_name == extra.trait_name && i.head() == extra.head());
+                    let known = holds_impl(map, extra);
                     if !known && !belongs_here(map, extra) {
                         note_kept_out(map, extra);
                     }
                     if known || !belongs_here(map, extra) {
                         // Imported twice — under two names, or from both sides
                         // at once — is still one impl, and the coherence check
-                        // downstream would call it two. And an impl of a trait
-                        // this file declares a namesake of is not an impl of
-                        // that trait; see `belongs_here`.
+                        // downstream would call it two. And an impl of
+                        // `std::core`'s trait where its name means another is
+                        // not an impl of that trait; see `belongs_here`.
                         continue;
                     }
                     let mut extra = extra.clone();
                     extra.local = false;
                     let trait_name = extra.trait_name.clone();
+                    let trait_home = extra.trait_home.clone();
+                    let type_home = traits::home_of(&extra.self_type);
+                    let keys = trait_method_keys(&extra);
                     map.traits.impls.push(extra);
 
                     // The declaration too, or it is an impl of nothing.
@@ -1549,41 +1682,43 @@ pub(crate) fn import_types(
                     // `Json` from `std::json`, which holds no such impl: an
                     // impl travels with its trait or with its type, and this
                     // one's type lives in a module that cannot name it.
-                    if !map.traits.traits.contains_key(&trait_name) {
-                        if let Some(def) = exported.traits.traits.get(&trait_name) {
-                            map.traits.traits.insert(trait_name.clone(), def.clone());
+                    //
+                    // **New here by its module, not by its name.** A trait of
+                    // this name from another module that arrived first is
+                    // another trait, and a bound naming this one is asked
+                    // about this one's impls (`Traits::satisfies_in`); held
+                    // without them, `b::show(4)` was refused for `b`'s
+                    // `impl Describe for Int` because `a`'s `Describe` was
+                    // here first. The declaration itself stays out: the name
+                    // is taken.
+                    let held_home = map.traits.home_of_trait(&trait_name);
+                    let held = map.traits.traits.contains_key(&trait_name);
+                    if !held || (held_home.is_some() && trait_home.is_some() && held_home != trait_home) {
+                        if !held {
+                            if let Some(def) = exported.traits.traits.get(&trait_name) {
+                                map.traits.traits.insert(trait_name.clone(), def.clone());
+                            }
                         }
                         for sibling in exported
                             .traits
                             .impls
                             .iter()
-                            .filter(|i| i.trait_name == trait_name)
+                            .filter(|i| i.trait_name == trait_name && i.trait_home == trait_home)
                         {
-                            let known = map.traits.impls.iter().any(|i| {
-                                i.trait_name == sibling.trait_name && i.head() == sibling.head()
-                            });
-                            if known || !belongs_here(map, sibling) {
+                            if holds_impl(map, sibling) || !belongs_here(map, sibling) {
                                 continue;
                             }
                             let mut sibling = sibling.clone();
                             sibling.local = false;
+                            let keys = trait_method_keys(&sibling);
+                            map.take_methods(exported, keys, traits::home_of(&sibling.self_type).as_ref());
                             map.traits.impls.push(sibling);
-                        }
-                        for (key, signature) in &exported.signatures {
-                            if key.starts_with(&format!("{trait_name}#")) {
-                                map.signatures.entry(key.clone()).or_insert_with(|| signature.clone());
-                            }
                         }
                     }
                     // And the methods, filed under `Trait#Head::method`.
                     // Without them the call resolves and then has no signature
                     // to be checked against.
-                    let own = format!("{trait_name}#{name}::");
-                    for (key, signature) in &exported.signatures {
-                        if key.starts_with(&own) {
-                            map.signatures.insert(key.clone(), signature.clone());
-                        }
-                    }
+                    map.take_methods(exported, keys, type_home.as_ref());
                     if let Some(kind) = exported.kinds.get(name.as_str()) {
                         map.kinds.entry(local.clone()).or_insert_with(|| kind.clone());
                     }
@@ -1602,37 +1737,29 @@ pub(crate) fn import_types(
                 // its *type* too and the same one can arrive twice — a file
                 // importing both `Iterator` and `Range` would be told that
                 // `Iterator` is already implemented for `Range`, by itself.
-                for imported in
-                    exported.traits.impls.iter().filter(|i| &i.trait_name == name)
+                let def_home = exported.traits.home_of_trait(name);
+                for imported in exported
+                    .traits
+                    .impls
+                    .iter()
+                    .filter(|i| &i.trait_name == name)
+                    .filter(|i| def_home.is_none() || i.trait_home.is_none() || i.trait_home == def_home)
                 {
-                    let known = map.traits.impls.iter().any(|i| {
-                        i.trait_name == imported.trait_name && i.head() == imported.head()
-                    });
-                    if known || !belongs_here(map, imported) {
+                    if holds_impl(map, imported) || !belongs_here(map, imported) {
                         continue;
                     }
                     let mut imported = imported.clone();
                     imported.local = false;
+                    let keys = trait_method_keys(&imported);
+                    map.take_methods(exported, keys, traits::home_of(&imported.self_type).as_ref());
                     map.traits.impls.push(imported);
                 }
-                // An impl refused above leaves its methods behind as well:
-                // `Iterable#Vector::iter` is also the key of this file's own
-                // impl for its own `Vector`, and `std`'s signature written
-                // over it was checked against the program's body.
-                let refused: Vec<String> = exported
-                    .traits
-                    .impls
-                    .iter()
-                    .filter(|i| &i.trait_name == name && !belongs_here(map, i))
-                    .filter_map(|i| Some(format!("{}#{}::", i.trait_key, i.head()?)))
-                    .collect();
+                // The trait's own signatures. An impl's are filed above, with
+                // the impl, under its type's module: by prefix they included
+                // every namesake's, and one written over this file's own was
+                // checked against this file's body.
                 for (key, signature) in &exported.signatures {
-                    if refused.iter().any(|prefix| key.starts_with(prefix.as_str())) {
-                        continue;
-                    }
-                    if key.starts_with(&format!("{name}::"))
-                        || key.starts_with(&format!("{name}#"))
-                    {
+                    if key.starts_with(&format!("{name}::")) {
                         map.signatures.insert(key.clone(), signature.clone());
                     }
                 }
@@ -1838,6 +1965,12 @@ fn walk_reachable(
                 mentions.extend(type_names_through_functions(ty));
             }
         }
+        // In name order: the signatures above are a `HashMap`, and what is
+        // reached is filed in the order it is met, which a reader of the
+        // filed list -- a completion list, a suggestion -- would see change
+        // from run to run.
+        mentions.sort();
+        mentions.dedup();
 
         for mentioned in mentions {
             if seen.contains(&mentioned) {
@@ -1892,12 +2025,7 @@ fn take_reached(exported: &TypeMap, map: &mut TypeMap, reached: Reached) {
     for extra in exported.traits.impls.iter().filter(|i| {
         i.trait_name == SHARE && i.head().is_some_and(|head| reached.mentioned.contains(&head))
     }) {
-        let known = map
-            .traits
-            .impls
-            .iter()
-            .any(|i| i.trait_name == extra.trait_name && i.head() == extra.head());
-        if known {
+        if holds_impl(map, extra) {
             continue;
         }
         let mut extra = extra.clone();

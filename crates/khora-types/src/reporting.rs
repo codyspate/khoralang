@@ -120,11 +120,16 @@ pub(crate) fn variant_case(
     }
 }
 
-/// Every semantic diagnostic for one file: name resolution and lowering
-/// errors from `khora-hir`, then type errors.
+/// Every semantic diagnostic for one file -- name resolution and lowering
+/// errors from `khora-hir`, then type errors -- in source order.
 ///
-/// Lowering errors come first because a name that did not resolve makes the
-/// type error that follows it noise.
+/// **In source order, because the order they are found in is not one.**
+/// Several passes walk hash maps, and a refused program printed its errors in
+/// a different order on each run of `khora check`: four runs, four outputs,
+/// for one program. Sorted by position, and stably, so two errors at one
+/// span keep the order of the passes below: a lowering error before the type
+/// error at the same place, because a name that did not resolve makes the type
+/// error that follows it noise.
 #[salsa::tracked(returns(ref))]
 pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     let mut all: Vec<HirError> = khora_hir::item_map(db, file).errors.clone();
@@ -199,6 +204,8 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     let mut seen: std::collections::HashSet<(String, TextRange)> =
         std::collections::HashSet::new();
     all.retain(|e| seen.insert((e.message.clone(), e.range)));
+    // Then by position; see the doc comment. Ties keep the passes' order.
+    all.sort_by_key(|e| (e.range.start(), e.range.end()));
     all
 }
 

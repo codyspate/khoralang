@@ -130,19 +130,25 @@ fn mangle(ty: &Type) -> String {
 /// `None` when the mention is not a trait method, or when `Self` is unsolved:
 /// the caller has nothing to emit and the diagnostic was raised elsewhere.
 pub fn select_impl(types: &TypeMap, instance: &Instance) -> Option<Instance> {
-    select_impl_from(&types.traits, instance)
+    select_impl_from(&types.traits, &types.traits, instance)
 }
 
-/// [`select_impl`] against a set of traits and impls alone, which is all of a
-/// [`TypeMap`] it reads.
-fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
+/// [`select_impl`] with the trait read from `scope`, the file the mention was
+/// written in, and the impl searched for in `impls`. Both borrowed: see
+/// [`select_impl_in`].
+///
+/// **Which trait a name means is the mention's file's answer.** Two modules
+/// may each declare a `Describe`, and a program-wide table keyed by the name
+/// holds one of them: asked from the other module, a search there found an
+/// impl of the wrong trait for `Int` and the build called it.
+fn select_impl_from(scope: &Traits, impls: &Traits, instance: &Instance) -> Option<Instance> {
     let (trait_name, method) = instance.function.split_once("::")?;
     // `#User::birthday` is already the thing to call: an inherent method has no
     // trait to resolve through and no impl to choose between.
     if trait_name.starts_with('#') {
         return None;
     }
-    let def = traits.traits.get(trait_name)?;
+    let def = scope.traits.get(trait_name).or_else(|| impls.traits.get(trait_name))?;
     def.method(method)?;
 
     let self_ty = instance.args.first()?;
@@ -154,15 +160,23 @@ fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
     // with nothing anywhere reporting it.
     let trait_args: Vec<Type> =
         instance.args.iter().skip(1).take(def.type_params.len()).cloned().collect();
-    let imp = traits.find_at(trait_name, &trait_args, self_ty)?;
+    let imp = impls.find_in(trait_name, def.home.as_ref(), &trait_args, self_ty)?;
     let head = imp.head()?;
 
     // An impl that leaves a function out is taking the trait's default, and the
     // default body is what runs. Keeping the trait's own key here is what makes
     // that work with no further machinery: the body and the signature are both
     // already recorded under it.
+    //
+    // **With the trait's module as the hint.** The key is `Describe::twice`
+    // and names no module, so two modules that each declare a `Describe` with
+    // a default `twice` record two bodies under it: asked from a module that
+    // declares neither, the search took the first it found, and `b`'s
+    // `Entry` ran `a`'s default with nothing reported.
     if !imp.methods.iter().any(|m| m == method) {
-        return None;
+        let module = def.home.clone()?;
+        let (function, args) = (instance.function.clone(), instance.args.clone());
+        return Some(Instance { module, function, args });
     }
 
     // The impl's own parameters are solved from the receiver: matching
@@ -182,17 +196,22 @@ fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
     // the impl's method at arguments it does not take.
     args.extend(instance.args.iter().skip(1 + def.type_params.len()).cloned());
 
-    // **The module is the type's, when the type has one.** A method key is
+    // **The module is the one that wrote the impl.** A method key is
     // `Trait#Head::method` and the head is a bare name, so two modules that
     // each declare an `Entry` record two bodies under `Show#Entry::show` --
     // and the search for one of them took whichever unit came first. The
-    // program then ran `demo::store`'s `show` on a `demo::main::Entry`.
+    // program then ran `demo::store`'s `show` on a `demo::main::Entry`. Errata
+    // 62. The type's module stood in for it, which is wrong for an impl on a
+    // builtin -- `a`'s and `b`'s `impl Describe for Int` -- and stays the
+    // guess for an impl that recorded none.
     //
-    // An impl is written beside the type it is for, which is what makes the
-    // type's home the right hint. It is a *hint*: `defining` falls back to its
-    // old search when no unit there has the body, so an impl written somewhere
-    // else still resolves the way it always did. Errata 62.
-    let module = traits::home_of(&imp.self_type).unwrap_or_else(|| instance.module.clone());
+    // It is still a *hint*: `defining` falls back to its old search when no
+    // unit there has the body.
+    let module = imp
+        .written_in
+        .clone()
+        .or_else(|| traits::home_of(&imp.self_type))
+        .unwrap_or_else(|| instance.module.clone());
     Some(Instance {
         module,
         function: traits::method_key(&imp.trait_key, &head, method),
@@ -204,7 +223,8 @@ fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
 ///
 /// The file first, so that a type with a local impl resolves to it without a
 /// search; the program second, because an impl for a type this file never saw
-/// is the ordinary case for anything generic in a library.
+/// is the ordinary case for anything generic in a library. The trait is the
+/// file's either way.
 ///
 /// **Borrowed, never assembled.** This ran once per trait-method mention in
 /// every emitted body, and it built a `TypeMap` from a clone of the whole
@@ -212,7 +232,8 @@ fn select_impl_from(traits: &Traits, instance: &Instance) -> Option<Instance> {
 /// the impls. The clone and its drop were over 90% of monomorphizing a
 /// 3,700-line program, most of a one-line edit's rebuild.
 fn select_impl_in(whole: &Traits, local: &TypeMap, mention: &Instance) -> Option<Instance> {
-    select_impl_from(&local.traits, mention).or_else(|| select_impl_from(whole, mention))
+    select_impl_from(&local.traits, &local.traits, mention)
+        .or_else(|| select_impl_from(&local.traits, whole, mention))
 }
 
 /// Whether a name refers to a trait's own function rather than to an impl's.
@@ -1148,11 +1169,17 @@ pub fn lend_reach(db: &dyn Db, root: SourceRoot) -> LendReach {
         unify::substitute(template, &mapping)
     };
 
+    // In a fixed order: a body's templates stop growing at
+    // `MAX_LEND_TEMPLATES`, so which ones it keeps depends on the order its
+    // callees are visited in, and `calls` is a `HashMap`: walked as it was, a
+    // program past the bound could be refused on one run and not the next.
+    let mut order: Vec<(usize, String)> = calls.keys().cloned().collect();
+    order.sort();
     let mut changed = true;
     while changed {
         changed = false;
-        for (key, out) in &calls {
-            for (target, args) in out {
+        for key in &order {
+            for (target, args) in &calls[key] {
                 let found: Vec<(Origin, Type)> = templates[target]
                     .iter()
                     .map(|(origin, t)| (origin.clone(), put_in(t, target, args)))

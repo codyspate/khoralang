@@ -544,6 +544,25 @@ it will behave differently now.
   held open and a burst past the limit, none of the requests after the burst
   was answered. Spawning into a full bounded nursery waits until any of its
   running children finishes.
+- A module holding several types of one name -- `a::Entry` and `b::Entry`
+  imported under aliases, beside an `Entry` of its own -- gives each its own
+  trait impls, inherent methods, associated types and method signatures.
+  Every use of all but one of them was refused: "`Entry` does not implement
+  `Describe`", "`Entry` cannot be the receiver of `#Entry::tag`", or
+  "`Entry` already has a method named `tag`", about a type whose module
+  implements it; and which uses were refused changed from one run of
+  `khora check` to the next.
+- A call through an aliased type's name reaches that type's functions:
+  `AEntry::describe(e)` and `AEntry::tag(e)` after
+  `import a::{Entry as AEntry}`. They were refused as "`AEntry` has no
+  constructor or function named `describe`".
+- Two traits of one name in different modules may each be implemented for
+  one type, `Int` included, and a generic function bounded by either is
+  called with that trait's impls and that trait's default methods. The
+  second module's `impl Describe for Int` was reported as already
+  implemented "in" the first module, and a call to its generic function
+  from a module that held the other `Describe` was refused as asking for
+  another trait.
 - A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
   with methods of its own shape. Each of `std::core`'s impls of the trait of
   that name on a builtin type was checked against the program's trait: ten
@@ -1384,6 +1403,11 @@ it will behave differently now.
   - `std::crypto`'s `Hex` and `Base64`: encodings whose home in `crypto` is
     not settled. The hashes, `Hmac`, `constant_time_eq` and
     `pbkdf2_sha256` are not marked.
+- `khora check`, and the language server, report a file's errors in the
+  order they appear in it, by line and then column, and one program prints
+  the same report on every run. A file's errors had come out grouped by the
+  pass that found them and, within a pass, in an order that changed from one
+  run to the next.
 - Compiler messages, `--help` pages and the C header `khora build --lib`
   writes cite pages on khoralang.com, or nothing, and name no file in the
   Khora repository. They cited design notes and setup notes by their path in
@@ -1621,6 +1645,15 @@ it will behave differently now.
 - The VS Code grammar colors `unstable` as a keyword between `pub` and a
   declaration's keyword, and nowhere else: a variable named `unstable` is
   an ordinary name.
+- Completion after `value.` and after `Type::` offers the methods of that
+  type, not of another type of the same name; after `AEntry::`, for
+  `import a::{Entry as AEntry}`, it offers `a::Entry`'s. A method only a
+  namesake declared was offered, and an alias offered nothing. Import quick
+  fixes, completions from other files, a parameter rename's edits and the
+  diagnostics published after an edit come in the same order on every
+  request. A method two traits declare for one type is offered once, naming
+  the same trait every time; which trait it named changed from one start of
+  the server to the next.
 
 ## 0.4.0 — 2026-10-09
 
