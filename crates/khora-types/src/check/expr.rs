@@ -79,12 +79,12 @@ impl<'a> Checker<'a> {
             Expr::Call { callee, args } => self.infer_call(callee, &args, hint, range),
             Expr::Block { stmts, tail } => {
                 // A `with` block lowered to an ordinary one, and its labels
-                // are supplied to everything inside it.
+                // are supplied to what comes after each is bound: the rest of
+                // its bindings, then the body.
                 let supplied = self.body.installs.get(&id).cloned().unwrap_or_default();
                 let depth = self.installed.len();
-                self.installed.extend(supplied);
                 self.hint = hint;
-                let ty = self.infer_block(&stmts, tail);
+                let ty = self.infer_block(&stmts, tail, &supplied);
                 self.installed.truncate(depth);
                 ty
             }
@@ -405,13 +405,19 @@ impl<'a> Checker<'a> {
                             }
                         }
                         None => {
-                            // A close name in reach is what was meant: say
-                            // so, and do not offer it as a capability.
-                            let message = match self.body.near_name(*pat) {
-                                Some(near) => format!(
+                            // A label the `with` this closure is part of a
+                            // value for binds after it is that, whatever is
+                            // spelled near it. Otherwise a close name in reach
+                            // is what was meant: say so, and do not offer it
+                            // as a capability.
+                            let message = match (self.body.bound_later(*pat), self.body.near_name(*pat)) {
+                                (Some(binding), _) => {
+                                    khora_hir::bound_later(binding, std::slice::from_ref(label))
+                                }
+                                (None, Some(near)) => format!(
                                     "cannot find `{label}` in this scope; did you mean `{near}`?"
                                 ),
-                                None => {
+                                (None, None) => {
                                     // Index first: `missing_labels` points into
                                     // `errors`, and nothing removes an error
                                     // that was there before this one.
@@ -931,7 +937,12 @@ impl<'a> Checker<'a> {
     /// A statement that diverges makes the whole block diverge — `{ return 0; }`
     /// has type `Never`, not `()`, or an `if` whose branch returns would
     /// wrongly disagree with the other branch.
-    pub(super) fn infer_block(&mut self, stmts: &[Stmt], tail: Option<ExprId>) -> Type {
+    ///
+    /// `installs` are the labels the block binds when it is a `with`'s, in
+    /// order. Each is installed once its own value is made, not before: an
+    /// earlier binding's value is made without the later ones, as the
+    /// generated code makes it. See [`Checker::binding`].
+    fn infer_block(&mut self, stmts: &[Stmt], tail: Option<ExprId>, installs: &[String]) -> Type {
         // **The hint describes the block's value, which is its tail.** Held
         // here so the statements cannot consume it: `self.hint` is taken by
         // the first `infer` that runs, and without this that is the first
@@ -951,9 +962,20 @@ impl<'a> Checker<'a> {
         // it. Errata 53.
         let hint = self.hint.take();
         let mut diverged = false;
+        // How many of `installs` are bound so far.
+        let mut bound = 0;
         for stmt in stmts {
             match stmt {
                 Stmt::Let { pat, ty: declared, init } => {
+                    // The label this `let` binds, if it is the next one the
+                    // `with` installs. Its value is made with the labels
+                    // before it and none after.
+                    let installing = (bound < installs.len()
+                        && self.binds_label(*pat, &installs[bound]))
+                    .then(|| installs[bound].clone());
+                    if let Some(label) = &installing {
+                        self.binding.push((label.clone(), installs[bound + 1..].to_vec()));
+                    }
                     // A `let` clears it for the same reason (see `Stmt::Expr`):
                     // an initializer is described by its annotation or by
                     // nothing, never by a hint left over from the statement
@@ -1000,6 +1022,11 @@ impl<'a> Checker<'a> {
                     diverged |= matches!(ty, Type::Never);
                     self.bind_pattern(*pat, &ty);
                     self.report_let_refutability(*pat, &ty);
+                    if let Some(label) = installing {
+                        self.binding.pop();
+                        self.installed.push(label);
+                        bound += 1;
+                    }
                 }
                 Stmt::Expr(e) => {
                     // **A statement's hint is nobody's hint.** `self.hint` is a
@@ -1031,6 +1058,10 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // A label no `let` was matched to is installed for the body all the
+        // same: a mismatch here costs the order check for that label, and
+        // must not cost the body its capability.
+        self.installed.extend(installs[bound..].iter().cloned());
         self.hint = hint;
         let tail_ty = tail.map(|t| self.infer(t)).unwrap_or(Type::Unit);
         if diverged {
@@ -1038,6 +1069,14 @@ impl<'a> Checker<'a> {
         } else {
             tail_ty
         }
+    }
+
+    /// Whether `pat` is the `let` a `with` lowered `label`'s binding to: a
+    /// plain binding of that name, and not one installed by type, which is
+    /// named for its path and bound before any label.
+    fn binds_label(&self, pat: khora_hir::body::PatId, label: &str) -> bool {
+        let Pat::Bind(local) = self.body.pat(pat) else { return false };
+        !self.body.by_type.contains(local) && self.body.local(*local).name == label
     }
 
     /// `{ x: 1, y: 2 }`, or the operations of a handler.

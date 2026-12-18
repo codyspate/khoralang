@@ -142,6 +142,7 @@ impl<'a> Ctx<'a> {
             lambdas: std::mem::take(&mut self.lambdas),
             lambda_names: std::mem::take(&mut self.lambda_names),
             lambda_evidence: std::mem::take(&mut self.lambda_evidence),
+            binding: std::mem::take(&mut self.binding),
             range_shift: std::mem::take(&mut self.range_shift),
         }
     }
@@ -156,6 +157,7 @@ impl<'a> Ctx<'a> {
             lambdas,
             lambda_names,
             lambda_evidence,
+            binding,
             range_shift,
         } = outer;
         self.scopes = scopes;
@@ -165,6 +167,7 @@ impl<'a> Ctx<'a> {
         self.lambdas = lambdas;
         self.lambda_names = lambda_names;
         self.lambda_evidence = lambda_evidence;
+        self.binding = binding;
         self.range_shift = range_shift;
     }
 
@@ -217,14 +220,27 @@ impl<'a> Ctx<'a> {
             let pat = self.add_pat(Pat::Bind(local), path.syntax().text_range());
             stmts.push(Stmt::Let { pat, ty: None, init: Some(value) });
         }
-        for field in row {
+        let names: Vec<Option<String>> =
+            row.iter().map(|field| field.name().and_then(|n| n.ident())).collect();
+        for (at, field) in row.iter().enumerate() {
+            // Lowered with this binding's label, and the labels after it, on
+            // the stack: a name the value cannot resolve may be one of those,
+            // written in the wrong order. `crate::bound_later`.
+            let named = names[at].clone();
+            if let Some(label) = &named {
+                let later = names[at + 1..].iter().flatten().cloned().collect();
+                self.binding.push((label.clone(), later));
+            }
             let value = match field.value() {
                 Some(v) => self.lower_expr(&v),
                 None => self.add_expr(Expr::Missing, range),
             };
+            if named.is_some() {
+                self.binding.pop();
+            }
             // Declared after its own initializer, so `with { ledger: ledger }`
             // means the outer one — the same rule every `let` follows.
-            let pat = match field.name().and_then(|n| n.ident()) {
+            let pat = match named {
                 Some(label) => {
                     labels.push(label.clone());
                     let local = self.declare(label.clone(), false, field.syntax().text_range());

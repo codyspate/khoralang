@@ -326,7 +326,10 @@ impl<'ctx> Lower<'_, 'ctx> {
                     continue;
                 }
                 self.fail(
-                    format!("`{name}` needs the capability `{label}`, which is not in scope"),
+                    format!(
+                        "`{}` needs the capability `{label}`, which is not in scope",
+                        self.written_callee(key, name)
+                    ),
                     range,
                 );
                 return None;
@@ -349,6 +352,29 @@ impl<'ctx> Lower<'_, 'ctx> {
             out.push(value);
         }
         Some(out)
+    }
+
+    /// The callee at `callee` as the source spells it, for a diagnostic;
+    /// `symbol`, what the caller had, when it is not a name.
+    ///
+    /// **What this prevents: a refusal naming a symbol nobody wrote.** A
+    /// direct call reaches this with the emitted symbol (`m$make_log`,
+    /// `std$core$unwrap_or$Int`), which is a fine key and a poor thing to
+    /// show the person whose file says `make_log`.
+    fn written_callee(&self, callee: ExprId, symbol: &str) -> String {
+        match self.body.expr(callee) {
+            Expr::Path(resolution) => match resolution {
+                khora_hir::Resolution::Item { name, .. } => khora_types::as_written(name),
+                khora_hir::Resolution::Variant { type_name, name, .. } => {
+                    format!("{type_name}::{name}")
+                }
+                khora_hir::Resolution::TraitItem { owner, name } => format!("{owner}::{name}"),
+                khora_hir::Resolution::Unsupported(_) => symbol.to_string(),
+            },
+            Expr::Local(local) => self.body.local(*local).name.clone(),
+            Expr::Field { name, .. } => name.clone(),
+            _ => symbol.to_string(),
+        }
     }
 
     pub(super) fn call_named(

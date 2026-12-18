@@ -450,6 +450,7 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             total_catches: HashSet::new(),
             static_homes: HashMap::new(),
             installed: Vec::new(),
+            binding: Vec::new(),
             loops: Vec::new(),
             open_raises: Vec::new(),
             open_requires: Vec::new(),

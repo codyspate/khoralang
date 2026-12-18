@@ -244,6 +244,15 @@ pub(crate) struct Checker<'a> {
     /// signature. That is row subtraction: `with` *discharges* a requirement
     /// rather than forwarding it.
     pub(crate) installed: Vec<String>,
+    /// The `with` bindings whose values are being inferred, innermost last:
+    /// each binding's label, and the labels its `with` binds after it.
+    ///
+    /// **What this prevents: a `with` that `check` passes and `build`
+    /// refuses.** A binding is made before the ones written after it, so
+    /// `installed` gains each label only once its value is made, and a call
+    /// in an earlier value that needs a later label is refused here, with
+    /// the order, rather than by code generation, without it.
+    pub(crate) binding: Vec<(String, Vec<String>)>,
     /// The loops currently being inferred, innermost last.
     ///
     /// Each holds the type its `break`s agree on, whether any `break` carried a

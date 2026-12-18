@@ -2813,3 +2813,272 @@ fn a_refused_program_reports_the_same_way_every_time() {
     assert_eq!(lines, sorted, "{}", first.1);
     assert_eq!(lines.len(), 11, "{}", first.1);
 }
+
+/// A `Log` whose constructor needs `ticks`, shared by the `with`-order tests.
+const WITH_ORDER: &str = "module m;\n\
+     effect Ticks { now: () -> Int }\n\
+     effect Log { note: (Int) -> Int }\n\
+     fn make_log() -> Log with { ticks: Ticks } {\n  \
+     let base = ticks.now();\n  handler for Log { note: fn (x: Int) => x + base }\n}\n\
+     fn use_log() -> Int with { log: Log } { log.note(1) }\n\
+     const tk = handler for Ticks { now: fn () => 7 };\n";
+
+/// **A `with` binding made from a capability the same `with` binds later is
+/// refused by `khora check`.** The bindings are made in the order written,
+/// so `with { log: make_log(), ticks: tk }` has no `ticks` when `make_log`
+/// runs. `check` read the row as a set and passed it; the build then refused
+/// it with "`m$make_log` needs the capability `ticks`, which is not in
+/// scope", naming neither binding nor the order that works.
+#[test]
+fn a_with_binding_that_needs_a_later_one_is_refused_by_check() {
+    for (name, main, binding, needle) in [
+        (
+            "with_order_block",
+            "pub fn main() -> Int { with { log: make_log(), ticks: tk } { use_log() - 8 } }",
+            "log",
+            "`log` needs `ticks`",
+        ),
+        (
+            "with_order_postfix",
+            "pub fn main() -> Int { (use_log() - 8) with { log: make_log(), ticks: tk } }",
+            "log",
+            "`log` needs `ticks`",
+        ),
+        (
+            "with_order_context",
+            "pub context Both { log: make_log(), ticks: tk, }\n\
+             pub fn main() -> Int { with Both { use_log() - 8 } }",
+            "log",
+            "`log` needs `ticks`",
+        ),
+        // A context's bindings are made before the ones written beside it,
+        // in the block form as in the postfix one.
+        (
+            "with_order_context_written_block",
+            "pub context Logs { log: make_log(), }\n\
+             pub fn main() -> Int { with Logs { ticks: tk } { use_log() - 8 } }",
+            "log",
+            "`log` needs `ticks`",
+        ),
+        // Inside a closure nobody hands `ticks` to, the call is made where
+        // the closure was written.
+        (
+            "with_order_closure",
+            "fn now() -> Int with { ticks: Ticks } { ticks.now() }\n\
+             fn hold(f: () -> Int) -> Int { f() }\n\
+             pub fn main() -> Int { with { n: hold(fn () => now()), ticks: tk } { n - 7 } }",
+            "n",
+            "`n` needs `ticks`",
+        ),
+        (
+            "with_order_nested",
+            "pub fn main() -> Int {\n  \
+             with { log: (with { other: 1 } { make_log() }), ticks: tk } { use_log() - 8 }\n}",
+            "log",
+            "`log` needs `ticks`",
+        ),
+    ] {
+        let (ok, output) = check(name, &format!("{WITH_ORDER}{main}\n"));
+        assert!(!ok, "{name}: the build refuses this, so `check` must:\n{output}");
+        assert!(output.contains(needle), "{name}:\n{output}");
+        assert!(output.contains("which this `with` binds after it"), "{name}:\n{output}");
+        assert!(
+            output.contains(&format!("`with {{ ticks: .., {binding}: .. }}`")),
+            "{name}: the order that works:\n{output}"
+        );
+        assert_eq!(output.matches("error: ").count(), 1, "{name}: one error:\n{output}");
+    }
+
+    // Two missing, one message naming both, in the order written.
+    let (ok, output) = check(
+        "with_order_two",
+        &format!(
+            "{WITH_ORDER}effect Seed {{ get: () -> Int }}\n\
+             fn make2() -> Log with {{ ticks: Ticks, seed: Seed }} {{\n  \
+             let b = ticks.now() + seed.get();\n  handler for Log {{ note: fn (x: Int) => x + b }}\n}}\n\
+             pub fn main() -> Int {{\n  \
+             with {{ log: make2(), seed: handler for Seed {{ get: fn () => 0 }}, ticks: tk }} {{ use_log() - 8 }}\n}}\n"
+        ),
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("`log` needs `seed` and `ticks`"), "{output}");
+    assert!(output.contains("`with { seed: .., ticks: .., log: .. }`"), "{output}");
+
+    // The same two written the other way round: the message follows the
+    // `with`, not the alphabetical order the callee's row is kept in.
+    let (ok, output) = check(
+        "with_order_two_reversed",
+        &format!(
+            "{WITH_ORDER}effect Seed {{ get: () -> Int }}\n\
+             fn make2() -> Log with {{ ticks: Ticks, seed: Seed }} {{\n  \
+             let b = ticks.now() + seed.get();\n  handler for Log {{ note: fn (x: Int) => x + b }}\n}}\n\
+             pub fn main() -> Int {{\n  \
+             with {{ log: make2(), ticks: tk, seed: handler for Seed {{ get: fn () => 0 }} }} {{ use_log() - 8 }}\n}}\n"
+        ),
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("`log` needs `ticks` and `seed`"), "{output}");
+    assert!(output.contains("`with { ticks: .., seed: .., log: .. }`"), "{output}");
+}
+
+/// **A binding that names a capability the same `with` binds later is told
+/// the order.** `with { n: ticks.now(), ticks: tk }` was refused, but as a
+/// capability "nothing here provides", with advice to wrap the body in the
+/// `with` it was already in.
+#[test]
+fn a_with_binding_that_names_a_later_one_is_told_the_order() {
+    for (name, main, binding) in [
+        ("with_order_named", "pub fn main() -> Int { with { n: ticks.now(), ticks: tk } { n - 7 } }", "n"),
+        (
+            "with_order_named_in_handler",
+            "pub fn main() -> Int {\n  \
+             with { log: handler for Log { note: fn (x: Int) => x + ticks.now() }, ticks: tk } {\n    \
+             use_log() - 8\n  }\n}",
+            "log",
+        ),
+    ] {
+        let (ok, output) = check(name, &format!("{WITH_ORDER}{main}\n"));
+        assert!(!ok, "{name}:\n{output}");
+        assert!(
+            output.contains(&format!("`{binding}` needs `ticks`, which this `with` binds after it")),
+            "{name}:\n{output}"
+        );
+        assert!(!output.contains("nothing here provides it"), "{name}:\n{output}");
+        assert_eq!(output.matches("error: ").count(), 1, "{name}: one error:\n{output}");
+    }
+}
+
+/// The orders that build, which the refusal above must leave alone: the
+/// capability bound first, bound by an enclosing `with` or the function's own
+/// clause, or handed to the closure by the function it is passed to.
+#[test]
+fn a_with_binding_made_from_one_already_bound_checks() {
+    for (name, main) in [
+        ("with_order_good", "pub fn main() -> Int { with { ticks: tk, log: make_log() } { use_log() - 8 } }"),
+        (
+            "with_order_outer",
+            "pub fn main() -> Int { with { ticks: tk } { with { log: make_log() } { use_log() - 8 } } }",
+        ),
+        (
+            "with_order_outer_shadowed",
+            "pub fn main() -> Int {\n  with { ticks: tk } {\n    \
+             with { log: make_log(), ticks: handler for Ticks { now: fn () => 100 } } { use_log() - 8 }\n  }\n}",
+        ),
+        (
+            "with_order_clause",
+            "fn go() -> Int with { ticks: Ticks } {\n  \
+             with { log: make_log(), ticks: handler for Ticks { now: fn () => 100 } } { use_log() - 8 }\n}\n\
+             pub fn main() -> Int { with { ticks: tk } { go() } }",
+        ),
+        (
+            "with_order_handed",
+            "fn now() -> Int with { ticks: Ticks } { ticks.now() }\n\
+             fn hold(f: () -> Int with { ticks: Ticks }) -> Int { with { ticks: tk } { f() } }\n\
+             pub fn main() -> Int { with { n: hold(fn () => now()), ticks: tk } { n - 7 } }",
+        ),
+        (
+            "with_order_context_good",
+            "pub context Both { ticks: tk, log: make_log(), }\n\
+             pub fn main() -> Int { with Both { use_log() - 8 } }",
+        ),
+    ] {
+        let (ok, output) = check(name, &format!("{WITH_ORDER}{main}\n"));
+        assert!(ok, "{name}: this order builds:\n{output}");
+    }
+}
+
+/// `make_log` needs `ticks`; `MADE` is a constant made by calling it.
+const MADE: &str = "const MADE = make_log();\n";
+
+/// **A constant whose value needs a capability is refused by `khora check`,
+/// wherever it is mentioned.** A constant is made outside every `with`, so
+/// the `with` around a mention cannot supply it, and neither can the
+/// function's own clause. Inside a `with`, `check` counted the enclosing
+/// one and passed the program; the build refused it with "`make_log` needs
+/// the capability `ticks`, which is not in scope" and no way forward, and
+/// told `with { log: MADE, ticks: tk }` to bind `ticks` first, which did
+/// not help. Under a function's own clause both passed, and the constant
+/// was made from whatever that caller supplied.
+#[test]
+fn a_constant_whose_value_needs_a_capability_is_refused_by_check() {
+    for (name, main) in [
+        ("const_in_body", "pub fn main() -> Int { with { ticks: tk } { let l = MADE; l.note(1) - 8 } }"),
+        ("const_bound_first", "pub fn main() -> Int { with { ticks: tk, log: MADE } { use_log() - 8 } }"),
+        ("const_bound_later", "pub fn main() -> Int { with { log: MADE, ticks: tk } { use_log() - 8 } }"),
+        (
+            "const_in_context",
+            "pub context Made { log: MADE, }\n\
+             pub fn main() -> Int { with { ticks: tk } { with Made { use_log() - 8 } } }",
+        ),
+        (
+            "const_in_context_written",
+            "pub context Made { log: MADE, }\n\
+             pub fn main() -> Int { with Made { ticks: tk } { use_log() - 8 } }",
+        ),
+        ("const_postfix", "pub fn main() -> Int { MADE.note(1) with { ticks: tk } }"),
+        // The function's own clause is no nearer: what the constant is must
+        // not depend on where it is mentioned.
+        (
+            "const_in_fn_clause",
+            "fn noted() -> Int with { ticks: Ticks } { MADE.note(1) }\n\
+             pub fn main() -> Int { noted() with { ticks: tk } }",
+        ),
+    ] {
+        let (ok, output) = check(name, &format!("{WITH_ORDER}{MADE}{main}\n"));
+        assert!(!ok, "{name}: a constant cannot need a capability:\n{output}");
+        assert!(
+            output.contains(
+                "`make_log` needs the capability `ticks`, which is not in scope: a constant is \
+                 made outside any `with`; make it a function (`fn make() with { ticks: .. }`) or \
+                 bind it inside the `with`"
+            ),
+            "{name}:\n{output}"
+        );
+        assert_eq!(output.matches("error: ").count(), 1, "{name}: one error:\n{output}");
+    }
+
+    // A handler in a constant whose operation calls for a capability is the
+    // same handler written in a function, and refused the same way.
+    let (ok, output) = check(
+        "const_handler_needs",
+        &format!(
+            "{WITH_ORDER}fn now() -> Int with {{ ticks: Ticks }} {{ ticks.now() }}\n\
+             const NOTING = handler for Log {{ note: fn (x: Int) => x + now() }};\n\
+             pub fn main() -> Int {{ with {{ ticks: tk, log: NOTING }} {{ use_log() - 8 }} }}\n"
+        ),
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("field `note`: `ticks: Ticks` is required here but not provided"), "{output}");
+}
+
+/// The constants that build, which the refusal above must leave alone: one
+/// that needs nothing, and a function value that needs a capability when it
+/// is called -- met by the `with` it is called in, or handed to it by the
+/// function it is passed to.
+#[test]
+fn a_constant_that_needs_no_capability_to_be_made_checks() {
+    for (name, rest) in [
+        (
+            "const_plain",
+            "const PLAIN = handler for Log { note: fn (x: Int) => x + 7 };\n\
+             const SEVEN = 3 + 4;\n\
+             pub fn main() -> Int { with { log: PLAIN } { use_log() - 1 - SEVEN } }",
+        ),
+        (
+            "const_lambda_called_in_with",
+            "fn now() -> Int with { ticks: Ticks } { ticks.now() }\n\
+             const LATER = fn () => now();\n\
+             pub fn main() -> Int { with { ticks: tk } { LATER() - 7 } }",
+        ),
+        (
+            "const_lambda_handed",
+            "fn now() -> Int with { ticks: Ticks } { ticks.now() }\n\
+             const LATER = fn () => now();\n\
+             fn hold(f: () -> Int with { ticks: Ticks }) -> Int { with { ticks: tk } { f() } }\n\
+             pub fn main() -> Int { hold(LATER) - 7 }",
+        ),
+    ] {
+        let (ok, output) = check(name, &format!("{WITH_ORDER}{rest}\n"));
+        assert!(ok, "{name}: this builds:\n{output}");
+    }
+}

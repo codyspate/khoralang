@@ -222,7 +222,27 @@ impl<'a> Checker<'a> {
             if clause == Clause::Requires {
                 if let Type::Row { fields, tail } = row.clone() {
                     let mut left: Vec<(String, Type)> = Vec::new();
+                    // Labels the `with` whose binding this call helps make
+                    // binds after that binding, by the binding.
+                    let mut late: Vec<(usize, String)> = Vec::new();
+                    let part = self.constant_part(callee_site);
+                    // Labels a constant's value needs, which nothing supplies.
+                    let mut in_constant: Vec<String> = Vec::new();
                     for (label, ty) in fields {
+                        match part {
+                            Some(khora_hir::body::ConstantPart::Value) => {
+                                in_constant.push(label);
+                                continue;
+                            }
+                            // Neither the mention's `with` nor its bindings
+                            // reach a lambda written in a constant: what it
+                            // needs goes in its own row.
+                            Some(khora_hir::body::ConstantPart::Lambda) => {
+                                left.push((label, ty));
+                                continue;
+                            }
+                            None => {}
+                        }
                         // **A label in scope has to be the right type.**
                         // Matching by name alone accepted
                         // `with { ledger: a_clock() }` against
@@ -252,8 +272,14 @@ impl<'a> Checker<'a> {
                         if by_type {
                             continue;
                         }
+                        if let Some(frame) = self.bound_before(callee_site, &label) {
+                            late.push((frame, label));
+                            continue;
+                        }
                         left.push((label, ty));
                     }
+                    self.refuse_bound_later(late, range);
+                    self.refuse_in_constant(key, &in_constant, range);
                     row = Type::row(left, tail.map(|t| *t));
                 }
             }
@@ -1097,16 +1123,22 @@ impl<'a> Checker<'a> {
                         .site
                         .and_then(|site| self.body.capability_at(site, &label))
                         .is_some();
+                    // A lambda written in a constant was lowered outside the
+                    // body's bindings and can capture none of them: what it
+                    // needs is its own requirement, met where it is called.
+                    let in_constant = self.constant_part(demand.site).is_some();
                     // Nothing of that name is in scope, but something of that
                     // *type* may have been installed without one:
                     // `with MyDatabase { .. }`. Recorded as well as accepted,
                     // because code generation has to pass the same binding and
                     // cannot answer a question about types.
                     let by_type = !lexical
+                        && !in_constant
                         && demand
                             .site
                             .is_some_and(|site| self.installed_by_type(site, &ty).is_some());
-                    if lexical || by_type || self.installed.contains(&label) {
+                    let installed = !in_constant && self.installed.contains(&label);
+                    if lexical || by_type || installed {
                         left.push((label, ty));
                     } else if !mine.iter().any(|(l, _)| l == &label) {
                         mine.push((label, ty));
@@ -1193,6 +1225,76 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    /// Which part of an expanded constant the call at `site` sits in. See
+    /// [`khora_hir::body::Body::in_constant`].
+    fn constant_part(&self, site: Option<ExprId>) -> Option<khora_hir::body::ConstantPart> {
+        site.and_then(|site| self.body.in_constant(site))
+    }
+
+    /// Refuses a call that a constant's value makes and that needs `labels`.
+    ///
+    /// Code generation lowers the constant outside the mention's `with` and
+    /// outside its function's clause alike, and would refuse it there; the
+    /// rule is the language's, not that code's, because a constant reading
+    /// the capabilities where it is mentioned would be a different value at
+    /// each mention. The advice is the two shapes that do mean that.
+    fn refuse_in_constant(&mut self, key: &str, labels: &[String], range: TextRange) {
+        let callee = as_written(key);
+        let named: Vec<String> = labels.iter().map(|l| format!("`{l}`")).collect();
+        let needs = match named.as_slice() {
+            [] => return,
+            [one] => format!("the capability {one}"),
+            many => format!("the capabilities {}", many.join(", ")),
+        };
+        let row: Vec<String> = labels.iter().map(|l| format!("{l}: ..")).collect();
+        self.error(
+            format!(
+                "`{callee}` needs {needs}, which is not in scope: a constant is made outside \
+                 any `with`; make it a function (`fn make() with {{ {} }}`) or bind it inside \
+                 the `with`",
+                row.join(", ")
+            ),
+            range,
+        );
+    }
+
+    /// The innermost `with` binding being made whose `with` binds `label`
+    /// after it, as an index into [`Checker::binding`] -- when nothing nearer
+    /// answers for `label` at `site`.
+    ///
+    /// Nearer is the enclosing lambda's callee handing it over, or a binding
+    /// lowering found in scope at the call: an outer `with`'s, or the
+    /// function's own clause. Either is what the generated code passes, so
+    /// the order of this `with` does not matter to that call.
+    fn bound_before(&self, site: Option<ExprId>, label: &str) -> Option<usize> {
+        if let Some(site) = site {
+            if self.handed.contains(&(site, label.to_string()))
+                || self.body.capability_at(site, label).is_some()
+            {
+                return None;
+            }
+        }
+        self.binding.iter().rposition(|(_, later)| later.iter().any(|l| l == label))
+    }
+
+    /// Reports the labels [`Checker::bound_before`] found for one call, once
+    /// per binding they were needed for, in the order its `with` binds them.
+    fn refuse_bound_later(&mut self, mut late: Vec<(usize, String)>, range: TextRange) {
+        while let Some((frame, _)) = late.first().cloned() {
+            let (binding, later) = self.binding[frame].clone();
+            let mut labels: Vec<String> = Vec::new();
+            late.retain(|(f, label)| {
+                let mine = *f == frame;
+                if mine && !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+                !mine
+            });
+            labels.sort_by_key(|l| later.iter().position(|x| x == l));
+            self.error(khora_hir::bound_later(&binding, &labels), range);
+        }
     }
 
     /// Whether the capability `label` at `site` is the one an enclosing

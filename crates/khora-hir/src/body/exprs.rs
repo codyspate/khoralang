@@ -320,14 +320,17 @@ impl<'a> Ctx<'a> {
                 row.extend(fields_of(e.row().as_ref()));
                 self.lower_installation(row, by_type, body.as_ref(), range)
             }
+            // The same as the postfix form: a context's bindings, then the
+            // written ones after them, so a written binding replaces the
+            // context's and the ordinary order rule decides the rest. Taking
+            // the row only when no context was named dropped every written
+            // binding of `with Mock { ai: stub } { .. }` without a word: the
+            // context's handler ran in place of the override.
             ast::Expr::WithBlock(e) => {
                 let body = e.body().map(ast::Expr::Block);
                 let contexts: Vec<ast::Path> = e.contexts().collect();
-                let (row, by_type) = if contexts.is_empty() {
-                    (fields_of(e.row().as_ref()), Vec::new())
-                } else {
-                    self.installed_paths(contexts.into_iter())
-                };
+                let (mut row, by_type) = self.installed_paths(contexts.into_iter());
+                row.extend(fields_of(e.row().as_ref()));
                 self.lower_installation(row, by_type, body.as_ref(), range)
             }
         }
@@ -451,10 +454,23 @@ impl<'a> Ctx<'a> {
         if let Some(near) = near {
             self.body.near_names.insert(pat, near);
         }
+        if let Some(binding) = self.bound_before(label) {
+            self.body.bound_later.insert(pat, binding);
+        }
         if let Some(open) = self.lambda_evidence.last_mut() {
             open.push((label.to_string(), pat));
         }
         self.add_expr(Expr::Local(local), range)
+    }
+
+    /// The `with` binding whose value is being lowered, when its `with`
+    /// binds `label` after it; innermost first. See `Ctx::binding`.
+    fn bound_before(&self, label: &str) -> Option<String> {
+        self.binding
+            .iter()
+            .rev()
+            .find(|(_, later)| later.iter().any(|l| l == label))
+            .map(|(binding, _)| binding.clone())
     }
 
     /// Records which of a literal's elements are `if` expressions. See
@@ -603,6 +619,12 @@ impl<'a> Ctx<'a> {
             // it has always been.
             if !self.lambdas.is_empty() {
                 return self.invented_capability(only, range);
+            }
+            // Bound by the `with` this value is being made for, after it.
+            // Not a typo and not a missing `with`: the order.
+            if let Some(binding) = self.bound_before(only) {
+                self.error(crate::bound_later(&binding, std::slice::from_ref(only)), range);
+                return self.add_expr(Expr::Unresolved(only.clone()), range);
             }
             let near = self.nearest_name(only);
             let message = match &near {

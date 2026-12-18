@@ -127,9 +127,11 @@ target="${CARGO_TARGET_DIR:-target}"
 khora="$target/debug/khora.exe"
 [ -x "$khora" ] || khora="$target/debug/khora"
 
-work="${TMPDIR:-/tmp}/khora-doc-blocks"
-rm -rf "$work"
-mkdir -p "$work"
+# Each run gets its own directory: two runs sharing one (two agents, two
+# worktrees, one TMPDIR) deleted and overwrote each other's blocks and
+# reported failures neither had. A passing run removes its own; a failing
+# one keeps it and says where.
+work=$(mktemp -d "${TMPDIR:-/tmp}/khora-doc-blocks.XXXXXX") || exit 1
 
 # `KHORA_DOC_CENSUS=file` appends one line per block that only parses -- its
 # shape and where it is -- so that "these only parse" can be audited instead
@@ -700,6 +702,7 @@ if [ "$bad" -gt 0 ]; then
     printf '  The blocks are kept at %s\n' "$work" >&2
     exit 1
 fi
+rm -rf "$work"
 
 printf '  ok    %d example(s) parse: %d check as whole programs, %d type-check as\n' "$parsed" "$checked" "$typed"
 printf '        fragments, %d are a type, a pattern or a row and only parse, and %d\n' "$parse_only" "$excused"

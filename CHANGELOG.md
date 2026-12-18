@@ -35,6 +35,22 @@ it will behave differently now.
   `KHORA_TARGET=plugin`) is refused nothing by its own manifest. Test blocks
   are included, and each package answers to its own manifest, in a
   workspace and in `khora check a b`.
+- A constant whose value needs a capability is refused wherever it is
+  mentioned. Mentioned inside a function whose own `with` clause has that
+  capability, such a constant built, made from whatever the caller
+  supplied, so one constant could be a different value at each call. Make
+  it a function with the `with` clause, or bind the value inside the
+  `with`. Mentioned anywhere else, it never built.
+- `with Ctx { label: value } { .. }` installs the written `label`, where it
+  installed the context's and ignored the written one without a diagnostic.
+  A program that relied on the block form to run the context's handler runs
+  the one written beside it (see Fixed).
+- A `with` binding whose value needs a capability the same `with` binds
+  after it is refused by `khora check` and `khora build` wherever it is
+  written. The build refused it only in code a program reached, so a
+  function nobody called could hold
+  `with { log: make_log(), ticks: tk }` and still build; write the
+  capability first: `with { ticks: tk, log: make_log() }`.
 - An `extern fn` whose name starts `khora_` names the runtime's own C
   symbol, and outside the standard library only four may be declared, each
   with the runtime's signature: `extern fn khora_live_count() -> Int;`,
@@ -592,6 +608,37 @@ it will behave differently now.
   the package bind foreign functions. A dependency's `pub extern fn` with a
   body still needs the entry, since it replaces the C library's function of
   that name for the whole program, and the refusal says so.
+- `khora check` refuses a `with` binding whose value needs a capability the
+  same `with` binds after it, as `khora build` does:
+  `with { plugins: PluginHost::real(), reads: FsRead::real() }`, where
+  `PluginHost::real` needs `reads`. `check` passed it and the build refused
+  it with "`PluginHost::real` needs the capability `reads`, which is not in
+  scope", naming neither binding. A `with` makes its bindings in the order
+  written, and both commands say so, naming the two bindings and the order
+  that works: "`plugins` needs `reads`, which this `with` binds after it ...
+  `with { reads: .., plugins: .. }`". The same holds for a named
+  `context`'s bindings and for a later label named in an earlier binding's
+  value, which was refused as a capability "nothing here provides".
+- `with Production { store: test_store } { .. }`, the block form of a named
+  context with entries written beside it, installed the context's bindings
+  and ignored the written ones: the context's `store` ran in place of the
+  override, and a label the context lacks was not installed. It installs
+  them as `load_user(id)! with Production { store: test_store }` does: the
+  context's bindings first, then the written ones, which replace an entry of
+  the same label and add the rest.
+- `khora check` refuses a constant whose value needs a capability, as
+  `khora build` does: `const STORE = sql_store();`, where `sql_store` needs
+  `db`, mentioned inside `with { db: .. } { .. }`. `check` passed it and the
+  build refused it with "`sql_store` needs the capability `db`, which is not
+  in scope", and the order advice for `with { store: STORE, db: .. }` (bind
+  `db` first) did not help. Both say: "... a constant is made outside any
+  `with`; make it a function (`fn make() with { db: .. }`) or bind it inside
+  the `with`".
+- A function value held in a constant, `const LATER = fn () => now();`
+  where `now` needs `clock`, called inside `with { clock: .. }`: `check`
+  passed it and the build refused it ("`now` needs the capability `clock`,
+  which is not in scope"). It builds, and the `with` it is called in
+  supplies `clock`.
 - A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
   with methods of its own shape. Each of `std::core`'s impls of the trait of
   that name on a builtin type was checked against the program's trait: ten

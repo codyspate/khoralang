@@ -96,6 +96,36 @@ pub fn missing_capability(
     })
 }
 
+/// What to say about `binding`, a `with` binding whose value needs `labels`,
+/// which the same `with` binds after it.
+///
+/// **What this prevents: a `with` that `check` passes and `build` refuses.**
+/// The bindings are made in the order written, each seeing the ones before
+/// it -- `with { log: make_log(), ticks: tk }` has no `ticks` while
+/// `make_log` runs. Read as a set, the row looked complete, and the build's
+/// refusal named neither binding nor the order that works. One spelling for
+/// both ways of needing one, the checker's (a call whose row asks for it)
+/// and lowering's (a name written in the value), so the advice does not
+/// depend on which noticed.
+///
+/// `labels` in the order the `with` binds them, which is the order the
+/// suggestion keeps.
+pub fn bound_later(binding: &str, labels: &[String]) -> String {
+    let named: Vec<String> = labels.iter().map(|l| format!("`{l}`")).collect();
+    let (needs, them) = match named.as_slice() {
+        [one] => (one.clone(), one.clone()),
+        [init @ .., last] => (format!("{} and {last}", init.join(", ")), "them".to_string()),
+        [] => (String::new(), String::new()),
+    };
+    let order: Vec<String> =
+        labels.iter().chain(std::iter::once(&binding.to_string())).map(|l| format!("{l}: ..")).collect();
+    format!(
+        "`{binding}` needs {needs}, which this `with` binds after it. A `with` makes its \
+         bindings in the order they are written, so bind {them} first: `with {{ {} }}`",
+        order.join(", ")
+    )
+}
+
 /// Whether the effect has a `real()` handler: `pub fn real() -> Effect` in
 /// an `impl Effect` of the module that declares it.
 fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect: &str) -> bool {

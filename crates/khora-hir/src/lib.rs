@@ -23,7 +23,7 @@ pub mod body;
 mod capabilities;
 pub mod derive;
 
-pub use capabilities::{missing_capability, Site};
+pub use capabilities::{bound_later, missing_capability, Site};
 
 use khora_db::{Db, SourceFile};
 use khora_syntax::ast::{self, AstNode};

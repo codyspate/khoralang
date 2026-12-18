@@ -1342,6 +1342,103 @@ fn main() -> Int {{
     assert_eq!(ran.code, Some(0));
 }
 
+/// A context that installs `ledger`, and an effect it does not install.
+const PROD: &str = "pub effect Ticks { now: () -> Int, }
+fn stamp() -> Int with { ticks: Ticks } { ticks.now() }
+pub context Prod { ledger: handler for Ledger { balance: fn id => id * 10 }, }
+";
+
+/// **The block form of `with Ctx { .. } { body }` installs what is written,
+/// as the postfix form does.** It installed the context's bindings and
+/// dropped the written ones without a word: an override ran the context's
+/// handler, and a label the context lacks was not installed at all. Both
+/// forms make the context's bindings first and the written ones after, so a
+/// written binding replaces the context's and an extra one is added.
+#[test]
+fn a_context_with_written_bindings_honors_them_in_either_form() {
+    for (name, main, want) in [
+        (
+            "ctx_override_block",
+            "with Prod { ledger: handler for Ledger { balance: fn id => id * 2 } } {\n    \
+             khora_print_int(report(4));\n  }",
+            "8\n",
+        ),
+        (
+            "ctx_override_postfix",
+            "khora_print_int(report(4) with Prod { ledger: handler for Ledger { balance: fn id => id * 2 } });",
+            "8\n",
+        ),
+        (
+            "ctx_addition_block",
+            "with Prod { ticks: handler for Ticks { now: fn () => 5 } } {\n    \
+             khora_print_int(report(4) + stamp());\n  }",
+            "45\n",
+        ),
+        (
+            "ctx_addition_postfix",
+            "khora_print_int((report(4) + stamp()) with Prod { ticks: handler for Ticks { now: fn () => 5 } });",
+            "45\n",
+        ),
+    ] {
+        let ran = run(name, &format!("{CONST}{PROD}\nfn main() -> Int {{\n  {main}\n  0\n}}\n"));
+        assert_eq!(ran.stdout, want, "{name}: {}", ran.stderr);
+        assert_eq!(ran.code, Some(0), "{name}");
+    }
+}
+
+/// And the order rule holds across the two: a context's binding that needs a
+/// capability only the written row supplies is made before that row, so both
+/// forms refuse it, with the same message.
+#[test]
+fn a_context_binding_needing_a_written_one_is_refused_in_either_form() {
+    let logs = "pub effect Log { note: (Int) -> Int, }
+fn make_log() -> Log with { ticks: Ticks } { let b = ticks.now(); handler for Log { note: fn x => x + b } }
+fn use_log() -> Int with { log: Log } { log.note(1) }
+pub context Logs { log: make_log(), }
+const tk = handler for Ticks { now: fn () => 5 };
+";
+    for (name, main) in [
+        ("ctx_later_block", "with Logs { ticks: tk } { khora_print_int(use_log()); }"),
+        ("ctx_later_postfix", "khora_print_int(use_log() with Logs { ticks: tk });"),
+    ] {
+        let said = refused(name, &format!("{CONST}{PROD}{logs}\nfn main() -> Int {{\n  {main}\n  0\n}}\n"));
+        assert!(
+            said.iter().any(|m| m.starts_with("`log` needs `ticks`, which this `with` binds after it")
+                && m.contains("`with { ticks: .., log: .. }`")),
+            "{name}: {said:?}"
+        );
+    }
+}
+
+/// **A function value in a constant may need a capability; the `with` it is
+/// called in supplies it.** `check` passed `with { ticks: tk } { LATER() }`
+/// for `const LATER = fn () => now();` and the build refused it ("`now`
+/// needs the capability `ticks`, which is not in scope"): the checker took
+/// `ticks` as captured from the `with` around the mention, which the
+/// constant, made outside it, cannot capture. It is the closure's own
+/// requirement, handed over at the call, as for a closure written in a
+/// function.
+#[test]
+fn a_function_value_in_a_constant_takes_its_capability_where_it_is_called() {
+    let ran = run(
+        "const_lambda_needs",
+        &format!(
+            "{CONST}{PROD}
+fn now() -> Int with {{ ticks: Ticks }} {{ ticks.now() }}
+const LATER = fn () => now();
+
+fn main() -> Int {{
+  with {{ ticks: handler for Ticks {{ now: fn () => 5 }} }} {{ khora_print_int(LATER()); }}
+  with {{ ticks: handler for Ticks {{ now: fn () => 6 }} }} {{ khora_print_int(LATER()); }}
+  0
+}}
+"
+        ),
+    );
+    assert_eq!(ran.stdout, "5\n6\n", "{}", ran.stderr);
+    assert_eq!(ran.code, Some(0));
+}
+
 /// **Inlined, not shared.** Two mentions are two handlers, which is the right
 /// answer for the thing this exists to name — and the reason there is no
 /// initialization order to get wrong and nothing to release at exit.

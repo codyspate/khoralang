@@ -626,6 +626,27 @@ pub struct Body {
     /// to search; without this, `fn x => log + x` beside a local `logs` lost
     /// the "did you mean `logs`?" an unresolved name gets anywhere else.
     near_names: std::collections::HashMap<PatId, String>,
+    /// For a capability a lambda named and could not resolve (`evidence`),
+    /// the `with` binding being made when it was named, if that `with` binds
+    /// the label later. See [`Body::bound_later`].
+    bound_later: std::collections::HashMap<PatId, String>,
+    /// The callees of calls lowered from a constant's initializer, at a
+    /// mention of it. See [`Body::in_constant`].
+    in_constant: std::collections::HashMap<ExprId, ConstantPart>,
+}
+
+/// Where in an expanded constant an expression sits.
+///
+/// A constant is lowered into each body that mentions it, but outside every
+/// `with` and capability that body has: what its value needs, nothing at
+/// the mention may supply. A lambda written in it is different, because a
+/// lambda's needs are part of its type and are met where it is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstantPart {
+    /// Evaluated to make the constant's value.
+    Value,
+    /// Inside a lambda the constant's value holds; run when that is called.
+    Lambda,
 }
 
 impl Body {
@@ -696,6 +717,30 @@ impl Body {
     /// misspelling of; see the `near_names` field.
     pub fn near_name(&self, id: PatId) -> Option<&str> {
         self.near_names.get(&id).map(String::as_str)
+    }
+
+    /// For an invented capability binding, the `with` binding whose value
+    /// named it, when that `with` binds the name after it.
+    ///
+    /// Lowering defers a lambda's unresolved name to the checker, which
+    /// cannot see the `with` the lambda was written in; without this, the
+    /// order the advice should be about is the one thing missing from it.
+    pub fn bound_later(&self, id: PatId) -> Option<&str> {
+        self.bound_later.get(&id).map(String::as_str)
+    }
+
+    /// For the callee of a call that an expanded constant's initializer
+    /// makes, which part of the constant the call is in; `None` for a call
+    /// that is the body's own.
+    ///
+    /// **What this prevents: a constant that `check` passes and `build`
+    /// refuses.** Lowering expands a constant with the body's capability
+    /// bindings put away, so code generation finds none for a call in it;
+    /// the checker, which tracks a `with` by its labels, counted the
+    /// enclosing one, and passed `with { t: tk } { MADE }` for a
+    /// `const MADE = make();` that needs `t`.
+    pub fn in_constant(&self, id: ExprId) -> Option<ConstantPart> {
+        self.in_constant.get(&id).copied()
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = (ExprId, &Expr)> {
@@ -962,6 +1007,7 @@ pub fn const_bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
                 lambdas: Vec::new(),
                 lambda_names: Vec::new(),
                 lambda_evidence: Vec::new(),
+                binding: Vec::new(),
                 site: crate::Site::Function,
             };
             let init = ctx.lower_expr(&initializer);
@@ -999,6 +1045,7 @@ fn lower_test(
         lambdas: Vec::new(),
         lambda_names: Vec::new(),
         lambda_evidence: Vec::new(),
+        binding: Vec::new(),
         site: crate::Site::EntryPoint,
     };
     let root = ctx.lower_expr(&ast::Expr::Block(block.clone()));
@@ -1110,6 +1157,7 @@ fn lower_function(
         lambdas: Vec::new(),
         lambda_names: Vec::new(),
         lambda_evidence: Vec::new(),
+        binding: Vec::new(),
         site,
     };
 
@@ -1262,6 +1310,13 @@ struct Ctx<'a> {
     /// The capability labels each open lambda has named and could not resolve,
     /// one list per lambda on the stack. See `Expr::Lambda`'s `evidence`.
     lambda_evidence: Vec<Vec<(String, PatId)>>,
+    /// The `with` bindings whose values are being lowered, innermost last:
+    /// each binding's label, and the labels its `with` binds after it.
+    ///
+    /// A name lowering cannot resolve may be one of those later labels, and
+    /// then the right advice is the order, not "nothing here provides it".
+    /// See [`crate::bound_later`].
+    binding: Vec<(String, Vec<String>)>,
     /// Whether this is an entry point's body, which installs a capability
     /// rather than asking for one.
     site: crate::Site,
@@ -1278,6 +1333,7 @@ struct ModuleLevel {
     lambdas: Vec<usize>,
     lambda_names: Vec<Option<String>>,
     lambda_evidence: Vec<Vec<(String, PatId)>>,
+    binding: Vec<(String, Vec<String>)>,
     range_shift: u32,
 }
 
@@ -1367,6 +1423,16 @@ impl<'a> Ctx<'a> {
             _ => None,
         };
         let id = self.add_expr(expr, range);
+        // A call made by a constant's initializer, filed under its callee as
+        // the checker's demands are. Only the callee: the call of a body
+        // that calls a constant (`F()`) has the constant's root as its
+        // callee, and that call is the body's. `lambdas` is put away while a
+        // constant is expanded, so anything on it now was opened inside the
+        // constant's own initializer.
+        if let (Some(callee), false) = (callee, self.expanding.is_empty()) {
+            let part = if self.lambdas.is_empty() { ConstantPart::Value } else { ConstantPart::Lambda };
+            self.body.in_constant.insert(callee, part);
+        }
         if !self.in_scope.is_empty() {
             // Innermost last, so a later duplicate label shadows an earlier one.
             let mut visible: Vec<(String, LocalId)> = Vec::new();

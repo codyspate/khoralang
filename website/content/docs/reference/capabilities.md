@@ -291,6 +291,16 @@ with {
 
 This allows service construction to remain flat rather than nesting one installation block per dependency.
 
+The order written is the order the bindings are made, so a binding cannot use
+one written after it in the same row. If `sql_store` needs `db`, then
+`with { store: sql_store(), db: postgres_db()! }` is refused, by `khora check`
+as well as `khora build`, with a message that names both bindings and the order
+that works: `with { db: .., store: .. }`. A capability bound by an enclosing
+`with`, or by the function's own `with` clause, already exists when the row
+begins, so every binding in the row can use it. With a named context and
+overrides (below), the context's bindings are made first and the ones written
+at the use site after them.
+
 ## Named context declaration
 
 ```khora
@@ -346,9 +356,30 @@ with Production {
 ```
 
 Entries written at the use site replace or extend the corresponding capability row
-for that installation. This is what makes a named production context usable
-from a test: install `Production` and override the one capability the test
-wants to control.
+for that installation, in either form: the context's bindings are made first and
+the written ones after them, so a written entry replaces the context's entry of
+the same label and adds any label the context does not have. This is what makes a
+named production context usable from a test: install `Production` and override
+the one capability the test wants to control.
+
+An override replaces the binding, not the work of making the context's entry,
+and not what other entries were made from. Every entry of the context is still
+made, in order, before the written ones: with `store: test_store` written above,
+`sql_store()` still runs and its result is discarded. Overriding `db` instead
+does not reach `store`: `postgres_db()` still runs, `store` is made from that
+production `db`, and only code that asks for `db` itself gets the test one. To
+put a test database under the store, override both, `db` first:
+
+```khora
+with Production {
+  db: test_db,
+  store: sql_store(),
+} {
+  run_test_case()!
+}
+```
+
+or name a context of the test's own that never makes the production entries.
 
 ## A capability as an ordinary parameter
 
