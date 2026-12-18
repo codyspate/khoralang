@@ -97,6 +97,59 @@ pub fn dependency_files(db: &dyn Db) -> Option<DependencyFiles> {
     DependencyFiles::try_get(db)
 }
 
+/// The grants each root package's manifest refuses outright, as the driver
+/// that read it found them.
+///
+/// **What this prevents: a program that checks and builds holding a
+/// capability that can do nothing.** A real capability made under a manifest
+/// that grants its kind
+/// nothing raises a denial on every use; the checker refuses making it, and
+/// needs the manifest's answer to do so. The checker reads no files, so the
+/// driver that found the manifest -- `khora check`, every command that builds,
+/// the editor -- reads it and declares the answer here.
+///
+/// Optional, like [`DependencyFiles`]: a driver that declares nothing -- a
+/// test handing the database its own sources, a program outside any package
+/// -- has no manifest, and nothing is refused.
+///
+/// **By package, because the editor holds several.** A workspace opened in
+/// an editor is one database over every member, and each member's own
+/// manifest decides for its files. A file answers to the package whose
+/// directory is the nearest one above it -- the manifest `khora check` would
+/// read for it -- so a package with no denials is declared too, or the one
+/// around it would decide for its files.
+#[salsa::input(debug, singleton)]
+pub struct ManifestDenials {
+    /// Each package, with the grants its manifest refuses outright.
+    #[returns(deref)]
+    pub packages: Vec<PackageDenials>,
+}
+
+/// One package's outright denials.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageDenials {
+    /// The directory holding its manifest, canonical.
+    pub directory: PathBuf,
+    /// Each grant its manifest refuses outright; empty for most.
+    pub denied: Vec<Denied>,
+}
+
+/// One grant the manifest refuses outright.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Denied {
+    /// The grant, as the compiler's table of capability constructors names
+    /// it: `fs.read`, `fs.write`, `network`, `process`.
+    pub grant: String,
+    /// The manifest's line that refuses it and what would allow it, for the
+    /// diagnostic to quote.
+    pub why: String,
+}
+
+/// The denials the driver declared, if it declared them.
+pub fn manifest_denials(db: &dyn Db) -> Option<ManifestDenials> {
+    ManifestDenials::try_get(db)
+}
+
 /// The database interface queries are written against.
 ///
 /// Queries take `&dyn Db` rather than the concrete database so that tests and

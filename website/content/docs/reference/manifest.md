@@ -208,7 +208,7 @@ write = ["logs/**"]
 | `fs` | **A table, not a list**: `[permissions.fs]` with `read` and `write`. `*` stops at a separator and `**` crosses one, and neither covers the directory being described. A path is checked where its symbolic links lead as well as as written. |
 | `env` | Environment variable names. `*` spans everything, since a name has no segments. |
 | `process` | Program names, as written at the call: `run("git", ..)` names `git`. `*` spans everything, so `git*` covers `git` and `gitk`. |
-| `extern` | **Package names**, not library names: which packages may declare `extern fn`. `std` always may. Left out, it takes `default`: every package under `allow`, `std` alone under `deny`, so a program under `deny` with its own `extern fn` lists its own package. |
+| `extern` | **Package names**, not library names: which packages may declare `extern fn`. `std` always may. Left out, it takes `default`: every package under `allow`, `std` alone under `deny`, so a program under `deny` with its own `extern fn` lists its own package. A `pub extern fn` with a body in the package being built -- a plugin's entry point, a C export -- needs no entry; one in a dependency does, since it replaces the C library's function of that name for the whole program. |
 
 **`fs` is the one key that is a table**, because reading and writing are not the
 same grant and a single list cannot say which one it is. The rest are lists. `[workspace.policy]` above takes `fs` as a *list*, because there it names
@@ -236,6 +236,13 @@ down empty.** `network = []` grants no host; leaving `network` out entirely
 takes `default`. So `default = "deny"` on its own denies every category, and
 `default = "deny"` beside one `[permissions.fs]` grant allows exactly that grant
 and nothing else.
+
+**A real capability whose category grants nothing does not build.**
+`FsRead::real()` under a manifest with no `[permissions.fs] read` grant, and
+likewise `FsWrite`, `HttpClient` and `Process` against `write`, `network` and
+`process`, is an error at check, naming the manifest's line and the grant to
+add; [Capabilities](/docs/reference/capabilities/#manifest-permissions) has the
+table.
 
 ## `[dependencies]` — other packages
 

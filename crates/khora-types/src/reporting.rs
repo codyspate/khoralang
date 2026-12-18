@@ -177,6 +177,7 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     all.extend(crate::exports::export_errors(db, file));
     all.extend(crate::imports::foreign_import_errors(db, file));
     all.extend(crate::forging::forged_capability_errors(db, file));
+    all.extend(crate::forging::denied_capability_errors(db, file));
     all.extend(crate::forging::internal_module_errors(db, file));
     all.extend(crate::preview::marker_errors(db, file));
     all.extend(crate::unimplemented::unimplemented_function_errors(db, file));

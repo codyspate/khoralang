@@ -109,6 +109,26 @@ pub fn sneak() -> Int {{
     )
 }
 
+/// **Every grant a constructor names is one the manifest answers for, and
+/// every grant the manifest answers for is named.** The two are spelled
+/// apart -- `CONSTRUCTORS` here, `khora_manifest::Grant` there -- so a typo,
+/// or a grant added to one side, would refuse nothing and say nothing.
+#[test]
+fn every_constructor_grant_is_one_the_manifest_answers_for() {
+    let keys: Vec<&str> = khora_manifest::Grant::ALL.iter().map(|g| g.key()).collect();
+    for c in khora_types::CONSTRUCTORS {
+        if let Some(grant) = c.grant {
+            assert!(keys.contains(&grant), "`{}` names `{grant}`, which the manifest has no answer for", c.effect);
+        }
+    }
+    for key in keys {
+        assert!(
+            khora_types::CONSTRUCTORS.iter().any(|c| c.grant == Some(key)),
+            "the manifest answers for `{key}` and no constructor names it"
+        );
+    }
+}
+
 #[test]
 fn a_dependency_cannot_make_any_capability() {
     for c in khora_types::CONSTRUCTORS {

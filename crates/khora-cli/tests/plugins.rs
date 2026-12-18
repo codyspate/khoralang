@@ -729,3 +729,70 @@ fn the_escape_plugin_imports_only_the_world() {
     found.sort();
     assert_eq!(found, ["env.khora_host_env", "env.khora_host_fs_read", "env.khora_host_fs_size", "env.khora_host_print"]);
 }
+
+// ---------------------------------------------------------------------------
+// `default = "deny"` and a plugin's exports
+// ---------------------------------------------------------------------------
+
+/// `PURE` under a manifest that says `default = "deny"` and lists nothing
+/// under `extern`, with `extra` added to its source.
+fn denied_plugin(extra: &str) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, project) = package("p0", &format!("{PURE}{extra}"));
+    let mut text = manifest("p0");
+    text.push_str("\n[permissions]\ndefault = \"deny\"\n");
+    std::fs::write(project.join("khora.toml"), text).expect("a manifest");
+    (tmp, project)
+}
+
+/// **A plugin's exports are not foreign imports.** A `pub extern fn` with a
+/// body is a function the host calls, written in Khora and held to its
+/// signature like any other; it reaches nothing outside the program. Under
+/// `default = "deny"` with no `extern` key it was refused as if it were an
+/// `extern fn` binding the operating system, and the way through was to
+/// write `extern = ["p0"]`, which would also let the package bind one.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "builds a plugin, which needs the wasm32 khora-rt that only Linux CI builds")]
+fn a_plugin_s_exports_check_and_build_under_deny_with_no_extern_key() {
+    let (_tmp, project) = denied_plugin("");
+    let (ok, out) = khora(&project, &["check", "."]);
+    assert!(ok, "exports are not `extern fn` imports:\n{out}");
+    if !have_wasm_runtime() {
+        return;
+    }
+    let (ok, out) = khora(&project, &["build", ".", "--plugin"]);
+    assert!(ok, "and the plugin builds:\n{out}");
+    let bytes = std::fs::read(project.join("build").join("p0.wasm")).expect("the plugin");
+    assert!(exports(&bytes).iter().any(|n| n == "price"), "{:?}", exports(&bytes));
+}
+
+/// **A body-less `extern fn` beside them is still refused**, at its own line,
+/// and only it is named: the exports are not what the reader has to grant.
+#[test]
+fn a_plugin_s_bodyless_extern_fn_is_still_refused_under_deny() {
+    let (_tmp, project) = denied_plugin("\nextern fn getpid() -> I32;\n\npub extern fn pid() -> Int { I32::to_int(getpid()) }\n");
+    let (ok, out) = khora(&project, &["check", "."]);
+    assert!(!ok, "a foreign import still needs `extern`:\n{out}");
+    assert!(out.contains("`getpid` at"), "it names the import:\n{out}");
+    assert!(!out.contains("`price` at") && !out.contains("`pid` at"), "and not the exports:\n{out}");
+}
+
+/// **A dependency's exports are still counted.** Outside a plugin, a C
+/// symbol a dependency defines is global in the executable and takes the
+/// place of the C library's function of that name for every caller, the
+/// runtime included: a dependency defining `write` silences the program's
+/// output. That is what the `extern` key is for, so under `deny` it is
+/// refused until the program lists the dependency.
+#[test]
+fn a_dependency_s_export_is_still_refused_under_deny() {
+    let (_tmp, project) = package_with_dep(
+        "app",
+        "module app::lib;\nimport dep::lib::{nothing};\npub fn go() -> Int { nothing() }\n",
+        "module dep::lib;\npub fn nothing() -> Int { 0 }\npub extern fn write(fd: I32, buf: Ptr, n: Int) -> Int { n }\n",
+    );
+    let mut text = std::fs::read_to_string(project.join("khora.toml")).expect("the manifest");
+    text.push_str("\n[permissions]\ndefault = \"deny\"\n");
+    std::fs::write(project.join("khora.toml"), text).expect("a manifest");
+    let (ok, out) = khora(&project, &["check", "."]);
+    assert!(!ok, "a dependency's C definition still needs `extern`:\n{out}");
+    assert!(out.contains("`write` at") && out.contains("from the package `dep`"), "{out}");
+}

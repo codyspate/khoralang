@@ -46,6 +46,7 @@
 use std::path::Path;
 
 mod audit;
+mod denial;
 mod error;
 pub(crate) mod inherit;
 mod model;
@@ -54,6 +55,7 @@ mod semver;
 mod warning;
 mod workspace;
 
+pub use crate::denial::{Denial, Grant, Outright};
 pub use crate::error::{Location, ManifestError};
 pub use crate::model::{
     Build, Category, Default_, Dependency, Fmt, FsGrants, IndentStyle, Lint, LintLevel, Lints, Manifest, Package, Permissions, Policy, Task, Toolchain, WorkspacePackage, granted_host, granted_listen, granted_name, granted_path,

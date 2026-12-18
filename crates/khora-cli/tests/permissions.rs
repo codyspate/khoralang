@@ -1146,12 +1146,30 @@ mod default_key {
     }
 
     /// The bug, exactly: one line, and it used to grant everything.
+    ///
+    /// **Refused before it runs.** With no `fs` grant at all every read
+    /// would be refused, so making the `FsRead` is a check error; that
+    /// `deny` reaches the program's run-time grants is shown by
+    /// `deny_plus_a_grant_allows_exactly_the_grant`, whose `env` is refused
+    /// with no key written.
     #[test]
     fn deny_alone_refuses_every_category() {
-        let out = probe("[permissions]\ndefault = \"deny\"\n");
-        assert!(out.contains("inside=refused"), "fs should be denied:\n{out}");
-        assert!(out.contains("outside=refused"), "fs should be denied:\n{out}");
-        assert!(out.contains("env=refused"), "env should be denied:\n{out}");
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let project = tmp.path().join("project");
+        write(&project.join("khora.toml"), &pinned(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[permissions]\ndefault = \"deny\"\n\n"
+        ));
+        write(&project.join("src").join("main.kh"), PROBE);
+        let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(["run", "."])
+            .current_dir(&project)
+            .env("KHORA_HOME", tmp.path().join("home"))
+            .output()
+            .expect("running khora");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "fs should be denied before the program is built:\n{text}");
+        assert!(text.contains("`FsRead::real` makes a real `FsRead`"), "{text}");
+        assert!(!text.contains("inside="), "nothing should have run:\n{text}");
     }
 
     /// And the other direction, which is the rule that makes tightening

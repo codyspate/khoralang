@@ -23,3 +23,6 @@ rustc-hash.workspace = true
 [dev-dependencies]
 # Itself, with the counts: what `tests/late_raise_merge.rs` asserts on.
 khora-types = { path = ".", features = ["work-counts"] }
+# The manifest's grant keys, which `CONSTRUCTORS` names: `tests/forging.rs`
+# holds the two to one spelling.
+khora-manifest.workspace = true

@@ -931,6 +931,66 @@ fn a_package_opened_on_its_own_may_make_a_clock_in_the_editor() {
     assert!(!refuses_the_clock(&replies, &dep), "{replies:#?}");
 }
 
+// --- a capability the manifest grants nothing for --------------------------
+
+/// Whether `replies` publish, for `file`, the refusal of a real `FsRead`
+/// whose kind the manifest denies outright.
+fn refuses_the_reads(replies: &[Value], file: &Path) -> bool {
+    replies.iter().any(|r| {
+        r["method"] == "textDocument/publishDiagnostics"
+            && r["params"]["uri"] == url_of(file)
+            && r["params"]["diagnostics"].as_array().is_some_and(|d| {
+                d.iter().any(|d| {
+                    d["message"].as_str().is_some_and(|m| {
+                        m.contains("`FsRead::real` makes a real `FsRead`") && m.contains("would be refused at run time")
+                    })
+                })
+            })
+    })
+}
+
+/// **The editor refuses what `khora check` refuses, by each package's own
+/// manifest.** Two packages in the opened folder make the same real
+/// `FsRead`; the one whose manifest says `default = "deny"` is refused and
+/// the one with no `[permissions]` is not -- side by side, and with the open
+/// one inside the strict one's directory, where the nearer manifest decides.
+#[test]
+fn a_denied_capability_is_refused_in_the_editor_by_its_own_package_manifest() {
+    for open_at in ["open", "strict/tools/open"] {
+        let tmp = tempfile::tempdir().expect("a project");
+        let top = tmp.path().join("project");
+        let source = |name: &str| {
+            format!(
+                "module {name}::main;\n\nimport std::fs::{{FsRead}};\n\npub fn main() -> () {{\n  \
+                 with {{ reads: FsRead::real() }} {{\n    ()\n  }}\n}}\n"
+            )
+        };
+        let mut opened = Vec::new();
+        for (name, at, table) in [("strict", "strict", "\n[permissions]\ndefault = \"deny\"\n"), ("open", open_at, "")] {
+            let dir = top.join(at);
+            std::fs::create_dir_all(dir.join("src")).expect("a package");
+            std::fs::write(dir.join("khora.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{table}"))
+                .expect("a manifest");
+            let file = dir.join("src").join("main.kh");
+            std::fs::write(&file, source(name)).expect("a source");
+            opened.push((file, source(name)));
+        }
+        let store = khora_pkg::Store::at(tmp.path().join("store")).expect("store");
+        let mut server = khora_lsp::Server::with_store(store);
+        batch(&mut server, &[initialize(&top)]);
+        let (strict, strict_text) = &opened[0];
+        let replies = batch(&mut server, &[did_open(strict, strict_text)]);
+        assert!(refuses_the_reads(&replies, strict), "{open_at}: {replies:#?}");
+        let (open, open_text) = &opened[1];
+        let replies = batch(&mut server, &[did_open(open, open_text)]);
+        assert!(
+            replies.iter().any(|r| r["method"] == "textDocument/publishDiagnostics" && r["params"]["uri"] == url_of(open)),
+            "{open_at}: published: {replies:#?}"
+        );
+        assert!(!refuses_the_reads(&replies, open), "{open_at}: {replies:#?}");
+    }
+}
+
 /// **A file opened with no folder is not `std`'s for saying so.** With no
 /// folder the server resolved nothing, and the checker's fallback for that
 /// case reads the `module` line: a file calling itself `std::evil` was let

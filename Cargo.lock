@@ -1216,6 +1216,7 @@ version = "0.4.0"
 dependencies = [
  "khora-db",
  "khora-hir",
+ "khora-manifest",
  "khora-syntax",
  "khora-types",
  "rustc-hash 2.1.3",

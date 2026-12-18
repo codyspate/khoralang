@@ -463,6 +463,50 @@ The grants are compiled into the binary rather than read at run time. A file the
 
 **A missing table grants everything, and each category is independent.** Naming `network` says nothing about `env`. Tightening is opt-in.
 
+**A real capability whose kind the manifest grants nothing is refused when
+the program is checked.** Where a kind has no grant at all -- `default =
+"deny"` with its key left out, or the key written empty (`network = []`, or a
+`[permissions.fs]` table with no `read`) -- every operation of its real
+handler would be refused when the program runs. So making one is an error at
+the line that makes it, in `khora check`, every command that builds, and the
+editor:
+
+| Made with | Refused when nothing is granted in |
+| --- | --- |
+| `FsRead::real()` | `[permissions.fs] read` |
+| `FsWrite::real()` | `[permissions.fs] write` |
+| `HttpClient::real()`, `within`, `bounded`, `bounded_within` | `network` |
+| `Process::real()` | `process` |
+
+```
+error: `FsRead::real` makes a real `FsRead`, and every use of it would be
+refused at run time: khora.toml:6 says `default = "deny"` and has no
+`[permissions.fs] read`, so it grants no path to read at all. Add one --
+`read = ["./data/**"]` under `[permissions.fs]` -- if it should
+```
+
+One entry of the kind is enough to build, and whether a particular path, host
+or program is inside the grant is answered when the access happens, as above.
+**A program that catches the denial and falls back is refused too**: with
+nothing granted, the fallback is the only path it can take. Remove the
+capability it cannot use, or grant the kind.
+`Env::real()` is not refused: its `arguments` reads the command line with no
+grant, so a program under `env = []` can still use it for that, and reading a
+variable through it is refused when the program runs, with
+`EnvError::Denied`. `Clock`,
+`Random` and `SecureRandom` have no key, and nothing refuses them. A test
+block is held to the same rule, since it runs under the same grants.
+**Listening and raw sockets are checked only when they run**: `listen_on`,
+`Router::listen`, `std::net::socket::connect_to` and `std::net::tls::connect`
+are functions rather than capabilities a program makes, so under a denied
+`listen` or `network` they check and build, and each call is refused with
+`Denied`. In a
+workspace each package answers to its own manifest. A plugin built or checked
+as a plugin (`--plugin`, `KHORA_TARGET=plugin`) is refused nothing by its
+own manifest, because the host that loads it decides what it may read; a
+plain `khora check` of the same package checks it as a native program, and
+refuses.
+
 **`network` is a list of hosts the program may connect *out* to.** Every way
 `std` dials out checks it before anything is looked up or dialed:
 `HttpClient::send` once the URL is parsed, `std::net::socket`'s `connect_to`
@@ -651,7 +695,13 @@ code that is trying to get out:
   `std` always may, and under `default = "deny"` a table with no `extern` key
   allows `std` alone, so a program that wants its own `extern fn` lists its
   own package. `khora check` refuses an unlisted declaration and names the line
-  to add. **Under the default `allow`, every package may declare one**, and a
+  to add. **A `pub extern fn` with a body is not a door out** in the package
+  being built: it is a Khora function published under a C name -- a plugin's
+  entry point, a `--lib` export -- and needs no `extern` entry. A
+  dependency's does: outside a plugin, a C symbol a dependency defines takes
+  the place of the C library's function of that name for the whole program,
+  so a dependency defining `write` would silence the program's output.
+  **Under the default `allow`, every package may declare one**, and a
   dependency can reach anything through it: use `deny` if a dependency's
   signature is meant to bind it.
 - **The checks are made by the program itself, in-process.** A link swapped

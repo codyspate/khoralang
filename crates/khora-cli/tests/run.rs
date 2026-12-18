@@ -463,7 +463,9 @@ fn a_subprocess_cannot_read_what_the_manifest_denies() {
     assert!(refused.contains("denied echo"), "and one it does not name should not:\n{refused}");
 
     // And `default = "deny"` denies it without the key being written at all,
-    // which is the case 16.1 exists for.
+    // which is the case 16.1 exists for. With nothing granted, every run
+    // would be refused, so the program is refused before it is built, at the
+    // line that makes the `Process`.
     std::fs::write(
         w.project.join("khora.toml"),
         pinned(
@@ -473,7 +475,10 @@ fn a_subprocess_cannot_read_what_the_manifest_denies() {
     )
     .expect("a manifest");
     let (_, denied) = khora(&w, &w.project, &["run", ".", "--no-cache"]);
-    assert!(denied.contains("denied echo"), "`default = \"deny\"` covers it too:\n{denied}");
+    assert!(
+        denied.contains("`Process::real` makes a real `Process`") && denied.contains("process = ["),
+        "`default = \"deny\"` covers it too, before the program is built:\n{denied}"
+    );
 }
 
 /// **Nothing of the toolchain's own reaches the program's stdout.**

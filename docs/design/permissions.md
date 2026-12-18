@@ -6,8 +6,8 @@ The decision for D4: what in `[permissions]` is actually enforced, and when.
 > decides what may be done with it.** The first is compile-time and total. The
 > second is run-time, written in Khora, and enforced at the point of use.
 
-**The compile-time half was decided and never built**; "What is enforced at
-compile time", below, says what exists in its place.
+**The compile-time half is built, narrowly**; "What is enforced at compile
+time", below, says how narrowly and why.
 
 **It is not a sandbox, and should not be described as one.** The run-time
 checks are made by the program itself, and `extern fn` reaches the operating
@@ -51,15 +51,69 @@ they are separated, and each is put where it can actually be kept.
 
 ## What is enforced at compile time
 
-**Decided, not built.** The rule below is what D4 decided. No check makes
-it: `Permissions::grants` has no caller outside `khora-manifest`, and a
-program under `default = "deny"` with no `fs` grant that installs
-`FsRead::real()` and reads a file passes `khora check`, builds, and has each
-read refused at run time with `IoError::Denied`. What is refused at compile
-time is narrower: an `extern fn` in a package the `extern` key does not list,
-and a real capability made outside the package being built
-(`crates/khora-types/src/forging.rs`). Whether to build the rule or retire it
-is open.
+**Built, narrowly: a capability the manifest denies outright.** In the
+package being built, making a real capability whose kind the manifest grants
+nothing at all is a check error -- `default = "deny"` with the key left out,
+or the key written empty (`network = []`, a `[permissions.fs]` with no
+`read`). Every operation of such a handler is refused at run time, so the
+capability can do nothing at all. **What refusing it early costs:** a program
+that catches the denial and falls back (`read_text(path)! catch {
+IoError::Denied(_) => default }`) ran, always taking the fallback, and is
+refused; by decision it stays refused, since the fallback is the only path
+it could ever take. Its author removes the construction that can do nothing,
+or grants the kind. The capability's entry in
+`khora_types::CONSTRUCTORS` names the grant it needs:
+
+| Constructor | Grant |
+| --- | --- |
+| `FsRead::real` | `fs.read` |
+| `FsWrite::real` | `fs.write` |
+| `HttpClient::real`, `within`, `bounded`, `bounded_within` | `network` |
+| `Process::real` | `process` |
+
+The error names the capability, the manifest's line (the key, the
+`[permissions.fs]` header, or `default`; the root's `[workspace.permissions]`
+for an inherited table), and the line that would grant it. The manifest's
+half is `Manifest::outright_denials` in `khora-manifest`, which reads empty
+the way `granted_source` writes the run-time grants; the driver declares the
+answer to the checker as `khora_db::ManifestDenials`, by package, and
+`denied_capability_errors` in `crates/khora-types/src/forging.rs` refuses.
+`khora check`, every command that builds, and the language server declare
+it. `crates/khora-cli/tests/denied_outright.rs` holds the behavior.
+
+**What it leaves to run time, and why:**
+
+- **A grant with any entry.** Whether `config.host` or a path built at run
+  time is inside it is a question about values.
+- **`env`, by decision.** `Env::arguments` reads the command line with no
+  grant, so `Env::real()` under `env = []` is a working program as long as it
+  only reads its arguments -- `examples/khq` is one. Refusing it would make the
+  strict posture grant a variable the program never reads. A variable read
+  through it under no `env` grant stays a run-time `EnvError::Denied`.
+  Gating `env` at compile time would need the arguments separated from `Env`
+  first. `a_real_env_under_deny_builds_and_reads_its_arguments` holds this.
+- **`listen` and the raw sockets, by decision.** `listen_on`,
+  `Router::listen*`, `std::net::socket::connect_to` and
+  `std::net::tls::connect` are functions rather than capability
+  constructors, and gating a call is a wider rule than the one decided; a
+  call outside the `listen` or `network` grant is refused when it runs.
+- **The plugin target** (`--plugin`, `KHORA_TARGET=plugin`), where
+  `FsRead::real()` asks the host, which grants from its own table; the
+  plugin's manifest refuses nothing at run time there either. A plain
+  `khora check` of a plugin package checks it as a native program, and does
+  refuse.
+- **A capability no key governs**: `Clock`, `Random`, `SecureRandom`,
+  `PluginHost`.
+
+A test block is not exempt: it runs under the same grants. Each package of a
+workspace answers to its own manifest.
+
+**The wider rule D4 decided is not built**: "a program may not require a
+capability the manifest does not grant", checked against every requirement
+row in the program. What is built refuses making a capability, not requiring
+one; a library function that takes `reads: FsRead` is not refused, and
+neither is a program that makes a real capability under a narrowed grant.
+The rest of this section is the decision as it was written.
 
 The decided rule: a program may not require a capability the manifest does not grant. The error
 would name the capability, the function that needed it, and what to add:
@@ -324,6 +378,17 @@ root and no package identity. There are packages now, so:
   `default = "deny"` only `std` may. Every file the build can compile is
   scanned -- the package's tree, its `src/bin` programs, and a file named on
   the command line. `extern = []` says the strict answer outright.
+- **Only imports count in the package being built.** A `pub extern fn` with
+  a body is a Khora function published under a C name -- a plugin's entry
+  point, a `--lib` export -- held to its own signature, and it reaches
+  nothing; counted, a plugin under `default = "deny"` had to write
+  `extern = ["self"]`, which also let it bind a foreign function. **A
+  dependency's definitions still count.** Outside a plugin a definition is
+  global in the executable and takes the place of the C library's function of
+  that name for every caller, the runtime included: a dependency defining
+  `pub extern fn write(..) { n }` silenced a program's output, which a
+  dependency the program does not trust with `extern` should not be able to
+  do. `crates/khora-cli/tests/plugins.rs` holds both sides.
 
 The refusal names the function, the file and the package, and prints the line
 to add — because the alternative is somebody guessing at TOML.
@@ -347,7 +412,8 @@ Two smaller things are still not done:
 ## Where it is enforced
 
 `khora-manifest` parses the table above and answers both questions:
-`Permissions::grants(category)` for the compile-time half, and
+`Permissions::denies_outright` and `Manifest::outright_denials` for the
+compile-time half (`crates/khora-manifest/tests/denials.rs`), and
 `granted_path`, `granted_host`, `granted_name` for the run-time half. The
 matching rules have tests; `crates/khora-manifest/tests/permissions.rs`.
 
@@ -428,7 +494,8 @@ the manifest and enforced by the compiler. Roadmap 14.19.
   `*.internal`" and have members narrow further is the shape a platform team
   will eventually want, and it needs a definition of "narrower" that is
   checkable rather than plausible.
-- **Whether the compile-time gate is a hard error or a lint.** A hard error is
-  the assumption above. `[lints] unused-capabilities` already exists in the
-  manifest, so there is a precedent for the other shape, and the two could
-  coexist: denied is an error, *unnecessary* is a lint.
+- **Whether the wider compile-time rule would be a hard error or a lint.**
+  What is built is a hard error, because what it refuses can do nothing.
+  `[lints] unused-capabilities` already exists in the manifest, so there is
+  a precedent for the other shape, and the two could coexist: denied is an
+  error, *unnecessary* is a lint.

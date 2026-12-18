@@ -14,6 +14,27 @@ it will behave differently now.
 
 ### Breaking
 
+- A real capability whose kind the manifest grants nothing is an error in
+  `khora check`, every build and the editor, at the line that makes it:
+  `FsRead::real()` with no
+  `[permissions.fs] read` grant, `FsWrite::real()` with no `write` grant,
+  `HttpClient::real()` (and `within`, `bounded`, `bounded_within`) with no
+  `network` grant, and `Process::real()` with no `process` grant, where no
+  grant means `default = "deny"` with the key left out or the key written
+  empty. The error names the manifest's line and the grant to add. Such a
+  program checked and built, and every use of the capability raised a
+  denial when it ran. **A program that caught that denial and fell back
+  (`read_text(path)! catch { IoError::Denied(_) => .. }`) ran, always
+  taking the fallback, and is refused too**: remove the capability it
+  cannot use, or grant the kind. One entry of the kind is enough to build,
+  and the run-time check on it is unchanged; a manifest with no
+  `[permissions]` table refuses nothing; `Env::real()` is not refused, since
+  `arguments` needs no grant; `listen_on`, `Router::listen` and the raw
+  sockets are not refused at check, and each call outside the grant is
+  refused when it runs; a plugin built or checked as a plugin (`--plugin`,
+  `KHORA_TARGET=plugin`) is refused nothing by its own manifest. Test blocks
+  are included, and each package answers to its own manifest, in a
+  workspace and in `khora check a b`.
 - An `extern fn` whose name starts `khora_` names the runtime's own C
   symbol, and outside the standard library only four may be declared, each
   with the runtime's signature: `extern fn khora_live_count() -> Int;`,
@@ -563,6 +584,14 @@ it will behave differently now.
   implemented "in" the first module, and a call to its generic function
   from a module that held the other `Describe` was refused as asking for
   another trait.
+- A `pub extern fn` with a body in the package being built -- a plugin's
+  entry point, a C export -- needs no `[permissions] extern` entry under
+  `default = "deny"`; only a body-less `extern fn`, which binds a foreign
+  function, does. Such an export was refused as if it bound the operating
+  system, and the way past it, listing the package under `extern`, also let
+  the package bind foreign functions. A dependency's `pub extern fn` with a
+  body still needs the entry, since it replaces the C library's function of
+  that name for the whole program, and the refusal says so.
 - A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
   with methods of its own shape. Each of `std::core`'s impls of the trait of
   that name on a builtin type was checked against the program's trait: ten

@@ -678,6 +678,9 @@ impl Server {
         }
         let mut files = Vec::new();
         let mut seen = HashSet::new();
+        // Read before `paths` is spent below: the package each of the
+        // folder's files answers to, for which grants its manifest refuses.
+        let manifests = packages_under(root, &paths);
         for path in paths {
             if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
                 continue;
@@ -706,6 +709,26 @@ impl Server {
             })
             .collect();
         khora_db::DependencyFiles::new(&self.db, dependencies);
+        // **Each package's own manifest, as `khora check` in it reads it**, so
+        // a real `FsRead` its manifest grants nothing for is refused here
+        // where `khora check` refuses it, and a member's manifest never
+        // decides for its sibling. Every package is declared, those with
+        // nothing denied too: a file answers to the nearest one above it.
+        let denials: Vec<khora_db::PackageDenials> = manifests
+            .iter()
+            .filter_map(|manifest| {
+                let directory = manifest.canonicalize().ok()?.parent()?.to_path_buf();
+                let denied = khora_manifest::Manifest::outright_denials(manifest)
+                    .into_iter()
+                    .map(|denial| khora_db::Denied {
+                        grant: denial.grant.key().to_string(),
+                        why: denial.explanation(),
+                    })
+                    .collect();
+                Some(khora_db::PackageDenials { directory, denied })
+            })
+            .collect();
+        khora_db::ManifestDenials::new(&self.db, denials);
         // The groups are read even without a manifest: a broken built-in
         // group file is the toolchain's mistake and every project should hear
         // of it, the way `khora check` refuses to run.
@@ -1448,6 +1471,11 @@ impl Server {
             let theirs: HashSet<&PathBuf> = declared.files(&self.db).iter().map(|f| f.path(&self.db)).collect();
             let copied = files.iter().copied().filter(|f| theirs.contains(f.path(&copy))).collect();
             khora_db::DependencyFiles::new(&copy, copied);
+        }
+        // And the same denials, so a fix is not verified against a copy
+        // that refuses less than this server reports.
+        if let Some(declared) = khora_db::manifest_denials(&self.db) {
+            khora_db::ManifestDenials::new(&copy, declared.packages(&self.db).to_vec());
         }
         if files.iter().any(|open| !khora_db::parse(&copy, *open).errors().is_empty()) {
             return None;

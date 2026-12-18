@@ -38,6 +38,10 @@
 //! **What it costs:** one walk of each body's expressions, in a file that is
 //! a dependency's, looking for a two-segment path; the root's files and `std`
 //! return before the walk.
+//!
+//! **And one rule for the package being built**, beside it because it reads
+//! the same table: making a real capability whose grant the manifest leaves
+//! empty, which can do nothing ([`denied_capability_errors`]).
 
 use khora_db::{Db, SourceFile};
 use khora_hir::body::Expr;
@@ -58,6 +62,12 @@ pub struct Constructor {
     pub label: &'static str,
     /// The functions of `impl Effect` that build a real handler.
     pub functions: &'static [&'static str],
+    /// The manifest grant without which the real handler refuses every
+    /// operation -- `fs.read`, `network` -- or `None` where it can still do
+    /// something with none, or no grant governs it at all. A real capability
+    /// made in the package being built under a manifest that grants its kind
+    /// nothing is refused at check: see `denied_capability_errors`.
+    pub grant: Option<&'static str>,
 }
 
 /// Every capability a dependency may not build for itself.
@@ -68,16 +78,40 @@ pub struct Constructor {
 /// which makes the author decide which side it is on rather than leaving it
 /// open by default.
 pub const CONSTRUCTORS: [Constructor; 9] = [
-    Constructor { module: "std::clock", effect: "Clock", label: "clock", functions: &["real"] },
+    // `clock`, `random` and `nonces` are not manifest keys: there is nothing
+    // to list about knowing the time, so no grant governs them.
+    Constructor { module: "std::clock", effect: "Clock", label: "clock", functions: &["real"], grant: None },
     // `nonces`, not `random`: that is `Random`'s, and a function that needs
     // both -- `postgres`, which jitters its reconnects and signs a SCRAM
     // nonce -- cannot write one label twice in a row.
-    Constructor { module: "std::crypto", effect: "SecureRandom", label: "nonces", functions: &["real"] },
-    Constructor { module: "std::random", effect: "Random", label: "random", functions: &["real"] },
-    Constructor { module: "std::env", effect: "Env", label: "env", functions: &["real"] },
-    Constructor { module: "std::fs", effect: "FsRead", label: "reads", functions: &["real"] },
-    Constructor { module: "std::fs", effect: "FsWrite", label: "writes", functions: &["real"] },
-    Constructor { module: "std::process", effect: "Process", label: "process", functions: &["real"] },
+    Constructor {
+        module: "std::crypto",
+        effect: "SecureRandom",
+        label: "nonces",
+        functions: &["real"],
+        grant: None,
+    },
+    Constructor { module: "std::random", effect: "Random", label: "random", functions: &["real"], grant: None },
+    // **Not `env`, though `[permissions] env` governs it.** `Env::arguments`
+    // reads the command line with no grant, so a program under `env = []`
+    // that installs `Env::real()` for its arguments works; refusing it would
+    // make the strict posture grant a variable it never reads.
+    Constructor { module: "std::env", effect: "Env", label: "env", functions: &["real"], grant: None },
+    Constructor { module: "std::fs", effect: "FsRead", label: "reads", functions: &["real"], grant: Some("fs.read") },
+    Constructor {
+        module: "std::fs",
+        effect: "FsWrite",
+        label: "writes",
+        functions: &["real"],
+        grant: Some("fs.write"),
+    },
+    Constructor {
+        module: "std::process",
+        effect: "Process",
+        label: "process",
+        functions: &["real"],
+        grant: Some("process"),
+    },
     // **Every one of them, not only `real`.** `within` and the two `bounded`
     // forms differ from `real` in a deadline and a size, and each is a client
     // that connects; refusing only `real` would leave `HttpClient::within(1)`
@@ -87,13 +121,20 @@ pub const CONSTRUCTORS: [Constructor; 9] = [
         effect: "HttpClient",
         label: "client",
         functions: &["real", "within", "bounded", "bounded_within"],
+        grant: Some("network"),
     },
     // **Not `std`'s: the first package capability on the list.** Hosting a
     // plugin runs somebody else's code in this process, and a library that
     // does it says so in its row like one that dials out. The rule is by the
     // module that declares the effect, so it holds for the `plugin_host`
     // package wherever a program found it.
-    Constructor { module: "plugin_host::host", effect: "PluginHost", label: "plugins", functions: &["real"] },
+    Constructor {
+        module: "plugin_host::host",
+        effect: "PluginHost",
+        label: "plugins",
+        functions: &["real"],
+        grant: None,
+    },
 ];
 
 /// A `std` item a program imports to bind a port, and the functions of it
@@ -469,6 +510,95 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
         }
     }
     found
+}
+
+/// Each place in `file` that makes a real capability the manifest grants its
+/// kind nothing for.
+///
+/// **What this prevents: a program that builds holding a capability that can
+/// do nothing.** Under `default = "deny"` with no `fs` grant, `FsRead::real()`
+/// checked and built, and every read through it raised `IoError::Denied` when
+/// the program ran. The handler checks every operation against the grant, so
+/// with the grant empty nothing it does can succeed.
+///
+/// **What it costs:** a program that catches the denial and falls back ran,
+/// always on the fallback, and is refused. By decision it stays refused; its
+/// author removes the construction or grants the kind.
+///
+/// **Only the package being built, and only outright denials.** A
+/// dependency may not make one at all ([`forged_capability_errors`]), and
+/// `std` makes none of these for a program. A grant with one entry stays a
+/// run-time question, because whether a path is inside it is a question about
+/// values. The manifest's answer comes from the driver through
+/// [`khora_db::ManifestDenials`]; with none declared nothing is refused.
+///
+/// **Not on the plugin target**, where `FsRead::real()` asks the host that
+/// loaded the plugin and the plugin's own manifest grants nothing either way.
+/// **Test blocks are not exempt**: they are compiled with the same grants and
+/// would be refused at run time the same way.
+///
+/// What it costs: nothing for a file when no grant is denied, which is every
+/// project without `default = "deny"` or an empty key; otherwise one walk of
+/// each body's expressions.
+pub(crate) fn denied_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
+    let Some(declared) = khora_db::manifest_denials(db) else { return Vec::new() };
+    let packages = declared.packages(db);
+    if packages.iter().all(|package| package.denied.is_empty())
+        || khora_db::is_plugin_target()
+        || !may_construct_capabilities(db, file)
+    {
+        return Vec::new();
+    }
+    let Some(denied) = governing(packages, file.path(db)).map(|package| &package.denied) else {
+        return Vec::new();
+    };
+    if denied.is_empty() {
+        return Vec::new();
+    }
+    let homes = crate::type_homes(db, file);
+    let mut found = Vec::new();
+    let every = khora_hir::body::bodies(db, file).iter().chain(khora_hir::body::const_bodies(db, file));
+    for (_, body) in every {
+        for (id, expr) in body.exprs() {
+            let Expr::Path(Resolution::TraitItem { owner, name: function }) = expr else { continue };
+            let Some((module, effect)) = homes.of(owner) else { continue };
+            let Some(made) = constructor(&module, &effect, function) else { continue };
+            let Some(grant) = made.grant else { continue };
+            let Some(refused) = denied.iter().find(|d| d.grant == grant) else { continue };
+            found.push(HirError {
+                message: format!(
+                    "`{owner}::{function}` makes a real `{effect}`, and every use of it would be \
+                     refused at run time: {}",
+                    refused.why
+                ),
+                range: body.range(id),
+            });
+        }
+    }
+    // Asked last, and only when there is something to excuse: it touches the
+    // file system.
+    if found.is_empty() || is_standard_library(db, file) {
+        return Vec::new();
+    }
+    found
+}
+
+/// The package whose manifest decides for the file at `path`: the declared
+/// one whose directory is nearest above it.
+///
+/// **By where the file really is**, as [`is_standard_library`] asks, so a
+/// spelling with `..` or a link is not read as a place. A file that cannot be
+/// canonicalized -- not on disk -- answers to none, and is refused nothing:
+/// the build that would refuse it reads it from disk.
+fn governing<'a>(
+    packages: &'a [khora_db::PackageDenials],
+    path: &std::path::Path,
+) -> Option<&'a khora_db::PackageDenials> {
+    let real = path.canonicalize().ok()?;
+    packages
+        .iter()
+        .filter(|package| real.starts_with(&package.directory))
+        .max_by_key(|package| package.directory.components().count())
 }
 
 #[cfg(test)]

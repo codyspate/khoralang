@@ -3545,7 +3545,13 @@ fn collect_sources(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// so that "is this file a dependency's" is answered by where the file came
 /// from rather than by the `module` line it chose for itself.
 #[derive(Debug, Default)]
-struct Dependencies(std::collections::HashSet<PathBuf>);
+struct Dependencies {
+    /// The dependency files, by canonical path.
+    files: std::collections::HashSet<PathBuf>,
+    /// The grants the root manifest refuses outright; see
+    /// [`khora_db::ManifestDenials`].
+    denials: Vec<khora_db::PackageDenials>,
+}
 
 impl Dependencies {
     /// The compilation's file set, with which of it is a dependency's.
@@ -3565,7 +3571,8 @@ impl Dependencies {
         root
     }
 
-    /// Tells the database which of `inputs` are a dependency's.
+    /// Tells the database which of `inputs` are a dependency's, and which
+    /// grants the manifest refuses outright.
     ///
     /// **Declared even when there are none**, because an absent declaration
     /// means "nobody resolved anything" and the checker then guesses from the
@@ -3573,8 +3580,9 @@ impl Dependencies {
     /// "none of these".
     fn declare(&self, db: &KhoraDatabase, inputs: impl Iterator<Item = SourceFile>) {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let theirs = inputs.filter(|file| self.0.contains(&real(file.path(db)))).collect();
+        let theirs = inputs.filter(|file| self.files.contains(&real(file.path(db)))).collect();
         khora_db::DependencyFiles::new(db, theirs);
+        khora_db::ManifestDenials::new(db, self.denials.clone());
     }
 }
 
@@ -3608,10 +3616,11 @@ fn collect_program(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Dependencies)> {
     for root in &roots {
         let theirs = dependencies_of(root)?;
         dependencies
-            .0
+            .files
             .extend(theirs.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
         out.extend(theirs);
     }
+    dependencies.denials = outright_denials(&roots);
 
     if let Some(std_dir) = khora_db::standard_library() {
         gather(&std_dir, &mut out)?;
@@ -3675,6 +3684,41 @@ fn collect_program(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Dependencies)> {
     keyed.sort();
     keyed.dedup_by(|a, b| a.0 == b.0);
     Ok((keyed.into_iter().map(|(_, path)| path).collect(), dependencies))
+}
+
+/// The grants the manifests governing `roots` refuse outright, for the
+/// checker to refuse a real capability that can do nothing under them.
+///
+/// **Each root's own manifest, declared by package.** A build has one root
+/// and so one manifest -- the one `granted_source` reads for it. `khora check
+/// a b` over two packages has two, and each package's files answer to the
+/// nearest declared one above them, as in the editor: declaring nothing there
+/// let a package's denied capability through whenever it was checked beside
+/// another. A workspace root fans out over its members first, so each member
+/// arrives here alone, with its own manifest.
+fn outright_denials(roots: &[PathBuf]) -> Vec<khora_db::PackageDenials> {
+    let mut manifests: Vec<PathBuf> =
+        roots.iter().filter_map(|root| nearest_manifest(root).and_then(|m| m.canonicalize().ok())).collect();
+    manifests.sort();
+    manifests.dedup();
+    manifests
+        .iter()
+        .filter_map(|manifest| Some(package_denials(manifest.parent()?, manifest)))
+        .collect()
+}
+
+/// The grants the manifest at `manifest` refuses outright, for the package
+/// in `directory`, which is canonical.
+fn package_denials(directory: &Path, manifest: &Path) -> khora_db::PackageDenials {
+    // The manifest's path as a reader can open it: without Windows' `\\?\`.
+    let shown = khora_manifest::readable(manifest.to_path_buf());
+    khora_db::PackageDenials {
+        directory: directory.to_path_buf(),
+        denied: khora_manifest::Manifest::outright_denials(&shown)
+            .into_iter()
+            .map(|denial| khora_db::Denied { grant: denial.grant.key().to_string(), why: denial.explanation() })
+            .collect(),
+    }
 }
 
 /// Adds a file, or everything under a directory.
@@ -3862,8 +3906,19 @@ fn check_extern_allowlist(
             continue;
         }
         for found in extern_declarations(&package.directory)? {
+            // A definition says what it does, since "declare" reads as an
+            // import and the reader would look for one.
+            let defines = if found.defines {
+                format!(
+                    "; it defines `{}` with a body, which takes the place of any C library \
+                     function of that name for the whole program",
+                    found.function
+                )
+            } else {
+                String::new()
+            };
             refused.push(format!(
-                "  `{}` at {}, from the package `{}`",
+                "  `{}` at {}, from the package `{}`{defines}",
                 found.function,
                 found.place(),
                 package.name
@@ -3932,8 +3987,8 @@ fn allow_list_suggestion(
     names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")
 }
 
-/// Every `extern fn` the package being built declares: its tree, its `src/bin`
-/// programs, and the file named on the command line.
+/// Every `extern fn` import the package being built declares: its tree, its
+/// `src/bin` programs, and the file named on the command line.
 ///
 /// **The `src/bin` programs**, which `gather` leaves out so that a build gets
 /// one entry point. A scan that inherited the skip let every one of them
@@ -3958,6 +4013,14 @@ fn own_declarations(directory: &Path, named: Option<&Path>) -> Result<Vec<Extern
             found.push(more);
         }
     }
+    // **Only the imports.** A `pub extern fn` with a body is this package's
+    // own Khora function published under a C name -- a plugin's entry
+    // point, a `--lib` export -- held to its signature like any other, and
+    // it reaches nothing. Counted, it refused a plugin's exports under
+    // `default = "deny"`, and the way through, `extern = ["self"]`, let the
+    // package bind a foreign function as well. A dependency's definitions
+    // are still counted: see `ExternDeclaration::defines`.
+    found.retain(|declaration| !declaration.defines);
     Ok(found)
 }
 
@@ -3999,7 +4062,8 @@ fn declarations_in(files: &[PathBuf]) -> Vec<ExternDeclaration> {
                         .find(|t| t.kind() == khora_syntax::SyntaxKind::EXTERN_KW)
                         .map_or_else(|| f.syntax().text_range().start(), |t| t.text_range().start());
                     let (line, column) = line_and_column(&text, usize::from(at));
-                    out.push(ExternDeclaration { file: path.clone(), function, line, column });
+                    let defines = f.body().is_some();
+                    out.push(ExternDeclaration { file: path.clone(), function, line, column, defines });
                 }
             }
         }
@@ -4015,6 +4079,18 @@ struct ExternDeclaration {
     line: usize,
     /// One-based, in characters.
     column: usize,
+    /// Whether it has a body: a C symbol this package *defines*, rather than
+    /// one it binds.
+    ///
+    /// **Not counted in the package being built, counted in a dependency.**
+    /// The root's definitions are its own published entry points. A
+    /// dependency's are another matter outside a plugin: a definition is
+    /// global in the executable and takes the place of the C library's
+    /// function of that name for every caller, the runtime included -- a
+    /// dependency defining `write` silences the program's output -- and the
+    /// `extern` key is the place a program says which packages it trusts
+    /// with that.
+    defines: bool,
 }
 
 impl ExternDeclaration {
