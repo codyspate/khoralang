@@ -263,13 +263,31 @@ pub fn main() -> Int {{
 /// **A fiber canceled in the middle of a race stops at once and closes
 /// every attempt in flight**, on both backends.
 ///
-/// Both of `localhost`'s addresses drop packets, so 400 ms in there are two
-/// pending connects, one per family. The descriptors are counted from
-/// outside, in `/proc/<pid>/fd` ([`crate::descriptors::of_process`], which
-/// the program's 500 ms sleep after each line leaves time for): two more
-/// than before the race while it runs -- which shows both attempts were
-/// really in flight -- and none more once the cancel has landed. A race
-/// that closed only its newest attempt would leave one behind.
+/// Both of `localhost`'s addresses drop packets, so once the attempt delay
+/// has passed there are two pending connects, one per family. The program's
+/// sockets are read from outside ([`Look`]): while it races it must hold an
+/// attempt to `::1` and one to `127.0.0.1`, both still dialing, which shows
+/// both were really in flight; once the cancel has landed it must hold no
+/// socket it did not hold before the race. A race that closed only its
+/// newest attempt would leave one behind.
+///
+/// **What this prevents: a count that moves for a reason other than the
+/// race.** The test once compared descriptor totals, and a total is off by
+/// one for an attempt that failed, an attempt never dialed, or a descriptor
+/// the baseline held that closed later; on a CI runner it read seven where
+/// eight was wanted and said nothing more. Each attempt is named instead, by
+/// its family and TCP state, so a failure says which. The program parks at
+/// each look until the test has looked ([`Signals`]), and the look during
+/// the race is taken again and again until both attempts are there, up to
+/// [`PATIENCE`].
+///
+/// **Skipped, saying why, when the premise is gone.** A race needs
+/// `localhost` to name both addresses, and both listeners to still drop a
+/// fresh connect when the race is looked at. If either is not so, there is
+/// nothing to cancel in the middle of, and the test says which and stops
+/// rather than failing for the machine. Both listeners dropping a fresh
+/// connect and an attempt still missing is a failure. What it costs: a run
+/// whose second attempt never appears takes the whole of [`PATIENCE`].
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancel_mid_race_closes_every_attempt() {
@@ -278,10 +296,25 @@ fn a_cancel_mid_race_closes_every_attempt() {
     drop(live);
     let dead4 = never_answering_on("127.0.0.1".parse().expect("an address"), port)
         .expect("127.0.0.1 was free on this port a moment ago");
+    // In the order `Look::dialing` sorts in.
+    let addresses: [SocketAddr; 2] = [
+        SocketAddr::new("127.0.0.1".parse().expect("an address"), port),
+        SocketAddr::new("::1".parse().expect("an address"), port),
+    ];
+    {
+        use std::net::ToSocketAddrs;
+        let named: Vec<SocketAddr> = ("localhost", port).to_socket_addrs().map(Iterator::collect).unwrap_or_default();
+        if !addresses.iter().all(|address| named.contains(address)) {
+            eprintln!("skipped: `localhost` names {named:?} here, not both of {addresses:?}, so there is no race");
+            return;
+        }
+    }
+    let signals = Signals::at("connect_cancel_mid_race");
     let source = format!(
         r#"module main;
 import std::core::{{Fiber, Shared, print}};
 import std::clock::{{Clock}};
+import std::fs::{{FsRead}};
 import std::net::socket::{{connect_by, connect_to, start}};
 
 extern fn khora_monotonic_millis() -> Int;
@@ -296,6 +329,15 @@ fn warm() -> () {{
   let _ = connect_by("localhost", {port}, khora_monotonic_millis() + 100)! catch {{ _ => -1 }};
 }}
 
+/// Says `what` and parks until the test has counted: nothing the test
+/// counts changes between the two.
+fn counted(what: String) -> () with {{ clock: Clock }} {{
+  print(what);
+  with {{ reads: FsRead::real() }} {{
+    while !(reads.exists("{signals}/${{what}}")! catch {{ _ => false }}) {{ clock.sleep(5) }}
+  }}
+}}
+
 pub fn main() -> Int {{
   if start() {{}} else {{ print("no sockets") }};
   with {{ clock: Clock::real() }} {{
@@ -304,28 +346,26 @@ pub fn main() -> Int {{
     // reactor, the lookup threads -- exists before anything is counted.
     let w = Fiber::spawn(fn () => warm());
     Fiber::wait(w);
-    print("ready");
-    clock.sleep(500);
+    counted("ready");
     let dialing = Shared::of(false);
     let f = Fiber::spawn(fn () => dial(dialing));
     while !Shared::get(dialing) {{ clock.sleep(5) }};
-    clock.sleep(400);
-    print("racing");
-    clock.sleep(500);
+    counted("racing");
     let began = khora_monotonic_millis();
     Fiber::cancel(f);
     Fiber::wait(f);
     let took = khora_monotonic_millis() - began;
     print("stopped ${{Fiber::canceled(f)}} within a second ${{took < 1000}}");
-    print("done");
-    clock.sleep(500);
+    counted("done");
   }};
   0
 }}
-"#
+"#,
+        signals = signals.dir.display()
     );
     let exe = build("connect_cancel_mid_race", &source);
     for backend in BACKENDS {
+        signals.clear();
         let mut child = Command::new(&exe)
             .env("KHORA_FIBERS", backend)
             .stdout(Stdio::piped())
@@ -334,31 +374,328 @@ pub fn main() -> Int {{
             .expect("the program should run");
         let pid = child.id();
         let mut lines = std::io::BufReader::new(child.stdout.take().expect("piped"));
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let watchdog = Watchdog::over(&child, PATIENCE * 2);
         let mut said = Vec::new();
-        let mut counts = Vec::new();
-        let started = Instant::now();
+        let mut looks: Vec<(String, Look)> = Vec::new();
         loop {
             let mut line = String::new();
             use std::io::BufRead;
-            if lines.read_line(&mut line).unwrap_or(0) == 0 || started.elapsed() > PATIENCE {
+            if lines.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
             let line = line.trim_end().to_string();
-            if line == "ready" || line == "racing" || line == "done" {
-                counts.push(crate::descriptors::of_process(pid));
-            } else {
-                said.push(line);
+            match line.as_str() {
+                "ready" | "done" => looks.push((line.clone(), Look::at(pid, port))),
+                "racing" => {
+                    let deadline = Instant::now() + PATIENCE;
+                    let mut look = Look::at(pid, port);
+                    while look.dialing() != addresses && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                        look = Look::at(pid, port);
+                    }
+                    looks.push((line.clone(), look));
+                }
+                _ => {
+                    said.push(line);
+                    continue;
+                }
+            }
+            signals.give(&line);
+        }
+        let hung = watchdog.stop();
+        let status = {
+            let mut child = child.lock().expect("the child");
+            let _ = child.kill();
+            child.wait().expect("reaping")
+        };
+        let looked: Vec<String> = looks.iter().map(|(at, look)| format!("at {at}: {look}")).collect();
+        let looked = looked.join("\n  ");
+        assert!(!hung, "`{backend}`: killed after {:?}: {said:?}\n  {looked}", PATIENCE * 2);
+        assert_eq!(said, ["stopped true within a second true"], "`{backend}`: {status:?}\n  {looked}");
+        let [(_, ready), (_, racing), (_, done)] = &looks[..] else {
+            panic!("`{backend}`: the program did not reach every look: {said:?}\n  {looked}")
+        };
+        if racing.dialing() != addresses {
+            let answering: Vec<&SocketAddr> = addresses.iter().filter(|address| !drops_a_connect(address)).collect();
+            if !answering.is_empty() {
+                eprintln!(
+                    "skipped `{backend}`: {answering:?} no longer dropped a fresh connect when the race was \
+                     looked at, so the race had nothing to wait on there\n  {looked}"
+                );
+                return;
+            }
+            panic!(
+                "`{backend}`: both addresses still drop a fresh connect, but the race was not dialing both \
+                 of {addresses:?} in {PATIENCE:?}\n  {looked}"
+            );
+        }
+        let left = done.sockets_not_in(ready);
+        assert!(left.is_empty(), "`{backend}`: the canceled race left {left:?} open\n  {looked}");
+    }
+    drop(dead4);
+}
+
+/// Whether a fresh connect to `address` from this process is still waiting
+/// after 300 ms, as one to a listener whose queue is full must be.
+#[cfg(target_os = "linux")]
+fn drops_a_connect(address: &SocketAddr) -> bool {
+    match TcpStream::connect_timeout(address, Duration::from_millis(300)) {
+        Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+        Ok(_) => false,
+    }
+}
+
+/// What a process holds and what the kernel says of each socket it holds:
+/// what [`a_cancel_mid_race_closes_every_attempt`] judges by, and what it
+/// prints when it fails.
+///
+/// **What this prevents: a failure that is a number and says nothing
+/// else.** Seven descriptors where eight were wanted is a missing attempt,
+/// an attempt that failed, or a descriptor the baseline held that has since
+/// closed, and only the descriptors' targets, each socket's TCP state and
+/// the listeners' queues tell those apart. What it costs: three reads of
+/// `/proc` per look.
+#[cfg(target_os = "linux")]
+struct Look {
+    /// Each descriptor and what it points at.
+    fds: Vec<(String, String)>,
+    /// TCP sockets in the process's network namespace, by inode.
+    tcp: std::collections::HashMap<String, Tcp>,
+    /// The port the race dials.
+    port: u16,
+    /// Listen overflows and drops, from `TcpExt`.
+    counters: String,
+}
+
+/// One row of `/proc/<pid>/net/tcp` or `tcp6`.
+#[cfg(target_os = "linux")]
+struct Tcp {
+    local: SocketAddr,
+    remote: SocketAddr,
+    state: &'static str,
+    /// For a listener, the accept queue's length; otherwise bytes unread.
+    rx_queue: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Look {
+    /// What process `pid` holds now, and the sockets of its namespace that
+    /// listen on or dial `port`.
+    fn at(pid: u32, port: u16) -> Look {
+        let mut fds: Vec<(String, String)> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| {
+                        let entry = entry.ok()?;
+                        let target = std::fs::read_link(entry.path()).ok()?;
+                        Some((entry.file_name().to_string_lossy().into_owned(), target.display().to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        fds.sort_by_key(|(fd, _)| fd.parse::<u32>().unwrap_or(u32::MAX));
+        let mut tcp = std::collections::HashMap::new();
+        for table in ["tcp", "tcp6"] {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap_or_default();
+            for row in text.lines().skip(1) {
+                let field: Vec<&str> = row.split_whitespace().collect();
+                let (Some(local), Some(remote), Some(state), Some(queues), Some(inode)) =
+                    (field.get(1), field.get(2), field.get(3), field.get(4), field.get(9))
+                else {
+                    continue;
+                };
+                let (Some(local), Some(remote)) = (proc_address(local), proc_address(remote)) else { continue };
+                let rx = queues.split_once(':').map_or("0", |(_, rx)| rx);
+                tcp.insert(
+                    (*inode).to_string(),
+                    Tcp {
+                        local,
+                        remote,
+                        state: tcp_state(state),
+                        rx_queue: u64::from_str_radix(rx, 16).unwrap_or(0),
+                    },
+                );
             }
         }
-        let _ = child.kill();
-        let status = child.wait().expect("reaping");
-        let _keep = &dead4;
-        assert_eq!(said, ["stopped true within a second true"], "`{backend}`: {status:?}");
-        let [before, racing, after] = counts[..] else {
-            panic!("`{backend}`: the program did not reach every count: {counts:?} {said:?}")
+        let netstat = std::fs::read_to_string(format!("/proc/{pid}/net/netstat")).unwrap_or_default();
+        let mut rows = netstat.lines().filter(|line| line.starts_with("TcpExt:"));
+        let counters = match (rows.next(), rows.next()) {
+            (Some(names), Some(values)) => names
+                .split_whitespace()
+                .zip(values.split_whitespace())
+                .filter(|(name, _)| {
+                    ["ListenOverflows", "ListenDrops", "TCPReqQFullDrop", "TCPReqQFullDoCookies", "SyncookiesSent"]
+                        .contains(name)
+                })
+                .map(|(name, value)| format!("{name} {value}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::from("no TcpExt"),
         };
-        assert_eq!(racing, before + 2, "`{backend}`: two attempts should be in flight 400 ms in");
-        assert_eq!(after, before, "`{backend}`: the canceled race left attempts open");
+        Look { fds, tcp, port, counters }
+    }
+
+    /// The addresses the process's own sockets are dialing on the port, still
+    /// waiting for an answer, sorted.
+    fn dialing(&self) -> Vec<SocketAddr> {
+        let mut dialing: Vec<SocketAddr> = self
+            .fds
+            .iter()
+            .filter_map(|(_, target)| self.tcp.get(socket_inode(target)?))
+            .filter(|s| s.state == "SYN_SENT" && s.remote.port() == self.port)
+            .map(|s| s.remote)
+            .collect();
+        dialing.sort();
+        dialing
+    }
+
+    /// The process's sockets now that it did not hold at `before`, each as
+    /// its descriptor and what the kernel says of it.
+    fn sockets_not_in(&self, before: &Look) -> Vec<String> {
+        let held: Vec<&str> = before.fds.iter().filter_map(|(_, target)| socket_inode(target)).collect();
+        self.fds
+            .iter()
+            .filter_map(|(fd, target)| {
+                let inode = socket_inode(target)?;
+                (!held.contains(&inode)).then(|| match self.tcp.get(inode) {
+                    Some(s) => format!("{fd}=tcp {} -> {} {}", s.local, s.remote, s.state),
+                    None => format!("{fd}={target}"),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The inode of a descriptor that is a socket, from its `/proc` link.
+#[cfg(target_os = "linux")]
+fn socket_inode(target: &str) -> Option<&str> {
+    target.strip_prefix("socket:[").and_then(|rest| rest.strip_suffix(']'))
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} descriptors:", self.fds.len())?;
+        for (fd, target) in &self.fds {
+            match socket_inode(target).and_then(|inode| self.tcp.get(inode)) {
+                Some(s) => write!(f, " {fd}=tcp {} -> {} {}", s.local, s.remote, s.state)?,
+                None => write!(f, " {fd}={target}")?,
+            }
+        }
+        let mut dialing: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for s in self.tcp.values() {
+            if s.state == "LISTEN" && s.local.port() == self.port {
+                write!(f, "; listener {} accept queue {}", s.local, s.rx_queue)?;
+            } else if s.remote.port() == self.port {
+                let family = if s.remote.is_ipv6() { "v6" } else { "v4" };
+                *dialing.entry(format!("{family} {}", s.state)).or_default() += 1;
+            }
+        }
+        write!(f, "; connections to the port: {dialing:?}; {}", self.counters)
+    }
+}
+
+/// An address as `/proc/net/tcp{,6}` writes it: the address in hex, 32 bits
+/// at a time in host order (little-endian here), then `:` and the port.
+#[cfg(target_os = "linux")]
+fn proc_address(text: &str) -> Option<SocketAddr> {
+    let (address, port) = text.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let words: Option<Vec<u32>> = (0..address.len() / 8)
+        .map(|i| address.get(i * 8..i * 8 + 8).and_then(|word| u32::from_str_radix(word, 16).ok()))
+        .collect();
+    let bytes: Vec<u8> = words?.into_iter().flat_map(u32::to_le_bytes).collect();
+    let ip = match bytes.len() {
+        4 => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+        16 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+/// The name of a TCP state as `/proc/net/tcp` numbers it.
+#[cfg(target_os = "linux")]
+fn tcp_state(hex: &str) -> &'static str {
+    match hex {
+        "01" => "ESTABLISHED",
+        "02" => "SYN_SENT",
+        "03" => "SYN_RECV",
+        "04" => "FIN_WAIT1",
+        "05" => "FIN_WAIT2",
+        "06" => "TIME_WAIT",
+        "07" => "CLOSE",
+        "08" => "CLOSE_WAIT",
+        "09" => "LAST_ACK",
+        "0A" => "LISTEN",
+        "0B" => "CLOSING",
+        "0C" => "NEW_SYN_RECV",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Files a test creates to let a program past a point it parks at, one per
+/// point, named for the line the program printed there.
+///
+/// **What this prevents: a program moving on before the test has looked.**
+/// A program that sleeps after a line, for the test to count in, moves on
+/// when the sleep ends whether or not the count was taken, and a loaded
+/// runner can take longer than any sleep. `std` has no way to read standard
+/// input, so the test answers through the file system instead. What it
+/// costs: the program polls for the file every 5 ms while it waits.
+#[cfg(target_os = "linux")]
+struct Signals {
+    dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Signals {
+    /// The signal directory for the program built as `name`.
+    fn at(name: &str) -> Signals {
+        Signals { dir: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name).join("signals") }
+    }
+
+    /// Takes back every signal, so a second run parks where the first did.
+    fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        std::fs::create_dir_all(&self.dir).expect("a signal directory");
+    }
+
+    /// Lets the program past the point where it printed `line`.
+    fn give(&self, line: &str) {
+        std::fs::write(self.dir.join(line), "").expect("a signal file");
+    }
+}
+
+/// Kills a child that is still running after a time, so a program parked
+/// forever fails the test rather than holding it until the suite's own
+/// timeout.
+#[cfg(target_os = "linux")]
+struct Watchdog {
+    finished: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Watchdog {
+    /// Starts watching `child`, which it kills after `patience`.
+    fn over(child: &std::sync::Arc<std::sync::Mutex<std::process::Child>>, patience: Duration) -> Watchdog {
+        let (finished, told) = std::sync::mpsc::channel();
+        let child = std::sync::Arc::clone(child);
+        let thread = std::thread::spawn(move || match told.recv_timeout(patience) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.lock().expect("the child").kill();
+                true
+            }
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        });
+        Watchdog { finished, thread }
+    }
+
+    /// Stops watching, and answers whether the child had to be killed.
+    fn stop(self) -> bool {
+        let _ = self.finished.send(());
+        self.thread.join().expect("the watchdog")
     }
 }
 

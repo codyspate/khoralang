@@ -52,20 +52,3 @@ fn listed() -> Int {
     }
   }
 }"#;
-
-/// The descriptors process `pid` keeps, counted from outside by [`FDS`]'s
-/// rule: the least of five listings of `/proc/<pid>/fd` 5 ms apart, 0 if it
-/// cannot be listed.
-///
-/// The caller must give the process 20 ms in which what it keeps does not
-/// change.
-#[cfg(target_os = "linux")]
-pub(crate) fn of_process(pid: u32) -> usize {
-    let listed = || std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |entries| entries.count());
-    let mut least = listed();
-    for _ in 1..5 {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        least = least.min(listed());
-    }
-    least
-}

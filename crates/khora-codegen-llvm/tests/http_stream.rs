@@ -13,8 +13,8 @@
 //! or after its server stopped, is the third: it holds a fiber and whatever
 //! it acquired for as long as it runs.
 //!
-//! Unix only: the client side counts the server's descriptors in `/proc`,
-//! and the SSE test drives `curl`.
+//! Unix only: the server counts its own descriptors in `/dev/fd`, and the
+//! SSE test drives `curl`.
 //!
 //! Each server binds port 0 and announces the port it got, so these use no
 //! fixed port and cannot collide with another test's.
@@ -77,14 +77,25 @@ pub fn main() raises HttpError + ChildFailed + EnvError {
 /// `/chunks` writes three chunks 50 ms apart; `/events` sends three SSE
 /// events 50 ms apart; `/forever` writes every 20 ms until a write fails,
 /// and counts itself in `released` from a `Region::defer` on its way out;
-/// `/status` reports that count, the accepted sockets still open, and the
-/// live objects. With `STOP_AFTER` set the whole server is stopped after
-/// 1.5 seconds by a `timeout` around `listen`, and says how many producers
-/// had released by then.
+/// `/status` reports that count, the accepted sockets still open, the live
+/// objects, and the descriptors the server holds (`FDS`'s `fds()`, -1 with
+/// no `/dev/fd`). With `STOP_WHEN_ASKED` set, `listen` runs on a fiber of
+/// its own, a request for `/stop` cancels that fiber, and the program says
+/// whether the cancel reached it and how many producers had released by
+/// the time it ended.
+///
+/// **The descriptors are counted by the server, inside `/status`**, because
+/// that is the one moment whose open sockets are known: with `accepted 1`
+/// in the same answer, the only connection open is the one asking. Counted
+/// from outside, the `/status` connection itself may or may not still be
+/// open: `shut` sends its end before it closes, so the client has its
+/// answer while the server still holds the socket. [`stream_server`] adds
+/// `fds()` to this text.
 const STREAM_SERVER: &str = r#"module demo::main;
-import std::core::{ChildFailed, List, Option, Region, Shared, SharedFn, print, timeout};
+import std::core::{ChildFailed, Fiber, List, Option, Region, Result, Shared, SharedFn, attempt, print};
 import std::clock::{Clock};
 import std::env::{Env, EnvError};
+import std::fs::{FsRead};
 import std::net::http::{BodyWriter, HttpError, Response, Router, Sse, StreamError};
 import std::net::socket::{accepted_open, start};
 
@@ -121,20 +132,35 @@ fn forever(body: BodyWriter, released: Shared<Int>) -> () raises StreamError {
 pub fn main() raises HttpError + ChildFailed + EnvError {
   start();
   let released = Shared::of(0);
-  let stop = with { env: Env::real() } { env.variable("STOP_AFTER")! };
-  let millis = match stop { Option::Some(_) => 1500, Option::None => 600000 };
+  let stopping = with { env: Env::real() } { env.variable("STOP_WHEN_ASKED")! };
+  let asked = Shared::of(false);
   let router = Router::new()
     |> Router::get("/chunks", SharedFn::of(fn _request => Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], SharedFn::of(chunks))))
     |> Router::get("/events", SharedFn::of(fn _request => Sse::response(SharedFn::of(events))))
     |> Router::get("/forever", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn body => forever(body, released)!))))
-    |> Router::get("/status", SharedFn::of(fn _request => Response::text(200,
-         "released ${Int::to_string(Shared::get(released))} accepted ${Int::to_string(accepted_open())} live ${Int::to_string(khora_live_count())}")));
-  match timeout(millis, fn () => Router::listen(router, "127.0.0.1", 0)!)! {
-    Option::Some(_) => (),
-    Option::None => print("stopped, released ${Int::to_string(Shared::get(released))}"),
+    |> Router::get("/status", SharedFn::of(fn _request => {
+         let accepted = accepted_open();
+         Response::text(200,
+           "released ${Int::to_string(Shared::get(released))} accepted ${Int::to_string(accepted)} live ${Int::to_string(khora_live_count())} fds ${Int::to_string(fds())}")
+       }))
+    |> Router::get("/stop", SharedFn::of(fn _request => { Shared::set(asked, true); Response::text(200, "stopping") }));
+  match stopping {
+    Option::None => Router::listen(router, "127.0.0.1", 0)!,
+    Option::Some(_) => {
+      let server = Fiber::spawn(fn () => Router::listen(router, "127.0.0.1", 0)!);
+      with { clock: Clock::real() } { while !Shared::get(asked) { clock.sleep(5) } };
+      Fiber::cancel(server);
+      Fiber::wait(server)!;
+      print("stopped ${Fiber::canceled(server)}, released ${Int::to_string(Shared::get(released))}")
+    },
   }
 }
 "#;
+
+/// [`STREAM_SERVER`] with the `fds()` its `/status` reports.
+fn stream_server() -> String {
+    format!("{STREAM_SERVER}\n{}\n", crate::descriptors::FDS)
+}
 
 /// A server with a connection limit from `LIMIT`, a stream that runs until
 /// its client goes (`/forever`), a handler that takes 200 ms (`/slow`) and
@@ -243,21 +269,6 @@ impl Server {
             panic!("`{backend}`: the server did not announce a port: {line:?}");
         };
         Server { child, port, stdout }
-    }
-
-    /// The server's open descriptors, from `/proc`, counted as
-    /// [`crate::descriptors::of_process`] counts so that one the server's
-    /// allocator holds for a moment is not read as a leak.
-    #[cfg(target_os = "linux")]
-    fn descriptors(&self) -> usize {
-        crate::descriptors::of_process(self.child.id())
-    }
-
-    /// No `/proc` to count from: every count is the same 0, and the
-    /// descriptor comparison holds trivially.
-    #[cfg(not(target_os = "linux"))]
-    fn descriptors(&self) -> usize {
-        0
     }
 
     fn connect(&self) -> std::net::TcpStream {
@@ -402,7 +413,7 @@ fn a_router_serves_as_many_connections_at_once_as_it_is_told() {
 /// HTTP/1.0 client, and an SSE route to `curl -N`, in the same server.
 #[test]
 fn a_streamed_body_arrives_while_it_is_being_written() {
-    let exe = build("http_stream_routes", STREAM_SERVER);
+    let exe = build("http_stream_routes", &stream_server());
     for backend in BACKENDS {
         let server = Server::start(&exe, backend, &[]);
         let mut socket = server.connect();
@@ -444,14 +455,27 @@ fn a_streamed_body_arrives_while_it_is_being_written() {
     }
 }
 
-/// `/status`'s three numbers: producers released, accepted sockets open,
-/// live objects.
-fn status(server: &Server) -> (i64, i64, i64) {
+/// What `/status` said.
+struct Status {
+    /// Producers that have run their defer.
+    released: i64,
+    /// Accepted sockets not yet closed, the one asking included.
+    accepted: i64,
+    /// Live objects.
+    live: i64,
+    /// The server's descriptors, the one asking included; -1 with no
+    /// `/dev/fd`.
+    fds: i64,
+}
+
+/// `/status`'s four numbers.
+fn status(server: &Server) -> Status {
     let answer = server.ask("/status");
     let words: Vec<&str> = body(&answer).split(' ').collect();
+    let number = |word: &str| -> i64 { word.parse().unwrap_or_else(|_| panic!("`/status` answered {answer:?}")) };
     match words.as_slice() {
-        ["released", r, "accepted", a, "live", l] => {
-            (r.parse().unwrap_or(-1), a.parse().unwrap_or(-1), l.parse().unwrap_or(-1))
+        ["released", r, "accepted", a, "live", l, "fds", f] => {
+            Status { released: number(r), accepted: number(a), live: number(l), fds: number(f) }
         }
         _ => panic!("`/status` answered {answer:?}"),
     }
@@ -464,12 +488,22 @@ fn leave_mid_stream(server: &Server) {
     let _ = read_marking(&mut socket, &[], "tick\n");
 }
 
-/// Asks `/status` until `released` reaches `want`, for up to ten seconds.
-fn released_reaches(server: &Server, want: i64) -> (i64, i64, i64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+/// Asks `/status` until `released` reaches `want` and the only connection
+/// open is the one asking, for up to thirty seconds, and answers what it
+/// last said.
+///
+/// **What this prevents: counting while the server is still closing
+/// connections.** A producer runs its defer before its connection is
+/// closed, so `released` reaching `want` does not mean the server is done;
+/// `accepted 1` does. A count taken a fixed second later, as this test
+/// took one, is right only if the server has finished by then, which a
+/// loaded machine does not promise. What it costs: a server that never
+/// gets down to one connection fails after the thirty seconds, not at once.
+fn settled(server: &Server, want: i64) -> Status {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let now = status(server);
-        if now.0 >= want || Instant::now() > deadline {
+        if (now.released >= want && now.accepted == 1) || Instant::now() > deadline {
             return now;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -479,7 +513,9 @@ fn released_reaches(server: &Server, want: i64) -> (i64, i64, i64) {
 /// **A client that leaves stops its producer**, at a write, and what the
 /// producer deferred runs. Two hundred clients leave mid-stream, then six
 /// hundred more; every producer has released, and the server holds the same
-/// accepted sockets and descriptors as after the first two hundred.
+/// accepted sockets and descriptors as after the first two hundred. Both
+/// counts are taken once the server is down to the connection asking for
+/// them ([`settled`]).
 ///
 /// **Live objects are held to a bound rather than to equality**, because the
 /// count rises and falls by tens with or without streams: measured on this
@@ -490,34 +526,28 @@ fn released_reaches(server: &Server, want: i64) -> (i64, i64, i64) {
 /// is half that.
 #[test]
 fn a_client_that_leaves_stops_its_producer() {
-    let exe = build("http_stream_routes_gone", STREAM_SERVER);
+    let exe = build("http_stream_routes_gone", &stream_server());
     for backend in BACKENDS {
         let server = Server::start(&exe, backend, &[]);
         for _ in 0..200 {
             leave_mid_stream(&server);
         }
-        let (released, accepted, _) = released_reaches(&server, 200);
-        assert_eq!(released, 200, "`{backend}`: the first producers stopped");
-        // Long enough for the server to finish with the connections, the
-        // `/status` one included.
-        std::thread::sleep(Duration::from_millis(1000));
-        let descriptors = server.descriptors();
-        let live = status(&server).2;
+        let first = settled(&server, 200);
+        assert_eq!(first.released, 200, "`{backend}`: the first producers stopped");
+        assert_eq!(first.accepted, 1, "`{backend}`: connections other than the one asking still open");
         for _ in 0..600 {
             leave_mid_stream(&server);
         }
-        let after = released_reaches(&server, 800);
-        assert_eq!(after.0, 800, "`{backend}`: every producer whose client left ran its defer");
-        assert_eq!(after.1, accepted, "`{backend}`: accepted sockets still open");
-        std::thread::sleep(Duration::from_millis(1000));
-        let now = status(&server).2;
-        assert!(now - live < 300, "`{backend}`: {now} live objects after 600 streams, {live} before");
-        // The last `/status` connection may still be closing on the server.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server.descriptors() != descriptors && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(server.descriptors(), descriptors, "`{backend}`: the server's descriptors");
+        let after = settled(&server, 800);
+        assert_eq!(after.released, 800, "`{backend}`: every producer whose client left ran its defer");
+        assert_eq!(after.accepted, first.accepted, "`{backend}`: accepted sockets still open");
+        assert_eq!(after.fds, first.fds, "`{backend}`: the server's descriptors");
+        assert!(
+            after.live - first.live < 300,
+            "`{backend}`: {} live objects after 600 streams, {} before",
+            after.live,
+            first.live
+        );
     }
 }
 
@@ -597,15 +627,26 @@ fn a_held_connection_does_not_stop_the_server_past_its_limit() {
 /// between writes, asleep -- and their defers run before it returns. The
 /// client sees the body end without its zero-size chunk, so it can tell
 /// the stream was cut.
+///
+/// **What this prevents: stopping a server before its producer has
+/// started.** The stop is asked for once the first chunk has arrived, so
+/// the producer is known to be running when it lands. A server stopped by a
+/// timer 1.5 s after it started required the client to have reached the
+/// stream by then, which a loaded machine does not promise, and a producer
+/// that had not started would have nothing to stop.
 #[test]
 fn a_server_that_stops_stops_its_producers() {
-    let exe = build("http_stream_routes_stop", STREAM_SERVER);
+    let exe = build("http_stream_routes_stop", &stream_server());
     for backend in BACKENDS {
-        let mut server = Server::start(&exe, backend, &[("STOP_AFTER", "1")]);
+        let mut server = Server::start(&exe, backend, &[("STOP_WHEN_ASKED", "1")]);
         let mut socket = server.connect();
         let _ = write!(socket, "GET /forever HTTP/1.1\r\nHost: x\r\n\r\n");
-        // Bounded, because a producer that is not stopped writes for ever.
-        let mut answer = Vec::new();
+        let (first, _) = read_marking(&mut socket, &[], "tick\n");
+        assert!(first.contains("tick\n"), "`{backend}`: the producer never wrote: {first:?}");
+        // Its answer may or may not arrive before the stop cuts its connection.
+        let _ = server.ask("/stop");
+        // Bounded, because a producer that is not stopped writes forever.
+        let mut answer = first.into_bytes();
         let until = Instant::now() + Duration::from_secs(10);
         let mut buffer = [0u8; 4096];
         while Instant::now() < until {
@@ -615,7 +656,6 @@ fn a_server_that_stops_stops_its_producers() {
             }
         }
         let answer = String::from_utf8_lossy(&answer);
-        assert!(answer.contains("tick\n"), "`{backend}`: {answer:?}");
         assert!(!answer.ends_with("0\r\n\r\n"), "`{backend}`: the body was cut, not ended");
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -627,7 +667,7 @@ fn a_server_that_stops_stops_its_producers() {
         };
         let mut said = String::new();
         let _ = server.stdout.read_to_string(&mut said);
-        assert_eq!(said.trim(), "stopped, released 1", "`{backend}`");
+        assert_eq!(said.trim(), "stopped true, released 1", "`{backend}`");
         assert!(status.success(), "`{backend}`: {status:?}");
     }
 }

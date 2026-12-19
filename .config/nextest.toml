@@ -75,3 +75,11 @@ filter = '''
     or test(/^prometheus::/)
 '''
 test-group = 'networked'
+
+# The mid-race cancel test skips, rather than fails, on a machine where one of
+# its two never-answering listeners stops dropping connects, and says which
+# and what the program held at the time. A passing test's output is not shown
+# by default, so that sentence would reach nobody; this shows it.
+[[profile.default.overrides]]
+filter = 'test(=connect_cancel::a_cancel_mid_race_closes_every_attempt)'
+success-output = 'final'
