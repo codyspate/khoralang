@@ -263,13 +263,22 @@ pub fn main() -> Int {{
 /// **A fiber canceled in the middle of a race stops at once and closes
 /// every attempt in flight**, on both backends.
 ///
-/// Both of `localhost`'s addresses drop packets, so 400 ms in there are two
-/// pending connects, one per family. The descriptors are counted from
-/// outside, in `/proc/<pid>/fd` ([`crate::descriptors::of_process`], which
-/// the program's 500 ms sleep after each line leaves time for): two more
-/// than before the race while it runs -- which shows both attempts were
-/// really in flight -- and none more once the cancel has landed. A race
-/// that closed only its newest attempt would leave one behind.
+/// Both of `localhost`'s addresses drop packets, so once the attempt delay
+/// has passed there are two pending connects, one per family. The
+/// descriptors are counted from outside, in `/proc/<pid>/fd`
+/// ([`crate::descriptors::of_process`]): two more than before the race
+/// while it runs -- which shows both attempts were really in flight -- and
+/// none more once the cancel has landed. A race that closed only its newest
+/// attempt would leave one behind.
+///
+/// **What this prevents: a count taken before the thing it counts.** Both
+/// counts that matter wait for an event, not for a time. The program parks
+/// at each count until the test says it has counted ([`Signals`]), and the
+/// count during the race is taken again and again until the second attempt
+/// has opened, up to [`PATIENCE`]. A count taken 400 ms after the race
+/// began read one attempt, not two, on a loaded CI runner whose second
+/// attempt had not yet been dialed. What it costs: a run whose second
+/// attempt never opens takes the whole of [`PATIENCE`] to fail.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancel_mid_race_closes_every_attempt() {
@@ -278,10 +287,12 @@ fn a_cancel_mid_race_closes_every_attempt() {
     drop(live);
     let dead4 = never_answering_on("127.0.0.1".parse().expect("an address"), port)
         .expect("127.0.0.1 was free on this port a moment ago");
+    let signals = Signals::at("connect_cancel_mid_race");
     let source = format!(
         r#"module main;
 import std::core::{{Fiber, Shared, print}};
 import std::clock::{{Clock}};
+import std::fs::{{FsRead}};
 import std::net::socket::{{connect_by, connect_to, start}};
 
 extern fn khora_monotonic_millis() -> Int;
@@ -296,6 +307,15 @@ fn warm() -> () {{
   let _ = connect_by("localhost", {port}, khora_monotonic_millis() + 100)! catch {{ _ => -1 }};
 }}
 
+/// Says `what` and parks until the test has counted: nothing the test
+/// counts changes between the two.
+fn counted(what: String) -> () with {{ clock: Clock }} {{
+  print(what);
+  with {{ reads: FsRead::real() }} {{
+    while !(reads.exists("{signals}/${{what}}")! catch {{ _ => false }}) {{ clock.sleep(5) }}
+  }}
+}}
+
 pub fn main() -> Int {{
   if start() {{}} else {{ print("no sockets") }};
   with {{ clock: Clock::real() }} {{
@@ -304,28 +324,26 @@ pub fn main() -> Int {{
     // reactor, the lookup threads -- exists before anything is counted.
     let w = Fiber::spawn(fn () => warm());
     Fiber::wait(w);
-    print("ready");
-    clock.sleep(500);
+    counted("ready");
     let dialing = Shared::of(false);
     let f = Fiber::spawn(fn () => dial(dialing));
     while !Shared::get(dialing) {{ clock.sleep(5) }};
-    clock.sleep(400);
-    print("racing");
-    clock.sleep(500);
+    counted("racing");
     let began = khora_monotonic_millis();
     Fiber::cancel(f);
     Fiber::wait(f);
     let took = khora_monotonic_millis() - began;
     print("stopped ${{Fiber::canceled(f)}} within a second ${{took < 1000}}");
-    print("done");
-    clock.sleep(500);
+    counted("done");
   }};
   0
 }}
-"#
+"#,
+        signals = signals.dir.display()
     );
     let exe = build("connect_cancel_mid_race", &source);
     for backend in BACKENDS {
+        signals.clear();
         let mut child = Command::new(&exe)
             .env("KHORA_FIBERS", backend)
             .stdout(Stdio::piped())
@@ -334,31 +352,115 @@ pub fn main() -> Int {{
             .expect("the program should run");
         let pid = child.id();
         let mut lines = std::io::BufReader::new(child.stdout.take().expect("piped"));
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let watchdog = Watchdog::over(&child, PATIENCE * 2);
         let mut said = Vec::new();
-        let mut counts = Vec::new();
-        let started = Instant::now();
+        let mut counts: Vec<usize> = Vec::new();
         loop {
             let mut line = String::new();
             use std::io::BufRead;
-            if lines.read_line(&mut line).unwrap_or(0) == 0 || started.elapsed() > PATIENCE {
+            if lines.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
             let line = line.trim_end().to_string();
-            if line == "ready" || line == "racing" || line == "done" {
-                counts.push(crate::descriptors::of_process(pid));
-            } else {
-                said.push(line);
+            match line.as_str() {
+                "ready" | "done" => counts.push(crate::descriptors::of_process(pid)),
+                "racing" => {
+                    let want = counts.first().map_or(0, |before| before + 2);
+                    let deadline = Instant::now() + PATIENCE;
+                    let mut now = crate::descriptors::of_process(pid);
+                    while now != want && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                        now = crate::descriptors::of_process(pid);
+                    }
+                    counts.push(now);
+                }
+                _ => {
+                    said.push(line);
+                    continue;
+                }
             }
+            signals.give(&line);
         }
-        let _ = child.kill();
-        let status = child.wait().expect("reaping");
+        let hung = watchdog.stop();
+        let status = {
+            let mut child = child.lock().expect("the child");
+            let _ = child.kill();
+            child.wait().expect("reaping")
+        };
         let _keep = &dead4;
+        assert!(!hung, "`{backend}`: killed after {:?}: {said:?} {counts:?}", PATIENCE * 2);
         assert_eq!(said, ["stopped true within a second true"], "`{backend}`: {status:?}");
         let [before, racing, after] = counts[..] else {
             panic!("`{backend}`: the program did not reach every count: {counts:?} {said:?}")
         };
-        assert_eq!(racing, before + 2, "`{backend}`: two attempts should be in flight 400 ms in");
+        assert_eq!(racing, before + 2, "`{backend}`: two attempts were never in flight at once in {PATIENCE:?}");
         assert_eq!(after, before, "`{backend}`: the canceled race left attempts open");
+    }
+}
+
+/// Files a test creates to let a program past a point it parks at, one per
+/// point, named for the line the program printed there.
+///
+/// **What this prevents: a program moving on before the test has looked.**
+/// A program that sleeps after a line, for the test to count in, moves on
+/// when the sleep ends whether or not the count was taken, and a loaded
+/// runner can take longer than any sleep. `std` has no way to read standard
+/// input, so the test answers through the file system instead. What it
+/// costs: the program polls for the file every 5 ms while it waits.
+#[cfg(target_os = "linux")]
+struct Signals {
+    dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Signals {
+    /// The signal directory for the program built as `name`.
+    fn at(name: &str) -> Signals {
+        Signals { dir: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name).join("signals") }
+    }
+
+    /// Takes back every signal, so a second run parks where the first did.
+    fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        std::fs::create_dir_all(&self.dir).expect("a signal directory");
+    }
+
+    /// Lets the program past the point where it printed `line`.
+    fn give(&self, line: &str) {
+        std::fs::write(self.dir.join(line), "").expect("a signal file");
+    }
+}
+
+/// Kills a child that is still running after a time, so a program parked
+/// forever fails the test rather than holding it until the suite's own
+/// timeout.
+#[cfg(target_os = "linux")]
+struct Watchdog {
+    finished: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Watchdog {
+    /// Starts watching `child`, which it kills after `patience`.
+    fn over(child: &std::sync::Arc<std::sync::Mutex<std::process::Child>>, patience: Duration) -> Watchdog {
+        let (finished, told) = std::sync::mpsc::channel();
+        let child = std::sync::Arc::clone(child);
+        let thread = std::thread::spawn(move || match told.recv_timeout(patience) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.lock().expect("the child").kill();
+                true
+            }
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        });
+        Watchdog { finished, thread }
+    }
+
+    /// Stops watching, and answers whether the child had to be killed.
+    fn stop(self) -> bool {
+        let _ = self.finished.send(());
+        self.thread.join().expect("the watchdog")
     }
 }
 
