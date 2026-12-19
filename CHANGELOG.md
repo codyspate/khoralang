@@ -10,7 +10,50 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
-## Unreleased
+## 0.5.0-rc.1 — 2026-12-19
+
+Coming from 0.4.0, read the Breaking entries first; most of them stop a
+program compiling and say what to write instead. In short:
+
+**Networking.** `listen_on` and `Router::listen`, `listen_quietly`,
+`listen_tls` and `bound` take the address to bind before the port.
+`listen_on` and `connect_to` raise `SocketError` rather than answering a
+negative handle. Under `default = "deny"`, listening needs a
+`[permissions] listen` grant, and a raw socket or TLS connect is held to
+`[permissions] network`. `Router::bound` needs a `scope`. Every
+`HttpClient` call has a thirty-second deadline unless it sets its own, and
+`CallError` and `TlsError` have new cases a `match` without `_` must name.
+
+**Capabilities.** Only the package being built may make a real capability;
+a dependency takes one through its signature, which is why `Log::json` and
+the `postgres` connection and pool functions ask for a clock, randomness or
+a nonce source. A capability the manifest grants nothing of, a constant whose
+value needs a capability, and a `with` binding that needs a capability the
+same `with` binds after it are refused by `khora check`. Under
+`default = "deny"`, an `extern fn` needs an `extern` grant.
+
+**Errors and fibers.** `attempt`, and a `catch` binding over more than one
+error type, give a `Raised<'er>`. `Fiber::wait` raises the error of a child
+that failed. A nursery starts a child with `nursery.spawn(..)`, a bounded
+one runs at most its limit, and a failing child cancels its siblings at
+once. A `raise` in a `catch` arm must be declared.
+
+**The language and the toolchain.** Prefix `-` stops the program on
+overflow, as `+` does. A `match` on literals of any number type or `Char`
+must be exhaustive. `[permissions.fs]` grants follow symbolic links. A
+`Router` answers 500 for a trapping handler instead of ending the process.
+`khora update` updates a project's dependencies, and the toolchain's update
+is `khora toolchain update`; `khora.lock` is format 2, which 0.4.0 cannot
+read; `khora test` runs only the package's own tests. A text-keyed `Map`
+reports its entries in a different order on every run.
+
+Silent wrong answers fixed, listed under Breaking as well as Fixed: `-x` on
+a type's minimum; the block form of a named `with` ignoring the entries
+written beside it; `Fiber::wait` dropping a child's error; a git
+dependency whose edited `rev` built the old commit; a nursery whose other
+children finished their work after one failed; `Entry::show(e)` calling
+another module's impl; a false guard running the next arm's body; and
+`Float::of_string`'s rounding.
 
 ### Breaking
 
@@ -25,7 +68,7 @@ it will behave differently now.
   program checked and built, and every use of the capability raised a
   denial when it ran. **A program that caught that denial and fell back
   (`read_text(path)! catch { IoError::Denied(_) => .. }`) ran, always
-  taking the fallback, and is refused too**: remove the capability it
+  taking the fallback, and is refused as well**: remove the capability it
   cannot use, or grant the kind. One entry of the kind is enough to build,
   and the run-time check on it is unchanged; a manifest with no
   `[permissions]` table refuses nothing; `Env::real()` is not refused, since
@@ -35,22 +78,26 @@ it will behave differently now.
   `KHORA_TARGET=plugin`) is refused nothing by its own manifest. Test blocks
   are included, and each package answers to its own manifest, in a
   workspace and in `khora check a b`.
+
 - A constant whose value needs a capability is refused wherever it is
   mentioned. Mentioned inside a function whose own `with` clause has that
   capability, such a constant built, made from whatever the caller
   supplied, so one constant could be a different value at each call. Make
   it a function with the `with` clause, or bind the value inside the
   `with`. Mentioned anywhere else, it never built.
+
 - `with Ctx { label: value } { .. }` installs the written `label`, where it
   installed the context's and ignored the written one without a diagnostic.
   A program that relied on the block form to run the context's handler runs
   the one written beside it (see Fixed).
+
 - A `with` binding whose value needs a capability the same `with` binds
   after it is refused by `khora check` and `khora build` wherever it is
   written. The build refused it only in code a program reached, so a
   function nobody called could hold
   `with { log: make_log(), ticks: tk }` and still build; write the
   capability first: `with { ticks: tk, log: make_log() }`.
+
 - An `extern fn` whose name starts `khora_` names the runtime's own C
   symbol, and outside the standard library only four may be declared, each
   with the runtime's signature: `extern fn khora_live_count() -> Int;`,
@@ -62,6 +109,7 @@ it will behave differently now.
   error showing the runtime's; a `pub extern fn` exported under the prefix is
   an error. A declaration at another signature compiled and called the
   runtime's function with arguments it does not read.
+
 - In a module whose `Show`, `Eq`, `Ord` or `Hash` is a trait of its own,
   declared there or imported from another module, `std::core`'s impls of
   that trait on the builtin types (`impl Show for Int`, ...) do not answer
@@ -88,6 +136,7 @@ it will behave differently now.
   parameters in the same order, a literal of the aliased type was checked
   against the namesake's fields, so a type whose fields are private to its
   module could be built outside it. Such a literal is refused.
+
 - `std::net::socket::listen_on` takes the address to bind before the port:
   `listen_on("0.0.0.0", 8080)` for what `listen_on(8080)` did, `"127.0.0.1"`
   or `"localhost"` for loopback only, `"::"` for every interface of both
@@ -97,15 +146,41 @@ it will behave differently now.
   looked up: a name other than `localhost`, or an address written any way
   but exactly, binds nothing. `HttpError::BindFailed` carries the
   `<address>:<port>` that failed, as a `String`, rather than the port.
-- `[permissions] listen` checks the address as bound as well as the port.
-  `SocketError::Denied` and `HttpError::Denied` from a listen name that
-  address: `127.0.0.1:8080`, `[::1]:8080`, or `0.0.0.0:8080` as before for a
-  program that binds every interface. An entry with no address covers every
-  address, so existing manifests grant what they did.
 
-- Building Khora from source takes Rust 1.97 or later. The workspace stated
-  1.85, which was wrong once the plugin host's sandbox, wasmtime 51, needed
-  1.97. Installed toolchains and programs built with them are unaffected.
+- Listening needs a grant under `default = "deny"`. `listen_on` checks
+  `[permissions] listen` before it makes a socket and raises
+  `SocketError::Denied` naming the address as bound -- `0.0.0.0:8080`,
+  `127.0.0.1:8080`, `[::1]:8080` -- for one the manifest does not grant, so
+  `Router::listen`, `listen_quietly`, `listen_tls` and `bound`, which bind
+  through it, raise `HttpError::Denied` for one. A `deny` program that
+  listened bound any port it asked for; it is refused unless `listen` grants
+  that address and port (the entries are under Added). `network` grants
+  nothing to listen on: a manifest that wrote its own port under `network`
+  moves it to `listen`, as `listen = ["8080"]` for every interface. With no
+  table, or `default = "allow"`, any address and port may be bound. The
+  shipped examples that read their port from `PORT` -- `link_shortener`,
+  `ledger_service` and the TechEmpower peer -- grant `listen =
+  ["1024-65535"]`, every port an unprivileged process can bind, and print
+  `port <p> is not in [permissions] listen in khora.toml` and exit 1 for a
+  port outside it; `risk_analyzer` grants its one port, `47821`.
+
+- `listen_on` is `(address: String, port: Int) -> Int raises SocketError`.
+  A caller writes `listen_on(address, port)!` in a function that
+  `raises SocketError`, or catches it:
+  `listen_on(address, port)! catch { _ => invalid_handle() }` keeps a
+  caller's existing check for a negative handle working unchanged, though it
+  also hides the refusal. A port the operating system will not bind is
+  still answered with `invalid_handle()`, and so is a port outside 0 to
+  65535, which bound a different port (`70000` bound 4464). A function value
+  of `listen_on`'s type is `(String, Int) -> Int raises SocketError`. A
+  `match` over `HttpError` without a `_` arm has to add `Denied`;
+  `Router::listen` and its siblings need no change at the call for the
+  refusal, since they already raised `HttpError`.
+
+- Building Khora from source takes Rust 1.97 or later, for the plugin host's
+  sandbox (wasmtime 51); 0.4.0 stated 1.85. Installed toolchains and
+  programs built with them are unaffected.
+
 - Only the package being built may make a real capability. In a package that
   is a dependency of the build, naming `Clock::real`, `SecureRandom::real`,
   `Random::real`, `Env::real`, `FsRead::real`, `FsWrite::real`,
@@ -122,17 +197,20 @@ it will behave differently now.
   names `nonces` as `SecureRandom`'s label, since `random` is `Random`'s.
   `Random::seeded`, `Log::plain`, `Log::json_using`, `Log::none`, the
   `Tracer` constructors and `Scope::root` are open to every package.
+
 - `Log::json(minimum)` requires `with { clock: Clock }` and stamps each line
   from that clock; it read `Clock::real()` itself. Build it where a clock is
   in scope, for instance after `clock` in the same row:
   `with { log: Log::json(Severity::Info) }` becomes
   `with { clock: Clock::real(), log: Log::json(Severity::Info) }`.
   `Log::json_using(minimum, clock)` is unchanged.
+
 - `std::process::shell` and `std::permissions::separator`, the per-target
   halves of `std::process` and `std::permissions`, may be named only inside
   `std`. Importing either, or a qualified path into it, is an error in every
   package, the one being built included, naming the module to use instead
   (`std::process` with a `Process` capability).
+
 - `postgres`: the functions that open a connection take its SCRAM nonce
   source from the caller, and the pool takes its clock and jitter the same
   way; they made their own. `conn::open`, `open_within`, `open_tls`,
@@ -156,52 +234,21 @@ it will behave differently now.
   }
   ```
 
-  `examples/ledger_service` and the TechEmpower peer do this in `main`.
+  The `ledger_service` example and the TechEmpower peer do this in `main`.
+
 - `Router` contains each request. A trap in a handler -- an overflow, an
   index out of range, a division by zero, a `todo()` -- answers
   `500 Internal Server Error` and the server goes on serving the requests
-  beside it and after it. Before this release a trap ended the process
-  with status 134, taking every request in flight with it. The trap is printed to stderr with
+  beside it and after it. A trap ended the process with status 134, taking
+  every request in flight with it. The trap is printed to stderr with
   the fiber and `(contained; the fiber continues)`. Past the trap budget
   (1,000 contained traps in 60 seconds, `KHORA_TRAP_BUDGET`) the next trap
-  still ends the process with 134. A service that wants the old behavior,
+  still ends the process with 134. A service that wants a trap to end it,
   so a supervisor restarts it on the first bug, writes
   `Router::new() |> Router::uncontained`. `Router` gained a `contained`
   field; code that builds a `Router` record literally rather than through
   `Router::new()` adds `contained: true`.
 
-- Listening needs a grant under `default = "deny"`. `std::net::socket::listen_on`
-  checks `[permissions] listen` before it makes a socket and raises
-  `SocketError::Denied("0.0.0.0:<port>")` for a port the manifest does not
-  grant, so `Router::listen`, `listen_quietly`, `listen_tls` and `bound`,
-  which bind through it, raise `HttpError::Denied` for one. A `deny` program
-  that listened bound any port it asked for; it is refused unless it lists
-  the port under `listen`. `network` grants no port to listen on: a
-  manifest that wrote its own port under `network` moves it to `listen`,
-  as a bare port: `listen = ["8080"]`, not `0.0.0.0:8080`. With no table,
-  or `default = "allow"`, any port may be bound, as before. The shipped
-  examples that read their port from `PORT` -- `link_shortener`,
-  `ledger_service` and the TechEmpower peer -- grant `listen =
-  ["1024-65535"]`, every port an unprivileged process can bind, and print
-  `port <p> is not in [permissions] listen in khora.toml` and exit 1 for a
-  port outside it; `risk_analyzer` grants its one port, `47821`.
-- A `[permissions] listen` entry is a port, a range, `0` or `*`. An entry
-  naming an interface -- `127.0.0.1:9000`, `[::1]:*`, `0.0.0.0:8080` -- is
-  refused when the manifest loads, under every `default`: a listening socket
-  binds every interface, so such an entry could only grant nothing. Write
-  the port alone.
-- `std::net::socket::listen_on` is `-> Int raises SocketError`. A caller
-  writes `listen_on(port)!` in a function that `raises SocketError`, or
-  catches it:
-  `listen_on(port)! catch { _ => invalid_handle() }` keeps a caller's
-  existing check for a negative handle working unchanged, though it also
-  hides the refusal.
-  A port the operating system will not bind is still answered with
-  `invalid_handle()`, and so is a port outside 0 to 65535, which bound a
-  different port (`70000` bound 4464). A function value of `listen_on`'s type
-  is `(Int) -> Int raises SocketError`. A `match` over `HttpError`
-  without a `_` arm has to add `Denied`; `Router::listen` and its siblings
-  need no change at the call, since they already raised `HttpError`.
 - Prefix `-` on an integer stops the program when the answer does not fit,
   as `+`, `-` and `*` do: `-x` on a signed type's minimum (`Int::MIN`,
   `-128` as an `I8`, and so on) stops with "Int negation overflowed", the
@@ -211,6 +258,7 @@ it will behave differently now.
   negation, and does not stop. The check costs a branch per negation, as
   `+` does: in a release-built loop of `wrapping_add(acc, -x)` over an
   `Array<Int>`, 4 more instructions and about 10% more cycles per element.
+
 - Every `const` is checked at its declaration, whether or not anything
   names it, for what holds wherever it is named: `const A = UNDEFINED_NAME;`
   passed `khora check` when nothing named `A`, and is an error at the
@@ -220,6 +268,7 @@ it will behave differently now.
   literal is, a `return` -- is decided where the constant is named, as it
   was, because the use may be what makes it right: `const A = 1 + true;`
   named nowhere is not an error.
+
 - Under `default = "deny"`, a manifest with no `[permissions] extern` key
   allows `extern fn` in `std` alone, as every other key left out of a `deny`
   table grants nothing. The root package's own `extern fn` compiled and ran
@@ -231,6 +280,7 @@ it will behave differently now.
   program in its `src/bin`, and a file named on the command line. A
   dependency's `src/bin` programs are not part of the build and are not
   scanned.
+
 - `khora test` runs the package's own `test` blocks and no dependency's;
   `khora bench` times its own `bench` blocks. A path dependency's tests ran
   in every dependent's suite, compiled under the dependent's
@@ -240,6 +290,7 @@ it will behave differently now.
   is a dependency's when the dependency's sources include it, wherever it
   sits and however it is linked; a file named on the command line is always
   tested.
+
 - `[permissions.fs]` is checked against where a path leads once its symbolic
   links are followed, as well as against the path as written. A link inside a
   granted tree that leads out of it -- to a file, to a parent directory,
@@ -251,32 +302,38 @@ it will behave differently now.
   renaming a link that a grant with no glob names. A grant naming a linked
   directory grants the tree it leads to. Under the default bare `**` nothing
   is followed and nothing changes.
+
 - Under a `[permissions.fs]` grant narrower than `**`, a dangling link inside
   the grant that points at a missing directory outside it is
   `IoError::Denied`; it was `NotFound`. The answer is about where the link
   leads, which is outside the grant whether or not anything is there yet, and
   a write through it would land outside.
+
 - A `[permissions.fs]` path or grant with a trailing `/` names the same entry
   as one without: `data/` is `data`. Under `data/**`, which covers what is
   inside `data` and not `data` itself, `read_dir("data/")` is
   `IoError::Denied` as `read_dir("data")` is; it was listed. Under a grant of
   `data`, both are listed.
+
 - Only `**` as written is the whole file system. `./**` meant the same, so a
   manifest saying "this directory" in the `./data/**` spelling granted every
   file on the machine, `..` and absolute paths included. `./**` is the
   working directory's tree, followed and refused a `..` like any other
   narrowed grant.
+
 - Under a `[permissions.fs]` grant narrower than `**`, a relative grant is a
   tree under the working directory. `**/*.txt` covered an absolute path
   ending in `.txt` anywhere on the disk; it covers `.txt` files below the
   working directory. A grant meant for an absolute location names it:
   `/srv/data/**`.
+
 - Under a `[permissions.fs]` grant narrower than `**`, a path inside the
   grant whose links cannot be followed -- a link loop, a directory the
   program may not search -- is `IoError::Failed`, the answer it has with no
   table. `IoError::Denied` is the manifest's refusal and nothing else's.
   `FsRead::exists` and `FsRead::is_dir` answer `false` for such a path, which
   is what their `false` means: the operating system would not open it.
+
 - Off Windows, `\` in a `[permissions.fs]` grant or path is part of a file
   name, not a separator. `granted\evil/f.txt` names a directory beside
   `granted`, and `granted/**` covered it. On Windows `\` and `/` are both
@@ -284,15 +341,18 @@ it will behave differently now.
   `extension` and `join` read a path the same way: off Windows
   `parent("a\\b")` is `None`, not `Some("a")`, and `file_name("a\\b")` is
   the whole name.
+
 - A `[permissions] network` entry ending in `:` with no port after it --
   `example.com:`, `[::1]:` -- is refused when the manifest loads, with the
   spellings that mean something: `example.com` or `example.com:*` for every
   port, `example.com:<port>` for one. `std` read the empty port as every port
   and the compiler as none.
+
 - `std::net::socket::connect_to` and `connect_by`, and `std::net::tls::connect`
   and `connect_by`, refuse a host with a `[` or `]` in it unless it is exactly
   `[address]`, before anything is looked up: `SocketError::Denied` and
   `TlsError::Denied`.
+
 - `std::net::socket::connect_to` raises `SocketError` and answers only a
   connected socket. It answered an `Int`, with `-1` for every failure.
   `SocketError` has three cases: `Denied(host)` for a host
@@ -305,10 +365,12 @@ it will behave differently now.
   against `invalid_handle()` drops the test. `connect_to` dialed any host.
   `postgres` reports a refusal as a lasting `PgError::Unreachable` naming
   the host as a grant spells it.
+
 - `std::net::tls::TlsError` has a case `Denied(host)`, raised by
   `tls::connect` and `tls::connect_by` for a host `[permissions] network`
   does not grant, with `host` as `name:port`. They dialed any host. A `match`
   over `TlsError` without a `_` arm has to add it.
+
 - A `postgres` connection to a host that is not a loopback address asks for
   TLS and verifies the server's certificate and host name, through
   `conn::open`, `conn::open_within`, `pool::open`, `pool::open_with` and
@@ -321,12 +383,14 @@ it will behave differently now.
   pass `Tls::Verify(pem)`. `postgres::db::connect` takes a `Tls` before the
   handshake bound and answers a `conn::Failed`, which says whether a retry
   could change the failure.
+
 - `Router::bound` requires `with { scope: Scope }` and registers the
   listener's close with it, so the port is free once that scope ends,
   however it ends. It handed back a bare socket, and a caller canceled
   before registering one kept the port bound for the life of the process.
   A caller inside `scoped(..)` or a function that already has a `scope`
   changes nothing; one that closed the socket itself drops its close.
+
 - A `String` hashes under a key the program draws from the operating system
   once per run, so `Hash::hash` of a string differs from one run to the next
   and a `Map` keyed by text reports its entries in a different order on every
@@ -341,19 +405,25 @@ it will behave differently now.
   parameters and headers reach a schema -- sorts by key, so a closed schema's
   "is not expected" rejections and `Raw::json_text` come out in the same order
   every run.
+
 - `CallError` has a case `TimedOut(Int)`: an HTTP call's deadline passed,
   in milliseconds. A `match` over `CallError` without a `_` arm has to add
   it. Every `HttpClient::real()` and `HttpClient::bounded(..)` call is given
   `default_call_deadline()`, thirty seconds, from the lookup to the last byte
   of the answer; a call that takes longer is `TimedOut(30000)` and its
-  connection is closed. See Changed.
+  connection is closed. See Changed. The case shows what ran out and what
+  sets it: ``CallError::TimedOut(200): no answer within 200 ms. That is the
+  call's deadline, or, for a client with no deadline
+  (`HttpClient::within(0)`), the limit on silence between reads;
+  `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets
+  the deadline``. At 30000 it adds that 30000 ms is the default deadline
+  `HttpClient::real()` and `HttpClient::bounded` give, and what
+  `default_answer_timeout` returns.
+
 - `std::net::tls::TlsError` has a case `TimedOut`, raised by
-  `tls::connect_by` when its deadline ended the connect or the handshake. It
-  was `Unreachable`. A `match` over `TlsError` without a `_` arm has to add
-  it.
-- An HTTP call whose deadline ends while the answer is arriving is
-  `CallError::TimedOut`. It was `Closed("the deadline passed while the
-  answer was arriving")`.
+  `tls::connect_by` when its deadline ended the connect or the handshake. A
+  `match` over `TlsError` without a `_` arm has to add it.
+
 - A failure in a nursery child cancels its siblings at the moment the child
   fails, and every failure does. The nursery noticed a failure only when it
   reached that child's handle, oldest first, so a failing child spawned after
@@ -363,6 +433,7 @@ it will behave differently now.
   spawned after one failure is canceled by the next. A program whose
   siblings finished their work in spite of a child's failure has them
   canceled.
+
 - `khora: a fiber ended with an error nobody was waiting for` is printed when
   a failed fiber's last handle is let go of without anything having taken the
   error, not when the fiber fails. A failure the program joins with
@@ -376,6 +447,7 @@ it will behave differently now.
   `ChildFailed` was raised for it -- the nursery's body raised something
   else first, or the fiber running the nursery was canceled while it waited
   for its children -- is reported with the same line as the nursery ends.
+
 - `packages/postgres`: `postgres::scram` does not export `sha256`, `hmac`,
   `pbkdf2`, `digest_length`, `encode64` or `decode64`; use `std::crypto`. A
   SCRAM salt from the server that is not base64 (whitespace, a character
@@ -383,9 +455,11 @@ it will behave differently now.
   rather than decoded leniently and refused later as a wrong password. A salt
   whose last character has non-zero unused bits is accepted, as libpq accepts
   it.
+
 - The runtime's `khora_hash_sha256`, `khora_hash_hmac_sha256`,
   `khora_hash_pbkdf2_sha256` and `khora_hash_sha256_length` are removed. Code
   that declared them as `extern fn` uses `std::crypto` instead.
+
 - A nursery starts a child with `nursery.spawn(fn () => ..)`, and
   `nursery.adopt(Fiber::spawn(..))` is removed; `Fibers::adopt(crew,
   Fiber::spawn(..))` is `Fibers::spawn(crew, ..)`. The nursery admits the child
@@ -394,15 +468,18 @@ it will behave differently now.
   body is checked as `Fiber::spawn`'s is, so it must be a lambda written at the
   call or a named function. Keep the handle from `Fiber::spawn` when you want
   the child's answer.
+
 - `std::net::http`'s `Router` serves at most 256 connections at once, as
   documented. It served 257, because `bounded_nursery(256, ..)` around its
   accept loops let one child past the limit; a server sized against the
   observed peak of 257 gets 256.
+
 - `bounded_nursery` and `Fibers::bounded` need a limit of at least 1. An
   integer literal below 1 is a compile error, and a limit computed at run time
   that comes out below 1 stops the program at status 134 with a message naming
   the value, before the body runs. A limit of 0 meant no limit; use `nursery`
   for that.
+
 - `Handoff::send` refuses a value that holds a `Region`, a `Scope` or a `Db`,
   at compile time, as `Channel::send` does. It compiled and then stopped the
   program at status 134 when the receiver let the value go. The refusal
@@ -414,12 +491,14 @@ it will behave differently now.
   `I::Item`, a closure written inside a generic body that captures its type
   parameter -- answers `false` when the value reaches a region, and
   releases it on the sending fiber, so a region is never received.
+
 - A `raise` in a `catch` arm leaves that `catch`: the function it is in
   must declare what it raises. `f()! catch { e => raise e }` in a function
   whose `raises` does not name `f`'s error is a compile error naming the
   type; it compiled, and the error stopped the program at status 134 when
   it reached a caller's `catch`. Inside another `catch`'s operand, the
   outer `catch` handles it.
+
 - A function that calls something raising a rigid `'er` must say it raises
   `'er`, also when the call is inside a closure that calls another
   function with an open error row; the error says to add `+ 'er` to the
@@ -427,6 +506,7 @@ it will behave differently now.
   stopped the program at status 134. Only the closure making both calls
   carries `'er`: closures it calls keep their own rows. One closure that
   raises through two different rigid rows (`'e1` and `'e2`) is refused.
+
 - A `catch` arm that binds the failure (`e => ..`) is a `Raised` over
   everything that can reach it whenever that is more than one type: two
   named types, a rigid `'er`, or a raise typed later in the function -- a
@@ -435,12 +515,14 @@ it will behave differently now.
   or `Illegal instruction`. `match` over such a binding with an error
   type's constructors is a type error; write `(raise e) catch { .. }`. A
   binding over exactly one type is that type.
+
 - `attempt` returns `Result<A, Raised<'er>>` for a body raising any row,
   one type or several. Code that matched the error directly --
   `Result::Err(IoError::NotFound(p))` -- takes it out first:
   `Result::Err(f) => match Raised::only(f) { IoError::NotFound(p) => .. }`.
   `retry_while` and `retry_counting` hand their predicate a `Raised<'er>`,
   and `Tried` holds one.
+
 - An arm after a `catch`'s unguarded `_` or binding arm is refused as
   unreachable, and a guarded `_` or binding arm with no unguarded one after
   it is refused. `_ => .., e if c => ..` compiled and ended in a
@@ -448,6 +530,7 @@ it will behave differently now.
   one (`e if c => .., _ => ..`) hands what its guard turns away to the arms
   after it. A constructor arm written below a guarded `_` or binding arm is
   refused, since constructor arms are tried first.
+
 - `khora check` refuses what `khora build` refuses in these cases, at the
   declaration, use or import in the program's own files:
   - an `extern fn` naming a C symbol another declaration in the program,
@@ -479,6 +562,7 @@ it will behave differently now.
   - a closure whose parameter or result type nothing decides, such as
     `let f = fn x => x;` with `f` unused. When the closure is an argument to
     a call that is already an error, only that error is reported.
+
 - `Fiber::wait` raises the error of a child that failed, as `Fiber::join`
   does: `Fiber::wait(f)!` passes it on, and a `catch` around the wait takes
   the arm that names it. The error was dropped: the `catch` arm never ran,
@@ -497,6 +581,7 @@ it will behave differently now.
   waits on a failed worker with a bare `!` while it holds a listener it
   meant to detach afterwards waits for that listener for ever. Catch the
   error at the wait, or detach the listener first.
+
 - A `match` on a `U8`, `U16`, `U32`, `U64`, `I8`, `I16`, `I32`, `Char` or
   `Float` whose arms are literals and no `_` or binding is refused as not
   exhaustive, as one on an `Int` or a `String` is. On a `Char` or a `Float`
@@ -505,10 +590,12 @@ it will behave differently now.
   IR". A second arm with the same value as an earlier one, in any spelling
   (`255` and `0xFF`, `1.5` and `1.50`), is refused as unreachable on these
   types too.
+
 - `[workspace.policy] process` caps which members may grant `process`, as
   the policy's other keys cap theirs. A member that grants
   `[permissions] process` without being named there is refused when its
   manifest loads.
+
 - A git dependency whose `rev` was edited in `khora.toml` kept building the
   commit `khora.lock` had pinned for the old `rev`, and the build reported no
   change: `rev = "v0.1.0"` changed to `"v0.2.0"` built v0.1.0. The lockfile
@@ -519,19 +606,23 @@ it will behave differently now.
   as before), and while the repository cannot be asked (offline, moved,
   gone), in which case it builds the stored commit, says so in one line, and
   records no `rev`.
+
 - A dependency named `std` or `khora`, or with a dotted name starting with
   either (`"std.net"`), is refused when the manifest loads, naming the entry.
   A dependency called `std` declared `std.core` itself and replaced the
   standard library, and the build failed with hundreds of errors, none of
   which named the dependency.
+
 - `std::net::http`'s `Response` has a field that is not public, so a
   `Response` cannot be written as a record literal outside `std`; build one
   with `Response::text`, `json`, `of` or `streamed`. `Router` has a
   `connections` field, so a `Router` written as a record literal needs it.
+
 - `Connection::reply` answers a negative number when the connection cannot
   carry another request: a write failed, or a streamed body ended unfinished
   or was sent to an HTTP/1.0 client, whose body ends at the close. A
   framework calling it reads that answer before reading the next request.
+
 - `khora update` updates a project's dependencies (see Added). The
   toolchain's update is `khora toolchain update` (`--pre` for release
   candidates). `khora update --pre`, and `khora update` outside any project,
@@ -542,6 +633,7 @@ it will behave differently now.
   0.5, where `update` updated the toolchain: there `khora update` is refused
   before the pinned toolchain runs, naming `khora toolchain update` and the
   pin to move.
+
 - `version = "..."` on a dependency is a requirement on a `git` dependency,
   resolved against the repository's version tags. It was refused with a
   message about a registry. `version` with no `git` is refused, naming the
@@ -549,35 +641,51 @@ it will behave differently now.
   refused; a requirement that does not parse is refused when the manifest
   loads, naming the key. `package = "..."` in a dependency is refused as not
   yet supported.
+
 - `khora install <url>` with neither `--rev` nor `--version` writes
   `version = "<newest release>"`, the newest `v<version>` tag that is not a
   pre-release, and refuses a repository with no such tag, naming `--rev`.
   It followed `main`, which moves ahead of the compiler. `khora install <url>
   --rev main` writes what it did.
+
 - `khora.lock` is format 2: an entry records the `version` a requirement
   selected. A format-1 lockfile reads, and the next resolution writes it as
   format 2 with every entry and its `reach` kept; `--locked` reads it and
   writes nothing. A toolchain that reads only format 1 refuses a format-2
   lockfile rather than reading it and dropping `version` and `reach`.
 
-### Security
+- `Entry::show(e)`, a call naming a type and its trait method, calls the
+  impl for the `Entry` the file means; with two modules declaring an
+  `Entry` and its `Show`, it called whichever the compiler read first, so
+  one type printed the other's answer (see Fixed).
 
-- The plugin host's sandbox was built on wasmtime 37, which has published
-  sandbox-escape advisories: Cranelift miscompiled guest heap accesses and
-  `br_table` jumps on aarch64 (GHSA-jhxm-h53p-jm7w, GHSA-mghf-wjfp-p5xm), a
-  bit-packing overflow miscompiled code (GHSA-897f-g5gm-fmxm), x86-64
-  `f64x2.splat` and `f64.copysign` loaded from outside the sandbox, and a
-  table allocation could panic the host. The host is built on wasmtime
-  51.0.1, past every fix. A plugin compiled by the old host ran with those
-  defects; nothing about building a plugin changes.
+- A `match` or `catch` arm whose guard is false tries the next arm's
+  pattern; it ran the next arm's body on a value that arm's pattern did not
+  match (see Fixed).
+
+- `Float::of_string`, `Json::number` and `std::schema`'s `float()` read a
+  number as the double nearest it, so some results differ from 0.4.0's in
+  the last place; `Float::to_string` writes very large and very small
+  doubles with an exponent (see Fixed).
+
+### Fixed
+
+- `khora toolchain update` never installs an older release than the one you
+  have. A toolchain newer than everything published, such as one built from
+  source or a candidate asked about stable releases only, was "updated" to the
+  newest published release and that was made the default. It now says it is
+  newer and leaves everything as it was.
+
 - `[workspace.policy] process = [..]` capped nobody: any member could grant
   itself any program to run while the workspace root said only the listed
   members may. It is enforced (see Breaking).
+
 - A `[permissions]` pattern was written into the program's generated grants
   module with only `"` and `\` escaped, so `${..}` in a pattern was
   interpolated as code inside a `std` module. Every character a string
   literal treats specially is escaped, and a pattern matches only its own
   text.
+
 - A function in a dependency could call `FsRead::real()`, or any other
   capability's constructor, with no `with` row, and read files, take the time
   or draw randomness while its signature said it did nothing; under
@@ -593,12 +701,11 @@ it will behave differently now.
   signatures binding. And `std::net::http`'s `Connection::over` and
   `Connection::holding` read the real clock for each `Date` header, so the
   time of day to the second is not guarded.
+
 - `std::process::shell::run` and `open_pipe` ran a shell from any package with
   no `Process` row and no `[permissions] process` check, under every
   `default`. The module is `std`'s own per-target half of `std::process`, and
   naming it outside `std` is an error (see Breaking).
-
-### Fixed
 
 - Spawning into a full bounded nursery waited for its oldest running child
   to finish, though a younger one had already freed a place, so one
@@ -608,6 +715,7 @@ it will behave differently now.
   held open and a burst past the limit, none of the requests after the burst
   was answered. Spawning into a full bounded nursery waits until any of its
   running children finishes.
+
 - A module holding several types of one name -- `a::Entry` and `b::Entry`
   imported under aliases, beside an `Entry` of its own -- gives each its own
   trait impls, inherent methods, associated types and method signatures.
@@ -616,10 +724,12 @@ it will behave differently now.
   "`Entry` already has a method named `tag`", about a type whose module
   implements it; and which uses were refused changed from one run of
   `khora check` to the next.
+
 - A call through an aliased type's name reaches that type's functions:
   `AEntry::describe(e)` and `AEntry::tag(e)` after
   `import a::{Entry as AEntry}`. They were refused as "`AEntry` has no
   constructor or function named `describe`".
+
 - Two traits of one name in different modules may each be implemented for
   one type, `Int` included, and a generic function bounded by either is
   called with that trait's impls and that trait's default methods. The
@@ -627,6 +737,7 @@ it will behave differently now.
   implemented "in" the first module, and a call to its generic function
   from a module that held the other `Describe` was refused as asking for
   another trait.
+
 - A `pub extern fn` with a body in the package being built -- a plugin's
   entry point, a C export -- needs no `[permissions] extern` entry under
   `default = "deny"`; only a body-less `extern fn`, which binds a foreign
@@ -635,6 +746,7 @@ it will behave differently now.
   the package bind foreign functions. A dependency's `pub extern fn` with a
   body still needs the entry, since it replaces the C library's function of
   that name for the whole program, and the refusal says so.
+
 - `khora check` refuses a `with` binding whose value needs a capability the
   same `with` binds after it, as `khora build` does:
   `with { plugins: PluginHost::real(), reads: FsRead::real() }`, where
@@ -646,6 +758,7 @@ it will behave differently now.
   `with { reads: .., plugins: .. }`". The same holds for a named
   `context`'s bindings and for a later label named in an earlier binding's
   value, which was refused as a capability "nothing here provides".
+
 - `with Production { store: test_store } { .. }`, the block form of a named
   context with entries written beside it, installed the context's bindings
   and ignored the written ones: the context's `store` ran in place of the
@@ -653,6 +766,7 @@ it will behave differently now.
   them as `load_user(id)! with Production { store: test_store }` does: the
   context's bindings first, then the written ones, which replace an entry of
   the same label and add the rest.
+
 - `khora check` refuses a constant whose value needs a capability, as
   `khora build` does: `const STORE = sql_store();`, where `sql_store` needs
   `db`, mentioned inside `with { db: .. } { .. }`. `check` passed it and the
@@ -661,11 +775,13 @@ it will behave differently now.
   `db` first) did not help. Both say: "... a constant is made outside any
   `with`; make it a function (`fn make() with { db: .. }`) or bind it inside
   the `with`".
+
 - A function value held in a constant, `const LATER = fn () => now();`
   where `now` needs `clock`, called inside `with { clock: .. }`: `check`
   passed it and the build refused it ("`now` needs the capability `clock`,
   which is not in scope"). It builds, and the `with` it is called in
   supplies `clock`.
+
 - A program may declare its own trait named `Show`, `Eq`, `Ord` or `Hash`
   with methods of its own shape. Each of `std::core`'s impls of the trait of
   that name on a builtin type was checked against the program's trait: ten
@@ -673,6 +789,7 @@ it will behave differently now.
   The same happened to an impl of another module's own `Show` that arrived
   with its type in a module that interpolates: it was checked against
   `std::core`'s `Show`, and it is not.
+
 - `khora check` refuses `Array::with_data` on an array whose elements own a
   reference -- a `String`, a boxed record, a record holding a `String` -- as
   `khora build` does, with the build's message. `check` passed such a program
@@ -680,24 +797,29 @@ it will behave differently now.
   refused at the lend for each element type the program instantiates it
   with, and accepted for the rest: `Array<Int>` and a record of numbers
   held inline lend; `Array<String>` does not.
+
 - A connect to a name whose first address dropped packets waited on that
-  address until its deadline, and an `HttpClient` call through it did the
-  same, even when the next address would have answered at once: on a
-  network with broken IPv6, every call to a dual-stack name timed out. A
+  address until the operating system gave up on it, and an `HttpClient`
+  call through it did the same, even when the next address would have
+  answered at once: on a network with broken IPv6, every call to a
+  dual-stack name waited minutes. A
   connect races the name's addresses (RFC 8305, Happy Eyeballs): IPv6 first,
   the families alternating, the next address dialed 250 ms after the one
   before it or as soon as that one fails, the first to connect winning and
   every other attempt closed. A canceled or timed-out race closes every
   attempt it opened.
+
 - `Router::listen` printed `listening on 0` for port `0`, a port nobody could
   dial. It prints `listening on <address>:<port>` with the port the operating
   system chose.
 
 - Editing a git dependency's `rev` in `khora.toml` built the commit pinned
   for the old `rev` (see Breaking). A changed `rev` is resolved again.
+
 - A dependency named `std` replaced the standard library and failed the build
   with errors that never named it. `std` and `khora` are refused as
   dependency names when the manifest loads (see Breaking).
+
 - `Float::to_string` writes a double outside `0.000001` up to below `1e21`
   with an exponent -- `1e300`, `1e-7`, `5e-324` -- the shortest digits that
   read back, as JavaScript writes them. It answered `"?"` for a double whose
@@ -705,6 +827,7 @@ it will behave differently now.
   `Json::of_float` answered `None` for those finite numbers and a derived
   `Encode` wrote them as `null`. **Observable:** `1e-7` is `1e-7`, not
   `0.0000001`, and `1e21` is `1e21`.
+
 - `Float::of_string` reads a number as the double nearest it, as Go, Rust,
   JavaScript and Python do. It built the value digit by digit in doubles,
   rounding at each step, and was one unit in the last place off for about
@@ -719,17 +842,12 @@ it will behave differently now.
   answered `Some(NaN)` and `Json::number` passed that on. What it accepts
   and refuses is unchanged: `inf`, `nan`, `+1`, `.5` and `1.` are still
   refused.
-- The lexical-structure reference says what a backtick literal that starts
-  on its opening line keeps: its indentation, but not a closing line of its
-  own. It said nothing was removed in that form.
-- A Khora program built on Windows links `synchronization.lib`, which the
-  Rust 1.100 runtime needs for `WakeByAddressSingle`. The compiler's own
-  tests find `khora` and the runtime archives with cargo's separate build
-  directory, which Rust 1.100 uses by default.
+
 - A `[permissions]` list of more than about 250 entries in any key
   (`network`, `listen`, `env`, `process`, `extern`, `fs.read`, `fs.write`)
   made the build fail with "nested more than 256 deep" in `std`'s grants
   module. A thousand entries per key build, and the last entry is granted.
+
 - `khora check` refuses a call to a bodiless method declared on `String`,
   `Ptr`, `Char` or `Float` that code generation does not provide
   ("`String::data` has no body, so there is nothing to call", at the call),
@@ -741,6 +859,7 @@ it will behave differently now.
   `Size#String::size` at a line in an unrelated `std` file. A call through a
   trait bound inside a generic function is still refused only by the
   build.
+
 - `Entry::show(e)` -- a call that names a type and a trait method of it --
   calls the impl for the `Entry` the file means. With two modules that each
   declare an `Entry` and `impl Show for Entry`, it called whichever module
@@ -749,18 +868,22 @@ it will behave differently now.
   `"${e}"` were right. The same held for `Vector::iter(v)` and
   `Vector::show(v)` on `std`'s `Vector` beside a module with a `Vector` of its
   own, where the wrong body was invalid code.
+
 - `-x` on a signed type's minimum answered the minimum, and `-x` on an
   unsigned value answered `256 - x` (for a `U8`; the type's size for the
   others), with exit status 0. Both stop the program, as `x * -1` and
   `0 - x` do. Listed under Breaking too.
+
 - `-9223372036854775808` and `-0x8000_0000_0000_0000` were refused as an
   `Int` or `I64` ("does not fit in an `Int`"), so `Int::MIN` could not be
   written as a literal. A negated literal is checked as one number for
   `Int` as it is for the fixed-width types, in either base.
+
 - `"${x}"` and `Show::show` on a `U64` above `Int`'s maximum stopped the
   program ("this U64 is outside the range of Int"), and so did using such a
   `U64` as a `Map` key. Both work for every `U64`:
   `0xFFFF_FFFF_FFFF_FFFF` prints as `18446744073709551615`.
+
 - A literal pattern on a fixed-width integer, such as
   `match (b: U8) { 0xFF => .., 10 => .. }`, stopped `khora build` with
   "the generated module is not valid LLVM IR". It compares at the value's
@@ -768,19 +891,23 @@ it will behave differently now.
   `256 =>` on a `U8` or `18446744073709551615 =>` on an `Int`, is refused
   at `khora check` as `let b: U8 = 256;` is, at the top of a pattern or
   inside a tuple, a case's payload or a record.
+
 - The refusal of a captured `Opaque` across fibers advised a `Handoff`,
   which `Opaque` cannot go through either. It says to send the failure's
   text, `failure.show()`.
+
 - An unannotated operand takes its type from a `Decimal`, `Float` or
   fixed-width integer on the other side: `fn x => x + 1.5d` is a `Decimal`
   function, where it was refused as "expected `Int`, found `Decimal`".
   `fn x => x + 1` is an `Int` function, and so is an operator whose two
   operands are both still unknown, such as `fn x => fn y => x * y`:
   annotate one of them to make it anything else.
+
 - A `U64` literal above `Int`'s maximum, such as
   `let top: U64 = 18446744073709551615;`, passed `khora check` and was
   refused by `khora build` as not fitting an `Int`. It builds, and is the
   number written.
+
 - The refusal of a captured `Array` (or another type declared without a
   body in `std`) across fibers told the program to write
   `impl Share for Array`, which only the declaring module may write. It
@@ -788,6 +915,7 @@ it will behave differently now.
   through a `Handoff`, or copy what the other fiber needs into a `List` or a
   `String`. A type the program declares itself is still told to write
   `impl Share`.
+
 - `khora check` crashed with "a scope is always open" on a `const` whose
   initializer names something that does not exist, when the constant was
   named inside a closure. It reports the name, as it does for the same
@@ -797,46 +925,56 @@ it will behave differently now.
   the closure being defined around the mention, the function's type
   parameters are not in scope, and an error in a constant named inside
   `${..}` points at the constant rather than past the end of the file.
+
 - A program's own `fn assert` or `fn assert_that`, with a body, may be
   called outside a `test` block. `khora check` refused any call spelled
   `assert` as the test builtin, while `khora build` compiled a call to the
   program's function. The builtin -- `std::core`'s, or a program's own
   bodiless declaration -- is still refused outside a test, by both, and is
   refused by `check` in an `impl` method too, where only `build` refused it.
+
 - An import that fails -- a module that is not there, or a name the module
   does not have or does not export -- is one error. Each use of a name it
   asked for, as a value, a path, a type or a pattern, was an error of its
   own, and a closure calling one was "never pinned down" besides. A name
   nobody imported is reported wherever it is used.
+
 - A `const` that two constants reach through each other is one error, "`a`
   is defined in terms of itself: `a` -> `b` -> `a`", wherever either is
   named.
+
 - A symbolic link inside a `[permissions.fs]` grant could read or write a
   file outside it: grants were matched against the path's text, which says
   nothing about where its links lead. See Breaking.
+
 - `[permissions] network` was consulted only by `HttpClient::send`, so a
   raw `std::net::socket::connect_to` or `connect_by`, or a
   `std::net::tls::connect`, reached a host the manifest did not grant,
   `default = "deny"` included. See Breaking.
+
 - `default = "deny"` let the root package and its dependencies declare
   `extern fn` when the manifest had no `extern` key, which made the strict
   posture deny the disk, the network and the environment while leaving the
   door to all three open. See Breaking.
+
 - A `[permissions.fs]` grant followed from a working directory whose name
   contained `*` matched that `*` as a wildcard: from `proj*x`, `data/**`
   covered a sibling `projEVILx/data`, so a link inside `data` reached it.
   The directory a grant leads to is compared as a path, and only the
   grant's own glob is matched.
+
 - `[permissions] network` could not grant an IPv6 literal: `::1` was split
   at its last colon. Grants write one in brackets, as a URL does --
   `[::1]:5432`, `[::1]:*`, `[::1]` -- and `socket::connect_to`,
   `connect_by` and `tls::connect` accept the host with or without them.
+
 - A fiber canceled while `std::net::tls::trusting` (or `client`) built its
   configuration left that configuration, a whole copy of the machine's
   trust store, allocated for the rest of the run: about 80 KB per cancel,
   without bound. Its close is registered before anything that can stop the
-  fiber. The machine's roots are read once per process, so building a
-  client no longer reads the certificate store each time.
+  fiber. The machine's roots are read once per process, not each time a
+  client is built.
+
 - A fiber canceled while it opens a resource and hands it to `acquire`
   closes the resource. `acquire` and the `Scope` handler's `defer` it calls
   each checked for a cancellation when entered, before the release was
@@ -853,12 +991,11 @@ it will behave differently now.
   it the resource straight from the call that made it. `acquire`'s
   documentation says what user code must do: write the call that makes the
   resource as `acquire`'s argument, and keep a `Scope` handler of its own
-  free of anything that can stop before it registers. A new runtime
-  export, `khora_fs_handles_open`, counts the file and directory handles
-  open, for a leak test that `khora_live_count` cannot see. The hold covers
+  free of anything that can stop before it registers. The hold covers
   only the outermost `acquire` on a fiber and is never a force's, so a
   `Scope` handler that calls `acquire` again through itself still stops at
   a cancel or `Fiber::abort`, and it ends on every way out of `acquire`.
+
 - A canceled HTTP server closes every connection it accepted and its
   listener. The accept loop took a connection and handed the socket to the
   fiber that would serve it, and a cancel landing first -- at that fiber's
@@ -875,20 +1012,8 @@ it will behave differently now.
   after. `Router::listen_tls` registers its listener's close, so the port
   is free once a canceled TLS server's scope ends. `khora_tls_accept`
   closes the socket on every failure, including the two before the
-  handshake starts. Two new runtime exports serve leak tests:
-  `khora_net_accepted_open` counts the accepted sockets not yet closed,
-  where `/dev/fd` does not work, and `khora_net_failed_closes` counts
-  socket closes refused because the socket was not open, each one a socket
-  closed twice.
-- Documentation examples that did not compile: a `handler for Clock` written
-  with a `now` operation `Clock` does not have (Reference: capabilities,
-  effects, expressions), a `Fiber::join` caught on `DbError` cases that do not
-  exist (Reference: concurrency), `extern fn strlen(ptr: Ptr) -> U64`, which
-  disagrees with the `strlen` `std` declares (Reference: declarations, lexical
-  structure), `Fiber::wait` and `nursery` calls written without their `!`,
-  `String::length` in `fold_lines`'s example (it is `byte_length`), and the
-  TLS and `serve_forever` examples in `std::net::http`, which left out the
-  capabilities and errors their calls need.
+  handshake starts.
+
 - A fiber canceled inside `connect_to` or `std::net::tls::connect` stops at
   once, on both fiber backends, and closes the socket it was opening. Against
   a host that never answers, it stopped only when the operating system gave
@@ -897,10 +1022,11 @@ it will behave differently now.
   outbound call all waited that long. A fiber canceled while the name is
   being looked up stops waiting for the lookup, which finishes on its own on
   the blocking pool and is thrown away.
+
 - Name lookups run on a pool of their own, up to 32 threads at once
   (`KHORA_LOOKUP_THREADS`), so lookups against a resolver that never answers
-  delay only other lookups. On the shared blocking pool, 100 canceled lookups
-  held a later file read for 29.7 s. The threads are started as lookups need
+  delay only other lookups. A lookup blocked the worker thread of the fiber
+  that asked. The threads are started as lookups need
   them and stop after ten seconds without work, so a program that resolves
   no name starts none; measured on Linux, starting all 32 up front would
   have cost an idle program 32 threads and about 0.5 MB resident. A lookup
@@ -911,25 +1037,18 @@ it will behave differently now.
   refused. `KHORA_LOOKUP_THREADS` takes a positive integer, at most 1024
   (a larger one is held to 1024); anything else, `0`, `-1` and `+4`
   included, leaves 32.
+
 - A canceled HTTP call closes its connection wherever the cancel lands. One
   that landed just after the connect returned left the socket open, 35 to 47
   per thousand canceled calls on the scheduler backend.
-- A refused connection under an HTTP deadline is `CallError::Unreachable`
-  however close to the deadline the refusal arrives. About 2% of refusals
-  under `HttpClient::within(1)` came back `TimedOut`. Generally,
-  `CallError::TimedOut` means the deadline ended the call, and a failure that
-  only happened late is reported as what it was.
-- On Windows, a refused `connect_to` fails rather than waiting forever on
-  Windows 10 before version 2004 and Server 2019 and earlier, whose `WSAPoll`
-  does not report a failed connect. The connect checks the socket's error
-  every 100 ms.
-- On Windows, a connect fails cleanly when Winsock cannot be started, and
-  works on systems that refuse the no-inherit socket flag.
+
 - A connect waits on the reactor, so a fiber dialing a slow host gives its
   worker to other fibers for the wait. It held the worker.
+
 - An HTTP call to a server that sends its answer a byte at a time ends at
   the call's deadline. Each byte renewed the thirty-second read limit, so it
   ran for as long as the server kept sending.
+
 - A program may name a function like a C function `std` declares --
   `bind`, `listen`, `socket`, `close`, `getenv`, `strlen`, `system`, a
   runtime export such as `khora_sleep` -- with any signature. Every program
@@ -942,15 +1061,18 @@ it will behave differently now.
   same held for a program's own `extern fn` and a Khora function of the
   same name in another of its modules. Each call reaches the function it
   names: the program's own, or the C one.
+
 - A function with no Khora body can be used as a value: a `std` intrinsic
   (`xs |> List::map(String::byte_length)`, `Int::xor`, `U8::of`), a
   runtime operation (`Fiber::wait`, `Shared::get`, `Channel::send`), or an
   `extern fn`, including one with a `with` clause. These passed
   `khora check` and failed to build as invalid LLVM IR, reported as a
   compiler bug.
+
 - `Fiber::wait(f)! catch { .. }` runs the arm for the error `f`'s child
   raised, on both fiber backends; the arm never ran and the program exited 0.
   See Breaking.
+
 - `Fiber::abort` starts every finalizer registered on the way out, and runs
   it until the first loop trip, `!` or blocking call it reaches, in its own
   body or in a function it calls. Calling a function does not stop it before
@@ -958,58 +1080,54 @@ it will behave differently now.
   finalizer bound to a `let` before `Region::defer`, a named one, or one
   passed in as a parameter, when the function around it also called a
   function value; each runs 20 in 20, on both fiber backends.
+
 - A nursery's failing child stops a sibling that is asleep or waiting, not
   only one that reaches a cancellation point after the nursery happens to
   look, and so does each later failure. See Breaking.
+
 - A fiber failure that `Fiber::join` handed back and a `catch` handled
   printed `khora: a fiber ended with an error nobody was waiting for`. It
   prints nothing. See Breaking.
+
 - A `catch` whose named arms take some cases of an error type, beside `_`
   or a binding arm, sends the other cases of that type to the `_` or
   binding arm. `catch { PaymentError::Declined(why) => .., _ => .. }` given
   a `PaymentError::GatewayTimeout` stopped the program with `Illegal
   instruction` (status 132). A case a named arm's field pattern or guard
   turns away goes there as well.
+
 - A `match` or `catch` arm whose guard is false tries the next arm's
   pattern. It ran the next arm's body on a value of a different case,
   reading a string's address as an `Int`.
+
 - A `catch` arm's `raise` of a value typed later in the function, inside
   another `catch`'s operand, is handled by that outer `catch`; it was
   refused as "nothing in this expression raises" the type. A `catch` whose
   operand is only such a `raise` reaches each of its named arms: it reached
   the first and stopped with `Illegal instruction` for the rest.
+
 - `catch` arms that raise, and closures that join a rigid `'er` with
   another error row: see Breaking.
+
 - Arrays and strings built from bytes are correct in WebAssembly builds.
+
 - A WebAssembly library containing a loop, a `!` or a region links, and its
   region's finalizers run when the region ends.
+
 - `print` in a WebAssembly library returns to its caller. The text is not
   written anywhere: the module has no standard output.
+
 - `khora_live_count` and `khora_alloc_count` return a 64-bit integer on every
   target, as the generated C header declares them. In a WebAssembly library,
   `extern fn khora_live_count() -> Int;` returns instead of trapping.
+
 - A WebAssembly link whose runtime function signatures disagree with the
   compiler's fails, naming the function, instead of producing a module that
   traps when the function is called.
-- The WebAssembly runtime builds: `cargo build -p khora-rt --target
-  wasm32-unknown-unknown` succeeds.
-- Two tests are free of the race that failed them intermittently. The runtime's
-  `timeout` scope test asks for its own deadline by id instead of counting a
-  list other tests share, and the `timeout` over a nursery reads its three
-  finalizers only in a round where all three children registered theirs
-  before the deadline.
-- An `HttpClient::within(0)` call, or any with no deadline, that a server
-  holds past `default_answer_timeout` ends as `CallError::TimedOut(30000)`,
-  naming the limit that ended it; it was `CallError::Closed(nothing came
-  back)`. Its connect and TLS handshake are bounded by that limit too: an
-  https call to a server that accepted and never answered waited forever.
-- Building the musl runtime (`scripts/build-musl-runtime.sh`, which CI,
-  `package.sh` and the Alpine release builds use) does not depend on
-  musl.libc.org alone: when it fails or stalls, the same tarball comes from
-  Alpine's distfiles mirror, checked against the same SHA-256, and CI caches
-  it under that hash. An unreachable host is given up after 10 s, and one
-  that accepts and then sends less than 1 KB/s after 30 s, instead of
-  holding the build.
+
+- The WebAssembly runtime builds from source for `wasm32-unknown-unknown`;
+  it did not compile for that target.
+
 - The runtime's TLS library was rustls 0.23.43, which four advisories cover:
   TLS 1.3 handshake messages accepted across encryption levels
   (GHSA-2mjx-qc3c-rqvc), a forged ServerHello that leaves later handshakes
@@ -1017,6 +1135,204 @@ it will behave differently now.
   session secrets in `Debug` output (GHSA-c8m5-c952-6cm4), and unbounded
   Brotli certificate decompression (GHSA-h2v8-394m-p7vv, a feature the
   runtime does not enable). Programs link rustls 0.23.46.
+
+- A `khora test` or `khora bench` run whose executable was killed from
+  outside the process (by `SIGKILL`, for one) ended with a failed status and
+  nothing on either stream. One line on stderr names how it ended
+  (`` ended with signal: 9 (SIGKILL), which it could not report ``), and for
+  `khora test` in every `--format`.
+
+- On macOS, a program, test runner or bench runner reused from the build
+  cache could be killed at start with `SIGKILL` and nothing written, and so
+  could a toolchain run after `khora toolchain link` registered the same
+  version again: both copied over the executable already there, and macOS
+  kills a process whose signed executable was rewritten in place. Each writes
+  a new file beside it and renames it over the old one.
+
+### Changed
+
+- The packages in Khora's repository each declare a version of their own,
+  where they inherited the workspace's: `ai`, `otlp` and `postgres` are 0.2.0 and
+  `prometheus` and `plugin_host` 0.1.0, each released as the tag
+  `packages/<directory>/v<version>` and depended on with `version`. The
+  release that came with Khora 0.4.0 is tagged 0.1.0 for `ai`, `otlp` and
+  `postgres`.
+
+- These `std` items are previews (`pub unstable`), outside the compatibility
+  promise until they graduate:
+  - `std::net::http::Router`, and so every method of it: how a server is
+    built and served is what a package could equally offer, and its shape --
+    layers, `listen`, containment -- is the part most likely to change.
+  - `std::resilience`'s drivers `retry`, `retry_while`, `retry_counting`,
+    `repeat`, and `Tried`: how a retry is driven and what it reports back is
+    still being decided; `Schedule`, the policy, is not marked.
+  - `std::schema`'s `via`, `key` and `renamed`: two spellings of a wire key
+    and a conversion whose name goes out as JSON Schema's `format` are the
+    combinators whose shape is least settled.
+  - `std::core::timeout`, which takes milliseconds as an `Int` before `std`
+    has one duration type.
+  - `std::core::race`, `Select` and `Selected`: new ways to wait on several
+    things, whose shape follows from use not yet had.
+  - `std::core::contain` and `Trapped`: what a contained trap answers, and
+    the budget around it, are new.
+  - `Channel::claim` and `Claim`: an abandon-on-cancel receive, new.
+  - `std::core::Raised`: a failure held as a value, whose operations
+    (`context`, `forget`, `only`) are new. A `catch` arm or `attempt` still
+    produces one; only naming it, or calling one of its own methods, is
+    reported.
+  - `std::crypto`'s `Hex` and `Base64`: encodings whose home in `crypto` is
+    not settled. The hashes, `Hmac`, `constant_time_eq` and
+    `pbkdf2_sha256` are not marked.
+
+- `khora check`, and the language server, report a file's errors in the
+  order they appear in it, by line and then column, and one program prints
+  the same report on every run. A file's errors had come out grouped by the
+  pass that found them and, within a pass, in an order that changed from one
+  run to the next.
+
+- Compiler messages, `--help` pages and the C header `khora build --lib`
+  writes cite pages on khoralang.com, or nothing, and name no file in the
+  Khora repository. They cited design notes and setup notes by their path in
+  the repository, which an installed toolchain does not have.
+
+- A trap in a test's body fails that test, and `khora test` goes on with the
+  rest. A trapping test ended the whole run, and the tests after it neither
+  ran nor were reported. The test is reported `trapped`, with the trap's
+  sentence, the test's name and, in a debug build, the line it happened on
+  (`` khora: test `b` trapped: Int division by zero ``, then `` at
+  ./src/main.kh:12:18 ``, with no column on Windows); every finalizer it
+  registered runs and what it held is
+  released. The exit status is 1, as for a failed assertion. These traps do not
+  count against `KHORA_TRAP_BUDGET`, so a suite with any number of trapping
+  tests reports each one, and a `contain` a test writes itself counts against
+  a budget of that test's own, so one test's contained traps cannot end the run
+  in another. What `contain` cannot contain still ends the run with
+  the message naming the tests it did not reach: a trap in a finalizer, a trap
+  on a fiber the test spawned without a `contain` of its own, running out of
+  stack, and the runtime's own fatal errors.
+
+- An error that reaches `main` uncaught is named, and when its type has
+  `Show`, its value follows on a line of its own:
+  `` khora: `SocketError` reached the entry point and nothing handled it ``,
+  then `  value: SocketError::Denied(0.0.0.0:80)`. The value is whatever the
+  type's `Show` returns, so a `Show` that writes a secret out prints it; it
+  is one line, with control characters escaped, and cut at 4096 bytes. The
+  name is printed before the `Show` runs, so a `Show` that traps or never
+  returns still leaves it. A type with no `Show` is named alone, and a
+  failure with context prints its `show()` on the `failure:` line.
+
+- `HttpClient` calls have a deadline over the whole call: the lookup, the
+  connect, the TLS handshake, writing the request and reading the headers and
+  body. `HttpClient::within(millis)` and `HttpClient::bounded_within(limit,
+  millis)` choose it; `real()` and `bounded(..)` give thirty seconds
+  (`default_call_deadline()`), the same as the read limit. A call whose
+  connect and reads together take longer is cut off where each step's own
+  limit alone would have let it finish. Zero or less means no deadline over
+  the call: each read then waits up to `default_answer_timeout`, thirty
+  seconds, and the connect and the TLS handshake are bounded by that limit
+  too, so an https call to a server that accepts and never answers ends as
+  `CallError::TimedOut(30000)`.
+  With a deadline, the deadline alone bounds every read, so a
+  `within(60000)` call waits up to a minute for a slow first byte; the
+  thirty-second read limit applies to a call with no deadline.
+  A call that runs out is `CallError::TimedOut`, and whatever it had opened is
+  closed. A refused connection is `CallError::Unreachable`, with or without a
+  deadline.
+
+- A build compiles only what its entry points reach: `main`, the `test` or
+  `bench` blocks, and every `pub extern fn`, plus the `Show` of each error
+  type a `Raised` can carry, which describes it. A hello world compiles 2
+  functions instead of 1178, and the example query tool `khq` 694 instead of 1617. On a
+  debug build (medians of three, release compiler, same machine and load):
+
+  | | before | after |
+  | --- | --- | --- |
+  | hello world, clean | 8.69 s | 0.63 s |
+  | hello world, after a one-line edit | 8.50 s | 0.77 s |
+  | `khq`, clean | 15.20 s | 7.68 s |
+  | `khq`, after a one-line edit | 13.84 s | 7.81 s |
+
+  A function nothing reaches is still type-checked, and generates no code. So
+  an error only code generation reports is reported only for code something
+  reaches. A program whose only call to a generic function that calls itself
+  at an ever larger type (`grow(Option::Some(a), n - 1)` inside `grow<A>`)
+  is in a function nothing calls builds; it was refused
+  with "needs endlessly many specializations". The same holds for
+  `khora test` when no test reaches the call. No program that built before
+  is refused after.
+
+- `khora test` and `khora bench` reuse a cached test or bench runner when
+  nothing that goes into it has changed, keyed as `khora build` is: the
+  sources and `std`, the compiler, linker and runtime archive, the target,
+  the profile and debug information. A program, its test runner and its
+  bench runner are cached apart. One cached runner serves every `--filter`
+  and both `KHORA_FIBERS` backends. A second `khora test` of a two-test
+  package with nothing changed: 8.12 s before, 0.04 s after. `khora test
+  --no-cache` and `khora bench --no-cache` build without asking the cache,
+  as `khora build --no-cache` does.
+
+- A build with `KHORA_EMIT_LLVM` set compiles rather than being served from
+  the cache, and says so; a build served from the cache wrote no `.ll`.
+  Whether `KHORA_TIMINGS` is on is part of the cache key, so a timed build
+  after an untimed one compiles and prints its phases; it printed `reused`
+  and no timings.
+
+- Monomorphization resolves a call through a trait without copying the
+  program's impls for each call, and computes the impls' associated types
+  once per build rather than once per function. What it emits is unchanged:
+  the LLVM IR of the 3,700-line example query tool `khq` and of four other
+  programs is byte-identical, debug and release. On `khq` after a one-line
+  edit (debug build, release compiler, medians of five, same machine and
+  sitting) the monomorphize phase takes 0.02 s of a 7.1 s build, and a
+  generated program with 400 instantiations of one generic function
+  monomorphizes in 12 ms.
+
+- `packages/postgres` draws its SCRAM client nonce from the operating
+  system's cryptographic generator.
+
+- A trait written where a type goes -- `fn render_one(item: Show)`, or
+  `List<Show>` -- is one error at the trait's name, saying it is a trait and
+  giving the signature with a type parameter in its place:
+  `fn render_one<A: Show>(item: A)`. In a record field it gives the
+  declaration with a bounded parameter, `type Box<A: Show> = { item: A }`; as
+  a return type it says to name the type, because the caller would choose a
+  type parameter there. It was reported as ``Show` does not implement
+  `Show``, plus a mismatch at every caller, and `List<Show>` in a function
+  that did not call through it was accepted. Other functions in the file are
+  still checked in full.
+
+- A capability used in a function that has no `with` clause for it --
+  `clock.monotonic_millis()` -- is reported as a capability, with the
+  `with { clock: Clock }` and `clock: Clock` spellings and the import when the
+  effect is not in scope. In `main`, a `test` or a `bench`, which nothing
+  calls to supply one, it gives `with { clock: Clock::real() } { .. }`. It was
+  reported as ``cannot find `clock`; did you mean `Clock`?``. A label counts
+  as a capability when a `with` clause or a `row` anywhere in the program,
+  `std` included, gives it an effect, and no local or parameter with a close
+  name is in scope: `log` beside a local `logs` is still
+  ``did you mean `logs`?``.
+
+- A closure passed to a function that wants a different result is blamed for
+  its result, at its body, naming the function:
+  ``what the closure passed to `Region::defer` returns: expected `()`, found
+  `String` ``. Inside such a closure, a plain local argument of a call is
+  checked before the result the closure is expected to have, and keeps its
+  own type; in `Region::defer(r, fn () => Shared::update(state, ..))` the
+  error was ``expected `Shared<()>`, found `Shared<String>` `` on `state`. A
+  result somebody wrote, such as `let total: Int = first(names, 0)`, is
+  applied first, as before, so the mismatch is reported at `names`.
+
+- `discarded-result` advises `match` and `let _ =`, and offers `raise` in the
+  `Err` arm only when the error type can be raised. It advised marking the
+  call with `!`, which passes on what a call raises and leaves the `Result`
+  unread. On a call already marked with `!` it says so.
+
+- `khora new` writes `discarded-result = "deny"` into the new manifest's
+  `[lints]` table, except inside a workspace that shares its lints.
+
+- A method call on a value whose type was never imported adds no error of its
+  own: ``cannot be the receiver of `#Map::len` `` was printed once per call,
+  beside the one error about the unimported name.
 
 ### Added
 
@@ -1028,28 +1344,39 @@ it will behave differently now.
   function, method, type, trait, effect, constant, context or row. Only the
   standard library may write it, and only on an exported item: anywhere else
   it is an error naming why. `unstable` is otherwise an ordinary identifier.
+
 - The `preview-api` lint, default `warn`: a use of a `std` preview item --
   an import, a call, a value, a type, a case, a `Type::f`, or a method call on
   a marked method or on any method of a marked type -- is reported where it is
   written, naming the item and saying it may change in a minor release.
   `preview-api = "allow"` in `[lints]` silences it; nothing has to be switched
   on to use a preview. `std` is not told about its own.
+
 - `khora doc` puts a **Preview** badge and a sentence on the entry of every
   preview item, before its signature, and the editor's hover says the same
   under the signature.
-- `[permissions] listen` entries may name an address before the port:
+
+- `[permissions] listen`: the addresses and ports a program may listen on,
+  checked by `listen_on` and the `Router` functions that bind through it. An
+  entry is a port (`8080`), a range (`8000-8099`, starting at 1), `0` for a
+  port the operating system chooses, or `*`, alone or after an address:
   `127.0.0.1:8080`, `127.0.0.1:8000-8099`, `[::1]:*`, `[::]:9000`. An entry
-  with an address covers that address only, compared as an address, so
-  `[::1]` and `[0:0::1]` are one entry; binding `0.0.0.0` or `::` needs an
-  entry naming that wildcard or one with no address. A listener on `::`
-  takes IPv4 connections too only when IPv4 on every interface is granted
-  for that port as well (`0.0.0.0:P`, or an entry with no address); under
-  `[::]:P` alone it answers IPv6 only. An entry whose address is a name, not
-  written exactly as one, or IPv4-mapped (`[::ffff:127.0.0.1]`), is refused
-  when the manifest loads, naming it.
+  with no address covers every address; one with an address covers that
+  address only, compared as an address, so `[::1]` and `[0:0::1]` are one
+  entry. Binding `0.0.0.0` or `::` needs an entry naming that wildcard or
+  one with no address. A listener on `::` takes IPv4 connections too only
+  when IPv4 on every interface is granted for that port as well
+  (`0.0.0.0:P`, or an entry with no address); under `[::]:P` alone it
+  answers IPv6 only. Port 0 is granted by `0` or `*` and never by a specific
+  port or a range. An entry whose address is a name, not written exactly as
+  one, or IPv4-mapped (`[::ffff:127.0.0.1]`), and an entry that is none of
+  these shapes, is refused when the manifest loads, naming it.
+  `[workspace.policy] listen` caps which members may grant it.
+
 - `std::net::socket::local_port(handle)`, the port a listening or connected
   socket is bound to, for both families; the port the operating system
   chose for a `listen_on(address, 0)`.
+
 - `std::fs::real_path(path)`, where a path leads with its links followed and
   `.` and `..` resolved, as an absolute path, `with { reads: FsRead }`. The
   manifest's `[permissions.fs] read` decides whatever `FsRead` handler is
@@ -1082,11 +1409,14 @@ it will behave differently now.
   still refuses growth. The package being built and `std` are not recorded.
   It is least privilege against careless code, not a sandbox: the current
   time read for an HTTP response's `Date` header does not show here.
+
 - `khora approve <package>...` and `khora approve --all` record what
   dependencies reach, printing each item added and removed; at a workspace
   root they approve the members' dependencies.
+
 - `khora tree` prints the dependency tree with each package's source and
   reach, marking items the lockfile has not approved.
+
 - `khora test --format <human|json|junit>`. `human`, the default, is the
   line-per-test report.
   `json` writes one event per line: `run_started` (with every test's name),
@@ -1103,6 +1433,7 @@ it will behave differently now.
   what a test prints, from its own fiber or any it spawned, is captured into
   its own record, so it cannot break the report. The compiled test executable
   takes `--format json` too.
+
 - Sandboxed plugins, experimental. `khora build --plugin` (target
   `wasm32-khora-plugin`) builds a library as a WebAssembly module that a host
   loads with a grant per instance: directories it may read, an explicit map of
@@ -1111,11 +1442,11 @@ it will behave differently now.
   listing, the network and processes are not on the target. Only a plugin's
   `pub extern fn`s may make a capability; its other functions take one from
   their caller, and calling an export that makes one from inside the plugin
-  is refused too, under any name it is imported as. Only the package's own
+  is refused as well, under any name it is imported as. Only the package's own
   `pub extern fn`s are exported, not a dependency's.
   `KHORA_TARGET=plugin khora check` applies the same rules as the build.
   Only the standard library may declare a `khora_host_*`
-  function. The host is a Rust library (`packages/plugin-host/host`, wasmtime
+  function. The host is a Rust library (in the `plugin-host` package, wasmtime
   and cap-std) that refuses an import outside the plugin's world, checks
   every pointer a plugin passes against its memory, and turns a plugin's trap
   into an error rather than an abort. A plugin's tables are held to 10,000
@@ -1130,6 +1461,7 @@ it will behave differently now.
   and `std` do not depend on the host. Worker modules
   (`--target wasm32-unknown-unknown`) still import nothing. See
   `/docs/deployment/plugins`.
+
 - A Khora program hosts plugins, experimental, through the `plugin_host`
   package (`/docs/packages/plugin-host`): `load(bytes, grant)`,
   `call(plugin, export, args)`, `output` and `errors`, with every failure a
@@ -1163,6 +1495,7 @@ it will behave differently now.
   naming the Khora version and rustc that built it, which a hosting
   program names in its own `[build] link`; the toolchain does not carry
   it, and a program that hosts nothing links none of it.
+
 - Every release archive carries the WebAssembly runtime, in
   `targets/wasm32-unknown-unknown/`, so a released toolchain links
   `khora build --lib --target wasm32-unknown-unknown` with nothing set. It
@@ -1208,6 +1541,7 @@ it will behave differently now.
   instructions checking whether the call trapped, and one jump inside
   `Decimal::add`). A `Router` request costs about 1.3% more, on both
   backends.
+
 - `packages/prometheus`, a metrics package beside `otlp`: `Counter`,
   `Gauge` and `Histogram` with label names declared up front and values given
   per series (`counter.labels(["GET", "200"])!.inc()`), a `Registry` whose
@@ -1227,19 +1561,10 @@ it will behave differently now.
   keyword. No summaries, OpenMetrics, exemplars, push gateway or process
   metrics. Documented at `/docs/packages/prometheus/`.
 
-- `[permissions] listen`: the ports a program may listen on. An entry is a
-  port (`8080`), a range (`8000-8099`, starting at 1), `0` for a port the
-  operating system chooses, or `*`. A listening socket binds every IPv4
-  interface, so `listen_on(8080)` asks for `0.0.0.0:8080`, which `8080`
-  covers, and an entry naming an interface is refused. Port 0 is granted by
-  `0` or a `*` and never by a specific port or a range. An entry that is
-  none of these shapes is refused when the manifest loads, naming it and the
-  shapes that work. `[workspace.policy] listen` caps which members may grant
-  it. `khora_manifest::granted_listen` and `std::permissions::granted_listen`
-  are the two matchers, held to one table.
 - `std::net::http::HttpError` has a case `Denied(address)`, raised by
   `Router::listen`, `listen_quietly`, `listen_tls` and `bound` for an
   address `[permissions] listen` does not grant, before anything is bound.
+
 - The toolchain runs on Alpine: `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl` toolchains, each one statically linked
   executable that needs no C library, and `install.sh` chooses them on a
@@ -1255,10 +1580,12 @@ it will behave differently now.
   it. Each musl archive has a CycloneDX bill of materials naming the Alpine
   packages linked into it. `--target x86_64-unknown-linux-gnu` from Alpine
   is not supported.
+
 - A static musl executable is a static PIE (`ET_DYN`, started by `rcrt1.o`),
   so the kernel loads it at a random address, as it does a glibc build. This
   holds for `--target *-musl` from every Linux toolchain as well as for the
   default build on Alpine.
+
 - `for` walks a `Vector`, an `Array`, a `Map` and a `Dict`, as it walks a
   `List` and a `Range`, with the same `import std::core::{Iterator, Step}`.
   A `Vector` or `Array` yields its elements in index order; a `Dict` yields a
@@ -1278,9 +1605,11 @@ it will behave differently now.
   A type of your own with `impl Iterable` is walkable in every module that
   imports it, including from a dependency package. Loops over a `List`, a
   `Range` or any other `Iterator` compile to the same code as before.
+
 - `for x in e` where `e` is neither an `Iterator` nor an `Iterable` is refused
   at `e`, with a message naming the types that can be walked and the two
   traits that make a type walkable.
+
 - Integer literals in hexadecimal, binary and octal: `0xFF`, `0b1010`,
   `0o17`, with either case for the prefix and the digits and `_` anywhere
   after the prefix. They are typed as decimal literals are -- an `Int`, or the
@@ -1290,6 +1619,7 @@ it will behave differently now.
   and a prefix with no digits (`0x`) are errors at the literal. In `0x1d` the
   `d` is a digit: the `Decimal` suffix applies to decimal numerals only.
   `khora fmt` keeps the literal as written, and the VS Code grammar colors it.
+
 - `checked_add`, `checked_sub`, `checked_mul`, `checked_div` and `checked_neg`
   on `Int` and every fixed-width integer, and `checked_abs` on the signed
   ones, answering `None` exactly where the operator stops the program:
@@ -1300,15 +1630,18 @@ it will behave differently now.
   on a number from outside the program, where an absurd value is a request
   to refuse rather than a reason to stop a server. The operators and
   `Decimal::add` and its siblings trap as before.
+
 - `+`, `-`, `*` and prefix `-` on `Decimal`: `price * quantity + shipping`
   is `Decimal::add(Decimal::mul(price, quantity), shipping)`, with the same
   answer, scale and stop. Both operands are `Decimal`s; `price + 1` is
   refused and names `Decimal::of_int`. `a / b` is refused and names
   `Decimal::divide(a, b, scale, rounding)`, because a quotient needs a scale
   and a rounding. No program that compiled before means anything different.
+
 - `Array::to_list`: the elements, first to last, as a `List` -- a copy that
   can cross to another fiber, which the array cannot. The refusal of a
   captured `Array` names it.
+
 - `std::core::timeout(millis, body)` runs `body` on the calling fiber and
   answers `None` if `millis` milliseconds pass first. The body is canceled
   where it waits -- a sleep, a receive, a read, a connect, the children of a
@@ -1316,16 +1649,19 @@ it will behave differently now.
   answer needs no `Share`. Nested, the earlier deadline wins and each `None`
   is its own call's; a cancel of the whole fiber goes past every `timeout`
   and is never a `None`. A `millis` below 1 is `None` without running `body`.
+
 - `std::core::race(branches)` runs each `SharedFn` branch on a fiber of its
   own, answers with the first to finish, and cancels and waits for the rest.
   The first branch to finish decides the race, whether it answered or
   failed. `race([])` is a compile error, and a list that is empty at run time
   stops the program with a message.
+
 - `std::core::Select` waits for the first of several channels:
   `Select::new() |> Select::on(c, f) |> Select::within(millis) |> Select::wait()`
   answers `Selected::Got`, `Closed` once every channel is closed and drained,
   or `TimedOut`. One value from one channel per wait, fair when several are
   ready, canceled empty-handed as `receive` is, and receives only.
+
 - The `postgres` package speaks TLS. It sends `SSLRequest` and runs the TLS
   handshake on the same connection before the startup message, checking the
   certificate chain and that the certificate names the host. A server that
@@ -1346,6 +1682,7 @@ it will behave differently now.
   callers with the first three at once rather than retrying them on its
   fast schedule. `SCRAM-SHA-256-PLUS` and client certificates are not
   offered.
+
 - `std::net::tls::upgrade(client, socket, host)` and `upgrade_by(.., deadline)`
   run a client handshake on a socket already open, for a protocol that agrees
   to TLS in the clear first (PostgreSQL's `SSLRequest`, `STARTTLS`). They
@@ -1356,9 +1693,11 @@ it will behave differently now.
   (`Failed`, `RanOut`, `Untrusted`, `WrongName`).
   `std::net::tls::receive_now` reads what has arrived on a session without
   waiting, and `std::net::tls::transmit_bytes` writes an `Array<U8>`.
+
 - `std::net::socket::expired(handle)` and `std::net::tls::expired(connection)`
   say whether a connection's deadline is what ended a read or write on it,
   rather than the peer.
+
 - `std::net::socket::connect_by(host, port, deadline)` and
   `std::net::tls::connect_by(client, host, port, deadline)`, which give up
   once `clock.monotonic_millis()` reaches `deadline` and raise `TimedOut`
@@ -1366,9 +1705,11 @@ it will behave differently now.
   `std::net::socket::set_deadline` and `std::net::tls::set_deadline`, which
   hold every later read and write on a connection to one instant, beside the
   per-read limit `set_receive_timeout` sets.
+
 - **`aarch64-unknown-linux-gnu`** is a supported toolchain: built, released
   and tested on GitHub's `ubuntu-24.04-arm` runner, needing glibc 2.39 like
   the x86-64 one. `install.sh` on an arm64 Linux machine installs it.
+
 - **Static executables**: `khora build --target x86_64-unknown-linux-musl`
   (or `aarch64-unknown-linux-musl`) links the program, the runtime and musl
   into one statically linked file that runs on Alpine and in a `scratch`
@@ -1378,13 +1719,14 @@ it will behave differently now.
   is about 9 MB static, against about 10 MB dynamic. Native libraries in
   `[build] link` come from `[build] link-search` only, never the machine's
   glibc-built ones; `m`, `pthread`, `dl`, `rt` and `util` are musl's `libc.a`.
+
 - A runtime archive built for one target is refused, by name, in a build for
   another (a stale `KHORA_RT_LIB`), instead of linking a program that mixes
   two C libraries.
+
 - `khora build --target <triple>`, which sets `KHORA_TARGET` for the build. A
   bare family name (`linux`) is refused rather than meaning the host.
-- `scripts/build-musl-runtime.sh <triple>` builds the runtime for a musl
-  target from a source checkout.
+
 - `Raised<'er>`, a failure held as a value: one error of one of the types in
   the row `'er`, which knows which. `attempt`, and a `catch` binding over
   more than one type, give one. `Raised::type_name`, `describe` and `show`
@@ -1393,18 +1735,22 @@ it will behave differently now.
   matches it by type and variant. A function that raises `A + B` can be
   passed to `attempt`, `retry` and `retry_while`. One allocation per failure
   bound this way; a `catch` that names its cases allocates nothing.
+
 - `Raised::context(f, note)` adds a note to a failure without changing what
   a `catch` sees. The note goes with the failure through `raise`, `retry`,
   cancellation and fiber joins, and `show` prints it first. A program that
   attaches no context runs the same failure paths it would without it.
+
 - `Raised::forget` turns any `Raised` into a `Raised<Opaque>`, one type for
   failures from many places. The error keeps its type, and a `catch` over
   `Opaque` matches it by that type beside a `_` or binding arm. `Opaque`
   exists only inside a `Raised`.
+
 - A `Raised` stays on the fiber that caught it: a `Handoff`, `Channel`,
   spawn capture or spawned body's error holding one is refused when the
   program is checked, naming the field that holds it. Send its text
   (`show()`) or its error (`Raised::only`) instead.
+
 - A failure with context that reaches the entry point prints it after the
   type's name: `failure: processing batch 3: ShipError::Embargo(XX)`.
 
@@ -1416,6 +1762,7 @@ it will behave differently now.
   SIGTERM. Over 200 cancels at jittered moments and 1,000 cancels delivered
   right after the take, on both fiber backends, it lost no job where the plain
   `receive` loop lost almost every one.
+
 - `Channel::offer(value)`, a send that never waits: it answers `false` when
   the channel is full or closed. It is what an abandon handler requeues with,
   because a handler runs as cleanup and a waiting send there waits forever.
@@ -1429,22 +1776,17 @@ it will behave differently now.
   `SecureRandom`, a capability whose `real()` handler reads the operating
   system's cryptographic generator. Not available when compiling for
   WebAssembly.
-- Cookbook: "Sign and verify a webhook", which signs a timestamp with the body
-  and refuses deliveries more than five minutes old.
+
 - `std::net::tls::TlsError` derives `Show` and `Eq`, as `SocketError` does:
   `"${e}"` prints a case such as `TlsError::Unreachable(example.com)`, and
   `==` compares two errors, case and contents.
-- `scripts/cfg-callers.py`, run by `scripts/baseline.sh`, reports a test
-  helper whose `#[cfg(..)]` admits a configuration none of its callers'
-  does: dead code there, and a `clippy -D warnings` failure on the runner
-  that builds it. It reports the two that reached CI, a Linux-only helper
-  with x86-64-or-musl callers and an ungated constant with an `llvm`-only
-  caller.
+
 - `Router::serving_at_most(n)` sets how many connections `Router::listen`,
   `listen_quietly` and `listen_tls` serve at once; 256 when it is not called.
   A connection past the limit waits in the listening socket's queue until one
   ends. A literal below 1 is a compile error, and a computed one stops the
   program at status 134 with a message naming the value.
+
 - `Response::streamed(status, headers, producer)`: a response whose body a
   producer writes while the client reads it, through a `BodyWriter`. An
   HTTP/1.1 client is sent `Transfer-Encoding: chunked`, a chunk per write; an
@@ -1455,10 +1797,12 @@ it will behave differently now.
   that has gone raises `StreamError::Closed`, a server stopping cancels the
   producer where it waits, and either way its `Region::defer`s run.
   `StreamError::Abandoned`, or a trap, ends the body without its last chunk.
+
 - `Sse`, server-sent events over a streamed response: `Sse::response`,
   `Sse::event`, `Sse::event_with_id`, `Sse::comment` and `Sse::text`. Each
   line of an event's data is a `data:` line of its own, and a line break in
   a name or an id is left out.
+
 - Versions for git dependencies. `colors = { git = "...", version = "1.2" }`
   resolves against the repository's tags: `v1.2.3` for a package at the
   repository root, `<subdir>/v1.2.3` for one in a subdirectory
@@ -1477,23 +1821,28 @@ it will behave differently now.
   fresh machine; otherwise the locked versions are floors. A tag
   that moved since it was locked stops the resolution, naming both commits;
   a tag whose commit's manifest names another version is refused.
+
 - `khora update [<dependency>...]` raises each `version` requirement in
   `khora.toml` to the newest release on its line and resolves again; a newer
   release on another line is named and not taken. Naming a dependency of a
   dependency adds a requirement for it. A `rev` that names a branch moves to
-  the branch's head; one naming a tag that now names another commit than
+  the branch's head; one naming a tag that names another commit than
   the lockfile recorded stops the update, naming both commits. A dependency
   already in `khora.lock` whose new version
   reaches more than was approved is refused until `khora approve`, and the
   refusal names the command.
+
 - `khora install <url> --version <requirement>` writes a `version`
   requirement.
+
 - `--offline` (or `KHORA_OFFLINE=1`) resolves without the network: tags from
   the listings an earlier resolution kept under `KHORA_HOME`, commits from
   the package store, found through an index of the commits it holds. A
   repository that cannot be reached without `--offline` has its last listing
   used, with a warning.
+
 - `khora tree` and `khora why` show the version a requirement selected.
+
 - `khora search <words>` finds packages in the package index by name,
   keyword or description, a name match first, and prints the `khora install`
   line for each; `--versions` adds each package's newest release, and
@@ -1528,201 +1877,6 @@ it will behave differently now.
   `search`; the refusal names the pin.
 - `khora doc` lists a module's public `row` declarations, under "Rows".
 
-### Fixed
-
-- The cookbook's "Take work off a queue safely" example could lose jobs: it
-  bumped a counter with `Shared::update` between the receive and registering
-  the job, and `Shared::update` is a cancellation point. The page is written
-  around `Channel::claim`, and its hand-written pattern registers the job with
-  nothing in between; both are tested over 200 canceled rounds.
-- A `khora test` or `khora bench` run whose executable was killed from
-  outside the process (by `SIGKILL`, for one) ended with a failed status and
-  nothing on either stream. One line on stderr names how it ended
-  (`` ended with signal: 9 (SIGKILL), which it could not report ``), and for
-  `khora test` in every `--format`.
-- On macOS, a program, test runner or bench runner reused from the build
-  cache could be killed at start with `SIGKILL` and nothing written, and so
-  could a toolchain run after `khora toolchain link` registered the same
-  version again: both copied over the executable already there, and macOS
-  kills a process whose signed executable was rewritten in place. Each writes
-  a new file beside it and renames it over the old one.
-
-### Changed
-
-- The packages in Khora's repository each declare a version of their own,
-  where they inherited the workspace's: `ai`, `otlp` and `postgres` are 0.2.0 and
-  `prometheus` and `plugin_host` 0.1.0, each released as the tag
-  `packages/<directory>/v<version>` and depended on with `version`. The
-  release that came with Khora 0.4.0 is tagged 0.1.0 for `ai`, `otlp` and
-  `postgres`.
-- These `std` items are previews (`pub unstable`), outside the compatibility
-  promise until they graduate:
-  - `std::net::http::Router`, and so every method of it: how a server is
-    built and served is what a package could equally offer, and its shape --
-    layers, `listen`, containment -- is the part most likely to change.
-  - `std::resilience`'s drivers `retry`, `retry_while`, `retry_counting`,
-    `repeat`, and `Tried`: how a retry is driven and what it reports back is
-    still being decided; `Schedule`, the policy, is not marked.
-  - `std::schema`'s `via`, `key` and `renamed`: two spellings of a wire key
-    and a conversion whose name goes out as JSON Schema's `format` are the
-    combinators whose shape is least settled.
-  - `std::core::timeout`, which takes milliseconds as an `Int` before `std`
-    has one duration type.
-  - `std::core::race`, `Select` and `Selected`: new ways to wait on several
-    things, whose shape follows from use not yet had.
-  - `std::core::contain` and `Trapped`: what a contained trap answers, and
-    the budget around it, are new.
-  - `Channel::claim` and `Claim`: an abandon-on-cancel receive, new.
-  - `std::core::Raised`: a failure held as a value, whose operations
-    (`context`, `forget`, `only`) are new. A `catch` arm or `attempt` still
-    produces one; only naming it, or calling one of its own methods, is
-    reported.
-  - `std::crypto`'s `Hex` and `Base64`: encodings whose home in `crypto` is
-    not settled. The hashes, `Hmac`, `constant_time_eq` and
-    `pbkdf2_sha256` are not marked.
-- `khora check`, and the language server, report a file's errors in the
-  order they appear in it, by line and then column, and one program prints
-  the same report on every run. A file's errors had come out grouped by the
-  pass that found them and, within a pass, in an order that changed from one
-  run to the next.
-- Compiler messages, `--help` pages and the C header `khora build --lib`
-  writes cite pages on khoralang.com, or nothing, and name no file in the
-  Khora repository. They cited design notes and setup notes by their path in
-  the repository, which an installed toolchain does not have.
-- A trap in a test's body fails that test, and `khora test` goes on with the
-  rest. A trapping test ended the whole run, and the tests after it neither
-  ran nor were reported. The test is reported `trapped`, with the trap's
-  sentence, the test's name and, in a debug build, the line it happened on
-  (`` khora: test `b` trapped: Int division by zero ``, then `` at
-  ./src/main.kh:12:18 ``, with no column on Windows); every finalizer it
-  registered runs and what it held is
-  released. The exit status is 1, as for a failed assertion. These traps do not
-  count against `KHORA_TRAP_BUDGET`, so a suite with any number of trapping
-  tests reports each one, and a `contain` a test writes itself counts against
-  a budget of that test's own, so one test's contained traps cannot end the run
-  in another. What `contain` cannot contain still ends the run with
-  the message naming the tests it did not reach: a trap in a finalizer, a trap
-  on a fiber the test spawned without a `contain` of its own, running out of
-  stack, and the runtime's own fatal errors.
-- An error that reaches `main` uncaught is named, and when its type has
-  `Show`, its value follows on a line of its own:
-  `` khora: `SocketError` reached the entry point and nothing handled it ``,
-  then `  value: SocketError::Denied(0.0.0.0:80)`. The value is whatever the
-  type's `Show` returns, so a `Show` that writes a secret out prints it; it
-  is one line, with control characters escaped, and cut at 4096 bytes. The
-  name is printed before the `Show` runs, so a `Show` that traps or never
-  returns still leaves it. A type with no `Show` is named alone, and a
-  failure with context prints its `show()` on the `failure:` line.
-- `HttpClient` calls have a deadline over the whole call: the lookup, the
-  connect, the TLS handshake, writing the request and reading the headers and
-  body. `HttpClient::within(millis)` and `HttpClient::bounded_within(limit,
-  millis)` choose it; `real()` and `bounded(..)` give thirty seconds
-  (`default_call_deadline()`), the same as the read limit. A call whose
-  connect and reads together take longer is cut off where each step's own
-  limit alone would have let it finish. Zero or less means none.
-  With a deadline, the deadline alone bounds every read, so a
-  `within(60000)` call waits up to a minute for a slow first byte; the
-  thirty-second read limit applies to a call with no deadline.
-  A call that runs out is `CallError::TimedOut`, and whatever it had opened is
-  closed. A refused connection is `CallError::Unreachable`, with or without a
-  deadline.
-- `connect_to` and `std::net::tls::connect` are cancellation points, and
-  every address a name resolves to is tried in order.
-- A build compiles only what its entry points reach: `main`, the `test` or
-  `bench` blocks, and every `pub extern fn`, plus the `Show` of each error
-  type a `Raised` can carry, which describes it. A hello world compiles 2
-  functions instead of 1178, and `examples/khq` 694 instead of 1617. On a
-  debug build (medians of three, release compiler, same machine and load):
-
-  | | before | after |
-  | --- | --- | --- |
-  | hello world, clean | 8.69 s | 0.63 s |
-  | hello world, after a one-line edit | 8.50 s | 0.77 s |
-  | `examples/khq`, clean | 15.20 s | 7.68 s |
-  | `examples/khq`, after a one-line edit | 13.84 s | 7.81 s |
-
-  A function nothing reaches is still type-checked, and generates no code. So
-  an error only code generation reports is reported only for code something
-  reaches. A program whose only call to a generic function that calls itself
-  at an ever larger type (`grow(Option::Some(a), n - 1)` inside `grow<A>`)
-  is in a function nothing calls builds; before this change it was refused
-  with "needs endlessly many specializations". The same holds for
-  `khora test` when no test reaches the call. No program that built before
-  is refused after.
-- `khora test` and `khora bench` reuse a cached test or bench runner when
-  nothing that goes into it has changed, keyed as `khora build` is: the
-  sources and `std`, the compiler, linker and runtime archive, the target,
-  the profile and debug information. A program, its test runner and its
-  bench runner are cached apart. One cached runner serves every `--filter`
-  and both `KHORA_FIBERS` backends. A second `khora test` of a two-test
-  package with nothing changed: 8.12 s before, 0.04 s after. `khora test
-  --no-cache` and `khora bench --no-cache` build without asking the cache,
-  as `khora build --no-cache` does.
-- A build with `KHORA_EMIT_LLVM` set compiles rather than being served from
-  the cache, and says so; a build served from the cache wrote no `.ll`.
-  Whether `KHORA_TIMINGS` is on is part of the cache key, so a timed build
-  after an untimed one compiles and prints its phases; it printed `reused`
-  and no timings.
-- Monomorphization resolves a call through a trait without copying the
-  program's impls for each call, and computes the impls' associated types
-  once per build rather than once per function. What it emits is unchanged:
-  the LLVM IR of the 3,700-line example query tool `khq` and of four other
-  programs is byte-identical, debug and release. On `khq` after a one-line
-  edit (debug build, release compiler, medians of five, same machine and
-  sitting) the monomorphize phase went from 4.13 s to 0.02 s, and the build
-  from 10.4 s to 7.1 s. A generated program with 400 instantiations of one
-  generic function monomorphizes in 12 ms; it took 756 ms, about 1.9 ms more
-  for each instantiation.
-- `packages/postgres` draws its SCRAM client nonce from the operating
-  system's cryptographic generator.
-- A trait written where a type goes -- `fn render_one(item: Show)`, or
-  `List<Show>` -- is one error at the trait's name, saying it is a trait and
-  giving the signature with a type parameter in its place:
-  `fn render_one<A: Show>(item: A)`. In a record field it gives the
-  declaration with a bounded parameter, `type Box<A: Show> = { item: A }`; as
-  a return type it says to name the type, because the caller would choose a
-  type parameter there. It was reported as ``Show` does not implement
-  `Show``, plus a mismatch at every caller, and `List<Show>` in a function
-  that did not call through it was accepted. Other functions in the file are
-  still checked in full.
-- A capability used in a function that has no `with` clause for it --
-  `clock.monotonic_millis()` -- is reported as a capability, with the
-  `with { clock: Clock }` and `clock: Clock` spellings and the import when the
-  effect is not in scope. In `main`, a `test` or a `bench`, which nothing
-  calls to supply one, it gives `with { clock: Clock::real() } { .. }`. It was
-  reported as ``cannot find `clock`; did you mean `Clock`?``. A label counts
-  as a capability when a `with` clause or a `row` anywhere in the program,
-  `std` included, gives it an effect, and no local or parameter with a close
-  name is in scope: `log` beside a local `logs` is still
-  ``did you mean `logs`?``.
-- A closure passed to a function that wants a different result is blamed for
-  its result, at its body, naming the function:
-  ``what the closure passed to `Region::defer` returns: expected `()`, found
-  `String` ``. Inside such a closure, a plain local argument of a call is
-  checked before the result the closure is expected to have, and keeps its
-  own type; in `Region::defer(r, fn () => Shared::update(state, ..))` the
-  error was ``expected `Shared<()>`, found `Shared<String>` `` on `state`. A
-  result somebody wrote, such as `let total: Int = first(names, 0)`, is
-  applied first, as before, so the mismatch is reported at `names`.
-- `discarded-result` advises `match` and `let _ =`, and offers `raise` in the
-  `Err` arm only when the error type can be raised. It advised marking the
-  call with `!`, which passes on what a call raises and leaves the `Result`
-  unread. On a call already marked with `!` it says so.
-- `khora new` writes `discarded-result = "deny"` into the new manifest's
-  `[lints]` table, except inside a workspace that shares its lints.
-- A method call on a value whose type was never imported adds no error of its
-  own: ``cannot be the receiver of `#Map::len` `` was printed once per call,
-  beside the one error about the unimported name.
-- `CallError::TimedOut(millis)` shows as the case followed by what ran out
-  and what sets it: ``CallError::TimedOut(200): no answer within 200 ms.
-  That is the call's deadline, or, for a client with no deadline
-  (`HttpClient::within(0)`), the limit on silence between reads;
-  `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets
-  the deadline``. At 30000 it adds that 30000 ms is the default deadline
-  `HttpClient::real()` and `HttpClient::bounded` give, and what
-  `default_answer_timeout` returns. Every other `CallError` case shows as
-  before.
-
 ### Documentation
 
 - The website lists every package in the package index at `/packages`, one
@@ -1731,12 +1885,38 @@ it will behave differently now.
   A new reference page, "Publishing a package", covers releases as tags,
   every check `khora publish` makes and the API comparison; "Modules and
   packages" gains "Finding packages".
+
+- The lexical-structure reference says what a backtick literal that starts
+  on its opening line keeps: its indentation, but not a closing line of its
+  own. It said nothing was removed in that form.
+
+- Documentation examples that did not compile: a `handler for Clock` written
+  with a `now` operation `Clock` does not have (Reference: capabilities,
+  effects, expressions), a `Fiber::join` caught on `DbError` cases that do not
+  exist (Reference: concurrency), `extern fn strlen(ptr: Ptr) -> U64`, which
+  disagrees with the `strlen` `std` declares (Reference: declarations, lexical
+  structure), `Fiber::wait` and `nursery` calls written without their `!`,
+  `String::length` in `fold_lines`'s example (it is `byte_length`), and the
+  TLS and `serve_forever` examples in `std::net::http`, which left out the
+  capabilities and errors their calls need.
+
+- The cookbook's "Take work off a queue safely" example could lose jobs: it
+  bumped a counter with `Shared::update` between the receive and registering
+  the job, and `Shared::update` is a cancellation point. The page is written
+  around `Channel::claim`, and its hand-written pattern registers the job with
+  nothing in between; both are tested over 200 canceled rounds.
+
+- Cookbook: "Sign and verify a webhook", which signs a timestamp with the body
+  and refuses deliveries more than five minutes old.
+
 - `HttpClient::real`, the retrying cookbook page and the error a timed-out
   call shows each state that `HttpClient::real()` gives a call thirty
   seconds and that `HttpClient::within(millis)` sets another deadline.
+
 - Known limitations has a section on name lookups: how many run at once, what
   a resolver that does not answer costs, `KHORA_LOOKUP_THREADS`, and that an
   asynchronous resolver is planned with no version promised.
+
 - Capabilities has a section, "What the permission table is, and what it is
   not": the table limits a program you trust and is not a sandbox for
   untrusted code. Grants are per program, a dependency's own table is not
@@ -1744,25 +1924,22 @@ it will behave differently now.
   time, and `extern fn` is the door out, governed by the `extern` key. For
   untrusted code it points at a separate process or a container. The manifest
   reference links to it.
+
 - Known limitations lists what the permission model leaves open, the race
   between following a symbolic link and opening it included, a grant that
   names a link and moves with it, and hard links, which are not followed.
+
 - `std::permissions::granted` says that a `..` path is refused unless a grant
   is a bare `**`, which it was always matched under.
-- A page under `website/content/versions/<id>/` links repository files at
-  the tag it was cut from, not at `main`, so a reader of a past release's
-  documentation lands on the file that release published. 131 links in
-  `v0.1`-`v0.4` were pinned this way; links that mean a living document --
-  the changelog, the contributing guide, the `curl | sh` installer -- stay
-  on `main`, since a reader following one of those wants today's, not the
-  tag's. `scripts/cut-docs.sh` rewrites the links when it cuts a version,
-  from a directory other than the repository root too, and refuses to cut a
-  pre-release candidate; `scripts/check-released-docs.sh` refuses a
-  main-pointing repository link in a cut tree outside that exception
-  (`blob`, `tree`, `raw`, `edit`, `commits`, `blame`, `HEAD`,
-  `refs/heads/main`, and `raw.githubusercontent.com`, in `.md` and `.mdx`
-  pages), a `cutFrom` naming a pre-release tag, and a pinned link to a path
-  the tag doesn't have.
+
+- The documentation of a past release links the repository's files at the
+  tag it was cut from, not at `main`, so a reader of a past release's
+  documentation lands on the file that release published: 131 links in the
+  0.1 to 0.4 documentation. Links that mean a living document -- the
+  changelog, the contributing guide, the `curl | sh` installer -- stay on
+  `main`, since a reader following one of those wants today's, not the
+  tag's.
+
 - The 0.1, 0.2 and 0.3 documentation showed the `postgres` dependency at
   `rev = "main"` and `khora install` with no `--rev`, which follows a branch
   that moves ahead of the reader's compiler. Each version's pages name its
@@ -1771,30 +1948,38 @@ it will behave differently now.
   The packages page of the 0.4 and current documentation advised pinning a
   tag and then showed `khora install` without one, which writes
   `rev = "main"`; it shows `khora install <url> --rev <tag> --subdir <dir>`.
+
 - The systemd unit on the Linux deployment page sets `SuccessExitStatus=130`.
   The page said systemd reported a stop by `SIGTERM` as clean; a Khora
   program stopped that way exits 130, which systemd records as a failure
   without that line.
-- The deployment pages say that a cancellation ends a `connect_to` wherever it
-  is waiting. They listed a fiber in a blocking `connect_to` as one that only
-  stopped once the connect gave up.
-- The installation, getting started and package pages describe 0.4.0 as the
-  released version and a release candidate in general terms. They told the
-  reader to wait for 0.4.0 and its candidate to be published.
+
 - The overview says the HTTP server is second on memory in the performance
   comparison, behind the Rust control. It said first.
+
 - The fiber internals page and `KHORA_FIBERS` say that the two fiber
   backends answer alike under cancellation and differ in scheduling. They
   said a sleeping fiber ignored a cancellation under threads, and that a
   program could not tell the backends apart.
-- The work-queue recipe says that a trap taken by `contain`, including one in
-  a `Router` handler, runs the claim's abandon handler. It said every trap
-  ended the process without cleanup.
+
 - The 0.4 documentation carries the corrections above that are true of 0.4.0:
-  the systemd unit, the memory ranking, the fiber backends under cancellation
-  and the release-candidate wording.
+  the systemd unit, the memory ranking, the fiber backends under
+  cancellation, and how the installation pages describe a release candidate.
+
+- The documentation site serves `/llms.txt`, an index for AI agents, and
+  `/llms-full.txt`, the whole documentation in one file, for the current
+  release and for each version under `/docs/<version>/`; each page's
+  Markdown source is served beside it.
+
+- The security policy names the supported series (the latest release, with
+  fixes on `main`), a 7-day acknowledgment and 14-day triage, GitHub's
+  private vulnerability reporting as the channel, and that the permission
+  table is a program limiting itself rather than a sandbox. It said Khora
+  had not had a release.
+
 - Traits and lexical structure say what an operator and a `${..}` hole call in
   a module that declares its own `Eq`, `Ord`, `Show` or `Hash`.
+
 - Known limitations says that a dependency's `extern fn`s and recorded reach
   are reviewed with `khora approve`; the FFI reference says what a static musl
   build for another architecture links and that a dynamically linked cross
@@ -1802,10 +1987,7 @@ it will behave differently now.
   needs no C library; the compatibility page says what measuring the
   scheduler on Linux found, and drops a count of `unsafe` blocks that had gone
   stale.
-- Supported targets says that a Khora program hosts plugins through the
-  `plugin_host` package; it said a host could not be linked into a Khora
-  program. Known limitations counts five first-party packages, `plugin_host`
-  among them; it said four.
+
 - The cookbook has a page on streaming a response: `Response::streamed`,
   server-sent events with `Sse`, when a producer stops, what each open stream
   costs against the connection limit, and testing a producer without a
@@ -1819,15 +2001,15 @@ it will behave differently now.
   (GHSA-6j4f-fj2g-mc7p, GHSA-qhr7-859c-m2p7, GHSA-q2hr-2g5m-vwhr); the
   patterns it expands are the extension's own. It bundles 2.1.8.
 
-### Editor
-
 - The language server, started with no folder, refuses in a file that
   calls itself `std::..` what `khora check` refuses there: a bodiless
   `attempt` is reported. It reported nothing, because with no folder a file
   was taken for the standard library's by its `module` line.
+
 - The VS Code grammar colors `unstable` as a keyword between `pub` and a
   declaration's keyword, and nowhere else: a variable named `unstable` is
   an ordinary name.
+
 - Completion after `value.` and after `Type::` offers the methods of that
   type, not of another type of the same name; after `AEntry::`, for
   `import a::{Entry as AEntry}`, it offers `a::Entry`'s. A method only a

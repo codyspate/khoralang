@@ -8,7 +8,7 @@ A Khora package has a `khora.toml` manifest and source files, conventionally und
 
 If `khora --version` does not work yet, start with [Installation](/docs/getting-started/installation/).
 `khora new` pins whichever compiler ran it, so a project made with a release
-candidate keeps the candidate's full version (`0.4.0-rc.2`), and a dependency
+candidate keeps the candidate's full version (`0.5.0-rc.1`), and a dependency
 from the Khora repository is pinned to the same release's tag.
 
 ## Package structure
@@ -58,7 +58,7 @@ version = "0.1.0"
 
 # Which Khora builds this project. Required.
 [toolchain]
-version = "0.4.0"
+version = "0.5.0"
 
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
 [lints]

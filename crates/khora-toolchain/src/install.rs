@@ -209,6 +209,21 @@ fn newest_toolchain(body: &str, stable_only: bool) -> Option<String> {
     None
 }
 
+/// Whether release `a` comes after release `b`, by version number.
+///
+/// `MAJOR.MINOR.PATCH`, then a candidate before its release: `0.5.0-rc.2`
+/// after `0.5.0-rc.1`, `0.5.0` after both. The ordering is semver's, from
+/// [`khora_manifest::Version`] -- the same one `[toolchain] version = "latest"`
+/// picks by -- so build metadata (`+local`) is read and ignored, and candidate
+/// parts compare numerically where both are numbers. One leading `v` is
+/// allowed, as a tag spells it. `None` when either is not a version this can
+/// read, so the caller decides what an unreadable one means rather than this
+/// guessing.
+pub fn is_newer(a: &str, b: &str) -> Option<bool> {
+    let parse = |v: &str| khora_manifest::Version::parse(v.strip_prefix('v').unwrap_or(v)).ok();
+    Some(parse(a)? > parse(b)?)
+}
+
 /// Downloads, verifies and unpacks a release into `<home>/toolchains/<version>`.
 ///
 /// Returns the executable. Reinstalling a version replaces it rather than
@@ -569,6 +584,28 @@ fn make_executable(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **An update never goes backwards**: the order `toolchain update` checks
+    /// before replacing what you have. `0.5.0` over `0.4.0` was the case that
+    /// went wrong -- a build newer than every published release.
+    #[test]
+    fn versions_order_by_number_then_candidate_before_release() {
+        assert_eq!(is_newer("0.5.0", "0.4.0"), Some(true));
+        assert_eq!(is_newer("0.4.0", "0.5.0"), Some(false));
+        assert_eq!(is_newer("0.10.0", "0.9.0"), Some(true), "by number, not as text");
+        assert_eq!(is_newer("0.5.0", "0.5.0-rc.1"), Some(true), "a release follows its candidates");
+        assert_eq!(is_newer("0.5.0-rc.1", "0.5.0"), Some(false));
+        assert_eq!(is_newer("0.5.0-rc.10", "0.5.0-rc.2"), Some(true), "candidates by number");
+        assert_eq!(is_newer("0.5.0-rc.1", "0.4.0"), Some(true));
+        assert_eq!(is_newer("v0.5.0", "0.5.0"), Some(false), "the same, spelled with a v");
+        assert_eq!(is_newer("0.5.0-rc.1", "0.5.0-beta.2"), Some(true), "candidates by name");
+        assert_eq!(is_newer("0.5.0-rc.1", "0.5.0-rc"), Some(true), "more parts follow fewer");
+        assert_eq!(is_newer("0.5.0-rc.1", "0.5.0-1"), Some(true), "a name follows a number");
+        assert_eq!(is_newer("0.5.0+local", "0.4.0"), Some(true), "build metadata is read");
+        assert_eq!(is_newer("0.5.0-rc.1+local", "0.5.0-rc.1"), Some(false), "and ignored");
+        assert_eq!(is_newer("0.5", "0.4.0"), None, "not a version this reads");
+        assert_eq!(is_newer("dev", "0.4.0"), None);
+    }
 
     /// `KHORA_HOME` is process-wide, so the tests that set it take turns.
     ///

@@ -298,11 +298,15 @@ fn install_asks_for_the_newest_release_or_what_it_is_told() {
 /// spelling still reaches it, with a note naming the new one. `curl` is kept
 /// off the path, so on Unix the update stops at asking GitHub; Windows finds
 /// `curl.exe` in System32 whatever `PATH` says, and there the update gets an
-/// answer. Either is the toolchain's update speaking: the test proves which
+/// answer -- that this build is the newest, or newer than anything published,
+/// and never a download of an older one. Either is the toolchain's update
+/// speaking: the test proves which
 /// command ran, not that a download works.
 #[test]
 fn the_old_update_spelling_still_updates_the_toolchain_and_says_where_it_went() {
-    let toolchain_spoke = |out: &str| out.contains("GitHub") || out.contains("is the newest release");
+    let toolchain_spoke = |out: &str| {
+        out.contains("GitHub") || out.contains("is the newest release") || out.contains("nothing to update")
+    };
     let tmp = tempfile::tempdir().expect("a temporary directory");
     let empty = tmp.path().join("no-tools");
     std::fs::create_dir_all(&empty).expect("a directory");
@@ -319,6 +323,7 @@ fn the_old_update_spelling_still_updates_the_toolchain_and_says_where_it_went() 
     let old = run(&["update", "--pre"]);
     assert!(old.contains("the toolchain's own update is `khora toolchain update --pre`"), "{old}");
     assert!(toolchain_spoke(&old), "the toolchain's update ran:\n{old}");
+    assert!(!old.contains("downloading"), "an update never installs an older release:\n{old}");
 
     let outside = run(&["update"]);
     assert!(outside.contains("`khora toolchain update`"), "outside a project, the old meaning:\n{outside}");
@@ -326,4 +331,67 @@ fn the_old_update_spelling_still_updates_the_toolchain_and_says_where_it_went() 
     let new = run(&["toolchain", "update"]);
     assert!(!new.contains("note:"), "{new}");
     assert!(toolchain_spoke(&new), "{new}");
+}
+
+/// **An update never goes backwards**, checked where Unix CI can see it. The
+/// test above reaches GitHub only on Windows; here a stand-in `curl` answers
+/// `/releases` with a canned list, so the update gets an answer on every
+/// machine. This build is `0.5.0` (or whatever `Cargo.toml` says), newer than
+/// the `0.4.0` on offer: nothing is downloaded and the default is untouched.
+/// Offered a far newer one, the same command does go to download it -- the
+/// guard stops a downgrade, not an update.
+#[cfg(unix)]
+#[test]
+fn a_toolchain_update_never_installs_an_older_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let tools = tmp.path().join("tools");
+    std::fs::create_dir_all(&tools).expect("a directory");
+    let answer = tmp.path().join("releases.json");
+    // Builtins only: `PATH` holds nothing but this directory. Writes the canned
+    // answer to whatever follows `-o`, as `curl -sSL <url> -o <file>` would.
+    let curl = tools.join("curl");
+    write(
+        &curl,
+        &format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then\n    \
+             while IFS= read -r line; do printf '%s\\n' \"$line\"; done < '{}' > \"$2\"\n  fi\n  \
+             shift\ndone\nexit 0\n",
+            answer.display()
+        ),
+    );
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let home = tmp.path().join("home");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(args)
+            .current_dir(tmp.path())
+            .env("KHORA_HOME", &home)
+            .env("PATH", &tools)
+            .output()
+            .expect("running khora");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let running = env!("CARGO_PKG_VERSION");
+
+    write(
+        &answer,
+        "[\n{\"tag_name\": \"v0.4.1-rc.1\", \"prerelease\": true},\n\
+         {\"tag_name\": \"v0.4.0\", \"prerelease\": false}\n]\n",
+    );
+    let stable = run(&["toolchain", "update"]);
+    assert!(
+        stable.contains(&format!("Khora {running} is newer than the newest stable release, 0.4.0; nothing to update.")),
+        "{stable}"
+    );
+    assert!(!stable.contains("downloading"), "an update never installs an older release:\n{stable}");
+    let pre = run(&["toolchain", "update", "--pre"]);
+    assert!(pre.contains(&format!("Khora {running} is newer than the newest release, 0.4.1-rc.1;")), "{pre}");
+    assert!(!pre.contains("downloading"), "{pre}");
+    assert!(!home.join("default").exists(), "the default is left as it was");
+
+    write(&answer, "[\n{\"tag_name\": \"v999.0.0\", \"prerelease\": false}\n]\n");
+    let newer = run(&["toolchain", "update"]);
+    assert!(newer.contains(&format!("Khora {running} → 999.0.0")), "{newer}");
+    assert!(newer.contains("downloading"), "{newer}");
 }

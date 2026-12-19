@@ -203,20 +203,21 @@ command-line check is the authority.
 
 See [Editor setup](/docs/getting-started/editor/) for the language-server command and client setup.
 
-## A few build errors name the wrong file
+## A few errors are found only by `khora build`
 
 Almost every error is found by `khora check`, which runs per file and names the
-file and line it is in. A small number are found only while generating code —
-an integer pattern too large for an `Int`, a compiler intrinsic such as
-`Fiber::wait` taken as a value (`let w = Fiber::wait;`). Those errors carry a
-line and column
-but not a file, and `khora build` renders them against the first source file
-it read, which may be a standard-library file or another file of your package.
+file and line it is in. A small number are found only while generating code,
+for code something the build compiles reaches:
 
-**Trust the message and the line number less than you would a `check` error.**
-If `khora check` passes and `khora build` reports an error at a place that
-cannot be the cause, search your own sources for the construct the message
-names. `khora check` passing and `khora build` failing is always worth
+- a generic function that calls itself at an ever larger type
+  (`grow(Option::Some(a), n - 1)` inside `grow<A>`), reported as "`grow` needs
+  endlessly many specializations" with no file or line;
+- a call, through a trait bound inside a generic function, to an impl method
+  declared without a body, reported at the call by the method's internal name
+  (`Size#String::size`).
+
+**Search your own sources for the name the message gives** when it carries no
+location. `khora check` passing and `khora build` failing is always worth
 [reporting](#reporting-a-limitation): each one is a rule the checker has not
 learned.
 

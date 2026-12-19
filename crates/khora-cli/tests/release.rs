@@ -20,7 +20,7 @@ fn git(args: &[&str], at: &Path) {
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// A committed two-member workspace, tagged `v0.4.0`, with one member edited
+/// A committed two-member workspace, tagged `v0.5.0`, with one member edited
 /// since the tag.
 fn fixture(name: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("release").join(name);
@@ -32,8 +32,8 @@ fn fixture(name: &str) -> PathBuf {
     std::fs::write(
         root.join("khora.toml"),
         "# A comment that was written to be read.\n[workspace]\nmembers = [\"packages/*\"]\n\n\
-         [workspace.package]\nversion = \"0.4.0\"\nauthors = [\"A Name <a@example.com>\"]\n\n\
-         [toolchain]\nversion = \"0.4.0\"\n",
+         [workspace.package]\nversion = \"0.5.0\"\nauthors = [\"A Name <a@example.com>\"]\n\n\
+         [toolchain]\nversion = \"0.5.0\"\n",
     )
     .expect("the root manifest");
     for member in ["alpha", "beta"] {
@@ -54,7 +54,7 @@ fn fixture(name: &str) -> PathBuf {
     git(&["init", "--quiet", "-b", "main"], &root);
     git(&["add", "-A"], &root);
     git(&["commit", "--quiet", "-m", "start"], &root);
-    git(&["tag", "v0.4.0"], &root);
+    git(&["tag", "v0.5.0"], &root);
 
     std::fs::write(
         root.join("packages").join("alpha").join("src").join("lib.kh"),
@@ -84,9 +84,9 @@ fn manifest(root: &Path) -> String {
 fn it_says_which_members_changed_and_which_did_not() {
     let root = fixture("changed");
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.0"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.0"]);
     assert!(ok, "{output}");
-    assert!(output.contains("1 changed since v0.4.0"), "{output}");
+    assert!(output.contains("1 changed since v0.5.0"), "{output}");
     assert!(output.contains("alpha"), "{output}");
     assert!(output.contains("unchanged"), "{output}");
     assert!(output.contains("beta"), "the unchanged one is named too: {output}");
@@ -100,22 +100,22 @@ fn it_does_not_choose_the_level_for_you() {
     // about the one thing it cannot see.
     let root = fixture("no_guess");
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.0"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.0"]);
     assert!(ok, "{output}");
     assert!(output.contains("you choose"), "{output}");
-    assert!(manifest(&root).contains("0.4.0"), "nothing should be written without a level");
+    assert!(manifest(&root).contains("0.5.0"), "nothing should be written without a level");
 }
 
 #[test]
 fn a_level_writes_the_version_and_nothing_else() {
     let root = fixture("write");
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.0", "--minor"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.0", "--minor"]);
     assert!(ok, "{output}");
-    assert!(output.contains("0.5.0"), "{output}");
+    assert!(output.contains("0.6.0"), "{output}");
 
     let text = manifest(&root);
-    assert!(text.contains("version = \"0.5.0\""), "{text}");
+    assert!(text.contains("version = \"0.6.0\""), "{text}");
     assert!(
         text.contains("# A comment that was written to be read."),
         "re-serializing would have eaten the comments: {text}"
@@ -125,16 +125,16 @@ fn a_level_writes_the_version_and_nothing_else() {
         "only the version should have moved: {text}"
     );
     assert!(
-        text.contains("[toolchain]\nversion = \"0.4.0\""),
+        text.contains("[toolchain]\nversion = \"0.5.0\""),
         "the pin is not the package version and must not move with it: {text}"
     );
 }
 
 #[test]
 fn the_levels_move_what_they_say() {
-    for (flag, expected) in [("--major", "1.0.0"), ("--minor", "0.5.0"), ("--patch", "0.4.1")] {
+    for (flag, expected) in [("--major", "1.0.0"), ("--minor", "0.6.0"), ("--patch", "0.5.1")] {
         let root = fixture(&format!("level{}", flag.trim_start_matches('-')));
-        let (ok, output) = run(&root, &["release", "--since", "v0.4.0", flag]);
+        let (ok, output) = run(&root, &["release", "--since", "v0.5.0", flag]);
         assert!(ok, "{output}");
         assert!(
             manifest(&root).contains(&format!("version = \"{expected}\"")),
@@ -149,7 +149,7 @@ fn it_never_tags() {
     // The one behavior worth being certain about. `release.yml` puts a person
     // between "built" and "visible" deliberately.
     let root = fixture("no_tag");
-    run(&root, &["release", "--since", "v0.4.0", "--minor"]);
+    run(&root, &["release", "--since", "v0.5.0", "--minor"]);
 
     let out = Command::new("git")
         .args(["tag", "--list"])
@@ -157,15 +157,15 @@ fn it_never_tags() {
         .output()
         .expect("git");
     let tags = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(tags.trim(), "v0.4.0", "a tag was created: {tags}");
+    assert_eq!(tags.trim(), "v0.5.0", "a tag was created: {tags}");
 }
 
 #[test]
 fn it_says_a_tag_is_still_yours_to_make() {
     let root = fixture("says_tag");
-    let (_, output) = run(&root, &["release", "--since", "v0.4.0", "--patch"]);
+    let (_, output) = run(&root, &["release", "--since", "v0.5.0", "--patch"]);
     assert!(output.contains("Nothing is tagged"), "{output}");
-    assert!(output.contains("git tag v0.4.1"), "and says what to type: {output}");
+    assert!(output.contains("git tag v0.5.1"), "and says what to type: {output}");
 }
 
 #[test]
@@ -177,11 +177,11 @@ fn the_notes_leave_the_required_section_empty() {
     let root = fixture("notes");
 
     let (ok, output) =
-        run(&root, &["release", "--since", "v0.4.0", "--minor", "--notes", "NOTES.md"]);
+        run(&root, &["release", "--since", "v0.5.0", "--minor", "--notes", "NOTES.md"]);
     assert!(ok, "{output}");
 
     let notes = std::fs::read_to_string(root.join("NOTES.md")).expect("the notes");
-    assert!(notes.starts_with("# 0.5.0"), "{notes}");
+    assert!(notes.starts_with("# 0.6.0"), "{notes}");
     assert!(notes.contains("## Behavior changes"), "{notes}");
     assert!(notes.contains("alpha: go returns two now"), "the subjects are grouped: {notes}");
     assert!(
@@ -195,7 +195,7 @@ fn the_notes_leave_the_required_section_empty() {
 fn notes_without_a_level_says_what_is_missing() {
     let root = fixture("notes_no_level");
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.0", "--notes", "NOTES.md"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.0", "--notes", "NOTES.md"]);
     assert!(!ok, "{output}");
     assert!(output.contains("--major, --minor or --patch"), "{output}");
 }
@@ -203,9 +203,9 @@ fn notes_without_a_level_says_what_is_missing() {
 #[test]
 fn nothing_changed_is_not_a_release() {
     let root = fixture("nothing");
-    git(&["tag", "v0.4.1"], &root);
+    git(&["tag", "v0.5.1"], &root);
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.1"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.1"]);
     assert!(ok, "having nothing to do is not a failure: {output}");
     assert!(output.contains("nothing to release"), "{output}");
 }
@@ -220,7 +220,7 @@ fn a_change_the_workspace_does_not_own_selects_everything() {
     git(&["add", "-A"], &root);
     git(&["commit", "--quiet", "-m", "a script nobody owns"], &root);
 
-    let (ok, output) = run(&root, &["release", "--since", "v0.4.0"]);
+    let (ok, output) = run(&root, &["release", "--since", "v0.5.0"]);
     assert!(ok, "{output}");
     assert!(output.contains("every member"), "{output}");
     assert!(output.contains("build.sh"), "and names the file: {output}");

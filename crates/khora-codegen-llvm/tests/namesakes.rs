@@ -407,7 +407,7 @@ fn a_dependency_function_named_like_the_program_extern_is_called_as_itself() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("namesake_dependency");
     let _ = std::fs::remove_dir_all(&root);
     let files = [
-        ("khora.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[toolchain]\nversion = \"0.4.0\"\n\n[dependencies]\ndep = { path = \"dep\" }\n"),
+        ("khora.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[toolchain]\nversion = \"0.5.0\"\n\n[dependencies]\ndep = { path = \"dep\" }\n"),
         (
             "src/main.kh",
             r#"module app::main;

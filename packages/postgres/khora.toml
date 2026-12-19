@@ -3,6 +3,7 @@ name = "postgres"
 # Its own version rather than the workspace's: a release of this package is
 # the tag `packages/postgres/v<version>`, which has to agree with this line,
 # and a package moves on its own schedule rather than the toolchain's.
+
 version = "0.2.0"
 # Offered for other people to depend on. Absent means no: a pushed repository
 # is already fetchable, so the active choice is the one written down, and this

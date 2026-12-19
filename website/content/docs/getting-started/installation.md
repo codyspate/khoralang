@@ -6,9 +6,9 @@ sidebar:
 
 Install the Khora toolchain once, then use `khora` to manage compiler versions for all of your projects. There is no separate version manager to install.
 
-These `next` pages describe the compiler being written after 0.4.0, the
-newest stable release, which the installer selects. The v0.4 pages, in the
-version menu, describe 0.4.0 exactly. To test a release candidate, use the
+These `next` pages describe 0.5.0. Until 0.5.0 is on the release page, the
+installer selects 0.4.0, the newest stable release, and the v0.4 pages, in the
+version menu, describe 0.4.0 exactly. To test a 0.5.0 release candidate, use the
 [release-candidate instructions](#release-candidates) once the candidate is on
 the release page.
 
@@ -57,7 +57,7 @@ https://github.com/codyspate/khoralang/releases/download/v<version>/khora-<versi
 (`.zip` on Windows), and you check it the same way:
 
 ```bash
-sha256sum -c khora-0.4.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c khora-0.5.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A checksum says the bytes are the ones that were published. It does not say who
@@ -68,7 +68,7 @@ which repository at which commit produced that exact file. Checking it needs
 the GitHub CLI signed in to any account (`gh auth login`):
 
 ```bash
-gh attestation verify khora-0.4.0-x86_64-unknown-linux-gnu.tar.gz   --repo codyspate/khoralang
+gh attestation verify khora-0.5.0-x86_64-unknown-linux-gnu.tar.gz   --repo codyspate/khoralang
 ```
 
 There is no maintainer key to trust and none to leak. The signing identity is
@@ -218,7 +218,7 @@ Use `khora` itself to install and switch compiler versions:
 
 ```bash
 khora toolchain update            # install the newest release and use it
-khora toolchain install 0.4.0     # install a particular release
+khora toolchain install 0.5.0     # install a particular release
 khora toolchain default 0.1.0     # select an installed release as the default
 khora toolchain list              # list installed toolchains
 khora toolchain which             # show the version selected here and why
@@ -241,7 +241,7 @@ Every project says which compiler builds it, in `khora.toml`:
 
 ```toml
 [toolchain]
-version = "0.4.0"
+version = "0.5.0"
 ```
 
 **The field is required.** A project without it stops with a message carrying the two lines to add — the version, the quoting and the table name are not things anybody should have to guess.
@@ -281,7 +281,7 @@ cargo build -p khora-rt
 You can register a compiler you built locally as a Khora toolchain:
 
 ```bash
-khora toolchain link 0.4.0 target/debug/khora
+khora toolchain link 0.5.0 target/debug/khora
 ```
 
 ## Release candidates
@@ -292,10 +292,10 @@ On macOS or Linux, choose the newest published version including candidates, or 
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
-curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.4.0-rc.2
+curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.5.0-rc.1
 ```
 
-A candidate has its own version and pin, such as `0.4.0-rc.2`: use it in an
+A candidate has its own version and pin, such as `0.5.0-rc.1`: use it in an
 application manifest's `[toolchain] version` for candidate testing, and pin
 packages from the same release tag.
 `--version` takes the version without the leading `v`, and works for any published release, candidate or not.
@@ -319,7 +319,7 @@ A project built with a candidate pins it by its full name — `khora new` writes
 
 ```toml
 [toolchain]
-version = "0.4.0-rc.2"
+version = "0.5.0-rc.1"
 ```
 
 When you are ready to write code, continue with [Your first Khora project](/docs/getting-started/first-project/).

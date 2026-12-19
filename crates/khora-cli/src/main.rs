@@ -1613,6 +1613,15 @@ fn toolchain_update(pre: bool) -> Result<bool> {
         println!("Khora {version} is the newest release, and is what you have.");
         return Ok(true);
     }
+    // **An update never goes backwards.** A toolchain newer than anything
+    // published -- built from source, or a candidate when only stable releases
+    // are asked about -- would otherwise be "updated" to an older release and
+    // that made the default.
+    if khora_toolchain::install::is_newer(&current, &version) == Some(true) {
+        let which = if pre { "release" } else { "stable release" };
+        println!("Khora {current} is newer than the newest {which}, {version}; nothing to update.");
+        return Ok(true);
+    }
 
     println!("Khora {current} → {version}");
     println!("  downloading and verifying");

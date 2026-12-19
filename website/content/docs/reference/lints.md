@@ -4,7 +4,7 @@ sidebar:
   order: 21
 ---
 
-`khora check` runs 21 lints alongside type checking. They are part of the compiler rather than a separate tool, so the editor underlines what the command line reports and there is no second configuration to keep in step.
+`khora check` runs 22 lints alongside type checking. They are part of the compiler rather than a separate tool, so the editor underlines what the command line reports and there is no second configuration to keep in step.
 
 ## The lints
 

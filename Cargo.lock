@@ -981,7 +981,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "khora-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "khora-codegen-llvm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "inkwell",
  "khora-db",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "khora-db"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-syntax",
  "salsa",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "khora-diagnostics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-hir",
  "khora-syntax",
@@ -1045,14 +1045,14 @@ dependencies = [
 
 [[package]]
 name = "khora-doc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-syntax",
 ]
 
 [[package]]
 name = "khora-fmt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-syntax",
  "khora-testgen",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "khora-hir"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-db",
  "khora-syntax",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "khora-lint"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-db",
  "khora-hir",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "khora-lsp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "khora-db",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "khora-manifest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "toml",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "khora-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "khora-db",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "khora-perceus"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-db",
  "khora-hir",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "khora-pkg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "khora-db",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "khora-plugin-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cap-std",
  "libc",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "khora-rt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
  "corosensei",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "khora-syntax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-testgen",
  "logos",
@@ -1198,11 +1198,11 @@ dependencies = [
 
 [[package]]
 name = "khora-testgen"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "khora-toolchain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "khora-manifest",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "khora-types"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "khora-db",
  "khora-hir",
