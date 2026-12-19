@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "sync:docs": "node scripts/sync-docs.mjs",
-    "dev": "npm run sync:docs && astro dev",
-    "build": "npm run sync:docs && astro build",
+    "packages": "node scripts/packages.mjs",
+    "dev": "npm run sync:docs && npm run packages && astro dev",
+    "build": "npm run sync:docs && npm run packages && astro build",
     "preview": "wrangler dev",
     "deploy": "npm run build && wrangler deploy"
   },

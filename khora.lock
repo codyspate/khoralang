@@ -5,7 +5,7 @@
 # by hand is not useful: the next resolution rewrites what it disagrees with,
 # and a checksum you change yourself only makes the build refuse to start.
 
-version = 1
+version = 2
 
 [[package]]
 name = "ai"

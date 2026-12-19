@@ -17,29 +17,42 @@ the ones maintained in the Khora repository.
 ## Naming one in a manifest
 
 A dependency names where it lives — a repository, and the directory the
-package's own manifest sits in — and which release or commit to take. A
-package released with version tags is named by `version`; see
-[versions](/docs/reference/modules-and-packages/#versions). The packages
-below carry no version tags, so they are named by `rev`, at the tag of the
-toolchain release they came with:
+package's own manifest sits in — and which release to take; see
+[versions](/docs/reference/modules-and-packages/#versions). Each package
+below is released under a version of its own, tagged
+`packages/<directory>/v<version>`, and listed in the package index, so its
+name is enough:
+
+```bash
+khora install postgres
+```
+
+which writes
 
 ```toml
 [dependencies]
-postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
+postgres = { git = "https://github.com/codyspate/khoralang", version = "0.2.0", subdir = "packages/postgres" }
 ```
 
-`khora.lock` records the commit each dependency resolved to, so a build stays
-reproducible even when the revision is a branch name. **Pin the tag of your
-toolchain's release** — `rev = "v0.4.0"` for a published 0.4.0 toolchain, or
-`rev = "v0.4.0-rc.2"` for that published candidate — because `main` moves
-ahead of the compiler you have, and a package from a newer commit may use
-`std` that yours lacks. These tags must exist on the release page before the
-corresponding example can be installed. `khora install <url> --rev <tag>
---subdir <dir>` writes the line for you. The full set of dependency keys is in
-[the manifest reference](/docs/reference/manifest/).
+**Ask for the version released with your toolchain**, because a release made
+with a newer toolchain may use `std` that yours lacks:
+
+| Package | Directory | With Khora 0.5 | With Khora 0.4 |
+| --- | --- | --- | --- |
+| `ai` | `packages/ai` | `0.2` | `0.1` |
+| `otlp` | `packages/otlp` | `0.2` | `0.1` |
+| `postgres` | `packages/postgres` | `0.2` | `0.1` |
+| `prometheus` | `packages/prometheus` | `0.1` | — |
+| `plugin_host` | `packages/plugin-host` | `0.1` | — |
+
+The 0.5 versions are tagged when Khora 0.5.0 is released. `khora.lock`
+records the commit each dependency resolved to, so a build stays reproducible
+whatever is tagged later. The full set of dependency keys is in [the manifest
+reference](/docs/reference/manifest/).
 
 There is no registry server: a repository is the source, and its tags are the
-versions. A monorepo of packages works because `subdir` exists.
+versions. A monorepo of packages works because `subdir` exists, and its
+packages' tags carry the directory.
 
 ## What is here
 
@@ -62,17 +75,17 @@ versions. A monorepo of packages works because `subdir` exists.
   histograms, served for Prometheus to scrape on a route of the service's own
   router. Documented here.
 
-Each of the five is depended on the same way, with `git` and `subdir`; not
-having a page here is a gap in this section rather than a difference in how the
-package is used.
+Each of the five is depended on the same way, with `git`, `subdir` and
+`version`; not having a page here is a gap in this section rather than a
+difference in how the package is used.
 
 ## These are not covered by the language's compatibility promise
 
 [Compatibility](/docs/reference/compatibility/) is a statement about the
-language and `std`. A package in this repository is versioned with the
-compiler for convenience, not as a promise: it can break between releases when
-the protocol underneath it changes, and the reason to keep it out of `std` is
-exactly that it might need to.
+language and `std`. A package in this repository is versioned on its own:
+its version says what changed in the package, by the same rule any
+package's does, and a new line (`0.1` to `0.2`) can break code when the
+protocol underneath it changes. Keeping it out of `std` is what lets it.
 
 `postgres` has a page here, and the honest list of gaps is at the bottom of it.
 For `ai` and `otlp` that list is in the source linked above.

@@ -14,15 +14,15 @@
 //! So this reports, and on request writes one number into one manifest. The
 //! tag stays a `git tag` a person types.
 //!
-//! # One version for the repository
+//! # One version for the members that share one
 //!
-//! Members share `[workspace.package] version`, and this keeps them in step.
-//! Independent per-member versions need a registry to mean anything: a Khora
-//! dependency is a git URL and a revision, so a consumer pins a tag, and **one
-//! repository tag already names exactly one state of every member**. Tags like
-//! `postgres-v0.3.0` would have to be learned by the resolver, the installer
-//! and every consumer's `rev`, in exchange for a distinction nothing can
-//! currently observe. Revisit when there is a registry.
+//! Members that inherit `[workspace.package] version` move together, and this
+//! is what moves them. **A published package is the exception**: a release of
+//! one is its own tag, `<subdir>/v<version>`, and the tag has to agree with
+//! the version in the package's manifest, so a package declares its own
+//! version and this command never moves it. `khora publish` releases one,
+//! and the release workflow's package-tags step tags the first-party ones
+//! whose version has no tag yet.
 //!
 //! # What counts as a change
 //!

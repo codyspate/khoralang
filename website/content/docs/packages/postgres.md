@@ -10,11 +10,12 @@ is written against.
 
 ```toml
 [dependencies]
-postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
+postgres = { git = "https://github.com/codyspate/khoralang", subdir = "packages/postgres", version = "0.2" }
 ```
 
-Use the tag of the release your toolchain is — `v0.4.0-rc.2` with a
-`0.4.0-rc.2` toolchain, say.
+`khora install postgres` writes that line. Ask for the version released with
+your toolchain, `0.2` with Khora 0.5 or `0.1` with Khora 0.4; [Packages](/docs/packages/)
+has the table.
 
 **[`packages/postgres/README.md`](https://github.com/codyspate/khoralang/blob/main/packages/postgres/README.md)
 is the reference** — every function, both usage styles, and the honest list of

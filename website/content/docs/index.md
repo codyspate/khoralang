@@ -19,8 +19,9 @@ practice, stated here so nobody has to discover it:
 - Recent bug-hunting sessions still turn up **silent-wrongness bugs**, most
   recently in trait dispatch and structured concurrency. That is the specific
   reason 1.0 has not been called.
-- There is **no package index** to search yet; dependencies are paths, git
-  revisions, and versions tagged in git repositories.
+- Dependencies are paths, git revisions, and versions tagged in git
+  repositories. A small [package index](/docs/reference/modules-and-packages/#finding-packages)
+  finds packages by name; there is no broad third-party ecosystem yet.
 - Structured concurrency is the least finished part of the language.
   `timeout`, `race` and `Select` stop work only at its next cancellation
   point, and there is no bounded parallel map. [Known
@@ -111,6 +112,6 @@ khora mcp      the same knowledge, for coding agents
 
 `khora std search <query>` is the fastest way to find out whether something exists. It reads the compiler's own view of the `std` beside it — signatures sliced from the declarations, descriptions taken from their `///` comments — so it is never out of step with the toolchain you have, which is more than these pages can promise.
 
-There is no `khora lint`: the lints run inside `khora check`, because a separate command is a second thing to run and a second answer to disagree with the first. `khora sbom`, `khora toolchain`, `khora update`, `khora cache`, `khora why`, `khora graph`, `khora tree`, `khora approve` and `khora release` cover distribution and diagnosis.
+There is no `khora lint`: the lints run inside `khora check`, because a separate command is a second thing to run and a second answer to disagree with the first. `khora install`, `khora search` and `khora update` add and raise dependencies, and `khora publish` releases a package ([Publishing a package](/docs/reference/publishing/)). `khora sbom`, `khora toolchain`, `khora cache`, `khora why`, `khora graph`, `khora tree`, `khora approve` and `khora release` cover distribution and diagnosis.
 
 If you are new to Khora, start with **Getting started**, then read the **Language reference** in the order its first section gives. Use the **Standard library** for what ships with the toolchain, and the **Cookbook** for a whole task working end to end.

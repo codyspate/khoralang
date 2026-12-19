@@ -1,9 +1,11 @@
 //! Adding a dependency to a manifest, and raising one.
 //!
 //! `khora install <url>` is a convenience over editing `khora.toml` by hand,
-//! and it is worth being clear that it is only that. There is no registry, so
-//! the URL is the name. What the command buys is the four things a person
-//! gets wrong doing it manually:
+//! and it is worth being clear that it is only that. The URL is the address;
+//! `khora install <name>` looks the name up in the package index
+//! ([`crate::index`]) and then writes exactly what `install <url>` would, so
+//! the manifest names the repository and never the index. What the command
+//! buys is the four things a person gets wrong doing it manually:
 //!
 //! - **The package's real name.** A dependency's key has to match what the
 //!   package calls itself, and the only way to know that is to look. Guessing
@@ -91,11 +93,17 @@ impl Outcome {
 ///
 /// Fetches first and writes second, so a URL that does not offer a package
 /// leaves the manifest untouched rather than needing to be undone.
+///
+/// `expected_name` is the name the package was looked up by in the index,
+/// for `khora install <name>`: a package there that calls itself something
+/// else is refused before anything is written, because the dependency's key
+/// has to be the package's own name and the person asked for another.
 pub fn install(
     manifest_path: &Path,
     url: &str,
     asked: Asked<'_>,
     subdir: Option<&str>,
+    expected_name: Option<&str>,
     store: &Store,
 ) -> Result<Installed> {
     let text = std::fs::read_to_string(manifest_path)
@@ -122,6 +130,16 @@ pub fn install(
         }
     };
     let offered = inspect(url, &revision, subdir, store)?;
+    if let Some(expected) = expected_name.filter(|expected| *expected != offered.name) {
+        bail!(
+            "the package index lists `{expected}` at {url}{}, but the package there calls itself \
+             `{}`. Nothing was written: a dependency's key has to be the package's own name. \
+             The index entry is wrong; install it by address if `{}` is what you want",
+            subdir.map(|s| format!(" ({s})")).unwrap_or_default(),
+            offered.name,
+            offered.name
+        );
+    }
 
     let entry = entry_line(&offered.name, url, &pin, subdir);
     let (edited, outcome) = with_entry(&text, &offered.name, &entry);

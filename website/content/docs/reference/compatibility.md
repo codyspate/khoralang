@@ -46,6 +46,16 @@ A pin that cannot be satisfied fails loudly. It never silently runs a different 
 
 A new lint can make `khora check` report something it did not report before. That is deliberate and is not treated as breaking: a lint tells you about code that was already wrong. Set its level in `[lints]` if you disagree.
 
+### For a package
+
+A package's version makes the same promise to its dependents, by the rule a
+`version` requirement reads: from 1.0 a breaking change needs a new major,
+and before 1.0 a new `0.minor`. `khora publish` holds a release to it for
+the public signatures: it compares them with the previous release and
+refuses a version too small for what was removed or changed ([the API
+check](/docs/reference/publishing/#the-api-check)). A behavior change behind
+an unchanged signature is the author's to judge.
+
 ### The fiber backend is observable
 
 The two backends answer cancellation alike: a fiber in `clock.sleep`, on a

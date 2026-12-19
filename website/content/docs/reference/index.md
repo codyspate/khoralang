@@ -71,7 +71,8 @@ The rest of this page is the full index, by topic.
 
 ## Working on a program
 
-- [Modules and packages](./modules-and-packages/) — `src/bin`, dependencies, the lockfile, publishing, and package boundaries.
+- [Modules and packages](./modules-and-packages/) — `src/bin`, dependencies, the lockfile, finding packages in the index, publishing, and package boundaries.
+- [Publishing a package](./publishing/) — releases as version tags, every check `khora publish` makes, the API comparison against the previous release, and listing a package in the index.
 - [The manifest](./manifest/) — every table in `khora.toml`: the required `[toolchain]` pin, `[package]`, workspaces, permissions, dependencies, lints, and tasks.
 - [Testing and benchmarks](./testing/) — `khora test` and `khora bench`, supplying capabilities to a test, build profiles, and CI.
 - [Lints](./lints/) — the 21 checks `khora check` runs, their default levels, and how to set them in `[lints]`.

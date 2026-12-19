@@ -10,7 +10,7 @@ variables it may see.
 
 ```toml
 [dependencies]
-plugin_host = { git = "https://github.com/codyspate/khoralang", rev = "v0.5.0", subdir = "packages/plugin-host" }
+plugin_host = { git = "https://github.com/codyspate/khoralang", subdir = "packages/plugin-host", version = "0.1" }
 
 [build]
 link = ["khora_plugin_host"]

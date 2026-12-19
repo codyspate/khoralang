@@ -20,6 +20,7 @@ use khora_manifest::LintLevel;
 mod affected;
 #[cfg(feature = "llvm")]
 mod cache;
+mod publish;
 mod release;
 mod task;
 // Without the LLVM backend `khora test` can't run, so nothing builds a report.
@@ -260,14 +261,16 @@ enum Command {
     },
     /// Add a package to this project, or fetch what it already asks for.
     ///
-    /// A git URL is the whole address; there is no registry to look a name up
-    /// in. Over editing `khora.toml` by hand, this finds out the package's real
-    /// name and whether it offers itself at all *before* writing the entry.
-    /// With neither `--version` nor `--rev`, the entry asks for the newest
-    /// release, the newest `v<version>` tag that is not a pre-release, as
-    /// its minimum.
+    /// By git URL, or by a name the package index lists, which is looked up
+    /// there and written exactly as its URL would be: the manifest names the
+    /// repository, never the index. Over editing `khora.toml` by hand, this
+    /// finds out the package's real name and whether it offers itself at all
+    /// *before* writing the entry. With neither `--version` nor `--rev`, the
+    /// entry asks for the newest release, the newest `v<version>` tag that is
+    /// not a pre-release, as its minimum.
     Install {
-        /// The git URL of the repository holding the package.
+        /// The git URL of the repository holding the package, or the
+        /// package's name in the index.
         ///
         /// Left out, this fetches and locks whatever `khora.toml` already
         /// declares -- the thing to run after cloning a project.
@@ -279,6 +282,7 @@ enum Command {
         #[arg(long)]
         rev: Option<String>,
         /// Where in the repository the package is, if it is not the root.
+        /// Only with a URL: an index entry already says.
         #[arg(long)]
         subdir: Option<String>,
         /// The project to add it to.
@@ -471,6 +475,43 @@ enum Command {
         /// toolchain update --pre`.
         #[arg(long, hide = true)]
         pre: bool,
+    },
+    /// Find packages in the package index by name, keyword or description.
+    ///
+    /// A name match ranks first, then a keyword, then the description; each
+    /// hit is printed with the line that installs it. The index is a git
+    /// repository kept in `KHORA_HOME`, fetched again when the copy is a day
+    /// old; offline, or with the server unreachable, the copy is read and
+    /// its age said. `KHORA_INDEX` names another index.
+    Search {
+        /// The words to look for.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// Fetch the index now, whatever the age of the copy.
+        #[arg(long)]
+        refresh: bool,
+        /// Also ask each hit's repository for its newest release.
+        #[arg(long)]
+        versions: bool,
+    },
+    /// Release the package's version: check it, then tag it and push the tag.
+    ///
+    /// The tag is `<subdir>/v<version>`, or `v<version>` at the repository
+    /// root, on the current commit, with the version read from the manifest
+    /// at that commit. Refused, with every problem listed: uncommitted
+    /// changes in the package, a commit the remote does not have, a version
+    /// already tagged or not newer than its line, a `path` dependency, a
+    /// failing `check`, `fmt --check`, `test` or documentation build, and a
+    /// version bump smaller than the public API's change since the previous
+    /// release, naming each removed or changed item. There is no override
+    /// for that one: the fix is the right version number.
+    Publish {
+        /// The package to release.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Run every check and report, and tag nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -707,6 +748,8 @@ fn dispatch() -> Result<ExitCode> {
         }
         Command::Test { path, filter, no_cache, format } => test(&path, filter.as_deref(), no_cache, format),
         Command::Bench { path, filter, no_cache } => bench(&path, filter.as_deref(), no_cache),
+        Command::Search { words, refresh, versions } => search(&words, refresh, versions).map(|()| true),
+        Command::Publish { path, dry_run } => publish::publish(&path, dry_run),
     }?;
     Ok(if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
@@ -1764,6 +1807,25 @@ fn hand_over_if_pinned() {
                 "khora: this project pins khora {version}, where `update` updated the toolchain: \
                  run `khora toolchain update` for that, or move the pin to 0.5 to update \
                  dependencies"
+            );
+            std::process::exit(1);
+        }
+    }
+
+    // **`publish` and `search` are not handed to a toolchain older than
+    // 0.5**, which has neither: it would answer "unrecognized subcommand",
+    // which reads as a typo rather than as the pin. Refused with the reason,
+    // installed pin or not, like `update` above.
+    if let Some(command @ ("publish" | "search")) = args.first().map(String::as_str) {
+        let older = match &decision {
+            khora_toolchain::Decision::Proceed => None,
+            khora_toolchain::Decision::Handover(target) => Some(target.version.as_str()),
+            khora_toolchain::Decision::Missing { wanted, .. } => from_pin.then_some(wanted.as_str()),
+        };
+        if let Some(version) = older.filter(|version| update_meant_the_toolchain(version)) {
+            eprintln!(
+                "khora: `khora {command}` needs Khora 0.5; this project pins khora {version}. Move \
+                 the pin to 0.5 or later to use it here"
             );
             std::process::exit(1);
         }
@@ -4682,10 +4744,11 @@ fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
 /// lockfile now matches the manifest, and everything it names is on this
 /// machine". With a URL the manifest gains a line first.
 ///
-/// A bare name is refused rather than guessed at. There is no registry, so
-/// there is nothing that could turn `postgres` into an address, and inventing
-/// a table of well-known names here would be a registry with none of the parts
-/// that make one trustworthy.
+/// **A bare name is looked up in the package index and nowhere else**, and
+/// then installed exactly as its URL would be: a table of well-known names
+/// here would be an index with none of the review that makes one worth
+/// trusting, and writing the index's name into the manifest would make every
+/// build depend on it.
 fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>, path: &Path) -> Result<()> {
     let manifest_path = nearest_manifest(path).with_context(|| {
         format!(
@@ -4697,16 +4760,19 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
     let store = khora_pkg::Store::open()?;
 
     if let Some(url) = url {
-        if !looks_like_a_url(url) {
-            anyhow::bail!(
-                "`{url}` is not a URL, and there is no registry to look a name up in yet.\n\
-                 Install by address instead:\n    \
-                 khora install https://example.com/some/repo.git\n\
-                 and if the package sits inside the repository rather than at its root, \
-                 add `--subdir <directory>`"
-            );
-        }
-        let done = khora_pkg::install(&manifest_path, url, asked, subdir, &store)?;
+        let (address, subdir, looked_up) = if looks_like_a_url(url) {
+            (url.to_string(), subdir.map(str::to_string), None)
+        } else {
+            if subdir.is_some() {
+                anyhow::bail!(
+                    "`--subdir` goes with a URL. `{url}` is a name, and its entry in the package \
+                     index already says where in its repository the package is"
+                );
+            }
+            let entry = from_index(url, &store)?;
+            (entry.git, entry.subdir, Some(url))
+        };
+        let done = khora_pkg::install(&manifest_path, &address, asked, subdir.as_deref(), looked_up, &store)?;
         let verb = done.outcome.verb();
         println!(
             "{verb} {} {} in {}",
@@ -4715,8 +4781,8 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
             manifest_path.display()
         );
         match &done.requirement {
-            Some(requirement) => println!("  {url}, version \"{requirement}\""),
-            None => println!("  {url} at {}", done.revision),
+            Some(requirement) => println!("  {address}, version \"{requirement}\""),
+            None => println!("  {address} at {}", done.revision),
         }
         println!("  import {}::...", done.name);
     }
@@ -4756,6 +4822,67 @@ fn looks_like_a_url(argument: &str) -> bool {
         || argument.starts_with("git@")
         || argument.starts_with('.')
         || argument.starts_with('/')
+}
+
+/// The package index, read from the copy in `KHORA_HOME` beside `store`.
+fn open_index(store: &khora_pkg::Store, refresh: khora_pkg::index::Refresh) -> Result<khora_pkg::index::Index> {
+    let index = khora_pkg::index::open(&store.root().with_file_name("index"), refresh)?;
+    for note in &index.notes {
+        eprintln!("note: {note}");
+    }
+    if !index.fetched && khora_pkg::versions::offline() {
+        eprintln!(
+            "note: offline: using the package index fetched {}",
+            khora_pkg::index::described_age(index.age)
+        );
+    }
+    Ok(index)
+}
+
+/// The index's entry for `name`, or a refusal naming what is close to it.
+fn from_index(name: &str, store: &khora_pkg::Store) -> Result<khora_pkg::index::Entry> {
+    let index = open_index(store, khora_pkg::index::Refresh::IfStale)?;
+    if let Some(entry) = index.find(name) {
+        return Ok(entry.clone());
+    }
+    let near = index.near(name);
+    anyhow::bail!(
+        "the package index ({}) has no package called `{name}`.{}\n\
+         A package the index does not list is installed by address:\n    \
+         khora install https://example.com/some/repo.git\n\
+         with `--subdir <directory>` if it sits inside the repository rather than at its root",
+        index.location,
+        if near.is_empty() { String::new() } else { format!(" Close: {}.", near.join(", ")) }
+    )
+}
+
+/// `khora search <words>`.
+fn search(words: &[String], refresh: bool, versions: bool) -> Result<()> {
+    let store = khora_pkg::Store::open()?;
+    let refresh = if refresh { khora_pkg::index::Refresh::Always } else { khora_pkg::index::Refresh::IfStale };
+    let index = open_index(&store, refresh)?;
+    let hits = index.search(words);
+    if hits.is_empty() {
+        println!("no package in the index matches {}", words.join(" "));
+        return Ok(());
+    }
+    for entry in hits {
+        let newest = if versions {
+            let tags = khora_pkg::versions::tags(&entry.git, entry.subdir.as_deref(), &store.root().with_file_name("tags"));
+            match tags {
+                Ok(tags) => match tags.iter().rev().find(|t| t.version.pre.is_none()) {
+                    Some(tag) => format!("  {}", tag.version),
+                    None => "  (no release yet)".to_string(),
+                },
+                Err(why) => format!("  (versions unavailable: {why})"),
+            }
+        } else {
+            String::new()
+        };
+        println!("{}  {}{newest}", entry.name, entry.description);
+        println!("    khora install {}", entry.name);
+    }
+    Ok(())
 }
 
 /// The directory of the package `start` is part of.

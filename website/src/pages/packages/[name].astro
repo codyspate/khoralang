@@ -1,0 +1,44 @@
+---
+// One page per package in the index.
+import PackagesLayout from '../../components/PackagesLayout.astro';
+import data from '../../generated/packages.json';
+
+export function getStaticPaths() {
+  return data.packages.map((pkg) => ({ params: { name: pkg.name }, props: { pkg } }));
+}
+
+const { pkg } = Astro.props;
+// A GitHub repository's directory has a page of its own; anything else is
+// linked as the repository.
+const github = pkg.git.startsWith('https://github.com/');
+const source = github && pkg.subdir ? `${pkg.git.replace(/\.git$/, '')}/tree/HEAD/${pkg.subdir}` : pkg.git;
+---
+<PackagesLayout title={`${pkg.name} — Khora packages`} description={pkg.description}>
+  <p class="eyebrow"><a href="/packages/">Packages</a></p>
+  <h1>{pkg.name}</h1>
+  <p class="lede">{pkg.description}</p>
+  <h2>Install</h2>
+  <pre><code>{pkg.install}</code></pre>
+  <p>which adds this to <code>khora.toml</code>:</p>
+  <pre><code>{pkg.manifest}</code></pre>
+  <dl class="facts">
+    <dt>Newest release</dt>
+    <dd>{pkg.version ?? 'none yet'}</dd>
+    <dt>Repository</dt>
+    <dd><a href={source}>{pkg.git}</a>{pkg.subdir && <span>, in <code>{pkg.subdir}</code></span>}</dd>
+    <dt>License</dt>
+    <dd>{pkg.license ?? 'not stated'}</dd>
+    {pkg.keywords.length > 0 && (
+      <>
+        <dt>Keywords</dt>
+        <dd>{pkg.keywords.join(', ')}</dd>
+      </>
+    )}
+    <dt>Owners</dt>
+    <dd>{pkg.owners.join(', ')}</dd>
+  </dl>
+  <p class="add">
+    Releases are the repository's version tags; this page shows the newest at the time the site
+    was built.
+  </p>
+</PackagesLayout>

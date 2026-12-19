@@ -1494,6 +1494,39 @@ it will behave differently now.
   repository that cannot be reached without `--offline` has its last listing
   used, with a warning.
 - `khora tree` and `khora why` show the version a requirement selected.
+- `khora search <words>` finds packages in the package index by name,
+  keyword or description, a name match first, and prints the `khora install`
+  line for each; `--versions` adds each package's newest release, and
+  `--refresh` fetches the index whatever the age of the copy. The index is a
+  git repository (`https://github.com/codyspate/khora-index`, or what
+  `KHORA_INDEX` names), kept under `KHORA_HOME/index` and fetched again when
+  the copy is a day old; offline, or with the server unreachable, the copy is
+  read and its age said.
+- `khora install <name>` looks the name up in the package index and writes
+  the same `git`, `subdir` and `version` entry `khora install <url>` writes
+  for that package, so a manifest names the repository and never the index;
+  builds never read the index. A name the index does not list is refused
+  with the names close to it; an entry whose package calls itself something
+  else is refused before anything is written; `--subdir` with a name is
+  refused. An entry whose `git` is not a `<scheme>://` address, whose
+  `subdir` leaves the repository, or whose text carries control characters
+  is skipped with a note. It was refused as "not a URL".
+- `khora publish [--dry-run] [--path <package>]` releases a package: it tags
+  the current commit `<subdir>/v<version>` (`v<version>` at the repository
+  root) and pushes the tag to `origin`. It refuses, listing every problem: a
+  version the manifest at that commit does not say, uncommitted changes in
+  the package, a commit `origin` has no branch for, a version already tagged
+  or not newer than its line, a line not started at `x.0.0` (`0.y.0`), a
+  `path` dependency, a failing `khora check`, `fmt --check` or `test`, and a
+  version smaller than the public API's change since the previous release
+  allows, naming each removed or changed item and the smallest version that
+  would do; it prints that smallest version either way. A pre-release is
+  compared with the release before it, not with an earlier pre-release, and
+  a capability a public `row` gains counts as a change to it. `--dry-run`
+  checks and tags nothing. A package the index does not list gets a starting
+  entry printed. A pinned toolchain older than 0.5 is not handed `publish` or
+  `search`; the refusal names the pin.
+- `khora doc` lists a module's public `row` declarations, under "Rows".
 
 ### Fixed
 
@@ -1516,6 +1549,12 @@ it will behave differently now.
 
 ### Changed
 
+- The packages in Khora's repository each declare a version of their own,
+  where they inherited the workspace's: `ai`, `otlp` and `postgres` are 0.2.0 and
+  `prometheus` and `plugin_host` 0.1.0, each released as the tag
+  `packages/<directory>/v<version>` and depended on with `version`. The
+  release that came with Khora 0.4.0 is tagged 0.1.0 for `ai`, `otlp` and
+  `postgres`.
 - These `std` items are previews (`pub unstable`), outside the compatibility
   promise until they graduate:
   - `std::net::http::Router`, and so every method of it: how a server is
@@ -1686,6 +1725,12 @@ it will behave differently now.
 
 ### Documentation
 
+- The website lists every package in the package index at `/packages`, one
+  page each with its install line, newest release, license and repository,
+  rebuilt daily from the index; `/packages/index.json` serves the same list.
+  A new reference page, "Publishing a package", covers releases as tags,
+  every check `khora publish` makes and the API comparison; "Modules and
+  packages" gains "Finding packages".
 - `HttpClient::real`, the retrying cookbook page and the error a timed-out
   call shows each state that `HttpClient::real()` gives a call thirty
   seconds and that `HttpClient::within(millis)` sets another deadline.

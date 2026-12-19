@@ -22,6 +22,9 @@ The one directory Khora owns on the machine. Everything that persists between bu
 | `bin/` | The `khora` the installer puts on your `PATH` |
 | `cache/` | Build artifacts, keyed on the inputs that produced them |
 | `store/` | Extracted package sources |
+| `tags/` | The last list of each package repository's version tags, which an offline resolve reads |
+| `commits/` | Which extracted source in `store/` each fetched commit of a repository is, so a commit is fetched once |
+| `index/` | The copy of the package index that `khora search` and `khora install <name>` read |
 
 **Default:** `~/.khora` — `$HOME/.khora`, or `%USERPROFILE%\.khora` on Windows.
 
@@ -144,7 +147,15 @@ Resolve dependencies without the network: version tags come from the listings an
 
 **Values:** any value except `0` turns it on; `KHORA_OFFLINE=0` and unset leave it off.
 
-The global `--offline` flag does the same thing for one command.
+The global `--offline` flag does the same thing for one command. Offline, `khora search` and `khora install <name>` read the copy of the package index kept in `KHORA_HOME` and nothing else.
+
+### `KHORA_INDEX`
+
+Where `khora search` and `khora install <name>` find the package index: a git repository of one file per package. Builds never read it; `khora install <name>` writes the package's repository into the manifest, never the index.
+
+**Default:** `https://github.com/codyspate/khora-index`.
+
+**Value:** a git URL, or the path of a local git repository. A copy is kept under `KHORA_HOME/index`, one per location, and fetched again when it is a day old or when `khora search --refresh` asks.
 
 ### `KHORA_RELEASE_REPO`
 

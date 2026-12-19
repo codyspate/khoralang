@@ -3308,7 +3308,7 @@ tree so far has any opinion about those, which is itself the finding.
 | 13.10 | Build profiles | **Done.** `debug` and `release`, `khora build --release` or `KHORA_PROFILE`. Release runs `default<O2>`, drops debug information, and is bit-for-bit reproducible **including the executable** — which is what 12.9 could only claim with a variable set by hand. Debug is unchanged, deliberately. `docs/design/profiles.md` |
 | 13.11 | Public surface audit | **Done.** 390 items in `std` reviewed; 94 said nothing and now say something, held by a test. **`export` means something inside an `impl`** as of this item — a method without it is its module's — so 24 helpers that were promises by accident are private, and the refusal names the one-word fix. 241 methods gained the keyword. `docs/design/std-surface.md` |
 | 13.12 | Production ecosystem | **Postgres and an HTTP client.** The driver: wire protocol, both query protocols, bound parameters, `Cell` mapping, the `Db` capability with `transaction`, and a pool — all against a real server; no SCRAM or TLS. And `HttpClient`, a capability from `Call` to `Answer`, reading all three of the ways an answer can be framed; no connection pool and no redirects. OTLP not started |
-| 13.13 | Package distribution | **Publishing and consuming done; discovery deferred.** `publish = true`, `subdir`, and `khora install <url>` — see `docs/design/distribution.md`. No registry, so no search |
+| 13.13 | Package distribution | **Publishing, consuming and discovery done.** `publish = true`, `subdir`, `khora install <url>` — see `docs/design/distribution.md`; versions as tags with minimal version selection; `khora publish` (a tag behind checks and an API diff against the previous release); the curated git index `codyspate/khora-index`, read by `khora search` and `khora install <name>` and never by a build |
 | 13.14 | Installation | **Done, pending a release being cut.** `scripts/package.sh` assembles a toolchain, `.github/workflows/release.yml` builds one per platform and attaches them to a draft release somebody created — publishing is a person's decision and only publishing makes it the release `install.sh` finds — and `install.sh` / `install.ps1` are the `curl | sh`, with `--pre` for a candidate. Two channels, out of GitHub's own pre-release flag: a candidate is installable by name and skipped by a plain install. **`/releases/latest` itself is no longer asked**: it means "newest release in this repository that is not a candidate", and once the editor extension was released here too that was the extension — errata 52. The installers list `/releases` and keep the tags that name a toolchain. The compiler was already relocatable — `standard_library()` and `runtime_archive()` both probe beside the binary. The one thing not in the download is a linker, and that is the platform's. **13.25 closed the gap between the installer and the side-by-side layout**: the bootstrap toolchain stays where `install.sh` put it, on the path, and `khora toolchain install` puts every later one under `toolchains/<version>/` beside it |
 | 13.15 | User documentation | **API reference generated; the rest not started.** `khora doc` writes a page per `std` module from `///` and `//!`, gated by `--check` in the baseline. Getting Started, the guide and the cookbook are the docs agent's `website/` work |
 | 13.16 | Editor and tooling | **Less than half, and this row overstated it.** The language server answers diagnostics and hover. Not formatting, not completion, not navigation — none of those exist. And the VS Code extension is grammar-only: no `main`, no client, so **nothing has ever connected to the server**. Packaging an extension that speaks to it is the release blocker; Phase 14 is where the rest is planned |
@@ -3896,11 +3896,12 @@ is refused with a message about there being no registry, rather than resolved
 through a table of well-known names — which would be a registry without any of
 the parts that make one trustworthy.
 
-What is deliberately not here is **discovery**. There is no `khora search` and
-there cannot be until something holds a list; a curated list in the
-documentation is honest and a fake index would not be. Versions are recorded
-but not solved, which stays right until two packages in real use want different
-revisions of a third.
+What was deliberately left out here was **discovery**: there could be no
+`khora search` until something held a list. It exists now (0.5): versions are
+tags solved by minimal version selection, and the list is a curated git index,
+`codyspate/khora-index`, which `khora search` and `khora install <name>` read
+and no build does, so the bare-name refusal above is gone; `khora publish`
+makes the tag behind an API diff against the previous release.
 
 ## Phase 14 — From usable to delightful
 

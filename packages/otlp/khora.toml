@@ -1,6 +1,9 @@
 [package]
 name = "otlp"
-version.workspace = true
+# Its own version rather than the workspace's: a release of this package is
+# the tag `packages/otlp/v<version>`, which has to agree with this line, and a
+# package moves on its own schedule rather than the toolchain's.
+version = "0.2.0"
 # Offered for other people to depend on, like `postgres`: an exporter is the
 # one thing every service needs and the one thing `std::trace` deliberately
 # will not carry.

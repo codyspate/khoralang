@@ -1,0 +1,45 @@
+---
+// One shell for the package pages: the home page's header and footer, its
+// stylesheet, and a little of their own.
+import Analytics from './Analytics.astro';
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content={description} />
+  <title>{title}</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/home.css" />
+  <link rel="stylesheet" href="/packages.css" />
+  <Analytics />
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="Khora home">
+      <img src="/favicon.svg" alt="" />
+      <span>Khora</span>
+    </a>
+    <nav aria-label="Primary">
+      <a href="/docs/">Docs</a>
+      <a href="/packages/">Packages</a>
+      <a href="/docs/stdlib/">Standard library</a>
+      <a class="github-link" href="https://github.com/codyspate/khoralang">GitHub</a>
+    </nav>
+  </header>
+  <main class="shell packages">
+    <slot />
+  </main>
+  <footer class="site-footer shell">
+    <span>The list is built from the package index, <a href="https://github.com/codyspate/khora-index">codyspate/khora-index</a>.</span>
+  </footer>
+</body>
+</html>

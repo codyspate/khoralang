@@ -11,6 +11,12 @@ on:
       - 'website/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
+  # **Daily, for the package list.** `/packages` is built from the package
+  # index and each package's newest tag, neither of which is a commit here,
+  # so a new release or a newly listed package would otherwise wait for the
+  # next unrelated change to the site.
+  schedule:
+    - cron: "17 5 * * *"
 
 permissions:
   contents: read
@@ -35,6 +41,9 @@ jobs:
   # the LLVM backend -- they parse and check, they do not build -- so the job
   # is a few minutes rather than another `backend`.
   prose:
+    # Nothing it checks changes overnight; the schedule is for the package
+    # list.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,13 +89,15 @@ jobs:
           node-version: 22
           check-latest: true
       - run: npm install --no-audit --no-fund
+      - name: The package list reads the index the way `khora` does
+        run: node --test scripts/packages.test.mjs
       - run: npm run build
       - name: The agent-readable files are complete and every link resolves
         run: node --test scripts/llms.test.mjs
       - run: node scripts/check-llms.mjs
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
     needs: build
     runs-on: ubuntu-latest
     environment: production-docs

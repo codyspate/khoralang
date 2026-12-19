@@ -158,15 +158,12 @@ colors = { git = "https://github.com/someone/colors", version = "1.2" }
 shapes = { git = "https://github.com/someone/monorepo", subdir = "packages/shapes", version = "0.3" }
 
 # One commit: a tag, a branch or a commit id.
-postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
+scratch = { git = "https://github.com/someone/scratch", rev = "main" }
 
 # From a directory on this machine, for a package you are also editing.
 shared = { path = "../shared" }
 ```
 
-The `postgres` line above is for the published 0.4.0 toolchain. For a release
-candidate, pin `[toolchain]` to its version (`0.4.0-rc.2`) and the
-dependency's `rev` to its tag (`v0.4.0-rc.2`).
 `subdir` is for a repository holding more than one package — a git URL names a
 repository, and the two are the same thing only in the simplest layout.
 
@@ -199,15 +196,16 @@ asked for can still raise another package's minimum, but it conflicts with
 nothing. A package whose new major has to live beside its old one is
 published under a new name.
 
-The packages in Khora's own repository carry no version tags, and are named by
-`rev`, at the tag of the toolchain release they came with:
+The packages in Khora's own repository are released the same way, each under
+a version of its own, tagged when a toolchain release changes it:
 
 ```toml
-postgres = { git = "https://github.com/codyspate/khoralang", rev = "v0.4.0", subdir = "packages/postgres" }
+postgres = { git = "https://github.com/codyspate/khoralang", subdir = "packages/postgres", version = "0.2" }
 ```
 
-`main` moves ahead of the compiler you have, and a package from a newer commit
-may use `std` that yours lacks.
+[Packages](/docs/packages/) lists them with the version that goes with each
+toolchain. Ask for the one released with yours: a release from a newer
+toolchain may use `std` that yours lacks.
 
 ### Adding and updating
 
@@ -215,20 +213,23 @@ may use `std` that yours lacks.
 add a dependency without editing the manifest by hand:
 
 ```bash
+khora install postgres
 khora install https://github.com/someone/colors
 khora install https://github.com/someone/monorepo --subdir packages/shapes --version 0.3
-khora install https://github.com/codyspate/khoralang --rev v0.4.0 --subdir packages/postgres
+khora install https://github.com/someone/scratch --rev main
 ```
 
-For a candidate of Khora's own packages, use its tag (`--rev v0.4.0-rc.2`)
-with the matching `[toolchain]` pin.
+A name is looked up in the [package index](#finding-packages) and written
+exactly as its URL would be, `git`, `subdir` and `version`, so the manifest
+names the repository and never the index. `--subdir` goes with a URL only; an
+index entry already says where its package is.
 With neither `--version` nor `--rev`, the entry asks for the newest release
 that is not a pre-release, as its minimum; a repository with no version tags
 is refused, and `--rev` names a commit, tag or branch instead. Either way the
 package's real name and whether it offers itself at all are found out
 *before* the entry is written — two things a line typed into `[dependencies]`
-cannot check. With no URL, `khora install` fetches and locks whatever the
-manifest already declares, which is the command to run after cloning a
+cannot check. With no URL or name, `khora install` fetches and locks whatever
+the manifest already declares, which is the command to run after cloning a
 project.
 
 `khora update` raises requirements:
@@ -260,6 +261,34 @@ and the refusal gives the `khora approve` to run.
 `khora why <package>` explains what pulled something in, `khora graph` draws
 the whole thing, and `khora tree` shows each package, its version, and [what
 it reaches](#what-each-dependency-reaches).
+
+### Finding packages
+
+The package index is a git repository listing packages by name, with where
+each one lives and what it is for. `khora search` reads it:
+
+```text
+$ khora search database
+postgres  PostgreSQL driver and connection pool, providing std::db's Db capability
+    khora install postgres
+```
+
+A match on the name ranks first, then a keyword, then the description.
+`--versions` also asks each package's repository for its newest release.
+
+**Builds never read the index.** `khora install postgres` writes what
+`khora install https://github.com/codyspate/khoralang --subdir packages/postgres`
+writes, so the index being down, or changed, cannot change what an existing
+project builds. The index holds no versions either: a package's releases are
+its tags, and releasing one needs no change to the index.
+
+A copy of the index is kept in `KHORA_HOME` and fetched again once it is a
+day old, or with `khora search --refresh`. Offline, the copy is read and its
+age is said; a fetch that fails falls back on the copy, saying so.
+[`KHORA_INDEX`](/docs/reference/environment/#khora_index) names another
+index. The same list is on the website at [/packages](/packages/), and
+[Publishing a package](/docs/reference/publishing/#listing-the-package-in-the-index)
+says how a package gets into it.
 
 ### The lockfile
 
@@ -469,14 +498,21 @@ A path dependency is a directory you already chose to point at, usually inside
 your own workspace, and refusing it would only mean editing a manifest you
 control to say what you have already said by writing the path.
 
-**Releasing a version is tagging it.** Commit with `version` in `[package]`
-set to the release, then tag that commit `v<version>` (`<subdir>/v<version>`
-for a package in a subdirectory) and push the tag:
+**Releasing a version is tagging it**: `v<version>` on the commit whose
+`[package]` says that version, or `<subdir>/v<version>` for a package in a
+subdirectory. `khora publish` checks the release and makes the tag:
 
 ```bash
-git tag -a packages/shapes/v0.3.0 -m "shapes 0.3.0"
-git push origin packages/shapes/v0.3.0
+khora publish --dry-run   # report, tag nothing
+khora publish             # tag the commit and push the tag
 ```
+
+It refuses a version the commit's manifest does not say, uncommitted changes,
+a commit the remote does not have, a version already released or older than
+its line, a `path` dependency, a failing check, test or format, and a version
+bump smaller than the public API's change since the previous release, naming
+each removed or changed item. [Publishing a package](/docs/reference/publishing/)
+has every check and the API comparison in full.
 
 The tag and the manifest have to agree: a resolution that finds a tag whose
 commit's `khora.toml` says another version refuses it. A published tag is not

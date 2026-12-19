@@ -342,6 +342,11 @@ step 'cutting a version from a tag produces no link back to main'
 # call unreachable and a half-made tree behind.
 bash scripts/test-cut-docs-no-main-links.sh v0.4.0
 
+step 'the release lists exactly the package versions with no tag'
+# The release workflow's package-tags job runs `tag-packages.py`; this runs
+# it against a scratch repository and its bare origin, `--push` included.
+sh scripts/test-tag-packages.sh
+
 step 'the gate catches every spelling main can show up as'
 # One case at a time: `blob/main`, `tree/main`, `raw/main`, `edit/main`,
 # `commits/main`, `blame/main`, `blob/HEAD`, `blob/refs/heads/main`,

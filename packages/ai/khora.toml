@@ -1,6 +1,9 @@
 [package]
 name = "ai"
-version.workspace = true
+# Its own version rather than the workspace's: a release of this package is
+# the tag `packages/ai/v<version>`, which has to agree with this line, and a
+# package moves on its own schedule rather than the toolchain's.
+version = "0.2.0"
 # Offered for other people to depend on, like `postgres` and `otlp`. What it
 # offers is an agreement rather than an implementation: the effect a caller
 # names when it wants a model, so that the provider is the caller's choice.

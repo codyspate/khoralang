@@ -49,6 +49,13 @@ on:
           version the archives are named for.
         type: boolean
         default: false
+      push-package-tags:
+        description: >-
+          Tag and push each first-party package release that has no tag yet
+          (packages/<directory>/v<version>). Off, the package-tags job only
+          lists them.
+        type: boolean
+        default: false
 
 # **Read by default, and write only where something is written.** This was
 # `contents: write` for the whole workflow, which handed a token that can push
@@ -573,6 +580,44 @@ jobs:
           echo
           echo "Every archive is attested. A downloader checks one with:"
           echo "  gh attestation verify <file> --repo $GH_REPO"
+
+  # **First-party packages are released by tags of their own**,
+  # `packages/<directory>/v<version>`, and a toolchain release is when their
+  # versions move. A package whose version changed and never got a tag is one
+  # no dependent's `version = ".."` can reach, so this lists every such
+  # version on every release run, and tags and pushes them only when the run
+  # was started with `push-package-tags`: a tag is public and permanent, and
+  # pushing one stays a decision somebody makes, as publishing the draft is.
+  # The tags go on the release's own commit. Not for candidates: a package
+  # released from an rc commit would outlive the candidate.
+  #
+  # It checks versions and tags, not APIs. `khora publish --dry-run` in each
+  # package is what compares an API with the previous release, and belongs
+  # before the tag is cut.
+  package-tags:
+    name: first-party package tags
+    if: ${{ !inputs.alpine-only && !contains(github.event.release.tag_name || inputs.tag, '-rc.') }}
+    needs: attach
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          # The existing tags are what decide which versions are untagged.
+          fetch-depth: 0
+
+      - name: Package versions with no tag
+        run: python3 scripts/tag-packages.py
+
+      - name: Tag and push them
+        if: ${{ inputs.push-package-tags }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          python3 scripts/tag-packages.py --push
 
   # **The documentation tree is part of the release, and was not.**
   #

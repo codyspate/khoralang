@@ -235,6 +235,28 @@ fn a_dependency_update_is_not_handed_to_a_toolchain_where_update_meant_the_toolc
     assert!(ok, "0.99.0 has the dependency update: {output}");
 }
 
+/// **`publish` and `search` are not handed to a toolchain older than 0.5**,
+/// which has neither and would answer "unrecognized subcommand". The pinned
+/// "0.3.0" is this executable linked under that name, so without the refusal
+/// the handover would run the command and it would answer as 0.5 does.
+#[test]
+fn publish_and_search_are_not_handed_to_a_toolchain_older_than_0_5() {
+    let w = world(Some("0.3.0"));
+    link(&w, "0.3.0");
+    for args in [&["publish", "--dry-run"][..], &["search", "colors"][..]] {
+        let (ok, output) = khora(&w, &w.project, args);
+        assert!(!ok, "{args:?} was handed to 0.3.0:\n{output}");
+        assert!(
+            output.contains(&format!("`khora {}` needs Khora 0.5; this project pins khora 0.3.0", args[0])),
+            "{output}"
+        );
+    }
+
+    let missing = world(Some("0.4.0-rc.2"));
+    let (ok, output) = khora(&missing, &missing.project, &["publish"]);
+    assert!(!ok && output.contains("needs Khora 0.5; this project pins khora 0.4.0-rc.2"), "{output}");
+}
+
 /// The situation the feature exists for is also the one it could make
 /// unrecoverable: standing in a project whose pinned version is missing, unable
 /// to run the command that installs it.

@@ -25,6 +25,7 @@
 mod compilation;
 mod fetch;
 mod hash;
+pub mod index;
 mod install;
 mod lock;
 pub mod reach;

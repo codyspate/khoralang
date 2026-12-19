@@ -32,6 +32,7 @@
 
 #![deny(missing_docs)]
 
+pub mod api_diff;
 mod links;
 mod markdown;
 mod signature;
@@ -83,6 +84,9 @@ pub enum Kind {
     Effect,
     /// `context Testing { .. }`.
     Context,
+    /// `row Deps = { db: Db, .. }`: a name for a set of capabilities, which
+    /// every function written `with Deps` requires.
+    Row,
     /// A free function.
     Function,
     /// `const MAX: Int = ..`.
@@ -114,6 +118,7 @@ impl Kind {
             Kind::Trait => "trait",
             Kind::Effect => "effect",
             Kind::Context => "context",
+            Kind::Row => "row",
             Kind::Function => "function",
             Kind::Const => "constant",
             Kind::Methods => "methods",
@@ -132,6 +137,7 @@ impl Kind {
             Kind::Trait => "Traits",
             Kind::Effect => "Effects",
             Kind::Context => "Contexts",
+            Kind::Row => "Rows",
             Kind::Function => "Functions",
             Kind::Const => "Constants",
             Kind::Methods => "Methods",
@@ -154,6 +160,7 @@ pub const SECTIONS: &[Kind] = &[
     Kind::Trait,
     Kind::Effect,
     Kind::Context,
+    Kind::Row,
     Kind::Methods,
     Kind::TraitImpl,
     Kind::Function,
@@ -294,6 +301,17 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
             kind: Kind::Const,
             signature: signature::declaration(c.syntax()),
             doc: doc_of(c.syntax()),
+            members: Vec::new(),
+            preview: decl.is_unstable(),
+        }),
+        // A row is API although nothing calls it: a capability it gains is
+        // one every function written `with` it now requires, with no change
+        // to that function's text.
+        ast::Decl::Row(r) if r.is_exported() => Some(Item {
+            name: named(r.name())?,
+            kind: Kind::Row,
+            signature: signature::declaration(r.syntax()),
+            doc: doc_of(r.syntax()),
             members: Vec::new(),
             preview: decl.is_unstable(),
         }),

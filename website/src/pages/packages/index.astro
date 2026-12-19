@@ -1,0 +1,37 @@
+---
+// The package list: every entry in the package index, with its newest
+// release, read when the site was built (`scripts/packages.mjs`).
+import PackagesLayout from '../../components/PackagesLayout.astro';
+import data from '../../generated/packages.json';
+
+const packages = data.packages;
+---
+<PackagesLayout title="Packages — Khora" description="Khora packages listed in the package index.">
+  <p class="eyebrow">Packages</p>
+  <h1>Packages for Khora</h1>
+  <p class="lede">
+    Every package in the <a href="https://github.com/codyspate/khora-index">package index</a>.
+    Search the same list from a terminal with <code>khora search</code>, and add one to a project
+    with <code>khora install</code> and its name: the manifest gets the package's repository and
+    version, never the index, so the index is only ever read to find a package.
+  </p>
+  {packages.length === 0 ? (
+    <p class="empty">No packages are listed yet.</p>
+  ) : (
+    <ul class="package-list">
+      {packages.map((pkg) => (
+        <li>
+          <a class="package-name" href={`/packages/${pkg.name}/`}>{pkg.name}</a>
+          <span class="package-version">{pkg.version ?? 'no release yet'}</span>
+          <p>{pkg.description}</p>
+          <code>{pkg.install}</code>
+        </li>
+      ))}
+    </ul>
+  )}
+  <p class="add">
+    To list a package, open a pull request adding one file to the index; its README says what an
+    entry holds, and <code>khora publish</code> prints one for a package that is not listed yet.
+    The list is also served as <a href="/packages/index.json">/packages/index.json</a>.
+  </p>
+</PackagesLayout>
