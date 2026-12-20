@@ -10,6 +10,29 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
+## Unreleased
+
+### Fixed
+
+- A fresh install, a stable `khora toolchain install` and a 0.4.0 user's
+  `khora toolchain update` took the first toolchain release GitHub listed.
+  GitHub lists releases in the order they were created, so a fix released for
+  an older line after a newer release (0.4.1 after 0.5.0) was what they
+  installed. The CLI and both installers (`install.sh`, and `install.ps1` on
+  Windows) choose the highest-numbered release; release candidates count only
+  with `--pre` (`-Pre` on Windows). They read up to 100 releases rather than
+  GitHub's default 30. `khora toolchain update` is run by the `khora` the
+  installer put on the path, not by the default toolchain, so an installation
+  made by an earlier installer still takes the first listed until the
+  installer is run again.
+
+- With no default set, `khora toolchain install` made the release it installed
+  the default even when that release was older than the toolchain running. On
+  a release candidate or a build from source, a plain `khora toolchain install`
+  fetches the newest stable release, which is older, so every directory
+  without a pin went back a version. An older release is installed and left
+  out of the default, and the command prints how to select it.
+
 ## 0.5.0-rc.1 — 2026-12-19
 
 Coming from 0.4.0, read the Breaking entries first; most of them stop a

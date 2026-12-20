@@ -226,6 +226,20 @@ khora toolchain which             # show the version selected here and why
 
 Updating does not remove the version it replaces, so rolling back is a toolchain selection rather than a reinstall.
 
+"Newest" means the highest version number among the published releases, not the
+one published most recently, so a fix released for an older line never
+replaces a newer release; the installers choose the same way. Without `--pre`,
+release candidates are left out. `khora toolchain update` is run by the
+`khora` the installer put on your path, whichever toolchain is your default,
+so if that came from an installer older than this release, which took the
+release listed first, run the installer again.
+
+`khora toolchain install` makes the release it installs your default when you
+have none yet, unless that release is older than the toolchain you are running:
+`khora toolchain install` on a release candidate fetches the newest stable
+release, which is older, and leaves the candidate in charge of unpinned
+directories. It prints the `khora toolchain default` command that selects it.
+
 `khora update` on its own updates a project's dependencies, not the toolchain;
 see [adding and updating](/docs/reference/modules-and-packages/#adding-and-updating).
 Run with `--pre`, or outside any project, it updates the toolchain and

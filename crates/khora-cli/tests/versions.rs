@@ -395,3 +395,336 @@ fn a_toolchain_update_never_installs_an_older_release() {
     assert!(newer.contains(&format!("Khora {running} → 999.0.0")), "{newer}");
     assert!(newer.contains("downloading"), "{newer}");
 }
+
+/// A `/releases` body, one release per `(tag, prerelease)`, in the order given.
+fn releases_body(releases: &[(&str, bool)]) -> String {
+    let entries: Vec<String> = releases
+        .iter()
+        .map(|(tag, pre)| format!("{{\"tag_name\": \"{tag}\", \"prerelease\": {pre}}}"))
+        .collect();
+    format!("[\n{}\n]\n", entries.join(",\n"))
+}
+
+/// `/releases` in creation order, as GitHub sends it: a backport published
+/// after the release it is behind, and candidates out of order. "Newest" has
+/// to mean the highest version, or the backport is what a stable install and
+/// an update get.
+const OUT_OF_ORDER: &[(&str, bool)] = &[
+    ("v0.4.9", false),
+    ("v999.2.0-rc.1", true),
+    ("vscode-v1000.0.0", false),
+    ("v999.1.0", false),
+    ("v999.3.0-rc.9", true),
+    ("v999.3.0-rc.10", true),
+    ("v999.0.0", false),
+];
+
+/// `/releases` with what the three readers could each get wrong on their own,
+/// fed to all of them: the highest stable release has no `"prerelease"` field
+/// at all (stable, as the CLI has always read it), a package tag and an editor
+/// extension tag above everything, tags that are not versions (`v01.0.0`,
+/// `v1.0`, `V9.0.0`), build metadata, `0.10.0` against `0.9.0`, and
+/// candidates whose order depends on comparing numbers as numbers and text
+/// byte by byte (`rc.10` over `rc.9`, `rc` over `RC`).
+const ODD: &str = r#"[
+  {"id": 1, "tag_name": "v0.4.9", "draft": false, "prerelease": false},
+  {"id": 2, "tag_name": "packages/std-http/v50.0.0", "draft": false, "prerelease": false},
+  {"id": 3, "tag_name": "vscode-v100.0.0", "draft": false, "prerelease": false},
+  {"id": 4, "tag_name": "v2.0.0-rc.1", "draft": false, "prerelease": true},
+  {"id": 5, "tag_name": "v1.0.0", "name": "no prerelease field", "draft": false},
+  {"id": 6, "tag_name": "v01.0.0", "draft": false, "prerelease": false},
+  {"id": 7, "tag_name": "v1.0", "draft": false, "prerelease": false},
+  {"id": 8, "tag_name": "v0.9.0+build.7", "draft": false, "prerelease": false},
+  {"id": 9, "tag_name": "v2.0.0-rc.10", "draft": false, "prerelease":true},
+  {"id": 10, "tag_name": "v2.0.0-RC.20", "draft": false, "prerelease": true},
+  {"id": 11, "tag_name": "v2.0.0-rc.9", "draft": false, "prerelease": true},
+  {"id": 12, "tag_name": "V9.0.0", "draft": false, "prerelease": false},
+  {"id": 13, "tag_name": "v0.10.0", "draft": false, "prerelease": false}
+]
+"#;
+
+/// A stand-in GitHub for the tests below: a `curl` first on `PATH` that answers
+/// any URL with the file of the same last component in `served`, query left
+/// off, so `.../releases?per_page=100` is `served/releases` and an archive is
+/// itself. Every URL is written to `asked`. Anything not there fails the way
+/// `curl -f` fails on a 404. The rest of `PATH` is kept, because an install
+/// that gets this far needs `tar`.
+#[cfg(unix)]
+struct Releases {
+    tmp: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Releases {
+    fn new() -> Releases {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let served = tmp.path().join("served");
+        std::fs::create_dir_all(&served).expect("a directory");
+        let curl = tmp.path().join("tools").join("curl");
+        write(
+            &curl,
+            &format!(
+                "#!/bin/sh\nurl=\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    \
+                 -o) out=$2; shift ;;\n    -*) ;;\n    *) url=$1 ;;\n  esac\n  shift\ndone\n\
+                 [ -n \"$url\" ] || exit 0\necho \"$url\" >> '{}'\nurl=${{url%%[?]*}}\n\
+                 file='{}'/\"${{url##*/}}\"\n[ -f \"$file\" ] || exit 22\n\
+                 if [ -n \"$out\" ]; then cat \"$file\" > \"$out\"; else cat \"$file\"; fi\n",
+                tmp.path().join("asked").display(),
+                served.display()
+            ),
+        );
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        Releases { tmp }
+    }
+
+    /// `/releases`, one release per `(tag, prerelease)`, in the order given.
+    fn list(&self, releases: &[(&str, bool)]) {
+        write(&self.tmp.path().join("served").join("releases"), &releases_body(releases));
+    }
+
+    /// A release archive laid out the way `package.sh` lays one out, and its
+    /// checksum, so `toolchain install <version>` succeeds.
+    fn publish(&self, version: &str) {
+        use sha2::Digest;
+        let archive = khora_toolchain::install::archive_name(version);
+        let top = format!("khora-{version}-{}", khora_toolchain::install::TARGET);
+        let staging = self.tmp.path().join("staging");
+        write(&staging.join(&top).join("bin").join("khora"), "#!/bin/sh\n");
+        let served = self.tmp.path().join("served");
+        // Uncompressed whatever the name says: `tar -xf` reads either, and
+        // this keeps `gzip` out of what the test needs.
+        let status = Command::new("tar")
+            .arg("-cf")
+            .arg(served.join(&archive))
+            .arg("-C")
+            .arg(&staging)
+            .arg(&top)
+            .status()
+            .expect("tar on the path");
+        assert!(status.success());
+        let digest = sha2::Sha256::digest(std::fs::read(served.join(&archive)).expect("the archive"));
+        write(&served.join(format!("{archive}.sha256")), &format!("{digest:x}  {archive}\n"));
+    }
+
+    fn path(&self) -> std::ffi::OsString {
+        let mut paths = vec![self.tmp.path().join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        std::env::join_paths(paths).expect("a PATH")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    /// Every URL the stand-in `curl` was asked for, one per line.
+    fn asked(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("asked")).unwrap_or_default()
+    }
+
+    fn khora(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(args)
+            .current_dir(self.tmp.path())
+            .env("KHORA_HOME", self.home())
+            .env("PATH", self.path())
+            .output()
+            .expect("running khora");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    /// The repository's `install.sh`, told to install somewhere in here.
+    ///
+    /// `--target` names the static Linux build so the glibc check, which runs
+    /// before a release is chosen, cannot stop the run on an older machine.
+    fn install_sh(&self, args: &[&str]) -> String {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+        let out = Command::new("sh")
+            .arg(script)
+            .args(["--target", "x86_64-unknown-linux-musl", "--no-modify-path", "--to"])
+            .arg(self.tmp.path().join("installed"))
+            .args(args)
+            .current_dir(self.tmp.path())
+            .env("HOME", self.tmp.path())
+            .env("PATH", self.path())
+            .output()
+            .expect("running sh");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+}
+
+/// **The highest release, not the first listed**, through the commands that
+/// choose one: `toolchain install` with and without `--pre`, and
+/// `toolchain update`. Nothing is published, so each stops at the download,
+/// after it has said which version it chose.
+#[cfg(unix)]
+#[test]
+fn the_toolchain_takes_the_highest_release_not_the_first_listed() {
+    let releases = Releases::new();
+    releases.list(OUT_OF_ORDER);
+    let running = env!("CARGO_PKG_VERSION");
+
+    let stable = releases.khora(&["toolchain", "install"]);
+    assert!(stable.contains("Khora 999.1.0 for"), "{stable}");
+    let pre = releases.khora(&["toolchain", "install", "--pre"]);
+    assert!(pre.contains("Khora 999.3.0-rc.10 for"), "{pre}");
+    let update = releases.khora(&["toolchain", "update"]);
+    assert!(update.contains(&format!("Khora {running} → 999.1.0")), "{update}");
+    // GitHub's default page is 30 releases; the highest can be further down.
+    let asked = releases.asked();
+    assert!(asked.contains("/releases?per_page=100\n"), "{asked}");
+}
+
+/// **Every reader chooses the same release from the same odd list**: the CLI
+/// here and `install.sh` below, and `install.ps1` in its own test. A release
+/// with no `"prerelease"` field is stable to all three; `install.sh` dropped
+/// it, because its `awk` printed a tag only when it met the flag.
+#[cfg(unix)]
+#[test]
+fn every_reader_chooses_the_same_release_from_an_odd_list() {
+    let releases = Releases::new();
+    write(&releases.tmp.path().join("served").join("releases"), ODD);
+
+    let stable = releases.khora(&["toolchain", "install"]);
+    assert!(stable.contains("Khora 1.0.0 for"), "{stable}");
+    let pre = releases.khora(&["toolchain", "install", "--pre"]);
+    assert!(pre.contains("Khora 2.0.0-rc.10 for"), "{pre}");
+
+    let stable = releases.install_sh(&[]);
+    assert!(stable.contains("Khora 1.0.0 for x86_64-unknown-linux-musl\n"), "{stable}");
+    let pre = releases.install_sh(&["--pre"]);
+    assert!(pre.contains("Khora 2.0.0-rc.10 for x86_64-unknown-linux-musl"), "{pre}");
+}
+
+/// The same list through `install.sh`, which chooses with its own `awk`
+/// rather than with the CLI's code, and so can be wrong on its own.
+/// Candidates only is still "no stable release", not a failure to download.
+#[cfg(unix)]
+#[test]
+fn the_installer_takes_the_highest_release_not_the_first_listed() {
+    let releases = Releases::new();
+    releases.list(OUT_OF_ORDER);
+
+    let stable = releases.install_sh(&[]);
+    assert!(stable.contains("Khora 999.1.0 for x86_64-unknown-linux-musl\n"), "{stable}");
+    let pre = releases.install_sh(&["--pre"]);
+    assert!(pre.contains("Khora 999.3.0-rc.10 for x86_64-unknown-linux-musl"), "{pre}");
+    let asked = releases.asked();
+    assert!(asked.contains("/releases?per_page=100\n"), "{asked}");
+
+    releases.list(&[("v1.0.0-rc.1", true), ("vscode-v2.0.0", false), ("v1", false)]);
+    let none = releases.install_sh(&[]);
+    assert!(none.contains("could not find a stable release"), "{none}");
+    assert!(!none.contains("downloading"), "{none}");
+}
+
+/// **Installing an older release does not make it the default unasked.**
+/// With no default, an unpinned directory runs this build; `toolchain install`
+/// with no version takes the newest *stable* release, which for somebody on a
+/// candidate or a source build is older, and making it the default sent every
+/// unpinned directory back a version. A newer release still becomes the
+/// default, as the first install always has.
+#[cfg(unix)]
+#[test]
+fn installing_an_older_release_leaves_the_default_alone() {
+    let releases = Releases::new();
+    let running = env!("CARGO_PKG_VERSION");
+    releases.publish("0.0.1");
+    releases.publish("999.0.0");
+    let default = releases.home().join("default");
+
+    releases.list(&[("v0.0.1", false)]);
+    let older = releases.khora(&["toolchain", "install"]);
+    assert!(older.contains("installed at"), "{older}");
+    assert!(!default.exists(), "an older release was made the default:\n{older}");
+    assert!(older.contains(&format!("older than Khora {running}")), "{older}");
+    assert!(older.contains("khora toolchain default 0.0.1"), "{older}");
+
+    let named = releases.khora(&["toolchain", "install", "0.0.1"]);
+    assert!(named.contains("installed at"), "{named}");
+    assert!(!default.exists(), "naming the version is not asking for a default:\n{named}");
+
+    releases.list(&[("v999.0.0", false)]);
+    let newer = releases.khora(&["toolchain", "install"]);
+    assert!(newer.contains("and is now the default"), "{newer}");
+    assert_eq!(read(&default).trim(), "999.0.0");
+}
+
+/// Runs the repository's `install.ps1` under `shell` against a stand-in
+/// GitHub: a function named `Invoke-RestMethod`, which PowerShell finds before
+/// the cmdlet of that name, answering with `body`, and an `Invoke-WebRequest`
+/// that fails as a missing download does. The script itself carries no test
+/// hook. `PROCESSOR_ARCHITECTURE` is set because PowerShell off Windows has
+/// none and the script refuses a machine it cannot name.
+fn install_ps1(shell: &str, body: &str, args: &str) -> String {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let fixture = tmp.path().join("releases.json");
+    write(&fixture, body);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.ps1");
+    let quote = |p: &Path| p.display().to_string().replace('\'', "''");
+    let command = format!(
+        "function Invoke-RestMethod {{ param($Uri, $Headers) \
+         Write-Host ('asked ' + $Uri); \
+         Get-Content -Raw -LiteralPath '{}' | ConvertFrom-Json }}\n\
+         function Invoke-WebRequest {{ throw 'not published' }}\n\
+         & '{}' -To '{}' -NoModifyPath {args}\n",
+        quote(&fixture),
+        quote(&script),
+        quote(&tmp.path().join("installed")),
+    );
+    let out = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &command])
+        .current_dir(tmp.path())
+        .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        .output()
+        .expect("running PowerShell");
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// The same list through `install.ps1`, which chooses in PowerShell and so can
+/// be wrong on its own. Run under each PowerShell present: Windows PowerShell
+/// 5.1 is what `irm | iex` gets on a stock machine, and `pwsh` is the other.
+/// Windows always has one, so there the test fails rather than skips without
+/// it; elsewhere it runs when `pwsh` is on `PATH` and says so when it is not.
+/// The odd list chooses what the CLI and `install.sh` choose from it, and the
+/// list is asked for 100 to a page. Candidates only names the highest
+/// candidate, and downloads nothing.
+#[test]
+fn the_windows_installer_takes_the_highest_release_not_the_first_listed() {
+    let present = |shell: &str| {
+        Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let shells: Vec<&str> = ["powershell", "pwsh"].into_iter().filter(|shell| present(shell)).collect();
+    if shells.is_empty() {
+        if cfg!(windows) {
+            panic!("Windows has PowerShell; neither `powershell` nor `pwsh` ran");
+        }
+        eprintln!("no PowerShell on PATH; install.ps1 is not exercised here");
+        return;
+    }
+    let triple = "x86_64-pc-windows-msvc";
+    for shell in shells {
+        let stable = install_ps1(shell, &releases_body(OUT_OF_ORDER), "");
+        assert!(stable.contains(&format!("Khora 999.1.0 for {triple}")), "{shell}:\n{stable}");
+        assert!(!stable.contains("(a release candidate)"), "{shell}:\n{stable}");
+        let pre = install_ps1(shell, &releases_body(OUT_OF_ORDER), "-Pre");
+        assert!(pre.contains(&format!("Khora 999.3.0-rc.10 for {triple}")), "{shell}:\n{pre}");
+        assert!(pre.contains("/releases?per_page=100"), "{shell}:\n{pre}");
+
+        let odd = install_ps1(shell, ODD, "");
+        assert!(odd.contains(&format!("Khora 1.0.0 for {triple}")), "{shell}:\n{odd}");
+        let odd = install_ps1(shell, ODD, "-Pre");
+        assert!(odd.contains(&format!("Khora 2.0.0-rc.10 for {triple}")), "{shell}:\n{odd}");
+
+        let candidates =
+            [("v1.0.0-rc.1", true), ("v1.0.0-rc.2", true), ("vscode-v2.0.0", false), ("v1", false)];
+        let none = install_ps1(shell, &releases_body(&candidates), "");
+        assert!(none.contains("The newest is v1.0.0-rc.2, which is a candidate"), "{shell}:\n{none}");
+        assert!(!none.contains("downloading"), "{shell}:\n{none}");
+        let empty = install_ps1(shell, "[]", "");
+        assert!(empty.contains("nothing has been released yet"), "{shell}:\n{empty}");
+    }
+}

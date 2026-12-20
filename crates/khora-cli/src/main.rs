@@ -1457,13 +1457,27 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
 
             // The first toolchain installed becomes the default, because
             // somebody who has installed exactly one of something did not mean
-            // to leave it unused.
-            if khora_toolchain::install::default_version().is_none() {
-                khora_toolchain::install::set_default(&version)?;
-                println!("  and is now the default");
-            } else {
+            // to leave it unused -- **unless it is older than what an unpinned
+            // directory runs now**, the build on the path. With no version
+            // named, `install` takes the newest *stable* release, which for
+            // somebody on a candidate or a source build is older; making it
+            // the default sent every unpinned directory back a version that
+            // nobody asked for. An unreadable version on either side falls
+            // through to the default being set.
+            let current = khora_toolchain::install::in_use();
+            if khora_toolchain::install::default_version().is_some() {
                 println!("\nUse it everywhere:  khora toolchain default {version}");
                 println!("Or in one project:  [toolchain] version = \"{version}\" in khora.toml");
+            } else if khora_toolchain::install::is_newer(&current, &version) == Some(true) {
+                println!(
+                    "\nNot made the default: it is older than Khora {current}, which is what \
+                     runs where no version is pinned."
+                );
+                println!("Use it everywhere:  khora toolchain default {version}");
+                println!("Or in one project:  [toolchain] version = \"{version}\" in khora.toml");
+            } else {
+                khora_toolchain::install::set_default(&version)?;
+                println!("  and is now the default");
             }
             Ok(true)
         }

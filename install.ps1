@@ -98,24 +98,98 @@ function Ask($url) {
 #
 # A tag names a toolchain when it is `v` and then a digit. `vscode-v0.3.0` also
 # starts with `v`; the digit is what tells them apart.
+#
+# `per_page=100`, GitHub's maximum: the default page is 30, and 30 releases
+# created after the highest one -- candidates, backports, editor extension
+# releases -- would push it off the only page read.
 function Toolchains($repo) {
-    $all = Ask "https://api.github.com/repos/$repo/releases"
+    $all = Ask "https://api.github.com/repos/$repo/releases?per_page=100"
     if (-not $all) { return @() }
     @($all | Where-Object { $_.tag_name -match '^v[0-9]' -and -not $_.draft })
+}
+
+# **The highest version, not the first listed.** GitHub lists releases in the
+# order they were created, so a 0.4.1 backport published after 0.5.0 comes
+# first, and taking the first sent every fresh install to 0.4.1. The order is
+# semver's, the one `install.sh` and `khora toolchain update` use, so the three
+# cannot choose differently. `[version]` cannot stand in for it: it has no
+# candidates at all, and `0.5.0-rc.1` is not one it can read.
+
+# -1, 0 or 1 as identifier `a` orders against `b`. Two all-digit identifiers
+# compare as numbers, of any length; a number ranks below text; text compares
+# by character code, not by the culture's collation, which would put `RC`
+# beside `rc`.
+function Compare-Identifier([string] $a, [string] $b) {
+    $aNumber = $a -cmatch '^[0-9]+$'
+    $bNumber = $b -cmatch '^[0-9]+$'
+    if ($aNumber -and $bNumber) {
+        $a = $a.TrimStart('0')
+        $b = $b.TrimStart('0')
+        if ($a.Length -ne $b.Length) { return [Math]::Sign($a.Length - $b.Length) }
+        return [Math]::Sign([string]::CompareOrdinal($a, $b))
+    }
+    if ($aNumber) { return -1 }
+    if ($bNumber) { return 1 }
+    [Math]::Sign([string]::CompareOrdinal($a, $b))
+}
+
+# A tag as its three numbers and its candidate part ("" for a release), or
+# $null when it is not a version; one of those cannot be ordered and is passed
+# over. Build metadata (`+...`) is read and ignored.
+function Read-Version([string] $tag) {
+    $shape = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([^+]+))?(\+.+)?$'
+    if (-not ($tag -cmatch $shape)) { return $null }
+    $candidate = if ($Matches[5]) { $Matches[5] } else { "" }
+    @{ Numbers = @($Matches[1], $Matches[2], $Matches[3]); Candidate = $candidate }
+}
+
+# -1, 0 or 1 as version `a` orders against `b`: the numbers, then a candidate
+# before its release, then the candidate parts one by one, fewer parts first.
+function Compare-Version($a, $b) {
+    for ($i = 0; $i -lt 3; $i++) {
+        $order = Compare-Identifier $a.Numbers[$i] $b.Numbers[$i]
+        if ($order -ne 0) { return $order }
+    }
+    if (-not $a.Candidate -or -not $b.Candidate) {
+        return [Math]::Sign([int](-not $a.Candidate) - [int](-not $b.Candidate))
+    }
+    $x = $a.Candidate.Split('.')
+    $y = $b.Candidate.Split('.')
+    for ($i = 0; $i -lt [Math]::Min($x.Count, $y.Count); $i++) {
+        $order = Compare-Identifier $x[$i] $y[$i]
+        if ($order -ne 0) { return $order }
+    }
+    [Math]::Sign($x.Count - $y.Count)
+}
+
+# The highest tag among `releases`, or $null when none is a version. Two of
+# equal precedence (only `+build` differs) keep the one listed first.
+function Highest($releases) {
+    $best = $null
+    $bestVersion = $null
+    foreach ($release in $releases) {
+        $version = Read-Version $release.tag_name
+        if (-not $version) { continue }
+        if (-not $best -or (Compare-Version $version $bestVersion) -gt 0) {
+            $best = $release.tag_name
+            $bestVersion = $version
+        }
+    }
+    $best
 }
 
 if ($Version) {
     $tag = "v" + $Version.TrimStart("v")
 } elseif ($Pre) {
-    $tag = (Toolchains $Repo | Select-Object -First 1).tag_name
+    $tag = Highest (Toolchains $Repo)
     if (-not $tag) { Fail "nothing has been released yet.`nSee https://github.com/$Repo/releases" }
 } else {
     $toolchains = Toolchains $Repo
-    $tag = ($toolchains | Where-Object { -not $_.prerelease } | Select-Object -First 1).tag_name
+    $tag = Highest @($toolchains | Where-Object { -not $_.prerelease })
     if (-not $tag) {
         # Distinguish "nothing at all" from "candidates only", because the two
         # want different things from the reader.
-        $newest = ($toolchains | Select-Object -First 1).tag_name
+        $newest = Highest $toolchains
         if ($newest) {
             Fail @"
 no stable release yet. The newest is $newest, which is a candidate.

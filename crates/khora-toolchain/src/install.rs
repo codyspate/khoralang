@@ -15,10 +15,12 @@
 //! GitHub, by tag, following the same rules as `install.sh` so the two cannot
 //! disagree about which version is "latest":
 //!
-//! - A stable release is the newest *toolchain* release that is not a
-//!   pre-release.
+//! - A stable release is the highest-numbered *toolchain* release that is not
+//!   a pre-release -- highest by version, because GitHub lists releases in the
+//!   order they were created and a backport is created after what it is
+//!   behind.
 //! - A candidate is published as a *pre-release*, so `--pre` — "include
-//!   candidates", never "only candidates" — takes the newest of any kind.
+//!   candidates", never "only candidates" — takes the highest of any kind.
 //! - `--version` takes one verbatim, latest or not, which is how somebody goes
 //!   back.
 //!
@@ -95,8 +97,11 @@ pub fn resolve(wanted: &Wanted) -> Result<String> {
     // One endpoint for both questions. `/releases/latest` would answer the
     // stable one in a single request, and would answer it with the editor
     // extension -- see the module header. Choosing here costs a longer body and
-    // makes both answers come from the same rule.
-    let url = format!("https://api.github.com/repos/{repo}/releases");
+    // makes both answers come from the same rule. `per_page=100`, GitHub's
+    // maximum: the default page is 30, and 30 releases created after the
+    // highest one -- candidates, backports, editor extension releases -- would
+    // push it off the only page read.
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let body =
         fetch_body(&url).with_context(|| format!("asking GitHub for the {describe} release"))?;
     if let Some(tag) = newest_toolchain(&body, matches!(wanted, Wanted::Latest)) {
@@ -177,10 +182,16 @@ fn bool_field(chunk: &str, key: &str) -> Option<bool> {
     }
 }
 
-/// The newest toolchain tag in a `/releases` body, skipping candidates when
+/// The highest toolchain tag in a `/releases` body, skipping candidates when
 /// `stable_only`.
 ///
-/// `/releases` is newest first, so the first match is the answer.
+/// **Highest by [`khora_manifest::Version`], not first listed.** `/releases`
+/// is in the order releases were created, so a 0.4.1 backport published after
+/// 0.5.0 comes first, and taking the first match gave it to every stable
+/// install and to a 0.4.0 user's update. The cost is reading the whole page
+/// rather than stopping at the first match. A tag that is not a version cannot
+/// be ordered and is passed over; [`install`] would refuse it anyway. Two tags
+/// of equal precedence (`+build` differs) keep the one listed first.
 ///
 /// The body is cut into one chunk per release at each `"tag_name"`. A release's
 /// `"prerelease"` follows its own `"tag_name"` and precedes the next one, so a
@@ -195,6 +206,7 @@ fn newest_toolchain(body: &str, stable_only: bool) -> Option<String> {
     let mut cuts: Vec<usize> = body.match_indices(KEY).map(|(at, _)| at).collect();
     cuts.push(body.len());
 
+    let mut best: Option<(khora_manifest::Version, String)> = None;
     for pair in cuts.windows(2) {
         let chunk = &body[pair[0]..pair[1]];
         let Some(tag) = string_field(chunk, KEY) else { continue };
@@ -204,9 +216,12 @@ fn newest_toolchain(body: &str, stable_only: bool) -> Option<String> {
         if stable_only && bool_field(chunk, "\"prerelease\"").unwrap_or(false) {
             continue;
         }
-        return Some(tag);
+        let Ok(version) = khora_manifest::Version::parse(&tag[1..]) else { continue };
+        if best.as_ref().is_none_or(|(highest, _)| version > *highest) {
+            best = Some((version, tag));
+        }
     }
-    None
+    best.map(|(_, tag)| tag)
 }
 
 /// Whether release `a` comes after release `b`, by version number.
@@ -639,11 +654,34 @@ mod tests {
         assert_eq!(newest_toolchain(body, false).as_deref(), Some("v0.2.0"));
     }
 
-    /// `/releases` is newest first, so the first tag is the newest release.
+    /// **`/releases` is in the order releases were created, not version
+    /// order.** A 0.4.1 backport published after 0.5.0 is listed first, and
+    /// taking the first tag handed it to every fresh install and to a 0.4.0
+    /// user's `toolchain update` in place of 0.5.0. A candidate listed after
+    /// its own release, and an older candidate listed before a newer one, are
+    /// the same mistake in the `--pre` channel.
     #[test]
-    fn the_first_tag_of_a_list_is_the_one_taken() {
-        let body = r#"[{"tag_name":"v0.3.0-rc.1"},{"tag_name":"v0.2.0"}]"#;
-        assert_eq!(newest_toolchain(body, false).as_deref(), Some("v0.3.0-rc.1"));
+    fn the_highest_version_is_taken_whatever_order_github_lists_them_in() {
+        let body = r#"[
+            {"tag_name":"v0.4.1","prerelease":false},
+            {"tag_name":"v0.5.0-rc.2","prerelease":true},
+            {"tag_name":"vscode-v9.0.0","prerelease":false},
+            {"tag_name":"v0.5.0","prerelease":false},
+            {"tag_name":"v0.6.0-rc.10","prerelease":true},
+            {"tag_name":"v0.6.0-rc.9","prerelease":true},
+            {"tag_name":"v0.4.0","prerelease":false}
+        ]"#;
+        assert_eq!(newest_toolchain(body, true).as_deref(), Some("v0.5.0"), "stable");
+        assert_eq!(newest_toolchain(body, false).as_deref(), Some("v0.6.0-rc.10"), "any");
+    }
+
+    /// A tag shaped like a toolchain that is not a version cannot be ordered
+    /// against the others, so it is passed over rather than allowed to win by
+    /// being listed first -- `install` would refuse it anyway.
+    #[test]
+    fn a_tag_that_is_not_a_version_is_passed_over() {
+        let body = r#"[{"tag_name":"v1.0"},{"tag_name":"v0.2.0"}]"#;
+        assert_eq!(newest_toolchain(body, false).as_deref(), Some("v0.2.0"));
     }
 
     #[test]

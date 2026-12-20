@@ -341,7 +341,8 @@ else
     die "this needs \`curl\` or \`wget\` and cannot find either"
 fi
 
-# Every toolchain release, newest first, as `<tag> pre` or `<tag> stable`.
+# Every toolchain release, in the order GitHub lists them, as `<tag> pre` or
+# `<tag> stable`.
 #
 # **`/releases/latest` is not asked any more, and the reason is a bug this
 # had.** That endpoint means "the newest release in this repository that is
@@ -362,13 +363,26 @@ fi
 # `tag_name` — `url`, `id`, `author`, `node_id` — contain no `prerelease`, so
 # the pairing cannot cross from one release into the next.
 #
+# A release with no `prerelease` at all is stable, as it is in the CLI and in
+# `install.ps1`: the tag is printed when the next `tag_name` or the end of the
+# list arrives without one.
+#
 # A tag names a toolchain when it is `v` and then a digit. `vscode-v0.3.0`
 # also starts with `v`; the digit is what tells them apart.
+#
+# `per_page=100`, GitHub's maximum: the default page is 30, and 30 releases
+# created after the highest one -- candidates, backports, editor extension
+# releases -- would push it off the only page read.
 releases() {
-    fetch_stdout "https://api.github.com/repos/$REPO/releases" \
+    fetch_stdout "https://api.github.com/repos/$REPO/releases?per_page=100" \
         | tr ',' '\n' \
         | awk '
+            function unflagged() {
+                if (tag ~ /^v[0-9]/) print tag, "stable"
+                tag = ""
+            }
             /"tag_name"[ ]*:/ {
+                unflagged()
                 tag = $0
                 sub(/.*"tag_name"[ ]*:[ ]*"/, "", tag)
                 sub(/".*/, "", tag)
@@ -380,25 +394,97 @@ releases() {
                 }
                 tag = ""
             }
+            END { unflagged() }
         '
 }
 
-# The newest stable toolchain. Empty when every release so far is a candidate,
-# which is a state this repository has been in for its whole life and which the
-# caller reports rather than papering over.
-latest() {
-    releases | awk '$2 == "stable" { print $1; exit }'
+# The highest-numbered tag among `releases`, stable ones only unless $1 is
+# `any`. Empty when there is none.
+#
+# **Highest, not first listed.** GitHub lists releases in the order they were
+# created, so a 0.4.1 backport published after 0.5.0 comes first, and taking
+# the first line sent every fresh install to 0.4.1. The order is semver's, the
+# one `khora toolchain update` uses, so the two cannot choose differently:
+# numbers first, a candidate before its release, candidate parts compared
+# numerically where both are numbers (`rc.10` after `rc.9`) and as text
+# otherwise, build metadata ignored. A tag that is not a version cannot be
+# ordered and is passed over. `LC_ALL=C` makes the text comparison bytewise,
+# as it is in Rust, rather than whatever the locale collates.
+highest() {
+    releases | LC_ALL=C awk -v which="$1" '
+        # 1 if `tag` is MAJOR.MINOR.PATCH[-PRE][+BUILD], filling `v`.
+        function parse(tag, v,    rest, at, n, part, i) {
+            rest = substr(tag, 2)
+            if (rest ~ /\+$/) return 0
+            sub(/\+.*/, "", rest)
+            v["pre"] = ""
+            at = index(rest, "-")
+            if (at > 0) {
+                v["pre"] = substr(rest, at + 1)
+                rest = substr(rest, 1, at - 1)
+                if (v["pre"] == "") return 0
+            }
+            n = split(rest, part, "[.]")
+            if (n != 3) return 0
+            for (i = 1; i <= 3; i++) {
+                if (part[i] !~ /^(0|[1-9][0-9]*)$/) return 0
+                v[i] = part[i] + 0
+            }
+            return 1
+        }
+        function order(a, b) { return (a > b) - (a < b) }
+        function identifier(a, b,    an, bn) {
+            an = (a ~ /^[0-9]+$/)
+            bn = (b ~ /^[0-9]+$/)
+            if (an && bn) return order(a + 0, b + 0)
+            if (an) return -1
+            if (bn) return 1
+            return order(a "", b "")
+        }
+        # -1, 0 or 1 as candidate part `a` orders against `b`; "" is none.
+        function candidate(a, b,    x, y, nx, ny, i, d) {
+            if (a == "" || b == "") return order(a == "", b == "")
+            nx = split(a, x, "[.]")
+            ny = split(b, y, "[.]")
+            for (i = 1; i <= nx && i <= ny; i++) {
+                d = identifier(x[i], y[i])
+                if (d != 0) return d
+            }
+            return order(nx, ny)
+        }
+        function later(v, w,    i) {
+            for (i = 1; i <= 3; i++) {
+                if (v[i] != w[i]) return v[i] > w[i]
+            }
+            return candidate(v["pre"], w["pre"]) > 0
+        }
+        which == "any" || $2 == "stable" {
+            if (!parse($1, v)) next
+            if (best == "" || later(v, b)) {
+                best = $1
+                b[1] = v[1]; b[2] = v[2]; b[3] = v[3]; b["pre"] = v["pre"]
+            }
+        }
+        END { if (best != "") print best }
+    '
 }
 
-# The newest toolchain of any kind.
+# The highest stable toolchain. Empty when every release so far is a
+# candidate, which is a state this repository has been in for its whole life
+# and which the caller reports rather than papering over.
+latest() {
+    highest stable
+}
+
+# The highest toolchain of any kind.
 #
-# **Newest, not "newest candidate".** `--pre` means "include candidates", the
+# **Highest, not "highest candidate".** `--pre` means "include candidates", the
 # way it does everywhere else, rather than "only candidates". The difference
 # shows the day after a stable release: under the narrower reading `--pre`
 # would install the candidate that *preceded* it, which is older than what a
 # plain install gets and is nobody's idea of the bleeding edge.
 newest_any() {
-    releases | awk '{ print $1; exit }'
+    highest any
 }
 
 # `<file>.sha256` holds `<digest>  <name>`, as `sha256sum` writes it.
