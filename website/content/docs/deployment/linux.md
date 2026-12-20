@@ -22,7 +22,7 @@ That downloads the release for this platform, checks it against the published
 nothing needs root, and `rm -rf ~/.khora` undoes it.
 
 For a build machine, pin the version and leave the shell profiles alone. For a
-published candidate, substitute its full version (`0.5.0-rc.1`) in both this
+published candidate, substitute its full version (`0.5.0-rc.2`) in both this
 command and your project's pin:
 
 ```bash

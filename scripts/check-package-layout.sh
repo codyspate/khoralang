@@ -21,7 +21,7 @@
 # pass here says the archive is right, not that a user's machine has the
 # linker.
 #
-# A `.zip` (Windows) is checked by its listing only: `unzip -l` where it
+# A `.zip` (Windows) is checked by its listing only: `unzip`, or Python, where it
 # exists, and the build half runs on a `.tar.gz` or a directory.
 set -eu
 
@@ -46,7 +46,24 @@ case "$given" in
         # Windows' `Compress-Archive` writes `\` between path parts (the
         # released 0.4.0 zip does), and `Expand-Archive` reads either, so
         # the listing is compared with `/` in place of `\`.
-        if unzip -Z1 "$given" | tr '\\' '/' | grep -q "/$member\$"; then
+        # Git Bash on the Windows runners has no `unzip`; Python's `zipfile`
+        # reads the same listing, as `python3` or (Windows) `python`. With
+        # neither, say so rather than report the member missing.
+        list_zip() {
+            if command -v unzip > /dev/null 2>&1; then
+                unzip -Z1 "$1"
+                return
+            fi
+            for py in python3 python; do
+                if command -v "$py" > /dev/null 2>&1; then
+                    "$py" -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$1"
+                    return
+                fi
+            done
+            echo "FAIL  no unzip or python to list $1" >&2
+            exit 1
+        }
+        if list_zip "$given" | tr '\\' '/' | grep -q "/$member\$"; then
             echo "ok    listed: $member"
             exit 0
         fi

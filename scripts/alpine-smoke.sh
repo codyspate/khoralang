@@ -129,13 +129,13 @@ apk add --no-cache build-base
 mkdir -p "$work/nl/src"
 cd "$work/nl"
 printf '[package]\nname = "nl"\nversion = "0.1.0"\n\n[toolchain]\nversion = "%s"\n' "$version" > khora.toml
-printf 'module nl::main;\npub extern fn khora_answer() -> Int { 42 }\n' > src/main.kh
+printf 'module nl::main;\npub extern fn nl_answer() -> Int { 42 }\n' > src/main.kh
 khora build . --lib -o build/libnl.so
 cat > linked.c <<'EOF'
 #include <stdio.h>
 #include <stdint.h>
-int64_t khora_answer(void);
-int main(void) { printf("%lld\n", (long long)khora_answer()); return 0; }
+int64_t nl_answer(void);
+int main(void) { printf("%lld\n", (long long)nl_answer()); return 0; }
 EOF
 cat > opened.c <<'EOF'
 #include <stdio.h>
@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
   (void)argc;
   void *h = dlopen(argv[1], RTLD_NOW);
   if (!h) { printf("dlopen: %s\n", dlerror()); return 1; }
-  int64_t (*f)(void) = (int64_t (*)(void))dlsym(h, "khora_answer");
+  int64_t (*f)(void) = (int64_t (*)(void))dlsym(h, "nl_answer");
   printf("%lld\n", (long long)f());
   return 0;
 }
