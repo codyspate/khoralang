@@ -153,10 +153,11 @@ Three layers, and only the top one is `Router`'s:
 - **Codec.** `parse`, `Response::rendered`, `percent_decode`, `matches` for
   `:name` path patterns, and the `Request`/`Response`/`Method`/`Header` types.
 - **Connection.** `Connection` and `Incoming`: reading until a request is whole,
-  `Content-Length` framing, holding what a pipelining client sent early,
-  refusing one that will not fit, and the `Connection` header. Plus
+  `Content-Length` and chunked framing, holding what a pipelining client sent
+  early, refusing one that will not fit, takes too long or has no certain end,
+  and the `Connection` header. Plus
   `request_length` for anyone who wants their own buffer strategy, and
-  `Transport` — three closures — so a framework can serve over a socket, over
+  `Transport` — four closures — so a framework can serve over a socket, over
   TLS, or over an in-memory pipe in its own tests.
 - **Router.** Optional, and written against the two below it with no privileged
   access to either.

@@ -700,6 +700,9 @@ pub unsafe extern "C" fn khora_tls_set_timeout(connection: *mut u8, millis: i64)
 /// Zero means the peer closed, matching `recv` — the caller's loop already ends
 /// on it and does not need a third case to learn.
 ///
+/// The limit [`khora_tls_set_timeout`] set is on this call as a whole, however
+/// many socket reads the record takes: see [`crate::net::as_one_read`].
+///
 /// # Safety
 ///
 /// `connection` must have come from [`khora_tls_accept`], and `into` must
@@ -717,7 +720,7 @@ pub unsafe extern "C" fn khora_tls_read(
     // SAFETY: per the contract above.
     let secured = unsafe { &mut *connection.cast::<Secured>() };
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, len) };
-    match secured.stream().read(buffer) {
+    match crate::net::as_one_read(secured.socket(), || secured.stream().read(buffer)) {
         Ok(read) => read as i64,
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
         Err(_) => -1,
@@ -920,6 +923,9 @@ mod tests {
         Silent,
         /// Handshake, then say nothing until the client hangs up.
         Quiet,
+        /// Handshake, then send one record a byte every 20 ms until the
+        /// client hangs up. It would take twenty seconds to arrive.
+        Dribble,
     }
 
     /// A server that reads four plaintext bytes, answers `S`, then `then`.
@@ -991,6 +997,20 @@ mod tests {
                     }
                     let mut rest = Vec::new();
                     let _ = stream.read_to_end(&mut rest);
+                }
+                Then::Dribble => {
+                    let mut conn = ServerConnection::new(config).expect("a session");
+                    conn.complete_io(&mut stream).expect("the server's handshake");
+                    conn.writer().write_all(&[b'x'; 1000]).expect("a record");
+                    let mut record = Vec::new();
+                    conn.write_tls(&mut record).expect("the record, encrypted");
+                    stream.set_nodelay(true).expect("no delay");
+                    for byte in record {
+                        if stream.write_all(&[byte]).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
                 Then::Quiet => {
                     let mut conn = ServerConnection::new(config).expect("a session");
@@ -1119,6 +1139,37 @@ mod tests {
             // SAFETY: a live session and 64 writable bytes.
             assert_eq!(unsafe { khora_tls_read_now(session, buffer.as_mut_ptr(), 64) }, -1);
         }
+        // SAFETY: a live session, not used again.
+        unsafe { khora_tls_close(session) };
+        server.join().expect("the server");
+    }
+
+    /// **A peer that sends a record a byte at a time does not renew the limit
+    /// on a read with each byte.** The read is of the session, and nothing has
+    /// come out of it. The limit is a limit and not the owner's deadline, and
+    /// that deadline is as it was afterwards.
+    #[test]
+    fn a_dribbled_record_does_not_renew_the_limit_on_a_read() {
+        let (address, server, _) = serve(Then::Dribble);
+        let client = Client::trusting(CA);
+        let socket = asked(address);
+        let (session, _) = upgrade(&client, socket, "localhost", -1);
+        assert!(!session.is_null());
+        // SAFETY: a live session.
+        unsafe {
+            khora_tls_set_timeout(session, 300);
+            khora_tls_set_deadline(session, crate::time::khora_monotonic_millis() + 60_000);
+        }
+        let (by, _, _) = crate::net::deadline_of(socket);
+        let mut buffer = [0u8; 64];
+        let began = Instant::now();
+        // SAFETY: a live session and 64 writable bytes.
+        let read = unsafe { khora_tls_read(session, buffer.as_mut_ptr(), 64) };
+        let took = began.elapsed();
+        assert_eq!(read, -1, "a record that has not arrived cannot be read");
+        assert!(took >= Duration::from_millis(250), "the read gave up early, after {took:?}");
+        assert!(took < Duration::from_secs(5), "a 300 ms limit held for {took:?}");
+        assert_eq!(crate::net::deadline_of(socket), (by, false, true));
         // SAFETY: a live session, not used again.
         unsafe { khora_tls_close(session) };
         server.join().expect("the server");

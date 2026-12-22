@@ -274,6 +274,37 @@ size per connection, so the number you choose multiplies by the connection
 limit above when deciding what a full server costs — raise it to what the
 largest legitimate document needs and not further.
 
+## Bound how long a request may take to arrive
+
+A client that sends one byte a second is never silent, and it holds one of the
+connections above for as long as it keeps going. So a request has a time limit
+as well as a size: ten seconds for its headers, counted from their first byte,
+and then sixty for its body. A client that runs out is answered `408` and the
+connection is closed.
+
+**Sixty seconds cuts off a slow upload that is still moving.** It is far more
+than 8 KB needs, and not enough for 10 MB from a client sending less than 1.4
+Mbit/s. Raise it together with `holding`:
+
+```khora
+Router::new()
+  |> Router::holding(10485760)
+  |> Router::reading_within(10000, 300000)
+  |> Router::post("/documents", SharedFn::of(store))
+  |> Router::listen("0.0.0.0", 8080)!
+```
+
+Both are milliseconds, and zero means no limit. The time you allow a slow
+client is also how long a hostile one can hold a connection by sending
+nothing useful, so allow what the slowest legitimate upload needs. Neither
+limit covers the handler or the answer; a handler that must finish in time
+uses [`timeout`](/docs/cookbook/timeouts-and-cancellation/).
+
+A request body may be counted or chunked, so a client that streams an upload
+works, but the handler runs only once all of it has arrived. A request whose
+length is unclear is refused before any handler sees it: [Known
+limitations](/docs/limitations/#http-surface) lists what that covers.
+
 ## Stopping a service
 
 `Router::listen` serves until the process stops. **A `SIGTERM` or `SIGINT`
