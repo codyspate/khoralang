@@ -60,7 +60,7 @@ mod workspace;
 pub use crate::denial::{Denial, Grant, Outright};
 pub use crate::error::{Location, ManifestError};
 pub use crate::model::{
-    Build, Category, Default_, Dependency, Fmt, FsGrants, IndentStyle, Lint, LintLevel, Lints, Manifest, Package, Permissions, Policy, Task, Toolchain, WorkspacePackage, granted_host, granted_listen, granted_name, granted_path,
+    Build, Category, Default_, Dependency, Fmt, FsGrants, IndentStyle, Lint, LintLevel, Lints, Manifest, Package, Permissions, Policy, Task, Toolchain, WorkspacePackage, granted_host, granted_listen, granted_name, granted_path, package_name_problem,
 };
 pub use crate::requirement::Requirement;
 pub use crate::semver::Version;

@@ -93,7 +93,7 @@ fn tokens(node: &SyntaxNode) -> impl Iterator<Item = khora_syntax::SyntaxToken> 
 /// Written as a table of what may *not* have a space before it rather than as a
 /// grammar, because it is reassembling a line and not parsing one: `(`, `,` and
 /// `<` are the cases, and everything else reads correctly with a space.
-fn push(out: &mut String, kind: SyntaxKind, text: &str) {
+pub(crate) fn push(out: &mut String, kind: SyntaxKind, text: &str) {
     use SyntaxKind::*;
     if matches!(kind, WHITESPACE | LINE_COMMENT | BLOCK_COMMENT) {
         return;

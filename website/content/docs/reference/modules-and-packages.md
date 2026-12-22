@@ -321,9 +321,14 @@ points at another commit, a build from the lockfile keeps using the recorded
 commit; a resolution that reads the tag again stops, names both commits, and
 says how to accept the new one.
 
-A branch name resolves to the commit it pointed at, and the commit is what is
-recorded. That makes a lockfile reproducible after resolution, but `rev = "main"`
+A branch or tag name resolves to the commit it points at, and the commit is
+what is recorded, for an annotated tag too. That makes a lockfile reproducible
+after resolution, but `rev = "main"`
 may already select an incompatible package when first added.
+
+The name has to be written whole: `main` is not `feature/main`. If a tag and a
+branch share a name, `rev` means the tag, which does not move; write
+`refs/heads/<name>` for the branch.
 
 **`rev` records what the manifest asked for, and the commit answers only that.**
 Change `rev` in `khora.toml` and the next build resolves it again, records the
@@ -541,10 +546,13 @@ khora publish             # tag the commit and push the tag
 
 It refuses a version the commit's manifest does not say, uncommitted changes,
 a commit the remote does not have, a version already released or older than
-its line, a `path` dependency, a failing check, test or format, and a version
+its line, a `path` dependency, a failing check, test or format, a package that
+cannot be imported by its name, and a version
 bump smaller than the public API's change since the previous release, naming
-each removed or changed item. [Publishing a package](/docs/reference/publishing/)
-has every check and the API comparison in full.
+each removed or changed item. The checks run on a copy of the commit, so a file
+git ignores does not count. [Publishing a package](/docs/reference/publishing/)
+has every check, the API comparison in full, and how to release workspace
+members that depend on each other.
 
 The tag and the manifest have to agree: a resolution that finds a tag whose
 commit's `khora.toml` says another version refuses it. A published tag is not

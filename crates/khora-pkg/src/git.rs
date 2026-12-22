@@ -12,7 +12,7 @@ use std::process::Command;
 use khora_manifest::address::TRANSPORTS;
 
 /// What git reads the transports it may use from.
-const ALLOW: &str = "GIT_ALLOW_PROTOCOL";
+pub(crate) const ALLOW: &str = "GIT_ALLOW_PROTOCOL";
 
 /// `git`, allowed to fetch over [`TRANSPORTS`] and nothing else.
 ///
