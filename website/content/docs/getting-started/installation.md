@@ -97,7 +97,9 @@ khora sbom --out my-app.cdx.json
 ```
 
 It is rendered from the resolution rather than from a lockfile read off disk,
-so it describes what a build here would use. Pass
+so it describes what a build here would use. A dependency taken by `version`
+is listed under that version, with its commit in the package URL; one taken by
+`rev` is listed under the commit. Pass
 [`--locked`](/docs/reference/modules-and-packages/#--locked) to refuse a stale
 lockfile instead of absorbing the difference.
 

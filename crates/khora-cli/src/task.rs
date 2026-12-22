@@ -66,7 +66,7 @@ pub fn run(path: &Path, goal: &str, members: Option<&[PathBuf]>) -> Result<bool>
     if members.is_some() {
         let own = tasks_of(path)?;
         if own.contains_key(goal) {
-            return one(path, &own, goal);
+            return Ok(one(path, &own, goal, false)? != Ran::Failed);
         }
     }
 
@@ -74,17 +74,24 @@ pub fn run(path: &Path, goal: &str, members: Option<&[PathBuf]>) -> Result<bool>
         Some(members) => {
             let ordered = in_dependency_order(members);
             let mut ran = 0usize;
+            let mut libraries = 0usize;
             for member in &ordered {
                 let tasks = tasks_of(member)?;
                 if !has_work(&tasks, goal) {
                     continue;
                 }
                 println!("== run {goal} in {}", member.display());
-                ran += 1;
-                if !one(member, &tasks, goal)? {
-                    println!("\n`{goal}` failed in {}", member.display());
-                    return Ok(false);
+                match one(member, &tasks, goal, true)? {
+                    Ran::Something => ran += 1,
+                    Ran::OnlyALibrary => libraries += 1,
+                    Ran::Failed => {
+                        println!("\n`{goal}` failed in {}", member.display());
+                        return Ok(false);
+                    }
                 }
+            }
+            if ran == 0 && libraries > 0 {
+                bail!("no member has a program to build: all of them are libraries, which `khora check` compiles");
             }
             if ran == 0 {
                 // Not an error, and not silence either. A workspace command
@@ -100,7 +107,7 @@ pub fn run(path: &Path, goal: &str, members: Option<&[PathBuf]>) -> Result<bool>
         }
         None => {
             let tasks = tasks_of(path)?;
-            one(path, &tasks, goal)
+            Ok(one(path, &tasks, goal, false)? != Ran::Failed)
         }
     }
 }
@@ -145,15 +152,39 @@ pub fn list(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What running a goal in one package came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    /// It ran, groupings included.
+    Something,
+    /// All it had to do was build a program, and the package has none.
+    OnlyALibrary,
+    /// A step failed, and the rest were not run.
+    Failed,
+}
+
 /// Runs `goal` and everything it needs, in one package.
-fn one(directory: &Path, tasks: &BTreeMap<String, Task>, goal: &str) -> Result<bool> {
+///
+/// **As one of a workspace's members (`among_others`), a library has nothing
+/// for `build` to do and says so.** `khora build` in a library is an error,
+/// because somebody asked for a program that is not there; `khora task build`
+/// at a root asks for the programs the workspace has, and stopping at the
+/// first library meant that no workspace with one could be built.
+fn one(directory: &Path, tasks: &BTreeMap<String, Task>, goal: &str, among_others: bool) -> Result<Ran> {
+    let mut did = false;
+    let mut library = false;
     for name in khora_pkg::tasks::plan(tasks, goal)? {
         match step(tasks, &name) {
             Step::Shell(command) => {
                 println!("$ {command}");
                 if !shell(directory, &command)? {
-                    return Ok(false);
+                    return Ok(Ran::Failed);
                 }
+                did = true;
+            }
+            Step::BuiltIn(verb) if verb == "build" && among_others && !crate::has_program(directory) => {
+                println!("- {name} (a library, so there is no program to build)");
+                library = true;
             }
             Step::BuiltIn(verb) => {
                 if verb == name {
@@ -162,15 +193,16 @@ fn one(directory: &Path, tasks: &BTreeMap<String, Task>, goal: &str) -> Result<b
                     println!("$ khora {verb}   (`{name}` runs inside it)");
                 }
                 if !khora(directory, &verb)? {
-                    return Ok(false);
+                    return Ok(Ran::Failed);
                 }
+                did = true;
             }
             // A grouping. Reported, because a task that ran nothing and said
             // nothing is one somebody will assume did something.
             Step::Grouping => println!("- {name} (nothing of its own to run)"),
         }
     }
-    Ok(true)
+    Ok(if library && !did { Ran::OnlyALibrary } else { Ran::Something })
 }
 
 /// What running one name amounts to.

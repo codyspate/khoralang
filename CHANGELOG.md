@@ -81,6 +81,28 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   Fixed. The ones that need a decision are a dependency moved to another
   line, which needs the version bump of any other breaking change, and a
   generated source file that git ignores, which has to be committed.
+- An entry of `[workspace] members` with no wildcard has to name a package. One
+  that did not was skipped, and `khora test` reported the members it found as
+  clean. Correct the entry or remove it. A pattern, `packages/*`, may still
+  match nothing.
+- `khora check` on a directory with no Khora code is an error. It checked the
+  standard library and exited 0. That includes a directory that only holds
+  packages and is not a workspace root: name a package, or list them in a
+  root's `members`. `khora test` refuses the same directories, where it said
+  `no tests` and exited 0; a package with code and no tests still passes.
+- `khora doc` over more than one package writes each page under its package's
+  name, `one/util.md` where it was `util.md` (see Fixed). Links to those pages
+  have to change, and the next run deletes the old ones. Documenting one
+  package writes the same paths as before, unless it has a module named after
+  itself, `p::p`.
+- `khora bench --filter` exits 1 when it matches none of the benchmarks there
+  are, as `khora test --filter` does. At a workspace root that is asked of each
+  member that has benchmarks, so name the member the filter is for.
+- `khora update` leaves an exact requirement, `"=0.1.0"`, alone and names the
+  newer release. It raised it to `"=0.1.1"`.
+- `khora sbom` gives a dependency taken by `version` that version, where it
+  gave the commit id; the commit is in the `purl`, as `vcs_url`, with the
+  package's directory when it is not the whole repository.
 
 ### Fixed
 
@@ -231,6 +253,52 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   `khora update` moves it.
 - Fetching a package with `GIT_DIR` set, as git sets it for some hooks, worked
   on that repository instead of on the copy.
+- **`khora install <url> --version <older>` said it had installed the older
+  release and went on building the newer one**, because the version in
+  `khora.lock` was kept as a floor. The lockfile moves to the version asked
+  for. Where another package needs a later one, the command fails and names it.
+- A requirement lowered by hand in `khora.toml` still keeps the locked version,
+  as documented, and every build now says so and gives the command that moves
+  it.
+- **A failed `khora update` or `khora install` left the new requirement in
+  `khora.toml`**, so a project that had built did not. Both files are put back
+  when the result cannot be resolved. An update refused because a dependency
+  reaches more keeps the new version, for `khora approve`, and says that it
+  does.
+- **`khora graph` left out dependencies of dependencies**, `--dot` included. A
+  `--path` with no package in it exited 0.
+- **`khora doc` wrote two modules to one page and kept the second.**
+  `one::util` and `two::util` were both `util.md`, and `p` and `p::p` both
+  `p.md`. Two modules whose pages differ only in case are `Util.md` and
+  `util-2.md`, since Windows and macOS hold one of `Util.md` and `util.md`.
+- `khora doc` deleted a file outside its directory if the `.khora-doc` record
+  there named one.
+- `khora run some/package --cwd some/package`, the use its help describes, did
+  not find the program it had built.
+- `khora std search`, and the same search in `khora mcp`, cut a signature off
+  at the `{` of its `with` row, losing the row and the `raises`, and listed
+  private methods.
+- `khora why` at a workspace root said that nothing depends on anything. It
+  answers for every member. In a member, it no longer lists reasons that belong
+  to another member.
+- `khora task build` at a workspace root stopped at the first library. It
+  builds the programs and names the libraries it passes over.
+- `khora update --path` and `khora install --path` with a path that does not
+  exist changed the project in the working directory, and outside one `update`
+  went on to the toolchain's updater. It is an error.
+- `khora build --out` naming an existing directory is refused before compiling.
+  It showed the linker's error and left an object file behind.
+- `khora toolchain link` accepted any file. It runs the file with `--version`
+  and refuses one that does not answer as Khora within 30 seconds.
+- `khora toolchain install` of a version that was never released says so, where
+  it said the build might still be on its way.
+- Offline, with a lockfile whose packages are not in the store, the error names
+  the missing package. It advised keeping the lockfile.
+- `khora sbom` names the release candidate that wrote the document, where it
+  said `0.5.0` for `0.5.0-rc.2`.
+- On a release candidate, `khora install <name>` says that the package release
+  it took may have been made for the stable version before, and gives the
+  `--rev` command for a package from Khora's own repository.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

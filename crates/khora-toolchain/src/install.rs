@@ -260,6 +260,12 @@ pub fn install(version: &str) -> Result<PathBuf> {
     // "no build for this platform in that release" is the whole story and
     // "`curl` could not fetch it" adds nothing to it.
     fetch(&format!("{base}/{archive}"), &bundle).map_err(|_| {
+        if never_released(&repo, version) {
+            return anyhow::anyhow!(
+                "there is no release v{version}. `khora toolchain install` gets the newest; \
+                 https://github.com/{repo}/releases lists them all"
+            );
+        }
         anyhow::anyhow!(
             "no build for {TARGET} in v{version} yet.\n\n\
              If that release was just created, its artifacts are still building — \
@@ -276,6 +282,20 @@ pub fn install(version: &str) -> Result<PathBuf> {
 
     unpack(&bundle, &work)?;
     place(&work, version)
+}
+
+/// Whether GitHub says outright that `version` is not a release.
+///
+/// Asked only after a download has failed, to tell a version that does not
+/// exist from one whose builds are not up yet: "try again in a few minutes"
+/// is advice that never comes true for a typo. Anything but a plain "Not
+/// Found" -- no network, a rate limit, a release with nothing in it -- is
+/// `false`, which leaves the message that covers both.
+fn never_released(repo: &str, version: &str) -> bool {
+    fetch_body(&format!("https://api.github.com/repos/{repo}/releases/tags/v{version}"))
+        .ok()
+        .and_then(|body| complaint(&body))
+        .is_some_and(|said| said.eq_ignore_ascii_case("Not Found"))
 }
 
 /// Moves an unpacked release into `<home>/toolchains/<version>` and checks it.

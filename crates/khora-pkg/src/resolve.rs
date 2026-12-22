@@ -180,7 +180,26 @@ impl Moving<'_> {
 /// `locked` refuses to change the lockfile, which is what CI wants: a build
 /// that would need a new resolution is a build whose lockfile was not committed.
 pub fn resolve(manifest_path: &Path, store: &Store, locked: bool) -> Result<Resolution> {
-    resolve_inner(manifest_path, store, locked, false, Moving::Nothing)
+    resolve_inner(manifest_path, store, locked, false, Moving::Nothing, None)
+}
+
+/// [`resolve`], with the package `name` at `version` and at no other: what
+/// `khora install <url> --version <version>` asked for.
+///
+/// **What this prevents: a report of one version and a build of another.**
+/// The lockfile's versions are floors, so asking for an older release wrote
+/// it in `khora.toml`, said so, and went on building the newer one. The floor
+/// of `name` alone is dropped here; every other package keeps its own. Where
+/// somebody else in the graph needs a later release this is an error naming
+/// them, and nothing is written.
+pub fn resolve_at(
+    manifest_path: &Path,
+    store: &Store,
+    locked: bool,
+    name: &str,
+    version: &Version,
+) -> Result<Resolution> {
+    resolve_inner(manifest_path, store, locked, false, Moving::Nothing, Some((name, version)))
 }
 
 /// Reads a locked graph using only packages already in the store.
@@ -188,13 +207,13 @@ pub fn resolve(manifest_path: &Path, store: &Store, locked: bool) -> Result<Reso
 /// A missing git checkout is an error, rather than a fetch that could stall an
 /// editor during startup. This never changes a lockfile or manifest.
 pub fn resolve_cached(manifest_path: &Path, store: &Store) -> Result<Resolution> {
-    resolve_inner(manifest_path, store, true, true, Moving::Nothing)
+    resolve_inner(manifest_path, store, true, true, Moving::Nothing, None)
 }
 
 /// [`resolve`], moving the `rev` pins `moving` names to the commits their
 /// `rev` names now: what `khora update` does for a branch.
 pub fn resolve_moving(manifest_path: &Path, store: &Store, moving: Moving<'_>) -> Result<Resolution> {
-    resolve_inner(manifest_path, store, false, false, moving)
+    resolve_inner(manifest_path, store, false, false, moving, None)
 }
 
 fn resolve_inner(
@@ -203,6 +222,7 @@ fn resolve_inner(
     locked: bool,
     cached: bool,
     moving: Moving<'_>,
+    chosen: Option<(&str, &Version)>,
 ) -> Result<Resolution> {
     // **An empty parent is the working directory, not nowhere.**
     // `Path::new("khora.toml").parent()` is `Some("")` rather than `None`, so
@@ -234,6 +254,12 @@ fn resolve_inner(
     // than whichever member happened to be built.
     let mut stray_locks = Vec::new();
     if let Some(found) = &workspace {
+        // A member that is not found is one whose dependencies would drop out
+        // of the lockfile. The editor's cached read writes none, and keeps
+        // working while the entry is being typed.
+        if !cached {
+            found.complete().map_err(|why| anyhow::anyhow!("{why}"))?;
+        }
         for member in &found.members {
             let stray = member.join(lock::LOCKFILE);
             if !same(member, &lock_dir) && stray.is_file() {
@@ -260,12 +286,21 @@ fn resolve_inner(
         locked,
         cached,
         moving,
+        chosen,
+        absent: None,
         notes: Vec::new(),
         acquired: BTreeMap::new(),
         tag_lists: BTreeMap::new(),
     };
     let picks = match walk.explore(&roots, Mode::FromLock)? {
         Some(picks) => picks,
+        // The lockfile answered, and only the package itself is missing: said
+        // here, because what selection would report is the listing it could
+        // not read, and the way out of that is a lockfile.
+        None if walk.absent.is_some() => match (locked, walk.explore(&roots, Mode::Select)) {
+            (false, Ok(picks)) => picks.expect("selection always answers"),
+            _ => bail!("{}", walk.absent.unwrap_or_default()),
+        },
         None if locked => bail!(
             "khora.lock does not meet the manifests' version requirements (or a version it \
              records is missing from the package store), and `--locked` says not to change \
@@ -581,6 +616,12 @@ struct Walk<'a> {
     locked: bool,
     cached: bool,
     moving: Moving<'a>,
+    /// The one version `khora install --version` will take for a package; see
+    /// [`resolve_at`].
+    chosen: Option<(&'a str, &'a Version)>,
+    /// Why the lockfile could not be used as it is, when all that is wrong is
+    /// a package the store does not hold while offline.
+    absent: Option<String>,
     notes: Vec<String>,
     /// Every `rev` or `path` dependency acquired, by name and source as the
     /// manifest wrote it, with its manifest: so no walk acquires one twice.
@@ -647,7 +688,7 @@ impl Walk<'_> {
                 let Some(version) = entry.version.as_deref().and_then(|t| Version::parse(t).ok()) else {
                     continue;
                 };
-                if floored.contains(&entry.name) {
+                if floored.contains(&entry.name) || self.chosen.is_some_and(|(name, _)| name == entry.name) {
                     continue;
                 }
                 let asks: Vec<&Wanted> = wanted
@@ -688,15 +729,102 @@ impl Walk<'_> {
                         picks.insert(want.name.clone(), pick);
                     }
                 }
+                self.note_held(roots, &wanted, &picks);
                 Ok(Some(picks))
             }
-            Mode::Select => choose(&wanted, &visited, &self.tag_lists).map(Some),
+            Mode::Select => {
+                let picks = choose(&wanted, &visited, &self.tag_lists)?;
+                self.refuse_another_version(&wanted, &picks)?;
+                self.note_held(roots, &wanted, &picks);
+                Ok(Some(picks))
+            }
+        }
+    }
+
+    /// An error when the version chosen on the command line is not the one
+    /// selected, naming who needs the later one.
+    fn refuse_another_version(&self, wanted: &[Wanted], picks: &BTreeMap<String, Pick>) -> Result<()> {
+        let Some((name, version)) = self.chosen else { return Ok(()) };
+        let Some(taken) = picks.get(name).map(|pick| &pick.visit.tag.version).filter(|taken| *taken != version) else {
+            return Ok(());
+        };
+        let mut askers: Vec<String> = wanted
+            .iter()
+            .filter(|w| w.name == name && w.requirement.minimum > *version)
+            .map(|w| format!("  {} wants {}\n", w.asked_by, w.requirement.describe()))
+            .collect();
+        askers.dedup();
+        bail!(
+            "`{name}` cannot be {version} here. This project would build {taken}, because\n{}\
+             Ask for {taken}, or change what needs it",
+            askers.concat()
+        );
+    }
+
+    /// Notes each package a root's manifest asks for that is built later than
+    /// it asks only because the lockfile holds the later version.
+    ///
+    /// **What this prevents: an edit of `khora.toml` that does nothing and
+    /// says nothing.** Lowering a requirement is how somebody backs out a bad
+    /// release, and the floor that keeps a re-resolution from moving down
+    /// keeps that from moving down as well. Not said where another package
+    /// needs the later version, since the edit is not what is being held.
+    ///
+    /// Reads no tags from the network. Whether an earlier release exists is
+    /// asked of the last listing kept; on a machine that has none, a
+    /// requirement below the first release is reported as if it had been
+    /// lowered, which is still true of what is built and what is asked for.
+    fn note_held(&mut self, roots: &[Node], wanted: &[Wanted], picks: &BTreeMap<String, Pick>) {
+        for (name, pick) in picks {
+            let taken = &pick.visit.tag.version;
+            let people: Vec<&Wanted> = wanted.iter().filter(|w| w.name == *name && w.asked_by != FLOOR).collect();
+            let Some(highest) = people.iter().map(|w| &w.requirement.minimum).max() else { continue };
+            let root_of = |w: &Wanted| roots.iter().find(|root| root.holder == w.asked_by);
+            let Some((ask, root)) = people
+                .iter()
+                .filter(|w| w.requirement.minimum == *highest)
+                .find_map(|w| root_of(w).map(|root| (*w, root)))
+            else {
+                continue;
+            };
+            let key = (ask.url.clone(), ask.subdir.clone());
+            let kept;
+            let tags = match self.tag_lists.get(&key) {
+                Some(tags) => tags,
+                None => {
+                    kept = versions::kept(&ask.url, ask.subdir.as_deref(), &self.store.root().with_file_name("tags"));
+                    &kept
+                }
+            };
+            let unheld = versions::lowest_accepted(tags, &ask.requirement).map_or(highest, |tag| &tag.version);
+            if unheld >= taken {
+                continue;
+            }
+            let quoted = |text: &str| if text.contains(char::is_whitespace) { format!("\"{text}\"") } else { text.to_string() };
+            let subdir = ask.subdir.as_deref().map(|s| format!(" --subdir {}", quoted(s))).unwrap_or_default();
+            // The one who asks may be another member, or a package the
+            // command was given a path to: without this, the command as
+            // pasted adds a dependency to whatever is in the working directory.
+            let path = if same(&root.base, Path::new(".")) {
+                String::new()
+            } else {
+                format!(" --path {}", quoted(&from_here(&root.base).display().to_string()))
+            };
+            self.notes.push(format!(
+                "`{name}` is built at {taken}, which khora.lock holds. `{}` asks for {}, and an edit of \
+                 khora.toml does not move a locked version down. To move it:\n    \
+                 khora install {}{subdir} --version \"{}\"{path}",
+                ask.asked_by,
+                ask.requirement.describe(),
+                quoted(&ask.url),
+                ask.requirement
+            ));
         }
     }
 
     /// The version the lockfile records for `want`, if it meets the
     /// requirement and is in the store. Reads nothing from the network.
-    fn locked_visit(&self, want: &Wanted) -> Result<Option<Visit>> {
+    fn locked_visit(&mut self, want: &Wanted) -> Result<Option<Visit>> {
         let Some(entry) = self.existing.get(&want.name) else { return Ok(None) };
         if entry.url.as_deref() != Some(want.url.as_str()) || entry.path != want.subdir {
             return Ok(None);
@@ -705,6 +833,9 @@ impl Walk<'_> {
             return Ok(None);
         };
         if !want.requirement.accepts(&version) {
+            return Ok(None);
+        }
+        if self.chosen.is_some_and(|(name, chosen)| name == want.name && *chosen != version) {
             return Ok(None);
         }
         let (Some(commit), Some(sum)) = (entry.revision.clone(), entry.checksum.as_deref()) else {
@@ -721,7 +852,14 @@ impl Walk<'_> {
                 .with_context(|| format!("resolving `{}`, asked for by `{}`", want.name, want.asked_by))?;
             published(&want.name, &directory)?;
             directory
-        } else if self.cached || versions::offline() {
+        } else if self.cached {
+            return Ok(None);
+        } else if versions::offline() {
+            self.absent = Some(format!(
+                "`{}` {version}, which khora.lock records, is not in the package store, and an offline \
+                 resolution fetches nothing. Run `khora install` once with the network",
+                want.name
+            ));
             return Ok(None);
         } else {
             let (_, directory) = materialize(
@@ -1044,6 +1182,18 @@ fn reachable(
         }
     }
     seen
+}
+
+/// `directory` as somebody in the working directory would write it, and the
+/// same however it was reached: a member is `./two` when it is the one being
+/// built and an absolute path when it is another.
+fn from_here(directory: &Path) -> PathBuf {
+    let Ok(real) = directory.canonicalize() else { return directory.to_path_buf() };
+    let here = Path::new(".").canonicalize().ok();
+    match here.and_then(|here| real.strip_prefix(here).map(Path::to_path_buf).ok()) {
+        Some(below) => below,
+        None => khora_manifest::readable(real),
+    }
 }
 
 /// Whether two paths name the same directory.
