@@ -23,7 +23,7 @@ nothing needs root. To undo it, `rm -rf ~/.khora` and delete that line, which is
 marked `# added by the Khora installer`.
 
 For a build machine, pin the version and leave the shell profiles alone. For a
-published candidate, substitute its full version (`0.5.0-rc.2`) in both this
+published candidate, substitute its full version (`0.5.0-rc.3`) in both this
 command and your project's pin:
 
 ```bash

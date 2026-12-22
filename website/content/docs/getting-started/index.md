@@ -19,7 +19,7 @@ pages describe 0.5.0, and until 0.5.0 is on the release page the newest stable
 release is 0.4.0. A few things below are not in 0.4.0 — the `[lints]` table
 `khora new` writes, for one — and a project it creates pins `0.4.0` where these
 examples say `0.5.0`. The v0.4 pages, in the version menu, describe 0.4.0
-exactly. To try a 0.5.0 release candidate (`0.5.0-rc.2`) once one is on the
+exactly. To try a 0.5.0 release candidate (`0.5.0-rc.3`) once one is on the
 release page, use the [release-candidate installer](/docs/getting-started/installation/#release-candidates).
 
 On macOS or Linux:
@@ -79,7 +79,7 @@ discarded-result = "deny"
 same way on your machine" true by default rather than by convention, so a
 project without one stops with the two lines to add. `khora new` writes it for
 you with the version you are running, a release candidate's full name included
-(`0.5.0-rc.2`).
+(`0.5.0-rc.3`).
 
 `[lints]` is optional. The scaffold turns a dropped `Result` into an error, because a failure
 nobody looks at is a failure nobody hears about; [Lints](/docs/reference/lints/)
