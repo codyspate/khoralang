@@ -126,7 +126,7 @@ impl Store {
     pub fn recall(&self, url: &str, commit: &str) -> Option<ContentHash> {
         let text = std::fs::read_to_string(self.commit_file(url, commit)).ok()?;
         let hex = text.trim();
-        (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| ContentHash::from_hex(hex))
+        ContentHash::is_one(hex).then(|| ContentHash::from_hex(hex))
     }
 
     fn commit_file(&self, url: &str, commit: &str) -> PathBuf {

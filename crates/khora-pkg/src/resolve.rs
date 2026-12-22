@@ -226,7 +226,7 @@ fn resolve_inner(
 
     let root = read_manifest(manifest_path)?;
     let root_name = holder_name(&root, &root_dir);
-    let mut roots: Vec<Node> = vec![(root_name.clone(), root, root_dir.clone())];
+    let mut roots: Vec<Node> = vec![Node::root(root_name.clone(), root, root_dir.clone())];
 
     // Every member seeds the walk, so the lock describes the workspace rather
     // than whichever member happened to be built.
@@ -248,7 +248,7 @@ fn resolve_inner(
                     found.root.display()
                 )
             })?;
-            roots.push((holder_name(&parsed, member), parsed, member.clone()));
+            roots.push(Node::root(holder_name(&parsed, member), parsed, member.clone()));
         }
     }
 
@@ -276,8 +276,9 @@ fn resolve_inner(
     let mut resolved: BTreeMap<String, Resolved> = BTreeMap::new();
     let mut edges: BTreeMap<String, BTreeMap<String, ()>> = BTreeMap::new();
     let mut queue: VecDeque<Node> = roots.into_iter().collect();
-    while let Some((holder, manifest, base)) = queue.pop_front() {
-        for (name, dependency) in &manifest.dependencies {
+    while let Some(node) = queue.pop_front() {
+        let holder = &node.holder;
+        for (name, dependency) in &node.manifest.dependencies {
             edges.entry(holder.clone()).or_default().insert(name.clone(), ());
             let (package, child) = match dependency.version {
                 Some(_) => {
@@ -285,7 +286,7 @@ fn resolve_inner(
                     (pick.resolved(name), Some(pick.visit.manifest.clone()))
                 }
                 None => {
-                    let source = Source::of(name, dependency, &base)?;
+                    let source = node.source(name, dependency)?;
                     walk.acquired.get(&(name.clone(), source)).cloned().expect("acquired while exploring")
                 }
             };
@@ -305,7 +306,7 @@ fn resolve_inner(
                 continue;
             }
             if let Some(child) = child {
-                queue.push_back((name.clone(), child, package.directory.clone()));
+                queue.push_back(node.child(name, child, &package, store));
             }
             resolved.insert(name.clone(), Resolved { requested_by: vec![holder.clone()], ..package });
         }
@@ -406,7 +407,71 @@ fn described(package: &Resolved) -> String {
 
 /// A manifest to walk: who it is, as an asker is named, what it says, and
 /// the directory its relative paths are relative to.
-type Node = (String, Manifest, PathBuf);
+///
+/// **`repository` is the difference between the user's manifests and
+/// everybody else's.** `None` for a root, and for what a root's `path`
+/// reaches. A package git fetched has the checkout it came in, and passes it
+/// on to the packages its own `path`s reach, so that no number of steps
+/// leads from a fetched manifest to a directory outside what was fetched.
+#[derive(Debug, Clone)]
+struct Node {
+    holder: String,
+    manifest: Manifest,
+    base: PathBuf,
+    repository: Option<PathBuf>,
+}
+
+impl Node {
+    fn root(holder: String, manifest: Manifest, base: PathBuf) -> Node {
+        Node { holder, manifest, base, repository: None }
+    }
+
+    /// The node for `package`, which this one's manifest asks for.
+    fn child(&self, name: &str, manifest: Manifest, package: &Resolved, store: &Store) -> Node {
+        // A checksum is what a package from git has and a path does not.
+        let fetched = package.checksum.as_ref().map(|hash| store.path_of(hash));
+        Node {
+            holder: name.to_string(),
+            manifest,
+            base: package.directory.clone(),
+            repository: fetched.or_else(|| self.repository.clone()),
+        }
+    }
+
+    /// Where this one's `rev` or `path` dependency `name` comes from.
+    ///
+    /// **What this prevents: a fetched package naming a directory of this
+    /// machine's.** A `path` is taken on trust -- not asked for `publish`,
+    /// not hashed, not pinned -- because it is the user's own working copy.
+    /// In a fetched manifest it is nobody's, and `/home/someone/project`, or
+    /// enough `..`, compiled whatever was there into the program. Asked of
+    /// where the path lands and not how it is spelled, since a repository
+    /// can hold a link.
+    fn source(&self, name: &str, dependency: &khora_manifest::Dependency) -> Result<Source> {
+        let source = Source::of(name, dependency, &self.base)?;
+        let (Source::Path(directory), Some(repository)) = (&source, &self.repository) else { return Ok(source) };
+        if !lands_inside(directory, repository) {
+            bail!(
+                "{}: `dependencies.{name}.path`: `{}` is outside the repository `{}` was fetched \
+                 from, or is not there. A package fetched with git can use `path` for its own \
+                 repository's packages only; its author has to name `{name}` with `git`",
+                self.base.join("khora.toml").display(),
+                dependency.path.as_deref().unwrap_or_default(),
+                self.holder
+            );
+        }
+        Ok(source)
+    }
+}
+
+/// Whether `directory` exists and, with every link followed, is `repository`
+/// or under it.
+fn lands_inside(directory: &Path, repository: &Path) -> bool {
+    match (directory.canonicalize(), repository.canonicalize()) {
+        (Ok(directory), Ok(repository)) => directory.starts_with(repository),
+        _ => false,
+    }
+}
 
 /// Who "asks" for a version the lockfile already holds.
 const FLOOR: &str = "khora.lock (the version already locked)";
@@ -530,11 +595,12 @@ impl Walk<'_> {
         let mut queue: VecDeque<Node> = roots.iter().cloned().collect();
 
         loop {
-            while let Some((holder, manifest, base)) = queue.pop_front() {
-                for (name, dependency) in &manifest.dependencies {
+            while let Some(node) = queue.pop_front() {
+                let holder = &node.holder;
+                for (name, dependency) in &node.manifest.dependencies {
                     if dependency.version.is_some() {
-                        let mut want = Wanted::of(&holder, name, dependency)?;
-                        want.from = versions_of.get(&holder).cloned();
+                        let mut want = Wanted::of(holder, name, dependency)?;
+                        want.from = versions_of.get(holder).cloned();
                         let visit = match mode {
                             Mode::FromLock => match self.locked_visit(&want)? {
                                 Some(visit) => visit,
@@ -542,17 +608,17 @@ impl Walk<'_> {
                             },
                             Mode::Select => self.visit(&want)?,
                         };
-                        note_visit(&want.name, visit, &mut visited, &mut queue, &mut versions_of);
+                        note_visit(&want.name, visit, self.store, &mut visited, &mut queue, &mut versions_of);
                         wanted.push(want);
                         continue;
                     }
-                    let source = Source::of(name, dependency, &base)?;
+                    let source = node.source(name, dependency)?;
                     let (package, child) = self
-                        .acquire_once(name, &source, &holder)
+                        .acquire_once(name, &source, holder)
                         .with_context(|| format!("resolving `{name}`, asked for by `{holder}`"))?;
                     if let Some(child) = child {
                         if walked.insert(package.directory.clone()) {
-                            queue.push_back((name.clone(), child, package.directory));
+                            queue.push_back(node.child(name, child, &package, self.store));
                         }
                     }
                 }
@@ -589,7 +655,7 @@ impl Walk<'_> {
             }
             for want in more {
                 let visit = self.visit(&want)?;
-                note_visit(&want.name, visit, &mut visited, &mut queue, &mut versions_of);
+                note_visit(&want.name, visit, self.store, &mut visited, &mut queue, &mut versions_of);
                 wanted.push(want);
             }
             if queue.is_empty() {
@@ -638,7 +704,8 @@ impl Walk<'_> {
         // would ask again what the lockfile already answers. Offline, and in
         // the editor's cached read, nothing is fetched.
         let directory = if self.store.contains(&checksum) {
-            let directory = within(self.store.path_of(&checksum), want.subdir.as_deref());
+            let directory = within(&want.name, self.store.path_of(&checksum), want.subdir.as_deref(), &subdir_key(&want.name))
+                .with_context(|| format!("resolving `{}`, asked for by `{}`", want.name, want.asked_by))?;
             published(&want.name, &directory)?;
             directory
         } else if self.cached || versions::offline() {
@@ -653,7 +720,12 @@ impl Walk<'_> {
                 self.existing,
                 self.cached,
             )
-            .with_context(|| format!("fetching `{}` {version}, the commit khora.lock records", want.name))?;
+            .with_context(|| {
+                format!(
+                    "fetching `{}` {version}, the commit khora.lock records, asked for by `{}`",
+                    want.name, want.asked_by
+                )
+            })?;
             directory
         };
         let manifest = package_manifest(&want.asked_by, &want.name, &directory)?;
@@ -717,7 +789,9 @@ impl Walk<'_> {
             self.existing,
             self.cached,
         )
-        .with_context(|| format!("fetching `{}` {} ({})", want.name, tag.version, tag.name))?;
+        .with_context(|| {
+            format!("fetching `{}` {} ({}), asked for by `{}`", want.name, tag.version, tag.name, want.asked_by)
+        })?;
         let manifest = package_manifest(&want.asked_by, &want.name, &directory)?;
         // The tag names a version, and the manifest at that commit has to
         // agree, or the version recorded is not the one built.
@@ -756,6 +830,7 @@ impl Walk<'_> {
 fn note_visit(
     name: &str,
     visit: Visit,
+    store: &Store,
     visited: &mut BTreeMap<(String, String), Visit>,
     queue: &mut VecDeque<Node>,
     versions_of: &mut BTreeMap<String, (String, Version)>,
@@ -764,7 +839,12 @@ fn note_visit(
     if let std::collections::btree_map::Entry::Vacant(slot) = visited.entry(key) {
         let holder = format!("{name} {}", visit.tag.version);
         versions_of.insert(holder.clone(), (name.to_string(), visit.tag.version.clone()));
-        queue.push_back((holder, visit.manifest.clone(), visit.directory.clone()));
+        queue.push_back(Node {
+            holder,
+            manifest: visit.manifest.clone(),
+            base: visit.directory.clone(),
+            repository: Some(store.path_of(&visit.checksum)),
+        });
         slot.insert(visit);
     }
 }
@@ -1132,7 +1212,7 @@ pub(crate) fn materialize(
     let pinned = locked_to.pinned(name, &source);
     let known = pinned.clone().or_else(|| store.recall(url, commit));
     if let Some(hash) = known.filter(|hash| store.contains(hash)) {
-        let root = within(store.path_of(&hash), subdir);
+        let root = within(name, store.path_of(&hash), subdir, &subdir_key(name))?;
         published(name, &root)?;
         return Ok((hash, root));
     }
@@ -1146,8 +1226,7 @@ pub(crate) fn materialize(
              fetches nothing. Resolve once with the network"
         );
     }
-    let staged = store.staging(name)?;
-    fetch::checkout(url, commit, &staged)?;
+    let staged = fetched(name, url, commit, store)?;
     let (checksum, directory) = store.insert(&staged)?;
 
     // The commit id says what the server claimed. This says what arrived.
@@ -1164,7 +1243,7 @@ pub(crate) fn materialize(
     }
     store.remember(url, commit, &checksum);
 
-    let root = within(directory, subdir);
+    let root = within(name, directory, subdir, &subdir_key(name))?;
     published(name, &root)?;
     Ok((checksum, root))
 }
@@ -1185,11 +1264,47 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
 ///
 /// A git URL names a repository. Where the two coincide there is nothing to
 /// do; where they do not, this is the difference.
-fn within(checkout: std::path::PathBuf, subdir: Option<&str>) -> std::path::PathBuf {
-    match subdir {
-        Some(inner) => checkout.join(inner),
-        None => checkout,
+///
+/// **What this refuses: a checkout whose links lead out of it, and a
+/// `subdir` that is one of them.** [`crate::links`] has the first, asked here
+/// because every way to a package in the store comes through here. The second
+/// is for a link that leaves alone, one named `target`.
+/// [`khora_manifest::address::subdir_problem`] has read the spelling only. A
+/// directory that is not there passes: the caller is about to look for its
+/// `khora.toml` and say so better.
+///
+/// `package` and `key`, where the `subdir` was written, are for the messages.
+pub(crate) fn within(package: &str, checkout: PathBuf, subdir: Option<&str>, key: &str) -> Result<PathBuf> {
+    crate::links::contained(package, &checkout)?;
+    let Some(inner) = subdir else { return Ok(checkout) };
+    let root = checkout.join(inner);
+    if root.exists() && !lands_inside(&root, &checkout) {
+        bail!(
+            "`{key}`: `{inner}` is a link to a directory outside the repository it is in, which is \
+             this machine's and not the package's"
+        );
     }
+    Ok(root)
+}
+
+/// `commit` of `url` in a new staging directory, its links looked at.
+///
+/// **Before [`Store::insert`], which hashes it**: hashing follows links. A
+/// checkout refused is removed, or the thousandth try at one would find no
+/// name left to stage under.
+pub(crate) fn fetched(package: &str, url: &str, commit: &str, store: &Store) -> Result<PathBuf> {
+    let staged = store.staging(package)?;
+    let done = fetch::checkout(url, commit, &staged).and_then(|()| crate::links::contained(package, &staged));
+    if let Err(why) = done {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(why);
+    }
+    Ok(staged)
+}
+
+/// The manifest key of the `subdir` of the dependency `name`.
+fn subdir_key(name: &str) -> String {
+    format!("dependencies.{name}.subdir")
 }
 
 /// Refuses a package that has not offered itself.

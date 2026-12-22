@@ -4,6 +4,8 @@ use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::address::escaped_lines;
+
 /// A 1-based line/column position in the manifest text.
 ///
 /// Kept alongside the byte `offset` it was derived from: humans read
@@ -68,7 +70,7 @@ impl ManifestError {
     pub(crate) fn from_toml(error: toml::de::Error, text: &str) -> ManifestError {
         let span = error.span();
         ManifestError {
-            message: error.message().to_string(),
+            message: escaped_lines(error.message()),
             location: span.as_ref().map(|span| Location::from_offset(text, span.start)),
             span,
             file: None,
@@ -88,8 +90,12 @@ impl ManifestError {
     /// span, because by this point the typed value has been parsed out of the
     /// document and the position is gone -- and a message naming
     /// `package.version` is enough to find it.
+    ///
+    /// **Escaped here and not by each caller**: the value quoted may be from
+    /// a dependency's manifest, and the message goes to a terminal, which
+    /// obeys a control character.
     pub(crate) fn invalid_value(key: &str, why: String) -> ManifestError {
-        ManifestError { message: format!("`{key}`: {why}"), span: None, location: None, file: None }
+        ManifestError { message: escaped_lines(&format!("`{key}`: {why}")), span: None, location: None, file: None }
     }
 
     /// Records which file the text came from.

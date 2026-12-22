@@ -32,7 +32,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
@@ -106,10 +105,10 @@ pub fn select(root: &Path, members: &[PathBuf], since: &str) -> Result<Selection
 fn changed_files(root: &Path, since: &str) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for args in [
-        vec!["diff", "--name-only", since, "--"],
+        vec!["diff", "--name-only", "--end-of-options", since, "--"],
         vec!["ls-files", "--others", "--exclude-standard"],
     ] {
-        let result = Command::new("git")
+        let result = khora_pkg::git::command()
             .args(&args)
             .current_dir(root)
             .output()

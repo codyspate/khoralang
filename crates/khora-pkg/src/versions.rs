@@ -14,10 +14,10 @@
 //! satisfies every requirement lists nothing at all.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::address::escaped_lines;
 use khora_manifest::{Requirement, Version};
 use sha2::{Digest, Sha256};
 
@@ -74,8 +74,8 @@ pub fn tags(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Result<Vec<Tag
         })?
     } else {
         let pattern = format!("refs/tags/{prefix}v*");
-        let output = Command::new("git")
-            .args(["ls-remote", "--tags", url, &pattern])
+        let output = crate::git::command()
+            .args(["ls-remote", "--tags", "--", url, &pattern])
             .output()
             .map_err(|e| anyhow::anyhow!("could not run `git`: {e}. It has to be on the path"))?;
         if output.status.success() {
@@ -88,7 +88,7 @@ pub fn tags(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Result<Vec<Tag
             let _ = std::fs::write(&cache, &text);
             text
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = escaped_lines(&String::from_utf8_lossy(&output.stderr));
             match std::fs::read_to_string(&cache) {
                 Ok(text) => {
                     eprintln!(
@@ -208,6 +208,17 @@ ffff\trefs/tags/v2.0.0^{}
         assert_eq!(lowest_accepted(&tags, &req("1.3.0-rc.1")).unwrap().name, "v1.3.0-rc.1");
         assert!(lowest_accepted(&tags, &req("3")).is_none());
         assert_eq!(lowest_accepted(&tags, &req(">=1.1, <2")).unwrap().name, "v1.1.0");
+    }
+
+    /// **For the address the checks upstream miss**: an option handed to git
+    /// as a repository is one that does not exist, and creates no marker.
+    #[test]
+    fn an_address_that_is_an_option_is_not_one_to_git() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let marker = tmp.path().join("ran");
+        tags(&format!("--upload-pack=touch {};", marker.display()), None, &tmp.path().join("tags"))
+            .expect_err("no such repository");
+        assert!(!marker.exists(), "ls-remote ran its repository");
     }
 
     #[test]

@@ -31,7 +31,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use khora_manifest::{Manifest, Requirement, Version};
+use khora_manifest::{address, Manifest, Requirement, Version};
 
 use crate::hash::ContentHash;
 use crate::versions::{self, Tag};
@@ -106,6 +106,21 @@ pub fn install(
     expected_name: Option<&str>,
     store: &Store,
 ) -> Result<Installed> {
+    let rev = match asked {
+        Asked::Rev(rev) => Some(rev),
+        Asked::Version(_) | Asked::NewestRelease => None,
+    };
+    let given = [
+        ("the address to install", address::git_problem(url), url),
+        ("`--rev`", rev.and_then(address::rev_problem), rev.unwrap_or_default()),
+        ("`--subdir`", subdir.and_then(address::subdir_problem), subdir.unwrap_or_default()),
+    ];
+    for (what, problem, value) in given {
+        if let Some(why) = problem {
+            bail!("{what}: `{}` {why}", address::escaped(value));
+        }
+    }
+
     let text = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     // Parsed only to fail early on a manifest this cannot safely edit.
@@ -187,18 +202,14 @@ fn inspect(url: &str, revision: &str, subdir: Option<&str>, store: &Store) -> Re
     let stored = match store.recall(url, revision).filter(|hash| store.contains(hash)) {
         Some(hash) => store.path_of(&hash),
         None => {
-            let staged = store.staging("install")?;
-            fetch::checkout(url, revision, &staged)?;
+            let staged = crate::resolve::fetched(url, url, revision, store)?;
             let (hash, directory): (ContentHash, PathBuf) = store.insert(&staged)?;
             store.remember(url, revision, &hash);
             directory
         }
     };
 
-    let root: PathBuf = match subdir {
-        Some(inner) => stored.join(inner),
-        None => stored.clone(),
-    };
+    let root = crate::resolve::within(url, stored, subdir, "--subdir")?;
     let manifest = root.join("khora.toml");
     if !manifest.is_file() {
         let hint = match subdir {
@@ -248,15 +259,19 @@ enum Pin {
     Version(String),
 }
 
+/// The line for `name` in `[dependencies]`.
+///
+/// **Each value is written as a TOML string and not between two quotes**: a
+/// path or a tag may hold a `"`, and what followed it was manifest, so an
+/// address could end its own entry and add keys to it.
 fn entry_line(name: &str, url: &str, pin: &Pin, subdir: Option<&str>) -> String {
+    let quoted = |value: &str| toml::Value::from(value).to_string();
     let pin = match pin {
-        Pin::Rev(rev) => format!("rev = \"{rev}\""),
-        Pin::Version(requirement) => format!("version = \"{requirement}\""),
+        Pin::Rev(rev) => format!("rev = {}", quoted(rev)),
+        Pin::Version(requirement) => format!("version = {}", quoted(requirement)),
     };
-    match subdir {
-        Some(inner) => format!("{name} = {{ git = \"{url}\", {pin}, subdir = \"{inner}\" }}"),
-        None => format!("{name} = {{ git = \"{url}\", {pin} }}"),
-    }
+    let subdir = subdir.map(|inner| format!(", subdir = {}", quoted(inner))).unwrap_or_default();
+    format!("{name} = {{ git = {}, {pin}{subdir} }}", quoted(url))
 }
 
 /// Returns the manifest with `entry` written in as `name`'s line, and what

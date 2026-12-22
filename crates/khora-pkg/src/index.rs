@@ -18,10 +18,10 @@
 //! answer that admits it is better than none.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::address;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -72,48 +72,33 @@ impl Entry {
     /// **The index's own checks are not the only line.** What `git` and
     /// `subdir` say ends up on a `git` command line and joined to a path in
     /// the store, and an index somebody else names with `KHORA_INDEX`, or one
-    /// a hostile change got into, has had no checks this toolchain can see. A
-    /// `git` starting with `-` is an option to git, which runs a
-    /// `--upload-pack` command; a `subdir` that is absolute or climbs with
-    /// `..` makes the package a directory of this machine's; and the
-    /// description is printed to a terminal, which obeys control characters.
+    /// a hostile change got into, has had no checks this toolchain can see.
+    /// Both are held to [`khora_manifest::address`], as a manifest's are, and
+    /// the description is printed to a terminal, which obeys control
+    /// characters.
+    ///
+    /// **`git` has to be `<scheme>://...`**, which a manifest's does not: a
+    /// path names a directory of whoever reads the index, and is somebody
+    /// else's repository or nothing on every machine but one.
     pub fn problem(&self) -> Option<String> {
-        let address = self.git.split_once("://").is_some_and(|(scheme, rest)| {
-            !scheme.is_empty()
-                && scheme.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+.-".contains(c))
-                && scheme.starts_with(|c: char| c.is_ascii_lowercase())
-                && !rest.is_empty()
+        let why = address::git_problem(&self.git).or_else(|| {
+            let whole = address::scheme(&self.git).is_some() && !self.git.contains(char::is_whitespace);
+            (!whole).then(|| "is not a repository address (`<scheme>://...`)".to_string())
         });
-        if !address || self.git.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Some(format!("`git = \"{}\"` is not a repository address (`<scheme>://...`)", self.git.escape_debug()));
+        if let Some(why) = why {
+            return Some(format!("`git = \"{}\"` {why}", address::escaped(&self.git)));
         }
         if let Some(subdir) = &self.subdir {
-            let inside = !subdir.is_empty()
-                && subdir
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('-'))
-                && !subdir.contains(['\\', ':'])
-                && !subdir.chars().any(char::is_control);
-            if !inside {
-                return Some(format!(
-                    "`subdir = \"{}\"` is not a relative path inside the repository",
-                    subdir.escape_debug()
-                ));
+            if let Some(why) = address::subdir_problem(subdir) {
+                return Some(format!("`subdir = \"{}\"` {why}", address::escaped(subdir)));
             }
         }
         let mut shown = std::iter::once(&self.name).chain(std::iter::once(&self.description)).chain(&self.keywords);
-        if shown.any(|text| text.chars().any(unprintable)) {
+        if shown.any(|text| text.chars().any(address::unprintable)) {
             return Some("it has a control or bidirectional-override character in its text".to_string());
         }
         None
     }
-}
-
-/// A character that changes how a terminal shows what follows it rather
-/// than showing itself: a control character (an escape sequence starts with
-/// one) or a bidirectional override, which reorders the line.
-fn unprintable(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
 }
 
 /// When a read of the index fetches a new copy.
@@ -226,6 +211,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// back on the copy, with a note saying so and how old it is.
 pub fn open(cache_root: &Path, refresh: Refresh) -> Result<Index> {
     let location = location();
+    if let Some(why) = address::git_problem(&location) {
+        bail!("`KHORA_INDEX`: `{}` {why}", address::escaped(&location));
+    }
     let directory = cache_root.join(cache_key(&location));
     let copy = directory.join("repository");
     let stamp = directory.join("fetched");
@@ -280,8 +268,9 @@ pub fn open(cache_root: &Path, refresh: Refresh) -> Result<Index> {
             Ok(entry) => entries.push(entry),
             // One broken entry should not hide the rest.
             Err(why) => notes.push(format!(
-                "skipped {} in the package index: {why}",
-                file.file_name().unwrap_or_default().to_string_lossy()
+                "skipped {} in the package index: {}",
+                address::escaped(&file.file_name().unwrap_or_default().to_string_lossy()),
+                address::escaped_lines(&why.to_string())
             )),
         }
     }
@@ -297,14 +286,14 @@ fn fetch(location: &str, directory: &Path) -> Result<()> {
     if staging.exists() {
         std::fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
     }
-    let output = Command::new("git")
-        .args(["clone", "--quiet", "--depth", "1", location])
+    let output = crate::git::command()
+        .args(["clone", "--quiet", "--depth", "1", "--", location])
         .arg(&staging)
         .output()
         .map_err(|e| anyhow::anyhow!("could not run `git`: {e}. It has to be on the path"))?;
     if !output.status.success() {
         let _ = std::fs::remove_dir_all(&staging);
-        bail!("`git clone` failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        bail!("`git clone` failed: {}", address::escaped_lines(String::from_utf8_lossy(&output.stderr).trim()));
     }
     let copy = directory.join("repository");
     if copy.exists() {
@@ -404,6 +393,16 @@ mod tests {
         assert!(with(&|e| e.description = "ok \u{1b}]0;title\u{7}".to_string()).is_some());
         assert!(with(&|e| e.description = "abc \u{202e} cba".to_string()).is_some());
         assert!(with(&|e| e.keywords = vec!["\u{1b}[31mred".to_string()]).is_some());
+    }
+
+    /// **For the location the check upstream misses**: git answers that there
+    /// is no repository by that name, quoting the whole of it, where an
+    /// option it does not know is quoted without its dashes.
+    #[test]
+    fn a_location_that_is_an_option_is_not_one_to_git() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let why = fetch("--no-such-option", &tmp.path().join("index")).expect_err("no such repository");
+        assert!(why.to_string().contains("'--no-such-option'"), "{why:#}");
     }
 
     #[test]

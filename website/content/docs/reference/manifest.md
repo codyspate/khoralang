@@ -170,7 +170,8 @@ khora task test --since origin/main
 khora release --since v0.3.0
 ```
 
-`<REV>` is anything `git diff` takes — a branch, a tag or a commit. The
+`<REV>` is anything `git diff` takes — a branch, a tag or a commit — and git has
+to be 2.24 or later. The
 selection is exact rather than heuristic: the resolver already knows which
 packages each member compiles, so it takes the changed files, finds the members
 they belong to, and adds every member that depends on one of those. A workspace
@@ -254,6 +255,29 @@ tools = { git = "https://example.com/tools.kh", tag = "v1.4.0", subdir = "core" 
 ```
 
 A dependency comes from a `path` or from `git`. A `path` is resolved relative to this manifest and needs nothing else, because the source is right there. A `git` dependency takes exactly one of `version`, `rev` or `tag`, and `subdir` when the package is not at the repository root.
+
+**`git` is a repository git can be pointed at**: an `https`, `ssh`, `http`,
+`git` or `file` URL, `user@host:path`, or the absolute path of a repository on
+this machine. An address over any other transport is refused, as is one that git
+would read as an option, and git is allowed those five transports and no
+others whatever its own configuration says. `rev` and `tag` are the name of a
+branch, a tag or a commit. `subdir` is a relative path inside the repository,
+and may not be a symbolic link that leads out of it. All of this holds for the
+manifests of dependencies, and for `khora.lock`, as it does for yours; a
+refusal names the manifest and the key.
+
+**A `path` in a package fetched with `git` stays inside that package's
+repository.** Two packages of one repository can depend on each other by
+`path`; one that points anywhere else is refused, because the directory it
+names is on the machine of whoever wrote it. Its `git` may be a `file` URL or a
+local path, as yours may, and is then read on the machine that resolves it.
+
+**Symbolic links in a package fetched with `git` stay inside its repository
+too**, where a build would read through them: a directory, a `.kh` file or a
+`khora.toml`. One that leads out, a file that leads nowhere, or one that leads
+back to a directory above it is refused, naming the package and the link; so
+are directories more than 256 deep, counting the ones links lead through. A
+package your own manifest names by `path` may link to anything.
 
 **`version` is a requirement, resolved against the repository's version
 tags.** A package at the root of its repository is released as a tag

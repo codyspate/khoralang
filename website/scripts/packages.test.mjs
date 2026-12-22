@@ -2,9 +2,12 @@
 // index entry and of a repository's tags.
 
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
-import { manifestLine, newestRelease, parseEntry } from './packages.mjs';
+import { manifestLine, newestRelease, parseEntry, readIndex, releaseOf } from './packages.mjs';
 
 const ENTRY = `name = "postgres"
 git = "https://github.com/codyspate/khoralang"
@@ -39,6 +42,20 @@ test('an entry whose git is not an https address, or whose subdir climbs out, is
   }
   for (const subdir of ['../x', '/etc', 'a/../../b', '-x', 'a\\\\b']) {
     assert.throws(() => parseEntry(swap('packages/postgres', subdir), 'packages/postgres.toml'), /`subdir = /, subdir);
+  }
+});
+
+// **For the value the check above misses**: handed to git as it is, an option
+// is a repository that does not exist. The first would create a marker file.
+test('a value that is an option is not one to git', async () => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), 'khora-packages-'));
+  try {
+    const marker = path.join(scratch, 'ran');
+    assert.equal(releaseOf({ name: 'x', git: `--upload-pack=touch ${marker};`, subdir: null }), null);
+    assert.ok(!existsSync(marker), 'ls-remote ran its repository');
+    await assert.rejects(readIndex('--no-such-option'), /repository '--no-such-option'/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });
 
