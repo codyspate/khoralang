@@ -10,7 +10,8 @@ These `next` pages describe 0.5.0. Until 0.5.0 is on the release page, the
 installer selects 0.4.0, the newest stable release, and the v0.4 pages, in the
 version menu, describe 0.4.0 exactly. To test a 0.5.0 release candidate, use the
 [release-candidate instructions](#release-candidates) once the candidate is on
-the release page.
+the release page. If you have 0.4.0 installed, start with
+[Upgrading from 0.4.0](#upgrading-from-040).
 
 Reading this as an AI agent? [/llms.txt](/llms.txt) is the index and [/llms-full.txt](/llms-full.txt) is the whole documentation in one file.
 
@@ -41,6 +42,11 @@ Verify the installation:
 ```bash
 khora --version
 ```
+
+If it answers that `khora` is not found, the installer had nowhere to put it on
+your `PATH`: it adds a line to whichever of `~/.profile`, `~/.bashrc` and
+`~/.zshrc` exist, and creates none of them. It then prints the line to add
+yourself.
 
 Then continue with [Getting Started](/docs/getting-started/) or [Your first Khora project](/docs/getting-started/first-project/).
 
@@ -91,7 +97,8 @@ khora sbom --out my-app.cdx.json
 ```
 
 It is rendered from the resolution rather than from a lockfile read off disk,
-so it describes what a build here would use. Pass `--locked` to refuse a stale
+so it describes what a build here would use. Pass
+[`--locked`](/docs/reference/modules-and-packages/#--locked) to refuse a stale
 lockfile instead of absorbing the difference.
 
 ## Linux system requirements
@@ -229,10 +236,65 @@ Updating does not remove the version it replaces, so rolling back is a toolchain
 "Newest" means the highest version number among the published releases, not the
 one published most recently, so a fix released for an older line never
 replaces a newer release; the installers choose the same way. Without `--pre`,
-release candidates are left out. `khora toolchain update` is run by the
-`khora` the installer put on your path, whichever toolchain is your default,
-so if that came from an installer older than this release, which took the
-release listed first, run the installer again.
+release candidates are left out.
+
+`khora toolchain` and `khora new` are always answered by the `khora` on your
+`PATH`, whichever toolchain is your default and whatever the project pins. No
+`khora` command replaces that one: a toolchain it installs goes beside it. The
+installer does.
+
+### Running the installer again
+
+The installer replaces the `khora` on your `PATH`, together with the `std` and
+the other files of its release, and nothing else:
+
+- **Every other toolchain stays**, and so do the package store and the build
+  cache.
+- **The version it replaces is kept as a toolchain**, so a project pinned to it
+  still builds. `khora toolchain remove <version>` deletes it. This applies in
+  the directory Khora keeps its toolchains in; with `--to` naming another one,
+  the installer prints the `khora toolchain install` that fetches the version
+  it replaced.
+- **Your default is cleared**, so `khora --version` outside a pinned project is
+  the version the installer printed. If you had another default, it prints the
+  `khora toolchain default` command that selects it again.
+
+If any step fails, what was installed before is put back. A run that is killed
+outright cannot do that; run the installer again, and it repairs the install and
+names the directory that was left.
+
+### Upgrading from 0.4.0
+
+**Run the installer first**, before changing a project's pin. A toolchain
+installed any other way goes beside 0.4.0, and the `khora` on your `PATH` stays
+0.4.0:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh
+khora --version
+```
+
+For a release candidate, use the [`--pre` form](#release-candidates) of the same
+command. 0.4.0 is kept as a toolchain, and projects that pin it still build
+with it.
+
+Until the installer has run, 0.4.0 answers these commands itself, even in a
+project pinned to a newer version:
+
+| Command | With 0.4.0 on the `PATH` |
+| --- | --- |
+| `khora update` | Installs the newest stable release and makes it the default. In a project pinned to a 0.5.0 candidate, that moves every unpinned directory to 0.4.0; it does not touch the project's dependencies |
+| `khora new` | Writes a pin for 0.4.0, whatever your default is |
+| `khora toolchain update` | `error: unrecognized subcommand 'update'` |
+
+If `khora update` has moved your default, running the installer clears that
+too. Then move the project's `[toolchain] version`, and the `rev` or `version`
+of any [package from the Khora repository](/docs/packages/).
+
+**To go back to 0.4.0**, restore the pin, the sources and `khora.lock` from
+version control. 0.4.0 refuses a lockfile that a newer toolchain has written.
+A command that fails does not rewrite one whose dependencies you have not
+changed; see [the lockfile](/docs/reference/modules-and-packages/#the-lockfile).
 
 `khora toolchain install` makes the release it installs your default when you
 have none yet, unless that release is older than the toolchain you are running:
@@ -274,7 +336,22 @@ shows which version the current directory selects.
 
 ## Uninstall
 
-The default installation lives under `~/.khora`. If you no longer want Khora installed, remove that directory and remove any Khora path entry you added manually.
+Two steps, which the installer also prints when it finishes:
+
+1. Delete the directory it installed into, `~/.khora` by default. It holds every
+   toolchain, the package store and the build cache.
+2. Delete the `PATH` line it added. In `~/.profile`, `~/.bashrc` and `~/.zshrc`
+   it ends in `# added by the Khora installer`; one written by an older
+   installer has the comment `# Added by the Khora installer` on the line above
+   it.
+
+```bash
+rm -rf ~/.khora
+grep -in "added by the Khora installer" ~/.profile ~/.bashrc ~/.zshrc
+```
+
+On Windows the entry is in your user `PATH`, and the installer prints the
+PowerShell command that takes it out.
 
 ## Build the compiler from source
 
@@ -320,7 +397,7 @@ On Windows PowerShell, `installrc.ps1` is `install.ps1` with prereleases allowed
 irm https://raw.githubusercontent.com/codyspate/khoralang/main/installrc.ps1 | iex
 ```
 
-After a Khora toolchain is installed, the normal toolchain commands can also include prereleases:
+With Khora 0.5 or later on your `PATH`, the toolchain commands can also include prereleases. From 0.4.0, run the installer as above instead; see [Upgrading from 0.4.0](#upgrading-from-040):
 
 ```bash
 khora toolchain install --pre
@@ -329,7 +406,7 @@ khora toolchain update --pre
 
 `--pre` means prereleases are eligible; it does not prevent the tool from selecting a newer stable release. Release candidates have their own immutable version numbers such as `0.2.0-rc.1` and are not promoted in place.
 
-A project built with a candidate pins it by its full name — `khora new` writes the pin for whichever compiler ran it:
+A project built with a candidate pins it by its full name. `khora new` writes the pin for the `khora` on your `PATH`, which is the one the installer put there and not your default toolchain:
 
 ```toml
 [toolchain]

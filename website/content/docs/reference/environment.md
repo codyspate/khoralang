@@ -137,7 +137,9 @@ Refuse to change the lockfile — resolve exactly what it pins, and fail rather 
 
 **Values:** any value, including the empty string. This is a present-or-absent switch; `KHORA_LOCKED=0` turns it **on**, because what is read is whether the name is set at all.
 
-The `--locked` flag does the same thing for one command. Setting the variable is for CI, where every command in the job should behave that way and adding a flag to each is how one gets forgotten.
+`khora update`, `khora approve` and `khora install <name>`, whose work is changing the lockfile, fail while it is set and change nothing.
+
+The [`--locked`](/docs/reference/modules-and-packages/#--locked) flag does the same thing for one command. Setting the variable is for CI, where every command in the job should behave that way and adding a flag to each is how one gets forgotten.
 
 ### `KHORA_OFFLINE`
 

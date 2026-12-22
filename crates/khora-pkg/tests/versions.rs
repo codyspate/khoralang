@@ -619,8 +619,8 @@ fn update_refuses_a_rev_tag_that_moved() {
 // --- the lockfile format --------------------------------------------------
 
 /// A lockfile from 0.4, and one from 0.5 before versions (with `rev` and
-/// `reach`), both read; the next resolution writes format 2 with every field
-/// kept, and a second run writes the same bytes.
+/// `reach`), both read. A resolution leaves either as it is and offers it as
+/// format 2 with every field kept; once written, a second run changes nothing.
 #[test]
 fn older_lockfiles_read_and_upgrade_additively() {
     let w = world();
@@ -644,7 +644,10 @@ fn older_lockfiles_read_and_upgrade_additively() {
         let before = Lockfile::read(&w.app.join("khora.lock")).expect("an older lockfile reads");
         assert_eq!(before.version, 1, "{label}");
 
-        w.resolve().expect("resolves");
+        let resolution = w.resolve().expect("resolves");
+        assert_eq!(w.lock_text(), old, "{label}: a resolution alone does not change the format");
+        assert!(resolution.upgrade && !resolution.changed, "{label}");
+        resolution.lockfile.write(&resolution.lock_path).expect("written");
         let after = w.lock();
         assert_eq!(after.version, 2, "{label}: written as format 2");
         let (was, now) = (before.get("dots").unwrap(), after.get("dots").unwrap());
@@ -655,7 +658,7 @@ fn older_lockfiles_read_and_upgrade_additively() {
 
         let first = w.lock_text();
         let again = w.resolve().expect("resolves");
-        assert!(!again.changed, "{label}");
+        assert!(!again.changed && !again.upgrade, "{label}");
         assert_eq!(w.lock_text(), first, "{label}: byte-identical across two runs");
     }
 }

@@ -17,6 +17,20 @@ postgres = { git = "https://github.com/codyspate/khoralang", subdir = "packages/
 your toolchain, `0.2` with Khora 0.5 or `0.1` with Khora 0.4; [Packages](/docs/packages/)
 has the table.
 
+**With a 0.5.0 release candidate, install it by the candidate's tag:**
+
+```bash
+khora install postgres --rev v0.5.0-rc.2
+```
+
+`0.2` is tagged when Khora 0.5.0 is released. Until then the newest release is
+`0.1.0`, which is what `khora install postgres` takes, and a 0.5.0 candidate
+cannot compile it: the errors are inside the package, and the first says that
+`khora_random_seed` names one of the runtime's own C symbols. If you have
+already installed it, run the command above to replace the entry, then
+`khora approve postgres`, because the newer version
+[reaches more](/docs/reference/modules-and-packages/#what-each-dependency-reaches).
+
 **[`packages/postgres/README.md`](https://github.com/codyspate/khoralang/blob/main/packages/postgres/README.md)
 is the reference** — every function, both usage styles, and the honest list of
 what is missing. This page is the overview.

@@ -49,6 +49,22 @@ struct Cli {
     command: Command,
 }
 
+/// `--locked`, for the commands that resolve dependencies.
+///
+/// Not global, as `--offline` is: `khora update --locked` and `khora approve
+/// --locked` ask for the lockfile to change and not to, and a flag accepted
+/// there would have to ignore one of the two.
+#[derive(clap::Args)]
+struct LockedFlag {
+    /// Refuse to change `khora.lock`.
+    ///
+    /// Fails when the lockfile is missing, or does not match `khora.toml`,
+    /// instead of resolving again and writing it. For CI. `KHORA_LOCKED` in
+    /// the environment says the same to every command.
+    #[arg(long)]
+    locked: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Parse and type check a file, reporting diagnostics.
@@ -72,6 +88,8 @@ enum Command {
         /// written in place.
         #[arg(long)]
         fix: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Print the token stream.
     Lex { path: PathBuf },
@@ -99,6 +117,8 @@ enum Command {
         /// https://khoralang.com/docs/reference/manifest/#--since--building-only-what-changed
         #[arg(long, value_name = "REV")]
         since: Option<String>,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Manage the Khora versions installed on this machine.
     Toolchain {
@@ -149,6 +169,8 @@ enum Command {
         /// test prints goes into its own event, not onto stdout.
         #[arg(long, value_enum, default_value_t = TestFormat::Human)]
         format: TestFormat,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Compile and time the program's `bench` blocks.
     Bench {
@@ -166,6 +188,8 @@ enum Command {
         /// https://khoralang.com/docs/internals/build/#the-build-cache
         #[arg(long)]
         no_cache: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Compile to a native executable.
     Build {
@@ -215,6 +239,8 @@ enum Command {
         /// clock) are not there to import.
         #[arg(long, conflicts_with = "target")]
         plugin: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Write a software bill of materials for a package's dependencies.
     ///
@@ -229,13 +255,11 @@ enum Command {
         /// Where to write it. Standard output by default.
         #[arg(short, long)]
         out: Option<PathBuf>,
-        /// Refuse a resolution that differs from `khora.lock`.
-        ///
-        /// The document is rendered from the resolution rather than from the
-        /// lockfile, so a stale lockfile is absorbed rather than reported --
-        /// which is the one case an audit most wants not to be misled about.
-        #[arg(long)]
-        locked: bool,
+        // The document is rendered from the resolution rather than from the
+        // lockfile, so without this a stale lockfile is absorbed rather than
+        // reported -- the one case an audit most wants not to be misled about.
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Generate API documentation from `///` and `//!` comments.
     ///
@@ -258,6 +282,8 @@ enum Command {
         /// documentation no longer matches the source.
         #[arg(long)]
         check: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Add a package to this project, or fetch what it already asks for.
     ///
@@ -288,6 +314,11 @@ enum Command {
         /// The project to add it to.
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        /// Fetch what `khora.lock` records, and refuse to change it.
+        ///
+        /// Only with no URL or name: adding a dependency changes the lockfile.
+        #[arg(long, conflicts_with = "url")]
+        locked: bool,
     },
     /// Compile the program and run it.
     ///
@@ -322,6 +353,8 @@ enum Command {
         /// `--cwd some/package` runs it where its data is.
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
+        #[command(flatten)]
+        locked: LockedFlag,
         /// Arguments for the program.
         #[arg(last = true)]
         args: Vec<String>,
@@ -348,6 +381,8 @@ enum Command {
         /// workspace root.
         #[arg(long, value_name = "REV")]
         since: Option<String>,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Scaffold a new package.
     ///
@@ -373,6 +408,8 @@ enum Command {
         /// The package or workspace to ask about.
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Draw the dependency graph.
     Graph {
@@ -382,6 +419,8 @@ enum Command {
         /// Emit Graphviz `dot` instead of a tree.
         #[arg(long)]
         dot: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Approve what a dependency reaches, after reading what changed.
     ///
@@ -408,6 +447,8 @@ enum Command {
         /// The package to start from.
         #[arg(default_value = ".")]
         path: PathBuf,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Report what a release would contain, and what to call it.
     ///
@@ -438,6 +479,8 @@ enum Command {
         /// it.
         #[arg(long, value_name = "FILE")]
         notes: Option<PathBuf>,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
     /// Show what the build cache holds, or empty it.
     ///
@@ -512,7 +555,49 @@ enum Command {
         /// Run every check and report, and tag nothing.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        locked: LockedFlag,
     },
+}
+
+impl Command {
+    /// Whether this command line said `--locked`.
+    ///
+    /// Asked of what was parsed, because the argument list is not only
+    /// khora's: `khora run . -- --locked` gives the flag to the program. Every
+    /// variant is written out, so that a new command has to say which it is
+    /// rather than quietly be one that ignores the flag.
+    fn asks_locked(&self) -> bool {
+        match self {
+            Command::Check { locked, .. }
+            | Command::Fmt { locked, .. }
+            | Command::Test { locked, .. }
+            | Command::Bench { locked, .. }
+            | Command::Build { locked, .. }
+            | Command::Sbom { locked, .. }
+            | Command::Doc { locked, .. }
+            | Command::Run { locked, .. }
+            | Command::Task { locked, .. }
+            | Command::Why { locked, .. }
+            | Command::Graph { locked, .. }
+            | Command::Tree { locked, .. }
+            | Command::Release { locked, .. }
+            | Command::Publish { locked, .. } => locked.locked,
+            Command::Install { locked, .. } => *locked,
+            // These two exist to change the lockfile.
+            Command::Update { .. } | Command::Approve { .. } => false,
+            // These read no lockfile.
+            Command::Lex { .. }
+            | Command::Parse { .. }
+            | Command::Toolchain { .. }
+            | Command::Mcp
+            | Command::Std { .. }
+            | Command::Lsp { .. }
+            | Command::New { .. }
+            | Command::Cache { .. }
+            | Command::Search { .. } => false,
+        }
+    }
 }
 
 /// How much stack the compiler gets to walk a program with.
@@ -648,12 +733,13 @@ fn dispatch() -> Result<ExitCode> {
     if cli.offline {
         khora_pkg::set_offline(true);
     }
+    LOCKED.store(cli.command.asks_locked(), std::sync::atomic::Ordering::Relaxed);
     let worked = match cli.command {
-        Command::Check { paths, since, fix } => check(&paths, since.as_deref(), fix),
-        Command::Fmt { paths, check, since } => fmt(&paths, check, since.as_deref()),
+        Command::Check { paths, since, fix, locked: _ } => check(&paths, since.as_deref(), fix),
+        Command::Fmt { paths, check, since, locked: _ } => fmt(&paths, check, since.as_deref()),
         Command::Lex { path } => lex(&path).map(|()| true),
         Command::Parse { path, no_trivia } => parse_cmd(&path, no_trivia),
-        Command::Build { path, out, lib, release, no_cache, target, plugin } => {
+        Command::Build { path, out, lib, release, no_cache, target, plugin, locked: _ } => {
             // **A plugin is a library**: its `pub extern fn`s are what a host
             // calls, and it has no `main` to run.
             let lib = lib || plugin;
@@ -668,7 +754,7 @@ fn dispatch() -> Result<ExitCode> {
             }
             build(&path, out.as_deref(), lib, release, no_cache)
         }
-        Command::Release { since, path, major, minor, patch, notes } => {
+        Command::Release { since, path, major, minor, patch, notes, locked: _ } => {
             let step = match (major, minor, patch) {
                 (true, _, _) => Some(release::Step::Major),
                 (_, true, _) => Some(release::Step::Minor),
@@ -684,15 +770,12 @@ fn dispatch() -> Result<ExitCode> {
             release::release(&path, &since, step, notes.as_deref(), &members)
         }
         Command::Cache { clear } => cache_command(clear).map(|()| true),
-        // `locked` is declared so the parser accepts it and rejected nowhere;
-        // `locked_requested` reads the argument list, because being locked is
-        // a property of the run rather than of the subcommand.
         Command::Sbom { path, out, locked: _ } => sbom(&path, out.as_deref()).map(|()| true),
-        Command::Doc { paths, out, check } => {
+        Command::Doc { paths, out, check, locked: _ } => {
             let (paths, out) = doc_targets(paths, out)?;
             doc(&paths, &out, check)
         }
-        Command::Install { url, version, rev, subdir, path } => {
+        Command::Install { url, version, rev, subdir, path, locked: _ } => {
             let asked = match (&version, &rev) {
                 (Some(version), _) => khora_pkg::Asked::Version(version),
                 (None, Some(rev)) => khora_pkg::Asked::Rev(rev),
@@ -704,10 +787,10 @@ fn dispatch() -> Result<ExitCode> {
         Command::Mcp => mcp().map(|()| true),
         Command::Std { command } => std_command(command),
         Command::Toolchain { command } => toolchain(command),
-        Command::Run { path, release, no_cache, cwd, args } => {
+        Command::Run { path, release, no_cache, cwd, locked: _, args } => {
             return run_program(&path, release, no_cache, cwd.as_deref(), &args)
         }
-        Command::Task { name, path, since } => match name {
+        Command::Task { name, path, since, locked: _ } => match name {
             Some(name) => {
                 let members = match workspace_members(std::slice::from_ref(&path)) {
                     Some(members) => {
@@ -724,15 +807,15 @@ fn dispatch() -> Result<ExitCode> {
             None => task::list(&path).map(|()| true),
         },
         Command::New { path, lib } => workspace_cmds::new(&path, lib).map(|()| true),
-        Command::Why { name, path } => workspace_cmds::why(&path, &name).map(|()| true),
-        Command::Graph { path, dot } => {
+        Command::Why { name, path, locked: _ } => workspace_cmds::why(&path, &name).map(|()| true),
+        Command::Graph { path, dot, locked: _ } => {
             let members = workspace_members(std::slice::from_ref(&path));
             workspace_cmds::graph(&path, members.as_deref(), dot).map(|()| true)
         }
         Command::Approve { names, all, path } => {
             workspace_cmds::approve(&path, (!all).then_some(names.as_slice())).map(|()| true)
         }
-        Command::Tree { path } => workspace_cmds::tree(&path).map(|()| true),
+        Command::Tree { path, locked: _ } => workspace_cmds::tree(&path).map(|()| true),
         Command::Update { dependencies, path, pre } => {
             if toolchain_update_spelled_old(&dependencies, &path, pre) {
                 eprintln!(
@@ -746,11 +829,14 @@ fn dispatch() -> Result<ExitCode> {
                 update_dependencies(&path, &dependencies).map(|()| true)
             }
         }
-        Command::Test { path, filter, no_cache, format } => test(&path, filter.as_deref(), no_cache, format),
-        Command::Bench { path, filter, no_cache } => bench(&path, filter.as_deref(), no_cache),
+        Command::Test { path, filter, no_cache, format, locked: _ } => test(&path, filter.as_deref(), no_cache, format),
+        Command::Bench { path, filter, no_cache, locked: _ } => bench(&path, filter.as_deref(), no_cache),
         Command::Search { words, refresh, versions } => search(&words, refresh, versions).map(|()| true),
-        Command::Publish { path, dry_run } => publish::publish(&path, dry_run),
+        Command::Publish { path, dry_run, locked: _ } => publish::publish(&path, dry_run),
     }?;
+    if worked {
+        upgrade_lockfiles()?;
+    }
     Ok(if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
@@ -3057,6 +3143,9 @@ fn run_program(
         // `build` has already said what was wrong, at the offending line.
         return Ok(ExitCode::FAILURE);
     }
+    // Now, because the status from here on is the program's and says nothing
+    // about whether it built.
+    upgrade_lockfiles()?;
 
     // Separated from the program's own output, and on stderr, because the
     // whole of this command's stdout belongs to the program: `khora run` is
@@ -3986,6 +4075,51 @@ fn dependencies_of(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(compilation.files)
 }
 
+/// A lockfile in an older format, waiting for the command to succeed: what to
+/// write, and what to say then. By the lockfile's path.
+type Upgrades = BTreeMap<PathBuf, (khora_pkg::Lockfile, Vec<String>)>;
+
+static UPGRADES: std::sync::Mutex<Upgrades> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Keeps an upgrade [`khora_pkg::reach::settle`] offered until
+/// [`upgrade_lockfiles`].
+///
+/// **Merged, not replaced.** The members of a workspace share a lockfile, and
+/// each compiles, and so records, only its own dependencies.
+fn hold_upgrade(lock: &Path, upgraded: &khora_pkg::Lockfile, notes: Vec<String>) {
+    let lock = std::fs::canonicalize(lock).unwrap_or_else(|_| lock.to_path_buf());
+    let mut held = UPGRADES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (lockfile, said) = held.entry(lock).or_insert_with(|| (upgraded.clone(), Vec::new()));
+    for package in &mut lockfile.packages {
+        if package.reach.is_none() {
+            package.reach = upgraded.get(&package.name).and_then(|p| p.reach.clone());
+        }
+    }
+    for note in notes {
+        if !said.contains(&note) {
+            said.push(note);
+        }
+    }
+}
+
+/// Writes the upgrades this run held, for a command that has succeeded.
+///
+/// A lockfile that is no longer in an older format is left alone: something
+/// else has written it since, and this would undo that.
+fn upgrade_lockfiles() -> Result<()> {
+    let held = std::mem::take(&mut *UPGRADES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    for (path, (lockfile, notes)) in held {
+        if khora_pkg::Lockfile::read(&path)?.version >= khora_pkg::FORMAT_VERSION {
+            continue;
+        }
+        lockfile.write(&path)?;
+        for note in notes {
+            note_once(note);
+        }
+    }
+    Ok(())
+}
+
 /// Prints `note: {text}` on stderr, once per process.
 ///
 /// **Once**, because `khora run` and `khora build` read the program twice --
@@ -4010,17 +4144,18 @@ fn note_once(text: String) {
 fn report_reach(settled: &khora_pkg::reach::Settled, lock: &Path) {
     use khora_pkg::reach::Why;
     let file = lock.file_name().map_or_else(|| lock.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let mut filled_in = Vec::new();
     for recorded in &settled.recorded {
         let items: Vec<&str> = recorded.added.iter().map(|(item, _)| item.as_str()).collect();
         match recorded.why {
             // One line, because it is said once per package and then never
             // again, and a 0.4 lockfile with ten packages would otherwise
             // open every first build with a screenful.
-            Why::NotRecorded => eprintln!(
-                "note: {file} had no record of what `{}` reaches, and now has one: {}",
+            Why::NotRecorded => filled_in.push(format!(
+                "{file} had no record of what `{}` reaches, and now has one: {}",
                 recorded.name,
                 if items.is_empty() { "nothing".to_string() } else { items.join(", ") }
-            ),
+            )),
             Why::New | Why::Approved => {
                 if recorded.added.is_empty() {
                     continue;
@@ -4034,6 +4169,12 @@ fn report_reach(settled: &khora_pkg::reach::Settled, lock: &Path) {
                 }
             }
         }
+    }
+    // True once it is written, which for an upgrade is when the command has
+    // succeeded.
+    match &settled.upgrade {
+        Some(upgraded) => hold_upgrade(lock, upgraded, filled_in),
+        None => filled_in.into_iter().for_each(note_once),
     }
     for name in &settled.unrecorded {
         note_once(format!(
@@ -4298,7 +4439,33 @@ fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
 /// property of the run, not of the subcommand, and every path that resolves
 /// wants the same answer.
 fn locked_requested() -> bool {
-    std::env::args().any(|a| a == "--locked") || std::env::var_os("KHORA_LOCKED").is_some()
+    LOCKED.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("KHORA_LOCKED").is_some()
+}
+
+/// The flag's half of [`locked_requested`], set once the command line is
+/// parsed and before anything resolves.
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Refuses `khora <command>`, whose work is changing the lockfile, under
+/// `KHORA_LOCKED`, and before anything is changed. The command has no
+/// `--locked` for the parser to refuse, so the variable is all there is to ask.
+fn changes_the_lockfile(command: &str) -> Result<()> {
+    if locked_requested() {
+        anyhow::bail!(
+            "`khora {command}` changes khora.lock, and `KHORA_LOCKED` is set, which says not to. \
+             Unset it for this command"
+        );
+    }
+    Ok(())
+}
+
+/// Tells a `khora` this one starts, itself or through a task's shell line,
+/// that the run is locked. Without it `khora task ci --locked` would hold
+/// nothing: the resolving is done by the commands the task runs.
+fn pass_on_locked(command: &mut std::process::Command) {
+    if locked_requested() {
+        command.env("KHORA_LOCKED", "1");
+    }
 }
 
 /// `khora sbom` — a bill of materials for what a package actually builds
@@ -4687,6 +4854,7 @@ fn toolchain_update_spelled_old(dependencies: &[String], path: &Path, pre: bool)
 /// refusal names the `khora approve` to run; the manifest and the lockfile
 /// keep the new versions, so the next build refuses the same way until then.
 fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
+    changes_the_lockfile("update")?;
     let manifest_path = nearest_manifest(path).with_context(|| {
         format!("no `khora.toml` in {} or any directory above it", path.display())
     })?;
@@ -4783,6 +4951,7 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
     let store = khora_pkg::Store::open()?;
 
     if let Some(url) = url {
+        changes_the_lockfile(&format!("install {url}"))?;
         let (address, subdir, looked_up) = if looks_like_a_url(url) {
             (url.to_string(), subdir.map(str::to_string), None)
         } else {
@@ -4827,6 +4996,9 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
         &resolution,
         khora_pkg::reach::Approval::Build { locked: locked_requested() },
     )?;
+    if let Some(upgraded) = &settled.upgrade {
+        hold_upgrade(&resolution.lock_path, upgraded, Vec::new());
+    }
     for recorded in settled.recorded.iter().filter(|r| !r.added.is_empty()) {
         println!("`{}` reaches:", recorded.name);
         for (item, place) in &recorded.added {

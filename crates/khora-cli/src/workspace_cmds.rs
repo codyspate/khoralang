@@ -223,7 +223,7 @@ fn shared_fields(directory: &Path) -> Shared {
 pub fn why(path: &Path, name: &str) -> Result<()> {
     let store = khora_pkg::Store::open()?;
     let manifest = manifest_of(path)?;
-    let resolution = khora_pkg::resolve(&manifest, &store, false)?;
+    let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
 
     let mut askers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for package in &resolution.packages {
@@ -298,7 +298,7 @@ pub fn graph(path: &Path, members: Option<&[PathBuf]>, dot: bool) -> Result<()> 
                 .unwrap_or_else(|| subject.display().to_string()),
             Err(why) => bail!("{why}"),
         };
-        let resolution = khora_pkg::resolve(&manifest, &store, false)?;
+        let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
         // Direct dependencies only. The transitive set is what `khora why`
         // answers one package at a time; a graph that drew every edge would be
         // unreadable at exactly the size where somebody needs one.
@@ -343,6 +343,7 @@ pub fn graph(path: &Path, members: Option<&[PathBuf]>, dot: bool) -> Result<()> 
 /// what the person reading it took in: a command that said "approved" and
 /// nothing else would be approving on their behalf.
 pub fn approve(path: &Path, names: Option<&[String]>) -> Result<()> {
+    crate::changes_the_lockfile("approve")?;
     let store = khora_pkg::Store::open()?;
     let manifest = manifest_of(path)?;
     let members = khora_manifest::read_workspace(&manifest).ok().flatten().map(|w| w.members).unwrap_or_default();
@@ -395,6 +396,17 @@ pub fn approve(path: &Path, names: Option<&[String]>) -> Result<()> {
 /// approved, `-` for one it no longer reaches.
 pub fn print_approved(settled: &khora_pkg::reach::Settled) {
     for recorded in &settled.recorded {
+        // Not one that was named: filled in beside those that were.
+        if recorded.why == khora_pkg::reach::Why::NotRecorded {
+            println!("there was no record of what `{}` reaches, and now there is one:", recorded.name);
+            for (item, place) in &recorded.added {
+                println!("  + {item}  {place}");
+            }
+            if recorded.added.is_empty() {
+                println!("  nothing");
+            }
+            continue;
+        }
         if recorded.added.is_empty() && recorded.removed.is_empty() {
             println!("`{}`: nothing to approve, it reaches what was approved", recorded.name);
             continue;
