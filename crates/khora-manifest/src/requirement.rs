@@ -188,8 +188,9 @@ impl Requirement {
     /// The same requirement, moved up to start at `to`.
     ///
     /// What `khora update` writes, in the form somebody chose: `"1.2"`
-    /// becomes `"1.4.0"`, `"^1.2"` becomes `"^1.4.0"`, `"=1.2.0"` becomes
-    /// `"=1.4.0"`, and a range keeps its upper bound.
+    /// becomes `"1.4.0"`, `"^1.2"` becomes `"^1.4.0"`, and a range keeps its
+    /// upper bound. `"=1.2.0"` becomes `"=1.4.0"`, which `khora update` never
+    /// asks for: it leaves an exact requirement where it is.
     pub fn raised_to(&self, to: &Version) -> Requirement {
         let core = Version { build: None, ..to.clone() };
         let text = match &self.bound {

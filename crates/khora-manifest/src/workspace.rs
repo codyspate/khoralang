@@ -32,16 +32,67 @@ pub struct Workspace {
     pub root: PathBuf,
     /// Each member's directory, in the order the patterns named them.
     pub members: Vec<PathBuf>,
+    /// The `members` entries with no wildcard that name no package, as
+    /// written. See [`Workspace::complete`].
+    pub missing: Vec<String>,
+}
+
+impl Workspace {
+    /// An error if a member named outright is not there.
+    ///
+    /// **What this prevents: a misspelled member passing its tests.**
+    /// `members = ["packages/reprot"]` matched nothing and said nothing, so
+    /// `khora test` ran the members it did find and reported them clean. A
+    /// pattern is different: `examples/*` over an empty directory is a
+    /// workspace with no examples yet.
+    ///
+    /// [`read`] asks this for every caller. [`enclosing`] does not: it is a
+    /// walk upwards from a directory that may belong to somebody else's
+    /// repository, and refusing there would answer "no workspace", which is
+    /// how a member grows a lockfile of its own.
+    pub fn complete(&self) -> Result<(), ManifestError> {
+        let Some(entry) = self.missing.first() else { return Ok(()) };
+        let why = if entry.contains('*') {
+            format!("`{entry}` matches nothing: the only wildcard is a `*` that ends the entry, as in `packages/*`")
+        } else {
+            format!(
+                "`{entry}` is not a package: there is no `{}/khora.toml`. A member that is not found is one \
+                 no command checks, so correct the entry or remove it",
+                entry.trim_end_matches('/')
+            )
+        };
+        Err(ManifestError::invalid_value("workspace.members", why).with_file(self.root.join("khora.toml")))
+    }
 }
 
 /// Reads the workspace rooted at `manifest`, if that manifest is a root.
 ///
 /// `Ok(None)` for an ordinary package manifest, which is not an error — most
 /// manifests are not workspace roots and every caller has to cope with that
-/// anyway.
+/// anyway. A root naming a member that is not there is one: see
+/// [`Workspace::complete`].
 pub fn read(manifest: &Path) -> Result<Option<Workspace>, ManifestError> {
+    let found = layout(manifest)?;
+    if let Some(workspace) = &found {
+        workspace.complete()?;
+    }
+    Ok(found)
+}
+
+/// [`read`], with the members that are not there listed rather than refused.
+fn layout(manifest: &Path) -> Result<Option<Workspace>, ManifestError> {
     let text = std::fs::read_to_string(manifest)
         .map_err(|why| ManifestError::io(&format!("reading {}", manifest.display()), &why))?;
+    // **A member is not a root, and that is known before its fields are
+    // filled in.** `version.workspace = true` cannot be resolved from text
+    // alone, so asking a member's manifest whether it was a root was an
+    // error, "there is no workspace root above this manifest", with the root
+    // two directories up.
+    let raw: crate::model::RawManifest =
+        toml::from_str(&text).map_err(|error| ManifestError::from_toml(error, &text))?;
+    if raw.workspace.is_none() {
+        return Ok(None);
+    }
     let parsed = Manifest::parse(&text)?.manifest;
     let Some(table) = parsed.workspace else { return Ok(None) };
 
@@ -57,7 +108,12 @@ pub fn read(manifest: &Path) -> Result<Option<Workspace>, ManifestError> {
         table.exclude.iter().map(|entry| root.join(entry)).collect();
 
     let mut members: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     for pattern in &table.members {
+        if !pattern.ends_with('*') && !root.join(pattern).join("khora.toml").is_file() {
+            missing.push(pattern.clone());
+            continue;
+        }
         for candidate in expand(&root, pattern) {
             if excluded.iter().any(|skip| same(skip, &candidate)) {
                 continue;
@@ -71,7 +127,7 @@ pub fn read(manifest: &Path) -> Result<Option<Workspace>, ManifestError> {
         }
     }
 
-    Ok(Some(Workspace { root, members }))
+    Ok(Some(Workspace { root, members, missing }))
 }
 
 /// The workspace `start` belongs to, searching upwards.
@@ -86,7 +142,7 @@ pub fn enclosing(start: &Path) -> Option<Workspace> {
     while let Some(directory) = here {
         let candidate = directory.join("khora.toml");
         if candidate.is_file() {
-            if let Ok(Some(found)) = read(&candidate) {
+            if let Ok(Some(found)) = layout(&candidate) {
                 return Some(found);
             }
         }
@@ -175,7 +231,7 @@ pub(crate) fn enclosing_root(start: &Path) -> Option<Root> {
             if let Ok(text) = std::fs::read_to_string(&candidate) {
                 if let Ok(parsed) = Manifest::parse(&text) {
                     if let Some(table) = parsed.manifest.workspace.clone() {
-                        let found = read(&candidate).ok().flatten();
+                        let found = layout(&candidate).ok().flatten();
                         return Some(Root {
                             directory: directory.to_path_buf(),
                             table,

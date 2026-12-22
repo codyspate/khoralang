@@ -54,6 +54,9 @@ by both, through a symbolic link, is the dependency's, and its tests run
 when the dependency is tested. A file named on the command line, as in
 `khora test tools/script.kh`, is always tested.
 
+A package with no tests passes and says `no tests`. A directory with no Khora
+code in it is an error, as it is for `khora check`.
+
 Filter by a substring of the test name:
 
 ```bash
@@ -347,6 +350,9 @@ bench "parse representative payload" {
 khora bench .
 khora bench . --filter payload
 ```
+
+A filter that matches none of a package's benchmarks is an error, as it is for
+`khora test`.
 
 Keep setup that is not part of the measurement outside the operation being
 compared, where the benchmark's design allows it.

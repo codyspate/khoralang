@@ -41,10 +41,10 @@ pub mod versions;
 
 pub use compilation::{compilation, module_belongs_to, Compilation, SourceMode};
 pub use hash::{tree as hash_tree, ContentHash};
-pub use install::{install, update, Asked, Installed, OtherLine, Raised, Updated};
+pub use install::{install, update, Asked, Before, Installed, OtherLine, Outcome, Pinned, Raised, Updated};
 pub use lock::{Lockfile, LockedPackage, FORMAT_VERSION, LOCKFILE};
 pub use offered::{export, offered_files, unimportable};
-pub use resolve::{lock_path_for, resolve, resolve_cached, resolve_moving, Moving, Resolution, Resolved};
+pub use resolve::{lock_path_for, resolve, resolve_at, resolve_cached, resolve_moving, Moving, Resolution, Resolved};
 pub use sbom::cyclonedx;
 pub use source::Source;
 pub use store::Store;

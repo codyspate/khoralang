@@ -710,6 +710,22 @@ fn checks(top: &Path, directory: &Path, head: &str, subdir: Option<&str>, name: 
     ignored(directory, found.refused.len() > before, found);
 }
 
+/// Where the copy being checked is, and the repository it is of.
+static COPY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// `note`, from a resolution of the copy, naming the project instead.
+///
+/// **What this prevents: a command that cannot be run.** The note about a
+/// version `khora.lock` holds ends in the `khora install --path` that moves
+/// it, and the copy it would name is deleted before anybody has read it.
+pub fn of_the_project(note: &str) -> String {
+    let Some((copy, project)) = COPY.get() else { return note.to_string() };
+    // The note quotes a path with a space in it. A copy without one is not
+    // quoted there, and the project it stands for may need it.
+    let quote = project.contains(char::is_whitespace) && !copy.contains(char::is_whitespace);
+    note.replace(copy, &if quote { format!("\"{project}\"") } else { project.clone() })
+}
+
 /// `head` in a new temporary directory, and where the package is in it.
 fn copied(top: &Path, head: &str, subdir: Option<&str>, name: &str) -> Result<(Scratch, PathBuf)> {
     let scratch = Scratch::new("publish")?;
@@ -717,6 +733,8 @@ fn copied(top: &Path, head: &str, subdir: Option<&str>, name: &str) -> Result<(S
     let root = scratch.0.canonicalize().context("finding the temporary directory")?.join("release");
     std::fs::create_dir(&root)?;
     khora_pkg::export(name, top, head, &root)?;
+    let shown = |path: &Path| khora_manifest::readable(path.to_path_buf()).display().to_string();
+    let _ = COPY.set((shown(&root), shown(top)));
     let package = subdir.map_or(root.clone(), |inner| root.join(inner));
     if !package.join("khora.toml").is_file() {
         bail!("there is no `khora.toml` for the package at {head}");

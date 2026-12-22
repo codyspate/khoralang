@@ -83,9 +83,10 @@ pub unsafe extern "C" fn khora_bench_register(
 
 /// Runs every registered bench and reports its distribution.
 ///
-/// Returns the process's exit status: non-zero only if a bench *failed*, which
-/// a bench can do — its body is ordinary Khora and `assert` works in it. A slow
-/// bench is not a failure; nothing here knows what slow is.
+/// Returns the process's exit status: non-zero if the filter matched none of
+/// the benches there are, or if a bench *failed*, which a bench can do — its
+/// body is ordinary Khora and `assert` works in it. A slow bench is not a
+/// failure; nothing here knows what slow is.
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_bench_run() -> i32 {
     let benches: Vec<PendingBench> = match PENDING.lock() {
@@ -93,6 +94,7 @@ pub extern "C" fn khora_bench_run() -> i32 {
         Err(_) => return 1,
     };
 
+    let declared = benches.len();
     let filter = crate::testing::name_filter();
     let mut out = std::io::stdout().lock();
 
@@ -102,6 +104,13 @@ pub extern "C" fn khora_bench_run() -> i32 {
         .collect();
 
     if selected.is_empty() {
+        // **A filter that matched nothing is a failure; a program with no
+        // benchmarks is not**, as in the test runner. "no benchmarks" for a
+        // misspelled name read as "there are none", and exited 0.
+        if let Some(want) = filter.filter(|_| declared > 0) {
+            let _ = writeln!(out, "no benchmarks matching `{want}` ({declared} declared)");
+            return 1;
+        }
         let _ = out.write_all(b"no benchmarks\n");
         return 0;
     }

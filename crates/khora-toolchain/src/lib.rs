@@ -42,7 +42,9 @@
 
 pub mod install;
 
+use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
@@ -413,11 +415,93 @@ pub fn wanted_version(start: &Path) -> Option<String> {
     pinned_version(start).or_else(install::default_version)
 }
 
+/// What `binary` says its version is, or an error if it is not a Khora.
+///
+/// **What this prevents: a toolchain that is a text file.** [`link`] copies
+/// what it is given, and a file that is not a compiler was found out when it
+/// became the default and every command in every unpinned directory failed
+/// with `Permission denied`.
+///
+/// It runs the file with `--version`, so it runs whatever the person named,
+/// for no longer than [`ANSWER_WITHIN`]: a program that takes no notice of
+/// `--version` may be a server, or wait for somebody to type.
+///
+/// The version reported is not held to the one it is being registered under:
+/// a build of the next release says the last one's until it is cut.
+pub fn reported_version(binary: &Path) -> Result<String> {
+    reported_within(binary, ANSWER_WITHIN)
+}
+
+/// How long a file has to answer `--version`. A Khora takes milliseconds; the
+/// rest is for a loaded machine, or a system that scans a new executable.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+fn reported_within(binary: &Path, limit: Duration) -> Result<String> {
+    if !binary.is_file() {
+        bail!("{} is not a file", binary.display());
+    }
+    let not_one = |why: &str| {
+        anyhow::anyhow!(
+            "{} is not a Khora executable: {why}. Name the `khora` itself, such as \
+             `target/release/khora`",
+            binary.display()
+        )
+    };
+    // Absolute, or a bare name is looked for on `PATH`.
+    let program = std::path::absolute(binary).with_context(|| format!("finding {}", binary.display()))?;
+    let mut child = std::process::Command::new(program)
+        .arg("--version")
+        // It is being asked about itself: without this it would hand the
+        // question to whatever this directory pins.
+        .env(ACTIVE, RUNNING)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|why| not_one(&format!("running it with `--version` failed ({why})")))?;
+
+    // Read on a thread of its own, which is left behind if the pipe never
+    // closes: a program's own child can hold it open after the program ends.
+    // The first line is all that is asked for, and a limit is what stops a
+    // program that never stops writing.
+    let (line, first_line) = std::sync::mpsc::channel();
+    let out = child.stdout.take();
+    std::thread::spawn(move || {
+        let Some(out) = out else { return };
+        let mut out = std::io::BufReader::new(out.take(64 * 1024));
+        let mut said = Vec::new();
+        let _ = out.read_until(b'\n', &mut said);
+        let _ = line.send(String::from_utf8_lossy(&said).into_owned());
+        let _ = std::io::copy(&mut out, &mut std::io::sink());
+    });
+
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().with_context(|| format!("waiting for {}", binary.display()))? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(not_one(&format!("it was still running {} seconds after `--version`", limit.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let said = first_line.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    match said.strip_prefix("khora ") {
+        Some(version) if status.success() => Ok(version.trim().to_string()),
+        _ => Err(not_one("`--version` did not answer as Khora does")),
+    }
+}
+
 /// Registers an executable as the toolchain for `version`.
 ///
 /// Copies rather than symlinks. A symlink into somebody's `target/debug` breaks
 /// the next time they run `cargo clean`, and it breaks by pointing at nothing
 /// rather than by saying so.
+///
+/// It takes the file on trust; [`reported_version`] is what asks whether it
+/// is a Khora at all.
 pub fn link(version: &str, binary: &Path) -> Result<PathBuf> {
     if !binary.is_file() {
         bail!("{} is not a file", binary.display());
@@ -468,6 +552,47 @@ mod tests {
             .iter()
             .map(|v| Toolchain { version: (*v).to_string(), binary: PathBuf::from(v) })
             .collect()
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let at = dir.join(name);
+        std::fs::write(&at, format!("#!/bin/sh\n{body}\n")).expect("writing");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        at
+    }
+
+    /// `khora toolchain link` runs the file it is given, which may be a server
+    /// or wait for somebody to type. Each of these hung the command, except
+    /// `floods`, whose output was all kept in memory.
+    #[cfg(unix)]
+    #[test]
+    fn asking_a_file_for_its_version_ends_whatever_the_file_does() {
+        let dir = tempfile::tempdir().expect("a directory");
+        for (name, body, why) in [
+            ("reads", "read line; echo \"$line\"", "did not answer"),
+            ("serves", "exec sleep 60", "still running 1 seconds"),
+            ("floods", "exec yes", "did not answer"),
+            ("one_line_for_ever", "exec tr '\\0' x < /dev/zero", "did not answer"),
+        ] {
+            let started = Instant::now();
+            let file = script(dir.path(), name, body);
+            let said = reported_within(&file, Duration::from_secs(1)).expect_err(name).to_string();
+            assert!(said.contains("is not a Khora executable") && said.contains(why), "{name}: {said}");
+            assert!(started.elapsed() < Duration::from_secs(20), "{name} took {:?}", started.elapsed());
+        }
+    }
+
+    /// The answer counts, and not whether everything the file started is done.
+    #[cfg(unix)]
+    #[test]
+    fn a_khora_that_leaves_a_child_holding_its_output_still_answers() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = script(dir.path(), "khora", "sleep 30 &\necho 'khora 0.5.0-dev'");
+        let started = Instant::now();
+        assert_eq!(reported_within(&file, Duration::from_secs(10)).expect("a version"), "0.5.0-dev");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
