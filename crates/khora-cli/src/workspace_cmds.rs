@@ -58,12 +58,8 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty() && n != ".")
         .with_context(|| format!("{} does not name a package", directory.display()))?;
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        bail!(
-            "`{name}` is not a package name: a module path is made of identifiers, so letters, \
-             digits and underscores. Rename the directory, or make one that is named for the \
-             package"
-        );
+    if let Some(why) = khora_manifest::package_name_problem(&name) {
+        bail!("{why}. `khora new` names the package after its directory, so name the directory for the package");
     }
 
     std::fs::create_dir_all(directory.join("src"))

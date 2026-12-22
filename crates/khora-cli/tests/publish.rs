@@ -33,6 +33,10 @@ fn git(args: &[&str], cwd: &Path) -> String {
 /// said. The index points nowhere, so `publish` cannot read one and says
 /// nothing about it.
 fn khora(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
+    khora_with(dir, home, args, &[])
+}
+
+fn khora_with(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_khora"))
         .args(args)
         .current_dir(dir)
@@ -44,6 +48,7 @@ fn khora(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .env_remove("KHORA_LOCKED")
         .env_remove("KHORA_OFFLINE")
+        .envs(env.iter().copied())
         .output()
         .expect("running khora");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -235,4 +240,389 @@ fn a_pre_release_is_compared_with_the_release_before_it() {
         "{output}"
     );
     assert!(output.contains("The smallest version that allows it is 2.0.0"), "{output}");
+}
+
+/// A library `name` with its own repository at `<tmp>/<name>` and a bare
+/// `<tmp>/<name>.git`, not committed yet.
+fn library(tmp: &Path, name: &str, version: &str, source: &str, dependencies: &str) -> PathBuf {
+    let origin = tmp.join(format!("{name}.git"));
+    let repo = tmp.join(name);
+    std::fs::create_dir_all(&origin).expect("a directory");
+    std::fs::create_dir_all(&repo).expect("a directory");
+    git(&["init", "--quiet", "--bare", "-b", "main"], &origin);
+    git(&["init", "--quiet", "-b", "main"], &repo);
+    git(&["remote", "add", "origin", &origin.display().to_string()], &repo);
+    write(&repo.join(".gitignore"), "build/\n");
+    says(&repo, name, version, dependencies);
+    write(&repo.join("src/lib.kh"), source);
+    repo
+}
+
+/// Writes the manifest of [`library`]'s package.
+fn says(repo: &Path, name: &str, version: &str, dependencies: &str) {
+    write(
+        &repo.join("khora.toml"),
+        &format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\npublish = true\n\n\
+             [toolchain]\nversion = \"{}\"\n\n[dependencies]\n{dependencies}",
+            khora_toolchain::RUNNING
+        ),
+    );
+}
+
+fn on(tmp: &Path, name: &str, version: &str) -> String {
+    let url = tmp.join(format!("{name}.git")).display().to_string().replace('\\', "/");
+    format!("{name} = {{ git = \"{url}\", version = \"{version}\" }}\n")
+}
+
+/// **What is checked is the commit, not the directory.** A source file git
+/// ignores is on this disk and in no release, so every check passed and no
+/// dependent compiled. The refusal names the file, since the compiler can
+/// only say that a module is missing.
+#[test]
+fn a_source_file_git_ignores_is_not_in_the_release() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module kit;\n\nimport kit::extra::{one};\n\n/// Two.\npub fn two() -> Int { one() + one() }\n";
+    let repo = library(tmp.path(), "kit", "0.1.0", source, "");
+    write(&repo.join("src/extra.kh"), "module kit::extra;\n\n/// One.\npub fn one() -> Int { 1 }\n");
+    write(&repo.join(".gitignore"), "build/\nextra.kh\n");
+    commit(&repo, "0.1.0");
+    let (ok, output) = khora(&repo, &home, &["check"]);
+    assert!(ok, "it is fine where it is:\n{output}");
+
+    let (ok, output) = khora(&repo, &home, &["publish"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("cannot find module `kit.extra`"), "{output}");
+    assert!(output.contains("\n  - git ignores src/extra.kh"), "{output}");
+    assert_eq!(git(&["tag", "--list"], &repo), "", "nothing tagged");
+
+    write(&repo.join(".gitignore"), "build/\n");
+    commit(&repo, "with it");
+    let (ok, output) = khora(&repo, &home, &["publish"]);
+    assert!(ok, "{output}");
+}
+
+/// The tests are run in the commit's files too: one that reads a file git
+/// ignores passes here and nowhere else.
+#[test]
+fn a_test_that_reads_a_file_git_ignores_fails_the_release() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module kit;\n\nimport std::core::{assert};\nimport std::fs::{FsRead, IoError, read_text};\n\n\
+                  /// One.\npub fn one() -> Int { 1 }\n\ntest \"the data is there\" {\n  \
+                  let text = with { reads: FsRead::real() } {\n    read_text(\"data.txt\")! catch {\n      _ => \"missing\",\n    }\n  };\n  \
+                  assert(text == \"here\");\n}\n";
+    let repo = library(tmp.path(), "kit", "0.1.0", source, "");
+    write(&repo.join("data.txt"), "here");
+    write(&repo.join(".gitignore"), "build/\ndata.txt\n");
+    let (ok, output) = khora(&repo, &home, &["fmt"]);
+    assert!(ok, "{output}");
+    commit(&repo, "0.1.0");
+    let (ok, output) = khora(&repo, &home, &["test"]);
+    assert!(ok, "it passes where it is:\n{output}");
+
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - `khora test` failed"), "{output}");
+
+    write(&repo.join(".gitignore"), "build/\n");
+    commit(&repo, "with it");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(ok, "{output}");
+}
+
+/// **A library has to answer to its own name.** Renaming a package leaves its
+/// `module` lines behind, the package still compiles, and what is released
+/// can be imported under neither name. `khora check` says it too, before
+/// there is anything to release.
+#[test]
+fn a_module_outside_the_packages_name_is_refused() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module figures;\n\n/// One.\npub fn one() -> Int { 1 }\n";
+    let repo = library(tmp.path(), "shapes", "0.1.0", source, "");
+    commit(&repo, "0.1.0");
+    let (ok, output) = khora(&repo, &home, &["check"]);
+    assert!(ok, "a warning, not an error:\n{output}");
+    assert!(output.contains("warning:") && output.contains("src/lib.kh is `module figures`"), "{output}");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - src/lib.kh is `module figures`"), "{output}");
+
+    // One module left behind is one nobody can import, whatever the rest say
+    // and whatever tests it holds.
+    let inline = "\ntest \"one\" {\n  one();\n}\n";
+    write(&repo.join("src/lib.kh"), &source.replace("figures", "shapes"));
+    write(&repo.join("src/more.kh"), &format!("{}{inline}", source.replace("figures", "figures::more")));
+    commit(&repo, "half renamed");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - src/more.kh is `module figures::more`"), "{output}");
+
+    // A module that exports nothing may be called what it likes.
+    write(&repo.join("src/more.kh"), "module figures::tests;\n\nfn two() -> Int { 2 }\n\ntest \"two\" {\n  two();\n}\n");
+    commit(&repo, "a test module");
+    let (ok, output) = khora(&repo, &home, &["check"]);
+    assert!(ok && !output.contains("dependent"), "{output}");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(ok, "{output}");
+}
+
+/// **A dependent has neither this package's lockfile nor its programs.** The
+/// first: a requirement is a minimum, and a function newer than it is there
+/// here, where the lockfile holds a later release, and missing for everybody
+/// who asks for what the manifest says. The second: a module that imports
+/// from `src/bin` compiles only in the package itself.
+#[test]
+fn a_release_only_its_own_repository_can_compile_is_refused() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let one = "module base;\n\n/// One.\npub fn one() -> Int { 1 }\n";
+    let base = library(tmp.path(), "base", "1.0.0", one, "");
+    commit(&base, "1.0.0");
+    git(&["tag", "v1.0.0"], &base);
+    says(&base, "base", "1.1.0", "");
+    write(&base.join("src/lib.kh"), &format!("{one}\n/// Two.\npub fn two() -> Int {{ 2 }}\n"));
+    commit(&base, "1.1.0");
+    git(&["tag", "v1.1.0"], &base);
+    git(&["push", "--quiet", "origin", "--tags"], &base);
+
+    let source = "module kit;\n\nimport base::{two};\n\n/// Four.\npub fn four() -> Int { two() + two() }\n";
+    let repo = library(tmp.path(), "kit", "0.1.0", source, &on(tmp.path(), "base", "1.1"));
+    assert!(khora(&repo, &home, &["check"]).0, "locks 1.1.0");
+    says(&repo, "kit", "0.1.0", &on(tmp.path(), "base", "1.0"));
+    let (ok, output) = khora(&repo, &home, &["check"]);
+    assert!(ok, "the lockfile keeps 1.1.0:\n{output}");
+    commit(&repo, "0.1.0");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("`base` does not declare `two`"), "{output}");
+    assert!(output.contains("a publish would refuse: 1 problem(s)"), "only that:\n{output}");
+    assert!(output.contains("\n  - a program that depends on this release does not compile"), "{output}");
+
+    says(&repo, "kit", "0.1.0", &on(tmp.path(), "base", "1.1"));
+    write(&repo.join("src/lib.kh"), "module kit;\n\nimport kit::tool::{two};\n\n/// Four.\npub fn four() -> Int { two() + two() }\n");
+    write(&repo.join("src/bin/tool.kh"), "module kit::tool;\n\n/// Two.\npub fn two() -> Int { 2 }\n\npub fn main() -> Int { 0 }\n");
+    commit(&repo, "from a program");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - a program that depends on this release does not compile"), "{output}");
+}
+
+/// **A release leaves the lockfile's format as it is, and says it succeeded.**
+/// A command that succeeds writes the format 2 it held back for a format 1
+/// `khora.lock`. Here the lockfile read is the copy's, and the copy is gone by
+/// then: the tag was pushed, and `khora publish` ended in `reading
+/// ../khora.lock: No such file`, exit status 1.
+#[test]
+fn a_package_with_an_older_lockfile_is_published() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let one = "module base;\n\n/// One.\npub fn one() -> Int {\n  1\n}\n";
+    let base = library(tmp.path(), "base", "1.0.0", one, "");
+    commit(&base, "1.0.0");
+    git(&["tag", "v1.0.0"], &base);
+    git(&["push", "--quiet", "origin", "--tags"], &base);
+
+    let source = "module kit;\n\nimport base::{one};\n\n/// Two.\npub fn two() -> Int {\n  one() + one()\n}\n";
+    let by_tag = on(tmp.path(), "base", "v1.0.0").replace("version =", "rev =");
+    let repo = library(tmp.path(), "kit", "0.1.0", source, &by_tag);
+    let (ok, output) = khora(&repo, &home, &["check"]);
+    assert!(ok, "{output}");
+    // What 0.4 would have written: no `rev`, `version` or `reach`.
+    let lock = std::fs::read_to_string(repo.join("khora.lock")).expect("a lockfile");
+    let older: String = lock
+        .replacen("version = 2\n", "version = 1\n", 1)
+        .lines()
+        .filter(|line| !["rev = ", "version = \"", "reach = "].iter().any(|key| line.starts_with(key)))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert!(older.contains("version = 1\n") && older.contains("revision = ") && !older.contains("reach"), "{older}");
+    write(&repo.join("khora.lock"), &older);
+    commit(&repo, "0.1.0");
+
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run", "--locked"]);
+    assert!(ok, "the lockfile answers the manifest:\n{output}");
+    let (ok, output) = khora(&repo, &home, &["publish"]);
+    assert!(output.contains("published kit 0.1.0"), "{output}");
+    assert!(ok, "and so it says:\n{output}");
+    assert_eq!(std::fs::read_to_string(repo.join("khora.lock")).expect("a lockfile"), older, "{output}");
+}
+
+/// **One program holds one version of each package**, so a release that moves
+/// a dependency to another line cannot be built beside anything still on the
+/// old one: the program that upgrades it stops resolving, with no code
+/// changed. Raising the minimum on the same line breaks nobody.
+#[test]
+fn a_dependency_moved_to_another_line_is_breaking() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let one = "module base;\n\n/// One.\npub fn one() -> Int { 1 }\n";
+    let base = library(tmp.path(), "base", "1.0.0", one, "");
+    for version in ["1.0.0", "1.1.0", "2.0.0"] {
+        says(&base, "base", version, "");
+        commit(&base, version);
+        git(&["tag", &format!("v{version}")], &base);
+    }
+    git(&["push", "--quiet", "origin", "--tags"], &base);
+
+    let source = "module kit;\n\nimport base::{one};\n\n/// Two.\npub fn two() -> Int { one() + one() }\n";
+    let repo = library(tmp.path(), "kit", "1.0.0", source, &on(tmp.path(), "base", "1.0"));
+    let release = |version: &str, wants: &str| {
+        says(&repo, "kit", version, &on(tmp.path(), "base", wants));
+        khora(&repo, &home, &["check"]);
+        commit(&repo, version);
+        khora(&repo, &home, &["publish", "--dry-run"])
+    };
+    assert!(khora(&repo, &home, &["check"]).0);
+    commit(&repo, "1.0.0");
+    git(&["tag", "v1.0.0"], &repo);
+    git(&["push", "--quiet", "origin", "v1.0.0"], &repo);
+
+    let (ok, output) = release("1.0.1", "1.1");
+    assert!(ok, "a raised minimum:\n{output}");
+    let (ok, output) = release("1.0.1", "2.0");
+    assert!(!ok, "{output}");
+    assert!(output.contains("~ changed  dependency base"), "{output}");
+    assert!(output.contains("changed `dependency base`, and one program cannot hold both. The smallest version that allows it is 2.0.0"), "{output}");
+    let (ok, output) = release("2.0.0", "2.0");
+    assert!(ok, "{output}");
+}
+
+/// **At `0.0.z` every patch is a line of its own**, so "newer than its line"
+/// asked nothing there, and 0.0.3 went out after 0.0.5.
+#[test]
+fn a_lower_0_0_version_is_refused() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module low;\n\n/// One.\npub fn one() -> Int { 1 }\n";
+    let repo = library(tmp.path(), "low", "0.0.5", source, "");
+    commit(&repo, "0.0.5");
+    git(&["tag", "v0.0.5"], &repo);
+    says(&repo, "low", "0.0.3", "");
+    commit(&repo, "0.0.3");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - 0.0.5 is already out"), "{output}");
+    says(&repo, "low", "0.0.6", "");
+    commit(&repo, "0.0.6");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(ok, "{output}");
+}
+
+/// **The API is every module a dependent compiles, wherever it is.** Those
+/// under the package's name count beside `src` as well as in it, in a file
+/// with any name, and once for each platform; a program in `src/bin` and a
+/// module nobody could import do not.
+#[test]
+fn the_api_is_read_from_the_files_a_dependent_compiles() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let one = |module: &str, name: &str| format!("module {module};\n\n/// One.\npub fn {name}() -> Int {{\n  1\n}}\n");
+    let repo = library(tmp.path(), "kit", "1.0.0", &one("kit", "one"), "");
+    let tool = format!("{}\npub fn main() -> Int {{\n  0\n}}\n", one("kit::tool", "help"));
+    let files = [
+        ("extra.kh", one("kit::extra", "extra")),
+        ("src/\u{e9}.kh", one("kit::accent", "accent")),
+        ("src/os_linux.kh", one("kit::os", "id")),
+        ("src/os_macos.kh", one("kit::os", "id")),
+        ("src/os_windows.kh", one("kit::os", "id")),
+        ("src/bin/tool.kh", tool),
+        ("tests/other.kh", one("other", "other")),
+    ];
+    for (file, text) in &files {
+        write(&repo.join(file), text);
+    }
+    commit(&repo, "1.0.0");
+    git(&["tag", "v1.0.0"], &repo);
+    git(&["push", "--quiet", "origin", "v1.0.0"], &repo);
+
+    says(&repo, "kit", "1.0.1", "");
+    for (file, text) in &files {
+        write(&repo.join(file), &text.replace("() -> Int {\n  1", "(more: Int) -> Int {\n  more"));
+    }
+    write(&repo.join("src/os_linux.kh"), &files[2].1);
+    write(&repo.join("src/os_macos.kh"), &files[3].1);
+    commit(&repo, "1.0.1");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(!ok, "{output}");
+    let changed: Vec<&str> = output.lines().filter_map(|l| l.trim().strip_prefix("~ changed  ")).collect();
+    assert_eq!(changed, ["kit::accent::function accent", "kit::extra::function extra", "kit::os::function id"], "{output}");
+    assert!(output.contains("a publish would refuse: 1 problem(s)"), "{output}");
+}
+
+/// A dependent compiles `lib.kh` beside the manifest as it does `src/lib.kh`,
+/// so a package with no `src` is one to release.
+#[test]
+fn a_package_with_no_src_can_be_released() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let repo = library(tmp.path(), "kit", "0.1.0", "module kit;\n\n/// One.\npub fn one() -> Int {\n  1\n}\n", "");
+    std::fs::rename(repo.join("src/lib.kh"), repo.join("lib.kh")).expect("moving it");
+    std::fs::remove_dir(repo.join("src")).expect("an empty directory");
+    commit(&repo, "0.1.0");
+    let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+    assert!(ok, "{output}");
+}
+
+/// An interrupted publish leaves its tag in the repository and not on
+/// `origin`. Nothing is released, and the version is still to be had.
+#[test]
+fn a_tag_that_was_never_pushed_is_not_a_release() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module kit;\n\n/// One.\npub fn one() -> Int {\n  1\n}\n";
+    let repo = library(tmp.path(), "kit", "0.1.0", source, "");
+    commit(&repo, "0.1.0");
+    git(&["tag", "-a", "-m", "kit 0.1.0", "v0.1.0"], &repo);
+    let (ok, output) = khora(&repo, &home, &["publish"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("refused: 1 problem(s)") && output.contains("`git tag -d v0.1.0`"), "{output}");
+    git(&["tag", "-d", "v0.1.0"], &repo);
+    let (ok, output) = khora(&repo, &home, &["publish"]);
+    assert!(ok, "{output}");
+}
+
+/// **A release this toolchain cannot read does not end a package.** On its
+/// line the next one is refused, since nothing says what it would break; a
+/// new line may break anything.
+#[test]
+fn a_previous_release_that_does_not_parse_is_got_past_by_a_new_line() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let repo = library(tmp.path(), "kit", "0.1.0", "module kit;\n\npub fnn one() -> Int { 1 }\n", "");
+    commit(&repo, "0.1.0");
+    git(&["tag", "v0.1.0"], &repo);
+    git(&["push", "--quiet", "origin", "v0.1.0"], &repo);
+
+    write(&repo.join("src/lib.kh"), "module kit;\n\n/// One.\npub fn one() -> Int {\n  1\n}\n");
+    for (version, passes, says_so) in [("0.1.1", false, "\n  - the API at `v0.1.0` cannot be read"), ("0.2.0", true, "it was not compared")] {
+        says(&repo, "kit", version, "");
+        commit(&repo, version);
+        let (ok, output) = khora(&repo, &home, &["publish", "--dry-run"]);
+        assert_eq!(ok, passes, "{output}");
+        assert!(output.contains(says_so), "{output}");
+    }
+}
+
+/// What the environment tells git is about the author's repository and where
+/// packages come from, and neither is the copy. `GIT_DIR` is there in a hook
+/// of a linked worktree, and had the checkout made in the author's own.
+#[test]
+fn the_copy_is_made_whatever_git_is_told() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let source = "module kit;\n\n/// One.\npub fn one() -> Int {\n  1\n}\n";
+    let repo = library(tmp.path(), "kit", "0.1.0", source, "");
+    commit(&repo, "0.1.0");
+    let directory = repo.join(".git").display().to_string();
+    let (ok, output) = khora_with(&repo, &home, &["publish", "--dry-run"], &[("GIT_DIR", &directory)]);
+    assert!(ok, "{output}");
+    assert_eq!(git(&["branch", "--show-current"], &repo), "main", "its HEAD is where it was");
+
+    // `origin` is a directory here, so asking it is refused, and only that.
+    let (_, output) = khora_with(&repo, &home, &["publish", "--dry-run"], &[("GIT_ALLOW_PROTOCOL", "https")]);
+    assert!(output.contains("a publish would refuse: 1 problem(s)"), "{output}");
+    assert!(output.contains("ok: a program that depends on it"), "{output}");
 }

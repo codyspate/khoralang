@@ -35,12 +35,17 @@
 pub mod api_diff;
 mod links;
 mod markdown;
+mod scope;
 mod signature;
 
 pub use markdown::markdown;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use khora_syntax::ast::{self, AstNode};
 use khora_syntax::{SyntaxKind, SyntaxNode};
+
+use crate::scope::Scope;
 
 /// One module's public API.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -51,6 +56,11 @@ pub struct Module {
     pub doc: Vec<String>,
     /// Everything the module documents, in the order it was declared.
     pub items: Vec<Item>,
+    /// What a dependent compiles against and the reference leaves out: a
+    /// private `row` that an exported signature names, an implementation with
+    /// nothing in it, and one in a file that declares neither its trait nor
+    /// its type. For [`api_diff`] only; no page shows them.
+    pub unlisted: Vec<Item>,
 }
 
 /// A documented declaration.
@@ -63,6 +73,21 @@ pub struct Item {
     /// The declaration as it should be read: a signature for a function, the
     /// whole declaration for a type. See `signature`.
     pub signature: String,
+    /// The signature with every name written as the path of what it refers to,
+    /// on one line and without `pub` or `unstable` in front: two declarations
+    /// that agree here promise the same thing, whatever their files call it.
+    pub meaning: String,
+    /// The `name`, and for an impl, which has none of its own, the paths of
+    /// what it names: `a::Named for m::Line`.
+    pub identity: String,
+    /// What the names in the signature refer to, by what is written: `Length`
+    /// is `m::meters::Length`. The text alone cannot tell two types of one
+    /// name apart. A name this file neither imports nor declares is absent:
+    /// a type parameter, or one of the language's own types.
+    pub names: BTreeMap<String, String>,
+    /// Whether a function is written with a body. In a trait that is a
+    /// default, which an implementor may rely on and the signature leaves out.
+    pub has_body: bool,
     /// The `///` block, one entry per line, comment markers removed.
     pub doc: Vec<String>,
     /// A trait's or an impl's functions, a variant type's cases, a record's
@@ -209,22 +234,8 @@ pub fn merge(modules: Vec<Module>) -> Vec<Module> {
                     into.doc.push(String::new());
                     into.doc.extend(module.doc);
                 }
-                for item in module.items {
-                    match into.items.iter_mut().find(|i| i.name == item.name && i.kind == item.kind)
-                    {
-                        None => into.items.push(item),
-                        Some(seen) => {
-                            if seen.doc.is_empty() {
-                                seen.doc = item.doc;
-                            }
-                            for member in item.members {
-                                if !seen.members.iter().any(|m| m.name == member.name) {
-                                    seen.members.push(member);
-                                }
-                            }
-                        }
-                    }
-                }
+                merge_items(&mut into.items, module.items);
+                merge_items(&mut into.unlisted, module.unlisted);
             }
         }
     }
@@ -234,6 +245,24 @@ pub fn merge(modules: Vec<Module>) -> Vec<Module> {
     out
 }
 
+fn merge_items(into: &mut Vec<Item>, items: Vec<Item>) {
+    for item in items {
+        match into.iter_mut().find(|i| i.name == item.name && i.kind == item.kind) {
+            None => into.push(item),
+            Some(seen) => {
+                if seen.doc.is_empty() {
+                    seen.doc = item.doc;
+                }
+                for member in item.members {
+                    if !seen.members.iter().any(|m| m.name == member.name) {
+                        seen.members.push(member);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reads one parsed file's public API.
 pub fn module_of(file: &ast::SourceFile) -> Module {
     let path = file
@@ -241,65 +270,166 @@ pub fn module_of(file: &ast::SourceFile) -> Module {
         .and_then(|m| m.path())
         .map(|p| p.syntax().text().to_string().split_whitespace().collect::<String>());
 
-    Module { path, doc: module_doc(file.syntax()), items: items_of(file) }
+    let scope = Scope::of(file);
+    let items: Vec<Item> = file.decls().filter_map(|decl| item_of(&decl, &scope)).collect();
+    let unlisted = unlisted(file, &scope, &items);
+    Module { path, doc: module_doc(file.syntax()), items, unlisted }
 }
 
-fn items_of(file: &ast::SourceFile) -> Vec<Item> {
+/// What `items`, the file's documented ones, leave out and a dependent still
+/// compiles against. See [`Module::unlisted`].
+///
+/// **A private `row` is one, because it is spliced where it is named**: with a
+/// capability added to it, every caller of an exported function written `with`
+/// it has to supply one more, and that function reads as it did. A private
+/// type is not: nobody outside the module can name its fields or cases.
+fn unlisted(file: &ast::SourceFile, scope: &Scope, items: &[Item]) -> Vec<Item> {
+    let mut named: BTreeSet<String> = items.iter().flat_map(names_under).collect();
+    let mut rows: Vec<Item> = file
+        .decls()
+        .filter_map(|decl| match decl {
+            ast::Decl::Row(r) if !r.is_exported() => row_item(&r, false, scope),
+            _ => None,
+        })
+        .collect();
     let mut out = Vec::new();
+    // Until no row is added, since one row can name another.
+    while let Some(at) = rows.iter().position(|row| named.contains(&scope.here(&row.name))) {
+        let row = rows.remove(at);
+        named.extend(names_under(&row));
+        out.push(row);
+    }
+
     for decl in file.decls() {
-        if let Some(item) = item_of(&decl) {
+        let ast::Decl::Impl(i) = decl else { continue };
+        let Some((item, false)) = impl_item(&i, scope) else { continue };
+        // One between a private trait or type and anything else is nobody's
+        // to use, unless an exported signature hands the type out.
+        let out_of_reach = |ty: Option<ast::Type>| {
+            ty.is_some_and(|ty| {
+                let written = signature::type_text(&ty);
+                let base = base_name(&written);
+                private_here(file, base) && !named.contains(&scope.here(base))
+            })
+        };
+        let empty = item.kind == Kind::Methods && item.members.is_empty();
+        if !empty && !out_of_reach(i.self_type()) && !out_of_reach(i.trait_()) {
             out.push(item);
         }
     }
     out
 }
 
-fn item_of(decl: &ast::Decl) -> Option<Item> {
+/// The paths of everything `item` and its members name.
+fn names_under(item: &Item) -> Vec<String> {
+    let mut out: Vec<String> = item.names.values().cloned().collect();
+    out.extend(item.members.iter().flat_map(names_under));
+    out
+}
+
+/// Whether `file` declares a type or trait called `name` and does not export
+/// it.
+fn private_here(file: &ast::SourceFile, name: &str) -> bool {
+    file.decls().any(|decl| match decl {
+        ast::Decl::Type(d) => !d.is_exported() && named(d.name()).as_deref() == Some(name),
+        ast::Decl::Trait(d) => !d.is_exported() && named(d.name()).as_deref() == Some(name),
+        ast::Decl::Effect(d) => !d.is_exported() && named(d.name()).as_deref() == Some(name),
+        ast::Decl::Context(d) => !d.is_exported() && named(d.name()).as_deref() == Some(name),
+        ast::Decl::Row(_)
+        | ast::Decl::Impl(_)
+        | ast::Decl::Fn(_)
+        | ast::Decl::Const(_)
+        | ast::Decl::Test(_)
+        | ast::Decl::Bench(_) => false,
+    })
+}
+
+fn row_item(r: &ast::RowDecl, preview: bool, scope: &Scope) -> Option<Item> {
+    let name = named(r.name())?;
+    Some(Item {
+        identity: name.clone(),
+        name,
+        kind: Kind::Row,
+        signature: signature::declaration(r.syntax()),
+        meaning: scope.meaning(r.syntax(), None),
+        names: scope.names_in(r.syntax(), None),
+        has_body: false,
+        doc: doc_of(r.syntax()),
+        members: Vec::new(),
+        preview,
+    })
+}
+
+fn item_of(decl: &ast::Decl, scope: &Scope) -> Option<Item> {
     match decl {
         ast::Decl::Type(t) if t.is_exported() => Some(Item {
+            identity: named(t.name())?,
             name: named(t.name())?,
             kind: Kind::Type,
             signature: signature::declaration(t.syntax()),
+            meaning: scope.meaning(t.syntax(), None),
+            names: scope.names_in(t.syntax(), None),
+            has_body: false,
             doc: doc_of(t.syntax()),
-            members: definition_members(t),
+            members: definition_members(t, scope),
             preview: decl.is_unstable(),
         }),
         ast::Decl::Trait(t) if t.is_exported() => Some(Item {
+            identity: named(t.name())?,
             name: named(t.name())?,
             kind: Kind::Trait,
             signature: signature::header(t.syntax()),
+            meaning: scope.meaning(t.syntax(), brace(t.syntax())),
+            names: scope.names_in(t.syntax(), brace(t.syntax())),
+            has_body: false,
             doc: doc_of(t.syntax()),
-            members: assoc_types(t.assoc_types()).chain(functions(t.functions())).collect(),
+            members: assoc_types(t.assoc_types(), scope).chain(functions(t.functions(), scope)).collect(),
             preview: decl.is_unstable(),
         }),
         ast::Decl::Effect(e) if e.is_exported() => Some(Item {
+            identity: named(e.name())?,
             name: named(e.name())?,
             kind: Kind::Effect,
             signature: signature::declaration(e.syntax()),
+            meaning: scope.meaning(e.syntax(), None),
+            names: scope.names_in(e.syntax(), None),
+            has_body: false,
             doc: doc_of(e.syntax()),
-            members: operations(e.operations()),
+            members: operations(e.operations(), scope),
             preview: decl.is_unstable(),
         }),
         ast::Decl::Context(c) if c.is_exported() => Some(Item {
+            identity: named(c.name())?,
             name: named(c.name())?,
             kind: Kind::Context,
             signature: signature::declaration(c.syntax()),
+            meaning: scope.meaning(c.syntax(), None),
+            names: scope.names_in(c.syntax(), None),
+            has_body: false,
             doc: doc_of(c.syntax()),
             members: Vec::new(),
             preview: decl.is_unstable(),
         }),
         ast::Decl::Fn(f) if f.is_exported() => Some(Item {
+            identity: named(f.name())?,
             name: named(f.name())?,
             kind: Kind::Function,
             signature: signature::function(f),
+            meaning: scope.meaning(f.syntax(), f.body().map(|b| start(b.syntax()))),
+            names: scope.names_in(f.syntax(), f.body().map(|b| start(b.syntax()))),
+            has_body: f.body().is_some(),
             doc: doc_of(f.syntax()),
             members: Vec::new(),
             preview: decl.is_unstable(),
         }),
         ast::Decl::Const(c) if c.is_exported() => Some(Item {
+            identity: const_name(c)?,
             name: const_name(c)?,
             kind: Kind::Const,
             signature: signature::declaration(c.syntax()),
+            meaning: scope.meaning(c.syntax(), None),
+            names: scope.names_in(c.syntax(), None),
+            has_body: false,
             doc: doc_of(c.syntax()),
             members: Vec::new(),
             preview: decl.is_unstable(),
@@ -307,25 +437,19 @@ fn item_of(decl: &ast::Decl) -> Option<Item> {
         // A row is API although nothing calls it: a capability it gains is
         // one every function written `with` it now requires, with no change
         // to that function's text.
-        ast::Decl::Row(r) if r.is_exported() => Some(Item {
-            name: named(r.name())?,
-            kind: Kind::Row,
-            signature: signature::declaration(r.syntax()),
-            doc: doc_of(r.syntax()),
-            members: Vec::new(),
-            preview: decl.is_unstable(),
-        }),
-        ast::Decl::Impl(i) => impl_item(i),
+        ast::Decl::Row(r) if r.is_exported() => row_item(r, decl.is_unstable(), scope),
+        ast::Decl::Impl(i) => impl_item(i, scope).and_then(|(item, documented)| documented.then_some(item)),
         _ => None,
     }
 }
 
-/// An `impl` block, when its self type is one this module exports.
+/// An `impl` block, and whether the reference documents it: when its self
+/// type or its trait is one this file exports, and it has something in it.
 ///
 /// The name is the self type for an inherent impl and `Trait for Type` for a
 /// trait one, because that is how a reader refers to them and neither has a
 /// name of its own in the grammar.
-fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
+fn impl_item(i: &ast::ImplDecl, scope: &Scope) -> Option<(Item, bool)> {
     let self_type = i.self_type()?;
     let self_name = signature::type_text(&self_type);
     let base = base_name(&self_name);
@@ -333,8 +457,9 @@ fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
 
     // An impl belongs to this module when this module declares one of the two
     // things it names. An impl of somebody else's trait for somebody else's
-    // type is not this module's API — and coherence refuses it anyway, so the
-    // only file where that combination appears is one that owns a side.
+    // type is not on this module's page. The package may still own a side in
+    // another file, and then its removal is a dependent's business: it goes
+    // in [`Module::unlisted`].
     //
     // **A primitive is the exception, because it belongs to nobody.** A
     // builtin has no `pub type` to be exported by, so requiring the *type* to
@@ -343,21 +468,17 @@ fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
     // look up, had no reference page at all. Its trait impls came back on
     // their own once the trait counted, since `Show` and `Ord` are declared in
     // the same file; the inherent ones needed [`is_primitive`].
-    let (name, kind) = match i.trait_() {
+    let self_path = scope.meaning(self_type.syntax(), None);
+    let (name, identity, kind, ours) = match i.trait_() {
         Some(t) => {
             let trait_name = signature::type_text(&t);
-            if !exported_here(i.syntax(), base)
-                && !exported_here(i.syntax(), base_name(&trait_name))
-            {
-                return None;
-            }
-            (format!("{trait_name} for {self_name}"), Kind::TraitImpl)
+            let ours = exported_here(i.syntax(), base) || exported_here(i.syntax(), base_name(&trait_name));
+            let identity = format!("{} for {self_path}", scope.meaning(t.syntax(), None));
+            (format!("{trait_name} for {self_name}"), identity, Kind::TraitImpl, ours)
         }
         None => {
-            if !exported_here(i.syntax(), base) && !is_primitive(base) {
-                return None;
-            }
-            (self_name, Kind::Methods)
+            let ours = exported_here(i.syntax(), base) || is_primitive(base);
+            (self_name.clone(), self_path, Kind::Methods, ours)
         }
     };
 
@@ -365,23 +486,26 @@ fn impl_item(i: &ast::ImplDecl) -> Option<Item> {
     // the trait's, and are reachable wherever the trait is — see the note at
     // the head of this module.
     let inherent = kind == Kind::Methods;
-    let members: Vec<Item> = assoc_types(i.assoc_types())
-        .chain(functions(i.functions().filter(|f| !inherent || f.is_exported())))
+    let members: Vec<Item> = assoc_types(i.assoc_types(), scope)
+        .chain(functions(i.functions().filter(|f| !inherent || f.is_exported()), scope))
         .collect();
-    if members.is_empty() {
-        return None;
-    }
+    let documented = ours && !members.is_empty();
 
-    Some(Item {
+    let item = Item {
         name,
+        identity,
         kind,
         signature: signature::header(i.syntax()),
+        meaning: scope.meaning(i.syntax(), brace(i.syntax())),
+        names: scope.names_in(i.syntax(), brace(i.syntax())),
+        has_body: false,
         doc: doc_of(i.syntax()),
         members,
         // A preview type's methods are as unsettled as the type, and the lint
         // reports them, so their section carries the badge too.
         preview: kind == Kind::Methods && marked,
-    })
+    };
+    Some((item, documented))
 }
 
 /// Whether the file containing `node` declares a type or effect called
@@ -469,12 +593,19 @@ pub(crate) fn base_name(text: &str) -> &str {
     text.split(['<', ' ']).next().unwrap_or(text)
 }
 
-fn functions(decls: impl Iterator<Item = ast::FnDecl>) -> impl Iterator<Item = Item> {
-    decls.filter_map(|f| {
+fn functions<'s>(
+    decls: impl Iterator<Item = ast::FnDecl> + 's,
+    scope: &'s Scope,
+) -> impl Iterator<Item = Item> + 's {
+    decls.filter_map(move |f| {
         Some(Item {
+            identity: named(f.name())?,
             name: named(f.name())?,
             kind: Kind::Function,
             signature: signature::function(&f),
+            meaning: scope.meaning(f.syntax(), f.body().map(|b| start(b.syntax()))),
+            names: scope.names_in(f.syntax(), f.body().map(|b| start(b.syntax()))),
+            has_body: f.body().is_some(),
             doc: doc_of(f.syntax()),
             members: Vec::new(),
             preview: f.is_unstable(),
@@ -490,13 +621,17 @@ fn functions(decls: impl Iterator<Item = ast::FnDecl>) -> impl Iterator<Item = I
 /// whose members carry the most documentation -- an operation is where the
 /// decision about what a capability may do is written down. Twelve effects and
 /// 155 lines of it never reached the site.
-fn operations(fields: impl Iterator<Item = ast::Field>) -> Vec<Item> {
+fn operations(fields: impl Iterator<Item = ast::Field>, scope: &Scope) -> Vec<Item> {
     fields
         .filter_map(|field| {
             Some(Item {
+                identity: named(field.name())?,
                 name: named(field.name())?,
                 kind: Kind::Operation,
                 signature: signature::one_line(field.syntax()),
+                meaning: scope.meaning(field.syntax(), None),
+                names: scope.names_in(field.syntax(), None),
+                has_body: false,
                 doc: doc_of(field.syntax()),
                 members: Vec::new(),
                 preview: false,
@@ -505,12 +640,19 @@ fn operations(fields: impl Iterator<Item = ast::Field>) -> Vec<Item> {
         .collect()
 }
 
-fn assoc_types(decls: impl Iterator<Item = ast::AssocTypeDecl>) -> impl Iterator<Item = Item> {
-    decls.filter_map(|a| {
+fn assoc_types<'s>(
+    decls: impl Iterator<Item = ast::AssocTypeDecl> + 's,
+    scope: &'s Scope,
+) -> impl Iterator<Item = Item> + 's {
+    decls.filter_map(move |a| {
         Some(Item {
+            identity: named(a.name())?,
             name: named(a.name())?,
             kind: Kind::AssocType,
             signature: signature::declaration(a.syntax()),
+            meaning: scope.meaning(a.syntax(), None),
+            names: scope.names_in(a.syntax(), None),
+            has_body: false,
             doc: doc_of(a.syntax()),
             members: Vec::new(),
             preview: false,
@@ -519,7 +661,7 @@ fn assoc_types(decls: impl Iterator<Item = ast::AssocTypeDecl>) -> impl Iterator
 }
 
 /// The cases of a variant type, or the fields of a record.
-fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
+fn definition_members(t: &ast::TypeDecl, scope: &Scope) -> Vec<Item> {
     let mut out = Vec::new();
     let Some(definition) = t.definition() else { return out };
     match definition {
@@ -527,9 +669,13 @@ fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
             for case in v.cases() {
                 let Some(name) = named(case.name()) else { continue };
                 out.push(Item {
+                    identity: name.clone(),
                     name,
                     kind: Kind::Variant,
                     signature: signature::one_line(case.syntax()),
+                    meaning: scope.meaning(case.syntax(), None),
+                    names: scope.names_in(case.syntax(), None),
+                    has_body: false,
                     doc: doc_of(case.syntax()),
                     members: Vec::new(),
                     preview: false,
@@ -540,9 +686,13 @@ fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
             for field in r.fields() {
                 let Some(name) = named(field.name()) else { continue };
                 out.push(Item {
+                    identity: name.clone(),
                     name,
                     kind: Kind::Field,
                     signature: signature::one_line(field.syntax()),
+                    meaning: scope.meaning(field.syntax(), None),
+                    names: scope.names_in(field.syntax(), None),
+                    has_body: false,
                     doc: doc_of(field.syntax()),
                     members: Vec::new(),
                     preview: false,
@@ -556,6 +706,19 @@ fn definition_members(t: &ast::TypeDecl) -> Vec<Item> {
 
 fn named(name: Option<ast::Name>) -> Option<String> {
     name.and_then(|n| n.ident())
+}
+
+/// Where `node` starts in its file.
+fn start(node: &SyntaxNode) -> u32 {
+    node.text_range().start().into()
+}
+
+/// Where the `{` of a trait or an impl is: the end of its header.
+fn brace(node: &SyntaxNode) -> Option<u32> {
+    node.children_with_tokens()
+        .filter_map(|it| it.into_token())
+        .find(|t| t.kind() == SyntaxKind::L_BRACE)
+        .map(|t| t.text_range().start().into())
 }
 
 fn const_name(c: &ast::ConstDecl) -> Option<String> {

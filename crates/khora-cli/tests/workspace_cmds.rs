@@ -210,6 +210,24 @@ fn new_refuses_a_name_that_is_not_an_identifier() {
     assert!(!root.join("my-package").exists(), "nothing should have been created: {output}");
 }
 
+/// **Each of these was created, and the next command refused what `new` had
+/// just written.** A keyword does not parse as a module path, `std` is the
+/// library every program already has, and a digit was the manifest's to refuse
+/// a moment too late. A word that is a keyword in one position only is an
+/// ordinary name.
+#[test]
+fn new_refuses_a_name_that_could_not_compile() {
+    let root = scratch("new_unusable_name");
+    for name in ["match", "type", "_", "where", "std", "khora", "9lives"] {
+        let (ok, output) = run(&root, &["new", name]);
+        assert!(!ok, "{name}: {output}");
+        assert!(output.contains(&format!("`{name}`")), "names it: {output}");
+        assert!(!root.join(name).exists(), "nothing should have been created: {output}");
+    }
+    let (ok, output) = run(&root, &["new", "test"]);
+    assert!(ok, "{output}");
+}
+
 #[test]
 fn new_refuses_a_directory_with_something_in_it() {
     let root = scratch("new_occupied");

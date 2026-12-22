@@ -96,7 +96,8 @@ pub fn main() -> Int {
 ```
 
 A package name is a module path segment, so it is letters, digits and
-underscores — `hello_khora`, not `hello-khora`. `khora new` says so rather than
+underscores — `hello_khora`, not `hello-khora` — and not a word of the language
+such as `match`. `khora new` says so rather than
 creating something that will not compile.
 
 Add `khora new --lib` for a library, which writes `src/lib.kh` and no `main`.

@@ -70,6 +70,17 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
 - A request has to arrive in time: ten seconds for its headers from their
   first byte, then sixty for its body. An upload that takes longer is cut off
   with a `408` even while it is moving; `Router::reading_within` allows more.
+- A package name that is a keyword (`match`), a word held for a later Khora
+  (`yield`), `_`, `std` or `khora` is refused in `khora.toml`. No other package
+  could import or depend on one. Rename the package and its `module` lines.
+- A `rev` that is only the end of a name, such as `main` for the branch
+  `feature/main` or `tags/v1` for the tag `v1`, is refused, naming what the
+  repository has. For a name that a tag and a branch share, `rev` now takes the
+  tag; write `refs/heads/<name>` for the branch.
+- `khora publish` refuses releases it used to make: see its entries under
+  Fixed. The ones that need a decision are a dependency moved to another
+  line, which needs the version bump of any other breaking change, and a
+  generated source file that git ignores, which has to be committed.
 
 ### Fixed
 
@@ -181,6 +192,45 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
 - `khora approve` of one dependency, in a project whose lockfile records no
   dependency's reach yet, records the others too and prints them. The next build
   took their missing records for deleted ones and refused them.
+- **`khora publish` checked the working tree and tagged the commit.** A source
+  file git ignores was in the one and not in the other, so every check said ok
+  and no dependent compiled. The checks run on a copy of the commit, and the
+  tests inside it. They also check a program that depends on the package,
+  resolved without its `khora.lock` and compiled without its `src/bin`, which
+  catches a requirement lower than what the package uses.
+- **`khora publish` released packages nobody could import.** A `module` line
+  outside the package's name, left behind by a rename, is refused, and
+  `khora check` warns about it in a package with `publish = true`.
+- **`khora publish` let some breaking changes out as a patch**: a type in a
+  signature swapped for one of the same name from another module, a trait
+  function that lost its default body, and a dependency moved to another line,
+  such as from `"1.1"` to `"2.0"`, which a program still using the old line
+  cannot build beside.
+- **`khora publish` did not see some other breaking changes**: a removed `impl`
+  with nothing in it, or in a file that declares neither its trait nor its
+  type; a capability added to a private `row` that a public function is written
+  `with`; a change in a module outside `src`, in a file whose name is not
+  ASCII, or in only one platform's file (`socket_windows.kh`).
+- **`khora publish` asked for a new major version when nothing broke**: for any
+  new public variant type, trait or effect, for a renamed import, for an `impl`
+  moved to another file, for `unstable` taken off an item, and for changes to
+  programs in `src/bin`.
+- `khora publish` could never release a package again after a release that this
+  toolchain cannot parse. A release that starts a new line now can.
+- `khora publish` called a version published when an interrupted run had left
+  its tag in the repository and not on `origin`. It says to delete the tag.
+- `khora publish` accepted 0.0.3 after 0.0.5.
+- `khora new` made packages that could not compile, from names such as `match`
+  and `9lives`. It asks the manifest's own rule about a name.
+- `rev = "<tag>"` recorded the id of an annotated tag in `khora.lock` rather
+  than the commit it names. A lockfile that holds one keeps working, and
+  `khora update` records the commit.
+- **`rev = "main"` could lock the branch `a/main`** when a repository had both,
+  without a word. A `rev` is a whole name now: a tag, a branch, `HEAD`, or a ref
+  written out (`refs/heads/main`). A lockfile keeps the commit it holds, and
+  `khora update` moves it.
+- Fetching a package with `GIT_DIR` set, as git sets it for some hooks, worked
+  on that repository instead of on the copy.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

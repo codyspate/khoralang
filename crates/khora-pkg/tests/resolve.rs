@@ -336,6 +336,166 @@ fn editing_rev_in_the_manifest_resolves_the_new_revision() {
     assert!(format!("{error:#}").contains("--locked"), "{error:#}");
 }
 
+/// `lib` 0.1.0 behind an annotated tag: its URL, the tag object's id and the
+/// commit's.
+fn annotated(w: &World) -> (String, String, String) {
+    let at = w.root.parent().unwrap().join("lib");
+    let (url, commit, _) = two_tagged_versions(&at);
+    git(&["tag", "-a", "-f", "-m", "lib 0.1.0", "v0.1.0", &commit], &at);
+    let out = Command::new("git").args(["rev-parse", "v0.1.0"]).current_dir(&at).output().expect("git");
+    let object = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_ne!(object, commit, "an annotated tag is an object of its own");
+    (url, object, commit)
+}
+
+fn locked_revision(w: &World) -> Option<String> {
+    Lockfile::read(&w.root.join("khora.lock")).expect("the lockfile").get("lib")?.revision.clone()
+}
+
+/// **An annotated tag is locked as the commit it names.** `khora publish`
+/// makes annotated tags, and locking the tag object recorded an id that is
+/// in no history: not what the lockfile says it holds, and not equal to the
+/// commit a `version` of the same release locks.
+#[test]
+fn a_rev_naming_an_annotated_tag_locks_the_commit() {
+    let w = world();
+    let (url, _, commit) = annotated(&w);
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    let resolution = resolve(&w.root.join("khora.toml"), &w.store, false).expect("resolution");
+    assert_eq!(built_version(&resolution), "0.1.0");
+    assert_eq!(locked_revision(&w), Some(commit));
+}
+
+/// **A lockfile that holds the tag object keeps working**, on a machine with
+/// an empty store and under `--locked` too, with and without a recorded
+/// `rev`; and `khora update` moves it to the commit rather than reporting a
+/// tag somebody moved.
+#[test]
+fn a_lock_holding_a_tag_object_still_resolves() {
+    for recorded in [true, false] {
+        let w = world();
+        let (url, object, commit) = annotated(&w);
+        depend_on_lib_at(&w.root, &url, "v0.1.0");
+        let manifest = w.root.join("khora.toml");
+        resolve(&manifest, &w.store, false).expect("resolution");
+        let lock = w.root.join("khora.lock");
+        let mut old = std::fs::read_to_string(&lock).expect("reading").replace(&commit, &object);
+        if !recorded {
+            old = old.replace("rev = \"v0.1.0\"\n", "");
+        }
+        write(&lock, &old);
+
+        let empty = Store::at(w.root.parent().unwrap().join("another-home/store")).expect("a store");
+        for (store, locked) in [(&w.store, true), (&empty, true), (&w.store, false)] {
+            let resolution = resolve(&manifest, store, locked)
+                .unwrap_or_else(|why| panic!("recorded {recorded}, locked {locked}: {why:#}"));
+            assert_eq!(built_version(&resolution), "0.1.0");
+            assert_eq!(locked_revision(&w), Some(object.clone()), "a build does not move a pin");
+        }
+
+        khora_pkg::resolve_moving(&manifest, &w.store, khora_pkg::Moving::All)
+            .unwrap_or_else(|why| panic!("recorded {recorded}: {why:#}"));
+        assert_eq!(locked_revision(&w), Some(commit), "an update records the commit");
+    }
+}
+
+/// The other half of what an update must still see: the same tag on another
+/// commit is one somebody moved, whichever id the lockfile holds.
+#[test]
+fn an_annotated_tag_that_moved_is_still_reported() {
+    let w = world();
+    let (url, _, _) = annotated(&w);
+    depend_on_lib_at(&w.root, &url, "v0.1.0");
+    let manifest = w.root.join("khora.toml");
+    resolve(&manifest, &w.store, false).expect("resolution");
+    let at = w.root.parent().unwrap().join("lib");
+    git(&["tag", "-a", "-f", "-m", "moved", "v0.1.0", "v0.2.0"], &at);
+    let why = khora_pkg::resolve_moving(&manifest, &w.store, khora_pkg::Moving::All).expect_err("a moved tag");
+    assert!(format!("{why:#}").contains("Somebody moved a published tag"), "{why:#}");
+}
+
+/// `lib` with the branches `names`, each holding a version of its own, 0.1.0
+/// first: its URL and the commits.
+fn branches(w: &World, names: &[&str]) -> (PathBuf, String, Vec<String>) {
+    let at = w.root.parent().unwrap().join("lib");
+    let (url, _) = package_repo(&at, "lib", "module lib;\n");
+    let mut commits = Vec::new();
+    for (number, name) in names.iter().enumerate() {
+        git(&["checkout", "--quiet", "-B", name], &at);
+        write(
+            &at.join("khora.toml"),
+            &format!("[package]\nname = \"lib\"\nversion = \"0.{}.0\"\npublish = true\n", number + 1),
+        );
+        git(&["commit", "--quiet", "--allow-empty", "-a", "-m", name], &at);
+        commits.push(head(&at));
+    }
+    (at, url, commits)
+}
+
+/// **`rev = "main"` is `main`, not a name that ends in it.** `git ls-remote
+/// <url> main` lists `refs/heads/a/main` too, and first, and its commit was
+/// locked without a word. With no `main` at all that is a mistake to report,
+/// naming what is there.
+#[test]
+fn a_rev_is_a_whole_name() {
+    let w = world();
+    let (at, url, commits) = branches(&w, &["a/main", "main"]);
+    let manifest = w.root.join("khora.toml");
+    for rev in ["main", "refs/heads/main", "HEAD"] {
+        depend_on_lib_at(&w.root, &url, rev);
+        let _ = std::fs::remove_file(w.root.join("khora.lock"));
+        resolve(&manifest, &w.store, false).expect("resolution");
+        assert_eq!(locked_revision(&w).as_ref(), Some(&commits[1]), "{rev}");
+    }
+
+    git(&["checkout", "--quiet", "a/main"], &at);
+    git(&["branch", "--quiet", "-D", "main"], &at);
+    std::fs::remove_file(w.root.join("khora.lock")).expect("the lockfile");
+    depend_on_lib_at(&w.root, &url, "main");
+    let why = format!("{:#}", resolve(&manifest, &w.store, false).expect_err("no such branch"));
+    assert!(why.contains("no tag or branch called `main`") && why.contains("`a/main`"), "{why}");
+}
+
+/// **Of a tag and a branch with one name, the tag**: it is the one that does
+/// not move. A lockfile from a toolchain that took the branch builds what it
+/// did, recorded `rev` or not, and an update takes the tag without calling it
+/// moved. The branch is reached by its full name.
+#[test]
+fn a_tag_is_taken_before_a_branch_of_its_name() {
+    let w = world();
+    let (at, url, commits) = branches(&w, &["stable", "main"]);
+    git(&["tag", "-a", "-m", "stable", "stable", "main"], &at);
+    let manifest = w.root.join("khora.toml");
+    let lock = w.root.join("khora.lock");
+    depend_on_lib_at(&w.root, &url, "refs/heads/stable");
+    resolve(&manifest, &w.store, false).expect("resolution");
+    assert_eq!(locked_revision(&w).as_ref(), Some(&commits[0]), "the branch");
+    let of_the_branch = std::fs::read_to_string(&lock).expect("reading").replace("refs/heads/stable", "stable");
+    std::fs::remove_file(&lock).expect("the lockfile");
+
+    depend_on_lib_at(&w.root, &url, "stable");
+    resolve(&manifest, &w.store, false).expect("resolution");
+    assert_eq!(locked_revision(&w).as_ref(), Some(&commits[1]), "the tag");
+
+    for old in [of_the_branch.clone(), of_the_branch.replace("rev = \"stable\"\n", "")] {
+        write(&lock, &old);
+        for locked in [true, false] {
+            resolve(&manifest, &w.store, locked).unwrap_or_else(|why| panic!("locked {locked}: {why:#}\n{old}"));
+            assert_eq!(locked_revision(&w).as_ref(), Some(&commits[0]), "a build keeps the pin");
+        }
+        khora_pkg::resolve_moving(&manifest, &w.store, khora_pkg::Moving::All).expect("an update");
+        assert_eq!(locked_revision(&w).as_ref(), Some(&commits[1]), "an update takes the tag");
+    }
+
+    // The branch has moved on since, so the pin is at neither.
+    write(&lock, &of_the_branch);
+    git(&["checkout", "--quiet", "stable"], &at);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "on"], &at);
+    let why = khora_pkg::resolve_moving(&manifest, &w.store, khora_pkg::Moving::All).expect_err("neither");
+    let why = format!("{why:#}");
+    assert!(why.contains("a tag and a branch called `stable`") && !why.contains("Somebody moved"), "{why}");
+}
+
 /// A lockfile written before entries recorded their `rev` keeps its pin when
 /// the pin is what the manifest's `rev` names, and is re-resolved when it is
 /// not: the pin alone cannot say which `rev` it answered.

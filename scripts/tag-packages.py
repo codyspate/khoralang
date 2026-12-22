@@ -17,8 +17,14 @@ hand with a typo in the prefix, which a resolver silently never sees.
 It refuses (exit 1, creating nothing) a package whose version is lower than
 its newest tag: tagging it would publish an older version after a newer one.
 
-It does not check the package's API against the previous release; that is
-`khora publish --dry-run`, run before the release is cut.
+**It checks versions and nothing else about a package**: not that the commit
+compiles for a dependent, that the package can be imported by its name, that no
+dependency is a `path` one, or that the version is a large enough step from the
+previous release. That is `khora publish --dry-run`, run in each package before
+the release is cut.
+
+When the push fails no tag is left behind, here or there. A tag that is only in
+this clone would be listed as released the next time.
 """
 
 import argparse
@@ -130,7 +136,11 @@ def main():
         name, version = tag[len("packages/"):].rsplit("/v", 1)
         git("tag", "-a", tag, "-m", f"{name} {version}", "HEAD")
     if wanted:
-        git("push", args.remote, *[f"refs/tags/{tag}" for tag in wanted])
+        # All of them or none, so that what to undo here is all of them.
+        pushed = git("push", "--atomic", args.remote, *[f"refs/tags/{tag}" for tag in wanted], check=False)
+        if pushed.returncode != 0:
+            git("tag", "-d", *wanted)
+            sys.exit(f"tag-packages: pushing failed, and the tags made here were deleted again: {pushed.stderr.strip()}")
     print(f"tag-packages: tagged and pushed {len(wanted)}", file=sys.stderr)
 
 
