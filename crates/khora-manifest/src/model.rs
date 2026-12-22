@@ -104,16 +104,17 @@ pub(crate) struct RawPackage {
 
 /// Why `name` is not a package name, if it is not.
 ///
-/// **`khora new` refused a hyphen and nothing else did.** A package name is a
-/// module path segment -- `import app::main` -- so it is an identifier, and a
-/// name that is not one cannot be written in the language that is supposed to
-/// import it. The scaffold checked the directory name and said so clearly; a
-/// manifest somebody wrote or edited by hand went through, and the first sign
-/// was whatever the name broke downstream.
+/// **One function for the manifest and for `khora new`.** A package name is a
+/// module path segment -- `import app::main` -- so a name that is not one
+/// cannot be written in the language that is supposed to import it. With a
+/// rule in each place, `khora new match` made a package that did not parse
+/// and `khora new 9lives` one whose manifest the next command refused.
 ///
-/// Checked here rather than only there, because `new` is one of the ways a
-/// manifest comes to exist and hand-editing is the other.
-fn not_a_package_name(name: &str) -> Option<String> {
+/// Four kinds are refused: what is not an identifier, what the grammar keeps
+/// (`match`, `_`), what is held for a later Khora (`yield`), and `std` and
+/// `khora`, which no dependency may be called, so nobody could depend on it.
+/// A word that is a keyword in one position only, such as `test`, is a name.
+pub fn package_name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("a package name cannot be empty".to_string());
     }
@@ -128,6 +129,24 @@ fn not_a_package_name(name: &str) -> Option<String> {
             "`{name}` is not a package name: a module path is made of identifiers, so letters, \
              digits and underscores. `{}` is the usual spelling",
             name.replace(['-', '.', ' '], "_")
+        ));
+    }
+    if name == "_" || khora_syntax::SyntaxKind::from_keyword(name).is_some() {
+        return Some(format!(
+            "`{name}` is part of the language and cannot be a package name: a package name starts \
+             every module path in it, and `module {name}::main;` does not parse"
+        ));
+    }
+    if khora_syntax::is_reserved_word(name) {
+        return Some(format!(
+            "`{name}` is reserved for a future version of Khora and cannot be a package name: the \
+             package would stop compiling on the day the word is used"
+        ));
+    }
+    if crate::RESERVED_NAMES.contains(&name) {
+        return Some(format!(
+            "`{name}` is reserved and cannot be a package name: `std` is the standard library, \
+             `khora` is held back for the toolchain, and no manifest may depend on either"
         ));
     }
     None
@@ -251,7 +270,7 @@ impl RawManifest {
                         "`version` under `[workspace.package]`",
                     ));
                 };
-                if let Some(why) = not_a_package_name(&raw.name) {
+                if let Some(why) = package_name_problem(&raw.name) {
                     return Err(ManifestError::invalid_value("package.name", why));
                 }
 

@@ -1026,3 +1026,18 @@ plugin = \"protobuf-compiler@2.1\"
         );
     }
 }
+
+/// **The manifest and `khora new` ask one function**, so a name one refuses
+/// cannot be written by the other. A keyword is the case neither had: `module
+/// match::main;` does not parse, and the manifest said nothing.
+#[test]
+fn a_package_name_the_language_keeps_for_itself_is_refused() {
+    let named = |name: &str| Manifest::parse(&format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"));
+    for name in ["match", "effect", "_", "yield", "std", "khora"] {
+        let why = named(name).expect_err(name).to_string();
+        assert!(why.contains("package.name") && why.contains(&format!("`{name}`")), "{why}");
+    }
+    for name in ["test", "handler", "std_suite", "Shapes", "_private"] {
+        named(name).expect(name);
+    }
+}
