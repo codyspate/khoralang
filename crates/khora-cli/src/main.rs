@@ -1215,6 +1215,7 @@ fn check_files(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Dependencies)> {
 
 fn check_one(paths: &[PathBuf]) -> Result<bool> {
     report_manifest_warnings(paths.first().map(PathBuf::as_path))?;
+    report_unimportable(paths)?;
 
     let (files, dependencies) = check_files(paths)?;
 
@@ -1300,6 +1301,26 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         eprintln!("{total} error(s) across {} file(s)", files.len());
     }
     Ok(total == 0)
+}
+
+/// Warns about what a package offers and nobody can import.
+///
+/// **Said here because `khora publish` is late to hear it**: the author of a
+/// renamed package meets it with a release ready, and a dependent by `path`
+/// meets `cannot find module` with nothing saying why. Only for a package
+/// that says `publish = true`, since a program's modules are nobody else's.
+///
+/// A warning: the package compiles, and a rename half done is not a failed
+/// check. `khora publish` refuses.
+fn report_unimportable(paths: &[PathBuf]) -> Result<()> {
+    for directory in paths.iter().filter(|p| p.join("khora.toml").is_file()) {
+        let Ok(parsed) = khora_manifest::Manifest::load(&directory.join("khora.toml")) else { continue };
+        let Some(package) = parsed.manifest.package().filter(|p| p.publish == Some(true)) else { continue };
+        for why in khora_pkg::unimportable(directory, &package.name)? {
+            eprintln!("warning: {}: {why}", directory.join("khora.toml").display());
+        }
+    }
+    Ok(())
 }
 
 /// Prints what the manifest audit noticed, if anything.
@@ -2352,11 +2373,39 @@ fn harness(
     let Some(target) = build_harness(path, no_cache, name, kind, compile)? else {
         return Ok(false);
     };
-    let status = harness_command(&target, filter)
-        .status()
-        .with_context(|| format!("running {}", target.display()))?;
-    say_an_unreported_ending(&target, status);
+    run_harness(&target, filter, None)
+}
+
+/// Runs a harness executable, in `cwd` where one is given, and says how it
+/// ended.
+#[cfg(feature = "llvm")]
+fn run_harness(target: &Path, filter: Option<&str>, cwd: Option<&Path>) -> Result<bool> {
+    let mut command = harness_command(target, filter);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let status = command.status().with_context(|| format!("running {}", target.display()))?;
+    say_an_unreported_ending(target, status);
     Ok(status.success())
+}
+
+/// The tests of the package at `directory`, run from inside it.
+///
+/// **For a package that is not where the person is standing**, as `khora
+/// publish` tests a copy: a test reading `data/names.txt` would otherwise
+/// read the original's, and pass on a file the copy does not have.
+#[cfg(feature = "llvm")]
+fn test_inside(directory: &Path) -> Result<bool> {
+    let compile = khora_codegen_llvm::compile_tests_of;
+    match build_harness(directory, false, "khora-tests", cache::Kind::Tests, compile)? {
+        Some(target) => run_harness(&target, None, Some(directory)),
+        None => Ok(false),
+    }
+}
+
+#[cfg(not(feature = "llvm"))]
+fn test_inside(directory: &Path) -> Result<bool> {
+    test_one(directory, None, false)
 }
 
 /// Says on stderr how a harness ended, when it ended some way the runtime
@@ -4105,11 +4154,14 @@ fn hold_upgrade(lock: &Path, upgraded: &khora_pkg::Lockfile, notes: Vec<String>)
 /// Writes the upgrades this run held, for a command that has succeeded.
 ///
 /// A lockfile that is no longer in an older format is left alone: something
-/// else has written it since, and this would undo that.
+/// else has written it since, and this would undo that. So is one that is
+/// gone: `khora publish` checks a copy of the commit and deletes it, and it
+/// said a release had failed after pushing the tag. The project's own lockfile
+/// was not read there, and keeps its format.
 fn upgrade_lockfiles() -> Result<()> {
     let held = std::mem::take(&mut *UPGRADES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     for (path, (lockfile, notes)) in held {
-        if khora_pkg::Lockfile::read(&path)?.version >= khora_pkg::FORMAT_VERSION {
+        if !path.exists() || khora_pkg::Lockfile::read(&path)?.version >= khora_pkg::FORMAT_VERSION {
             continue;
         }
         lockfile.write(&path)?;

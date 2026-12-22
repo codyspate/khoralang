@@ -1119,7 +1119,24 @@ fn acquire(
                     }
                     let named = fetch::resolve_ref(url, rev)?;
                     match (pinned, locked_to.requested(name)) {
-                        (Some(pinned), Some(asked)) if asked == rev && !named.branch && named.id != pinned => {
+                        (Some(pinned), Some(asked))
+                            if asked == rev
+                                && !named.branch
+                                && !named.is(pinned)
+                                && named.branch_beside.as_deref() != Some(pinned) =>
+                        {
+                            if named.branch_beside.is_some() {
+                                bail!(
+                                    "`{name}`: {url} has a tag and a branch called `{rev}`. The tag \
+                                     names {}, and khora.lock recorded {pinned}, which is neither: \
+                                     Khora up to 0.5.0-rc.2 took the branch, and this one takes the \
+                                     tag. Builds from the lockfile keep using the recorded commit. \
+                                     Write `rev = \"refs/heads/{rev}\"` to follow the branch, or \
+                                     delete `{name}`'s entry from khora.lock and resolve again to \
+                                     take the tag",
+                                    named.id
+                                )
+                            }
                             bail!(
                                 "`{name}`: `rev = \"{rev}\"` in {url} now names {}, but khora.lock \
                                  recorded {pinned} for it, and it is not a branch.\nSomebody moved \
@@ -1144,9 +1161,14 @@ fn acquire(
                     // the branch having moved since is not a request to move.
                     // Recorded as the pin for this `rev`, so the next build
                     // takes the pin without asking.
-                    Ok(named) if named.branch => pinned.to_string(),
+                    // So does a name that a tag has too: this lockfile's
+                    // toolchain took the branch.
+                    Ok(named) if named.branch || named.branch_beside.is_some() => pinned.to_string(),
+                    // The commit, or the annotated tag an older toolchain
+                    // recorded for it: either way the pin stands.
+                    Ok(named) if named.is(pinned) => pinned.to_string(),
                     Ok(named) => {
-                        if named.id != pinned && locked {
+                        if locked {
                             bail!(
                                 "`{name}` is locked to {pinned}, and `rev = \"{rev}\"` names {}; \
                                  `--locked` says not to change the lockfile",

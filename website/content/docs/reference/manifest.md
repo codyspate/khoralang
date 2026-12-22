@@ -59,7 +59,7 @@ publish = true
 
 | Key | Value |
 | --- | --- |
-| `name` | Required. The package's name, and the first segment of every module path in it, so it is an identifier: letters, digits and underscores. Not hyphens. |
+| `name` | Required. The package's name, and the first segment of every module path in it, so it is an identifier: letters, digits and underscores, not starting with a digit. Not hyphens. Not a keyword (`match`), a word held for a later Khora (`yield`), `std` or `khora`. |
 | `version` | Required. A semantic version, such as `0.1.0`. |
 | `authors` | A list. Defaults to empty. |
 | `publish` | Whether the package is offered for others to depend on. Absent means no. |
@@ -260,8 +260,8 @@ A dependency comes from a `path` or from `git`. A `path` is resolved relative to
 `git` or `file` URL, `user@host:path`, or the absolute path of a repository on
 this machine. An address over any other transport is refused, as is one that git
 would read as an option, and git is allowed those five transports and no
-others whatever its own configuration says. `rev` and `tag` are the name of a
-branch, a tag or a commit. `subdir` is a relative path inside the repository,
+others whatever its own configuration says. `rev` and `tag` are the whole
+name of a branch or a tag, or a full commit id. `subdir` is a relative path inside the repository,
 and may not be a symbolic link that leads out of it. All of this holds for the
 manifests of dependencies, and for `khora.lock`, as it does for yours; a
 refusal names the manifest and the key.

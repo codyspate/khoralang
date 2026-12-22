@@ -1112,6 +1112,7 @@ dependencies = [
 name = "khora-manifest"
 version = "0.5.0"
 dependencies = [
+ "khora-syntax",
  "serde",
  "toml",
 ]

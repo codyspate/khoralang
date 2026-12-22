@@ -41,14 +41,16 @@ pub fn compilation(manifest: &Path, store: &Store, mode: SourceMode) -> Result<C
     let mut files = Vec::new();
     for (name, directory) in resolution.named_directories() {
         let mut theirs = Vec::new();
-        walk(&directory, &mut theirs)?;
+        walk(&directory, Files::OfThisTarget, &mut theirs)?;
         theirs.retain(|file| module_belongs_to(module_of(file).as_deref(), &name));
         files.extend(theirs);
     }
     Ok(Compilation { resolution, files })
 }
 
-pub(crate) fn module_belongs_to(module: Option<&str>, package: &str) -> bool {
+/// Whether a dependent of `package` compiles a file that says `module`: one
+/// under the package's own name, or with no module line at all.
+pub fn module_belongs_to(module: Option<&str>, package: &str) -> bool {
     let Some(module) = module else { return true };
     let normalize = |path: &str| path.replace("::", ".");
     let owner = normalize(package);
@@ -66,7 +68,16 @@ fn module_of(path: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// Which of the files written once for each platform a walk takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Files {
+    /// The ones a build on this machine compiles.
+    OfThisTarget,
+    /// All of them: a release is for every platform.
+    OfEveryTarget,
+}
+
+pub(crate) fn walk(dir: &Path, which: Files, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
@@ -79,9 +90,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if path.join("khora.toml").is_file() || is_bin_dir(&path) {
                 continue;
             }
-            walk(&path, out)?;
+            walk(&path, which, out)?;
         } else if path.extension().is_some_and(|e| e == "kh")
-            && khora_db::selected_for_target(&path, khora_db::host_target())
+            && (which == Files::OfEveryTarget || khora_db::selected_for_target(&path, khora_db::host_target()))
         {
             out.push(path);
         }

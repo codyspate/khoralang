@@ -74,6 +74,21 @@ $expected"
 [ -z "$(git tag --list 'packages/a/v0.2.0' 'packages/c/v0.1.0')" ] || fail "a listing created a tag"
 [ -z "$(git ls-remote --tags origin 'packages/a/v0.2.0')" ] || fail "a listing pushed a tag"
 
+# A push that is refused leaves no tag here, which the next listing would
+# take for a release. The hook refuses one of the two; neither is pushed.
+printf '#!/bin/sh\ncase "$1" in refs/tags/packages/c/*) exit 1 ;; esac\n' > "$work/origin.git/hooks/update"
+chmod +x "$work/origin.git/hooks/update"
+if GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com \
+    python3 "$script" --push > "$work/out" 2>&1; then
+    fail "a refused push should fail: $(cat "$work/out")"
+fi
+rm "$work/origin.git/hooks/update"
+listed=$(python3 "$script" | tr -d '\r')
+[ "$listed" = "$expected" ] || fail "after a refused push, listed:
+$listed
+expected:
+$expected"
+
 # `--push` makes them, on HEAD, annotated, and on origin.
 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com \
     python3 "$script" --push > /dev/null

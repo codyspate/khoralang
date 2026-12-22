@@ -21,6 +21,17 @@
 //!   a commit the remote does not have.
 //! - **a package that does not build, test, format or document,** and a
 //!   `path` dependency, which no dependent can follow.
+//! - **a package only its author can build.** Those checks run on a copy of
+//!   the commit, not on the working tree, whose files git ignores are in no
+//!   release; every module it exports has to be under its own name; and a
+//!   program that does nothing but depend on it has to compile.
+//!
+//! **What the copy costs** is a checkout of the repository at one commit into
+//! the temporary directory, a build with nothing reused from the working
+//! tree's, and one more check for the dependent. A `path` sibling in the same
+//! repository is in the copy, and one outside it is not; either is refused
+//! anyway. A generated file has to be committed, as it does for anybody who
+//! depends on the package. An interrupted run leaves the copy behind.
 //!
 //! **`--dry-run` runs every check and reports every problem**, rather than
 //! stopping at the first, and creates nothing. Without it, any problem
@@ -35,10 +46,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use khora_doc::api_diff::{self, Bump, Change};
 use khora_manifest::requirement::line;
-use khora_manifest::{Manifest, Version};
+use khora_manifest::{Dependency, Manifest, Requirement, Version};
 use khora_pkg::versions::{self, Tag};
-
-use crate::test_report::TestFormat;
 
 /// What a run found that stops the tag, and what it found worth saying.
 #[derive(Default)]
@@ -93,31 +102,61 @@ pub fn publish(path: &Path, dry_run: bool) -> Result<bool> {
              tags would be one version at two commits, and resolvers ignore them"
         ));
     }
-    if package.publish != Some(true) {
+
+    clean(&top, subdir.as_deref(), &mut found)?;
+    // The commit's manifest from here on: it is the one a resolver reads.
+    let committed = match committed_manifest(&top, &head, subdir.as_deref()) {
+        Ok(manifest) => {
+            agrees(&manifest, &head, &package.name, &version, &tag, &mut found);
+            manifest
+        }
+        Err(why) => {
+            found.refuse(format!("reading the manifest at the commit it would tag: {why:#}"));
+            parsed
+        }
+    };
+    if committed.package().is_some_and(|p| p.publish != Some(true)) {
         found.refuse(
             "the manifest has no `publish = true` under `[package]`: that line is how a \
              repository says a package is offered, and resolvers refuse one without it"
                 .to_string(),
         );
     }
-
-    clean(&top, subdir.as_deref(), &mut found)?;
-    agrees(&top, &head, subdir.as_deref(), &package.name, &version, &tag, &mut found);
     let origin = git(&top, &["remote", "get-url", "origin"]).ok().map(|url| url.trim().to_string());
     let remote = on_remote(&top, &head, origin.as_deref(), &mut found);
 
     let local = git(&top, &["show-ref", "--tags", "-d"]).unwrap_or_default();
-    let tags = versions::parse_listing(&format!("{}\n{local}", remote.unwrap_or_default()), &prefix);
+    let remote = remote.map(|listing| versions::parse_listing(&listing, &prefix));
+    let mut tags = versions::parse_listing(&local, &prefix);
+    if let Some(remote) = remote {
+        // **A tag that is only here is no release.** An interrupted run
+        // leaves one, and it was reported as a version already published.
+        if tags.iter().any(|t| t.name == tag) && !remote.iter().any(|t| t.name == tag) {
+            found.refuse(format!(
+                "`{tag}` exists in this repository and not on `origin`, so {version} is not released: \
+                 an interrupted publish leaves such a tag. Delete it with `git tag -d {tag}` and \
+                 publish again"
+            ));
+            tags.retain(|t| t.name != tag);
+        }
+        // Where both have a tag, what `origin` has is what a dependent gets.
+        tags.retain(|t| !remote.iter().any(|r| r.name == t.name));
+        tags.extend(remote);
+        tags.sort_by(|a, b| a.version.cmp(&b.version));
+    }
     ordered(&tags, &tag, &version, &mut found);
-    dependencies(&parsed, &mut found);
+    dependencies(&committed, &mut found);
 
     let previous = previous_release(&tags, &version);
     match previous {
         None => println!("  first release: there is no earlier version to compare the API with"),
-        Some(previous) => api(&top, &head, subdir.as_deref(), origin.is_some(), previous, &version, &mut found)?,
+        Some(previous) => {
+            let after = Released { commit: &head, manifest: &committed };
+            api(&top, after, subdir.as_deref(), origin.is_some(), previous, &version, &mut found)?;
+        }
     }
 
-    checks(&directory, &mut found);
+    checks(&top, &directory, &head, subdir.as_deref(), &package.name, &mut found);
     index_hint(&package.name, origin.as_deref(), subdir.as_deref());
 
     if !found.refused.is_empty() {
@@ -199,39 +238,33 @@ fn clean(top: &Path, subdir: Option<&str>, found: &mut Findings) -> Result<()> {
 
 /// Refuses a tag whose commit's manifest says another version, or another
 /// name, than the one being published -- the tag a resolver refuses.
-fn agrees(
-    top: &Path,
-    head: &str,
-    subdir: Option<&str>,
-    name: &str,
-    version: &Version,
-    tag: &str,
-    found: &mut Findings,
-) {
-    match committed_package(top, head, subdir) {
-        Ok((committed_name, committed)) => {
-            if committed != *version {
-                found.refuse(format!(
-                    "the manifest says version {version}, so the tag would be `{tag}`, but the commit \
-                     it would tag ({}) says version {committed}. Resolvers refuse a tag that \
-                     disagrees with its commit's manifest. Commit the version change first",
-                    &head[..12.min(head.len())]
-                ));
-            }
-            if committed_name != name {
-                found.refuse(format!(
-                    "the manifest says the package is `{name}`, but at the commit it would tag it is \
-                     `{committed_name}`. Commit the change first"
-                ));
-            }
-        }
-        Err(why) => found.refuse(format!("reading the manifest at the commit it would tag: {why:#}")),
+fn agrees(committed: &Manifest, head: &str, name: &str, version: &Version, tag: &str, found: &mut Findings) {
+    let Some(package) = committed.package() else {
+        found.refuse("the manifest at the commit it would tag has no `[package]`".to_string());
+        return;
+    };
+    // Compared as versions, so that two spellings of one are not a change.
+    if Version::parse(&package.version).as_ref() != Ok(version) {
+        found.refuse(format!(
+            "the manifest says version {version}, so the tag would be `{tag}`, but the commit \
+             it would tag ({}) says version {}. Resolvers refuse a tag that \
+             disagrees with its commit's manifest. Commit the version change first",
+            &head[..12.min(head.len())],
+            package.version
+        ));
+    }
+    if package.name != name {
+        found.refuse(format!(
+            "the manifest says the package is `{name}`, but at the commit it would tag it is \
+             `{}`. Commit the change first",
+            package.name
+        ));
     }
 }
 
-/// The package's name and version as the manifest says at `rev`, after
-/// workspace inheritance: what a resolver reading the tag will see.
-fn committed_package(top: &Path, rev: &str, subdir: Option<&str>) -> Result<(String, Version)> {
+/// The package's manifest as it is at `rev`, after workspace inheritance:
+/// what a resolver reading the tag will see.
+fn committed_manifest(top: &Path, rev: &str, subdir: Option<&str>) -> Result<Manifest> {
     let scratch = Scratch::new("publish-manifest")?;
     for manifest in manifest_chain(subdir) {
         let Ok(text) = git(top, &["show", "--end-of-options", &format!("{rev}:{manifest}")]) else { continue };
@@ -245,10 +278,7 @@ fn committed_package(top: &Path, rev: &str, subdir: Option<&str>) -> Result<(Str
     if !own.is_file() {
         bail!("there is no `khora.toml` for the package at {rev}");
     }
-    let parsed = Manifest::load_for_resolution(&own).map_err(|e| anyhow::anyhow!("{e}"))?.manifest;
-    let package = parsed.package.context("the manifest at that commit has no `[package]`")?;
-    let version = Version::parse(&package.version).map_err(|why| anyhow::anyhow!("`version`: {why}"))?;
-    Ok((package.name, version))
+    Ok(Manifest::load_for_resolution(&own).map_err(|e| anyhow::anyhow!("{e}"))?.manifest)
 }
 
 /// Refuses a commit `origin` does not have, and answers what `origin` lists
@@ -299,12 +329,16 @@ fn ordered(tags: &[Tag], tag: &str, version: &Version, found: &mut Findings) {
         ));
         return;
     }
-    let on_line: Vec<&Tag> = tags.iter().filter(|t| line(&t.version) == line(version)).collect();
-    match on_line.iter().map(|t| &t.version).max() {
+    // **At `0.0.z` every version is a line of its own**, so "newer than its
+    // line" would ask nothing, and 0.0.3 went out after 0.0.5. There the
+    // whole of 0.0 is what a release has to be newer than.
+    let zero = |v: &Version| v.major == 0 && v.minor == 0;
+    let beside = |v: &Version| line(v) == line(version) || (zero(v) && zero(version));
+    match tags.iter().map(|t| &t.version).filter(|v| beside(v)).max() {
         Some(newest) if newest > version => found.refuse(format!(
             "{newest} is already out on the {} line, and a release has to be newer than every \
              release on its line",
-            line(version)
+            if zero(version) { "0.0.x".to_string() } else { line(version) }
         )),
         Some(_) => {}
         None => {
@@ -334,8 +368,8 @@ fn dependencies(manifest: &Manifest, found: &mut Findings) {
     for (name, dependency) in &manifest.dependencies {
         if dependency.path.is_some() {
             found.refuse(format!(
-                "`{name}` is a `path` dependency, which exists only on this machine: a dependent \
-                 resolving this release could not follow it. Depend on a release of it instead"
+                "`{name}` is a `path` dependency, which a dependent resolving this release cannot \
+                 follow, in the same repository or not. Depend on a release of it instead"
             ));
         } else if let Some(rev) = &dependency.rev {
             println!(
@@ -364,12 +398,85 @@ fn previous_release<'t>(tags: &'t [Tag], version: &Version) -> Option<&'t Tag> {
         .or_else(|| releases().filter(|t| t.version < *version).max_by(|a, b| a.version.cmp(&b.version)))
 }
 
-/// Compares the public API at `head` with `previous`'s, prints the
+/// The start of a changed dependency's path in the list of changes. No item's
+/// path starts so: each has its module first.
+const DEPENDENCY: &str = "dependency ";
+
+/// The dependencies `now` asks for in a way that conflicts with how `before`
+/// asked, as breaking changes.
+///
+/// **One program holds one version of each package**, so this release cannot
+/// be built beside anything that still asks for the dependency as the last
+/// one did. With `c` moved from `1.1` to `2.0`, every program that also uses
+/// `c` 1.x stops resolving when it takes the release, with no code changed on
+/// either side. What it costs: a larger bump than the library's own API needs
+/// each time a dependency moves to a new line, even when none of its users
+/// use that dependency themselves, which nothing here can see.
+///
+/// A dependency added is not one: only a program that already uses another
+/// line of it notices. One removed conflicts with nothing.
+fn moved_dependencies(before: &Manifest, now: &Manifest) -> Vec<Change> {
+    let written = |d: &Dependency| {
+        [("git", &d.git), ("subdir", &d.subdir), ("version", &d.version), ("rev", &d.rev), ("tag", &d.tag)]
+            .iter()
+            .filter_map(|(key, value)| value.as_ref().map(|value| format!("{key} = \"{value}\"")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut moved = Vec::new();
+    for (name, was) in &before.dependencies {
+        let Some(is) = now.dependencies.get(name) else { continue };
+        // A `path` one could not be followed, so nobody holds it.
+        if was.path.is_none() && is.path.is_none() && conflicts(was, is) {
+            moved.push(Change::Changed {
+                path: format!("{DEPENDENCY}{name}"),
+                before: written(was),
+                after: written(is),
+            });
+        }
+    }
+    moved
+}
+
+/// Whether a program asking for a package as `was` does, on the line `was`
+/// starts from, cannot also hold what `is` asks for.
+fn conflicts(was: &Dependency, is: &Dependency) -> bool {
+    if (&was.git, &was.subdir) != (&is.git, &is.subdir) {
+        return true;
+    }
+    let requirement = |d: &Dependency| d.version.as_deref().and_then(|text| Requirement::parse(text).ok());
+    match (requirement(was), requirement(is)) {
+        (Some(was), Some(is)) => {
+            let Ok(line) = Requirement::parse(&was.minimum.to_string()) else { return true };
+            // What selection would choose for the two, if both accept it.
+            let highest = std::cmp::max(&was.minimum, &is.minimum);
+            !line.accepts(highest) || !is.accepts(highest)
+        }
+        // The same commit, by the same name.
+        (None, None) => (&was.rev, &was.tag) != (&is.rev, &is.tag),
+        // A commit and a version are never taken for one another.
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+/// A commit being released, and its manifest.
+struct Released<'a> {
+    commit: &'a str,
+    manifest: &'a Manifest,
+}
+
+impl Released<'_> {
+    fn name(&self) -> String {
+        self.manifest.package().map(|p| p.name.clone()).unwrap_or_default()
+    }
+}
+
+/// Compares the public API at `after` with `previous`'s, prints the
 /// difference and the smallest version it allows, and refuses a version on
 /// the same line that is smaller than that.
 fn api(
     top: &Path,
-    head: &str,
+    after: Released<'_>,
     subdir: Option<&str>,
     has_origin: bool,
     previous: &Tag,
@@ -381,9 +488,36 @@ fn api(
         git(top, &["fetch", "--quiet", "--", "origin", &format!("refs/tags/{}", previous.name)])
             .with_context(|| format!("fetching `{}` to compare with", previous.name))?;
     }
-    let before = api_at(top, &previous.commit, subdir).with_context(|| format!("reading the API at `{}`", previous.name))?;
-    let after = api_at(top, head, subdir).context("reading the API at the commit to tag")?;
-    let changes = api_diff::diff(&before, &after);
+    let now = sources_at(top, after.commit, subdir, &after.name()).context("reading the API at the commit to tag")?;
+    let before = committed_manifest(top, &previous.commit, subdir)
+        .map(|manifest| Released { commit: &previous.commit, manifest: &manifest }.name())
+        .or_else(|_| Ok(after.name()))
+        .and_then(|name| sources_at(top, &previous.commit, subdir, &name));
+    let mut changes = match before {
+        Ok(before) => changed(&before, &now),
+        // A release this toolchain cannot read is no reason never to make
+        // another, but on its line nothing says what this one would break.
+        Err(why) if line(&previous.version) == line(version) => {
+            found.refuse(format!(
+                "the API at `{}` cannot be read, so nothing says whether {version} breaks code written against \
+                 it: {why:#}. The first version of a new line may break anything",
+                previous.name
+            ));
+            return Ok(());
+        }
+        Err(why) => {
+            println!("  warning: the API at `{}` cannot be read, so it was not compared: {why:#}", previous.name);
+            return Ok(());
+        }
+    };
+    match committed_manifest(top, &previous.commit, subdir) {
+        Ok(before) => changes.extend(moved_dependencies(&before, after.manifest)),
+        // Nobody can depend on that release with this toolchain either.
+        Err(why) => println!(
+            "  warning: the manifest at `{}` cannot be read, so its dependencies were not compared: {why:#}",
+            previous.name
+        ),
+    }
     println!("  public API since {} (`{}`):", previous.version, previous.name);
     if changes.is_empty() {
         println!("    no change");
@@ -415,6 +549,9 @@ fn api(
             .filter(|c| c.is_breaking())
             .map(|c| match c {
                 Change::Removed { path, .. } => format!("removed `{path}`"),
+                Change::Changed { path, .. } if path.starts_with(DEPENDENCY) => {
+                    format!("changed `{path}`, and one program cannot hold both")
+                }
                 Change::Changed { path, .. } => format!("changed `{path}`"),
                 Change::Added { path, .. } => format!("added `{path}`, which every implementor or `match` has to handle"),
             })
@@ -457,36 +594,94 @@ fn next(from: &Version, bump: Bump) -> Version {
     next
 }
 
-/// The public API of the package at `rev`: every `.kh` file under its
-/// `src`, read as `khora doc` reads them.
-fn api_at(top: &Path, rev: &str, subdir: Option<&str>) -> Result<Vec<khora_doc::Module>> {
-    let source = match subdir {
-        Some(inner) => format!("{inner}/src"),
-        None => "src".to_string(),
-    };
-    let listing = git(top, &["ls-tree", "-r", "--name-only", "--end-of-options", rev, "--", &source])?;
-    let mut modules = Vec::new();
-    for file in listing.lines().filter(|f| f.ends_with(".kh")) {
-        let text = git(top, &["show", "--end-of-options", &format!("{rev}:{file}")])?;
+/// One source file of a release, by its path in the repository, and its API.
+type Source = (PathBuf, khora_doc::Module);
+
+/// The API of every file of the package `name` at `rev` that a dependent
+/// compiles, read as `khora doc` reads it.
+///
+/// **Which files those are is a dependent's rule and not `src`**: every
+/// module under the package's name, wherever in the package it is, and none
+/// of the programs in `src/bin`, of a package nested in this one, or of what
+/// a build leaves. See [`khora_pkg::offered_files`].
+fn sources_at(top: &Path, rev: &str, subdir: Option<&str>, name: &str) -> Result<Vec<Source>> {
+    // `-z`, because without it a name outside ASCII is quoted, and `"src/\303\251.kh"`
+    // does not end in `.kh`: its whole API was left out.
+    let listing = git(top, &["ls-tree", "-r", "-z", "--name-only", "--end-of-options", rev, "--", subdir.unwrap_or(".")])?;
+    let prefix = versions::tag_prefix(subdir);
+    let files: Vec<&str> = listing.split('\0').filter_map(|file| file.strip_prefix(&prefix)).collect();
+    let mut sources = Vec::new();
+    for file in khora_pkg::offered_files(&files) {
+        let text = git(top, &["show", "--end-of-options", &format!("{rev}:{prefix}{file}")])?;
         let parsed = khora_syntax::parse(&text);
         if !parsed.ok() {
-            bail!("{file} does not parse at {rev}");
+            bail!("{prefix}{file} does not parse at {rev}");
         }
-        modules.push(khora_doc::module_of(&parsed.source_file()));
+        let module = khora_doc::module_of(&parsed.source_file());
+        if khora_pkg::module_belongs_to(module.path.as_deref(), name) {
+            sources.push((PathBuf::from(file), module));
+        }
     }
-    Ok(khora_doc::merge(modules))
+    Ok(sources)
+}
+
+/// What changed from `before` to `now` on any platform.
+///
+/// **Once for each, because a module may be written once for each**, as
+/// `socket_linux.kh` and `socket_windows.kh`. Taken together they are one
+/// module with the first file's signatures, and a function that changed in
+/// the second had changed for nobody. WebAssembly and plugins are asked about
+/// only if the release before had a file for them: a package that never ran
+/// there breaks nobody there.
+fn changed(before: &[Source], now: &[Source]) -> Vec<Change> {
+    let on = |sources: &[Source], target: &str| {
+        let files = sources.iter().filter(|(file, _)| khora_db::selected_for_target(file, target));
+        khora_doc::merge(files.map(|(_, module)| module.clone()).collect())
+    };
+    let native = ["linux", "macos", "windows"];
+    let special = |file: &Path| !native.iter().any(|target| khora_db::selected_for_target(file, target));
+    let mut out: Vec<Change> = Vec::new();
+    for target in ["linux", "macos", "windows", "wasm", "plugin"] {
+        let wanted = native.contains(&target)
+            || before.iter().any(|(file, _)| special(file) && khora_db::selected_for_target(file, target));
+        if !wanted {
+            continue;
+        }
+        for change in api_diff::diff(&on(before, target), &on(now, target)) {
+            if !out.contains(&change) {
+                out.push(change);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path().cmp(b.path()));
+    out
 }
 
 /// `khora check`, `khora fmt --check`, `khora test`, and the documentation,
-/// on the package as it is on disk -- which is the commit, when the tree is
-/// clean.
-fn checks(directory: &Path, found: &mut Findings) {
-    let here = [directory.to_path_buf()];
+/// on a copy of `head`, and then a program that depends on that copy.
+///
+/// **What this prevents: a check that passes on files the tag does not
+/// have.** The working tree of a clean repository still holds what git
+/// ignores, and a source file among it compiled here and for nobody else.
+fn checks(top: &Path, directory: &Path, head: &str, subdir: Option<&str>, name: &str, found: &mut Findings) {
+    let (scratch, package) = match copied(top, head, subdir, name) {
+        Ok(copied) => copied,
+        Err(why) => return found.refuse(format!("making a copy of the commit to check: {why:#}")),
+    };
+    println!(
+        "  checking a copy of {}, which is what a dependent gets: {}",
+        &head[..12.min(head.len())],
+        package.display()
+    );
+    let before = found.refused.len();
+    let here = [package.clone()];
+    let checked = super::check_one(&here);
+    let compiles = matches!(checked, Ok(true));
     let steps: [(&str, Result<bool>); 4] = [
-        ("khora check", super::check_one(&here)),
+        ("khora check", checked),
         ("khora fmt --check", super::fmt(&here, true, None)),
-        ("khora test", super::test(directory, None, false, TestFormat::Human)),
-        ("documentation", documents(directory)),
+        ("khora test", super::test_inside(&package)),
+        ("documentation", documents(&package)),
     ];
     for (step, outcome) in steps {
         match outcome {
@@ -495,11 +690,85 @@ fn checks(directory: &Path, found: &mut Findings) {
             Err(why) => found.refuse(format!("`{step}` failed: {why:#}")),
         }
     }
+    match khora_pkg::unimportable(&package, name) {
+        Ok(problems) => problems.into_iter().for_each(|why| found.refuse(why)),
+        Err(why) => found.refuse(format!("reading the modules it offers: {why:#}")),
+    }
+    // A package that does not compile says the same again as a dependency.
+    if compiles {
+        match depended_on(&scratch.0, &package, name) {
+            Ok(true) => println!("  ok: a program that depends on it"),
+            Ok(false) => found.refuse(
+                "a program that depends on this release does not compile (the errors are above), though the \
+                 package itself does. It has the package's modules without the programs in `src/bin`, and the \
+                 lowest versions of the dependencies that the manifest allows, not the ones in khora.lock"
+                    .to_string(),
+            ),
+            Err(why) => found.refuse(format!("a program that depends on this release cannot be made: {why:#}")),
+        }
+    }
+    ignored(directory, found.refused.len() > before, found);
+}
+
+/// `head` in a new temporary directory, and where the package is in it.
+fn copied(top: &Path, head: &str, subdir: Option<&str>, name: &str) -> Result<(Scratch, PathBuf)> {
+    let scratch = Scratch::new("publish")?;
+    // Canonical, since the tests are run from inside it by an absolute path.
+    let root = scratch.0.canonicalize().context("finding the temporary directory")?.join("release");
+    std::fs::create_dir(&root)?;
+    khora_pkg::export(name, top, head, &root)?;
+    let package = subdir.map_or(root.clone(), |inner| root.join(inner));
+    if !package.join("khora.toml").is_file() {
+        bail!("there is no `khora.toml` for the package at {head}");
+    }
+    Ok((scratch, package))
+}
+
+/// Checks a program in `scratch` whose only dependency is the copy of the
+/// package, so that what compiles is what a dependent compiles: resolved with
+/// no lockfile, since theirs will not be this one, and without the package's
+/// own programs.
+fn depended_on(scratch: &Path, package: &Path, name: &str) -> Result<bool> {
+    let program = scratch.join("dependent");
+    std::fs::create_dir_all(program.join("src"))?;
+    // A JSON string is a TOML one.
+    let path = serde_json::to_string(&package.display().to_string())?;
+    let manifest = program.join("khora.toml");
+    std::fs::write(
+        &manifest,
+        format!("[package]\nname = \"publish_dependent\"\nversion = \"0.0.0\"\n\n[dependencies]\n{name} = {{ path = {path} }}\n"),
+    )?;
+    std::fs::write(program.join("src/main.kh"), "module publish_dependent::main;\n\npub fn main() -> Int {\n  0\n}\n")?;
+    // Locked here, whatever `KHORA_LOCKED` says of the project's own.
+    let resolution = khora_pkg::resolve(&manifest, &khora_pkg::Store::open()?, false)?;
+    khora_pkg::reach::settle(&resolution, khora_pkg::reach::Approval::Build { locked: false })?;
+    super::check_one(&[program])
+}
+
+/// Names the source files git ignores, which are here and not in the
+/// release: as a problem when something `failed`, since a missing module is
+/// all the compiler can say, and as a warning otherwise.
+fn ignored(directory: &Path, failed: bool, found: &mut Findings) {
+    let args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "."];
+    let Ok(listing) = git(directory, &args) else { return };
+    let files: Vec<&str> = listing.split('\0').collect();
+    let sources = khora_pkg::offered_files(&files);
+    if sources.is_empty() {
+        return;
+    }
+    let why = format!("git ignores {}, so the release does not have it", sources.join(", "));
+    if failed {
+        found.refuse(format!("{why}. Commit it if the package needs it"));
+    } else {
+        println!("  warning: {why}");
+    }
 }
 
 /// Whether every source file reads as `khora doc` needs it to.
 fn documents(directory: &Path) -> Result<bool> {
-    let source = directory.join("src");
+    // `src` is a habit and not a rule: `lib.kh` beside the manifest is a
+    // package too.
+    let source = Some(directory.join("src")).filter(|src| src.is_dir()).unwrap_or(directory.to_path_buf());
     let files = super::documentable(std::slice::from_ref(&source))?;
     for file in files {
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -548,6 +817,9 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// A directory under the system's temporary directory, removed when dropped.
+///
+/// **For its owner alone**: it holds a checkout, the repository may be a
+/// private one, and `/tmp` is everybody's.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -555,7 +827,14 @@ impl Scratch {
         let base = std::env::temp_dir();
         for attempt in 0..1000 {
             let candidate = base.join(format!("khora-{label}-{}-{attempt}", std::process::id()));
-            if std::fs::create_dir(&candidate).is_ok() {
+            let directory = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let directory = {
+                let mut directory = directory;
+                std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+                directory
+            };
+            if directory.create(&candidate).is_ok() {
                 return Ok(Scratch(candidate));
             }
         }
@@ -584,6 +863,15 @@ mod tests {
         assert_eq!(next(&v("1.2.3"), Bump::Major), v("2.0.0"));
         assert_eq!(next(&v("0.4.2"), Bump::Minor), v("0.5.0"));
         assert_eq!(next(&v("1.3.0-rc.1"), Bump::Major), v("1.3.0"), "a candidate's own release");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_read_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("publish-test").expect("a directory");
+        let mode = std::fs::metadata(&scratch.0).expect("its metadata").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
     #[test]
