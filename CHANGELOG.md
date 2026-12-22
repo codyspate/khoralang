@@ -103,6 +103,10 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
 - `khora sbom` gives a dependency taken by `version` that version, where it
   gave the commit id; the commit is in the `purl`, as `vcs_url`, with the
   package's directory when it is not the whole repository.
+- `khora build` refuses a program with an undecided type in a function nothing
+  calls, such as `let xs = []; List::length(xs)`. It compiled only what `main`
+  reaches and so passed over it. Annotate the binding the error names (see
+  Fixed).
 
 ### Fixed
 
@@ -299,6 +303,29 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
 - On a release candidate, `khora install <name>` says that the package release
   it took may have been made for the stable version before, and gives the
   `--rev` command for a package from Khora's own repository.
+- `khora check` passed a program that left a type undecided where a build needs
+  it, and `khora build` refused it inside `std`: `let xs = [];` followed by
+  `List::length(xs)` was "the type of `_h` is not determined", about a local of
+  `List::length`'s. Both refuse it at the program's own line and give the
+  annotation to write, `let xs: List<TheType> = ..`. An undecided type nothing
+  needs, such as the error type of a `Result::Ok(3)` that is only matched, is
+  still accepted.
+- An error that only code generation finds was shown in whichever source file
+  sorted first, usually `std/clock_native.kh`, on a line with nothing to do with
+  it. `khora build`, `khora test` and `khora bench` show it in the file it is in.
+- `pub const LIMIT: Int = 7;` could not be used from another module: "nothing
+  worked out its type". A constant with its type written on it can be, a record,
+  a list and a function included, and its value may use what is private to its
+  own module. One with no type is still refused there, and the message says to
+  write it. One whose value can raise or needs a capability is refused there too.
+- A missing `;` was reported as "this `{` is never closed", about a brace that
+  is, and "expected a declaration" about the next line. It is "expected `;`",
+  after the statement that lacks it. A `let`, `import` or other declaration
+  without its `;` is reported at its own end rather than at the start of the
+  next line. A missing `}` before a `test`, `bench`, `row` or `context` is that
+  one error, without "expected a declaration" after it.
+- The message for a call whose type nothing decides named `Map::new` as
+  `#Map::new`, in the line it said to write.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

@@ -287,12 +287,70 @@ impl Instances {
 }
 
 /// Everything one compilation needs to know about a file while walking it.
-struct Unit<'a> {
+pub(crate) struct Unit<'a> {
     module: ModulePath,
-    file: SourceFile,
-    types: &'a TypeMap,
-    checked: &'a crate::Checked,
+    pub(crate) file: SourceFile,
+    pub(crate) types: &'a TypeMap,
+    pub(crate) checked: &'a crate::Checked,
     scope: &'a khora_hir::FileScope,
+}
+
+/// One [`Unit`] per file, in the order given.
+pub(crate) fn units<'a>(db: &'a dyn Db, files: &[SourceFile]) -> Vec<Unit<'a>> {
+    files
+        .iter()
+        .map(|f| Unit {
+            module: khora_hir::item_map(db, *f)
+                .module
+                .clone()
+                .unwrap_or_else(|| ModulePath::new(Vec::new())),
+            file: *f,
+            types: crate::type_map(db, *f),
+            checked: crate::checked(db, *f),
+            scope: khora_hir::file_scope(db, *f),
+        })
+        .collect()
+}
+
+/// Every trait and impl in the program, for choosing the impl a call runs.
+pub(crate) fn whole_traits(units: &[Unit<'_>]) -> Traits {
+    let mut whole = Traits::default();
+    for unit in units {
+        for (name, def) in &unit.types.traits.traits {
+            whole.traits.entry(name.clone()).or_insert_with(|| def.clone());
+        }
+        whole.impls.extend(unit.types.traits.impls.iter().cloned());
+        whole.inherent.extend(unit.types.traits.inherent.iter().cloned());
+    }
+    whole
+}
+
+/// The body a mention of `callee` in the unit at `from` runs, by unit and
+/// name, with the type arguments it gets; `None` when nothing in Khora
+/// defines it.
+///
+/// The choice [`walk`] makes, asked of a body before it is specialized: an
+/// argument may still be one of that body's own parameters. A trait method on
+/// such a parameter has no impl to choose yet, and is answered with the
+/// trait's default body or not at all.
+pub(crate) fn callee_of(
+    units: &[Unit<'_>],
+    whole: &Traits,
+    from: usize,
+    callee: &str,
+    args: &[Type],
+    home: Option<&ModulePath>,
+) -> Option<((usize, String), Vec<Type>)> {
+    let mention = Instance {
+        module: units[from].module.clone(),
+        function: callee.to_string(),
+        args: args.to_vec(),
+    };
+    let (name, args, wrote_it) = match select_impl_in(whole, units[from].types, &mention) {
+        Some(chosen) => (chosen.function, chosen.args, Some(chosen.module)),
+        None => (mention.function, mention.args, home.cloned()),
+    };
+    Some((defining_in(units, from, &name, wrote_it.as_ref())?, args))
 }
 
 impl Unit<'_> {
@@ -399,6 +457,17 @@ pub fn reached_instances_from(
     walk(db, root.files(db), roots, own)
 }
 
+/// Whether the body `name` in `file` is a `main` a program can start at.
+///
+/// **Not by name alone, because a constant has a body too**: `pub const main:
+/// Int = 3;` compiled into a program that exits with 3.
+pub fn is_main(db: &dyn Db, file: SourceFile, name: &str) -> bool {
+    name == "main"
+        && khora_hir::item_map(db, file)
+            .item(name)
+            .is_some_and(|item| item.kind == khora_hir::ItemKind::Function)
+}
+
 /// Whether the concrete function `name`, a body in `unit`, starts a walk.
 fn is_root(db: &dyn Db, unit: &Unit<'_>, name: &str, roots: Roots, own: Option<&[SourceFile]>) -> bool {
     // Published, in every build: see `Roots`. An `extern fn` without a body is
@@ -418,7 +487,7 @@ fn is_root(db: &dyn Db, unit: &Unit<'_>, name: &str, roots: Roots, own: Option<&
         Roots::Every => true,
         // Every `main`, not the first: two of them is an error the backend
         // reports, and it can only see the second if it was emitted.
-        Roots::Main => name == "main",
+        Roots::Main => is_main(db, unit.file, name),
         Roots::Tests => block(khora_hir::TestKind::Test),
         Roots::Benches => block(khora_hir::TestKind::Bench),
         Roots::Library => false,
@@ -426,19 +495,7 @@ fn is_root(db: &dyn Db, unit: &Unit<'_>, name: &str, roots: Roots, own: Option<&
 }
 
 fn walk(db: &dyn Db, files: &[SourceFile], roots: Roots, own: Option<&[SourceFile]>) -> Instances {
-    let units: Vec<Unit<'_>> = files
-        .iter()
-        .map(|f| Unit {
-            module: khora_hir::item_map(db, *f)
-                .module
-                .clone()
-                .unwrap_or_else(|| ModulePath::new(Vec::new())),
-            file: *f,
-            types: crate::type_map(db, *f),
-            checked: crate::checked(db, *f),
-            scope: khora_hir::file_scope(db, *f),
-        })
-        .collect();
+    let units = units(db, files);
 
     // **Which impl a call resolves to is a whole-program question.** A generic
     // is compiled once per type it is used at, and that type's impls are often
@@ -449,14 +506,7 @@ fn walk(db: &dyn Db, files: &[SourceFile], roots: Roots, own: Option<&[SourceFil
     // Merged rather than searched unit by unit, because a trait's declaration
     // and its impls are routinely in different files and `select_impl` needs
     // both at once.
-    let mut whole = Traits::default();
-    for unit in &units {
-        for (name, def) in &unit.types.traits.traits {
-            whole.traits.entry(name.clone()).or_insert_with(|| def.clone());
-        }
-        whole.impls.extend(unit.types.traits.impls.iter().cloned());
-        whole.inherent.extend(unit.types.traits.inherent.iter().cloned());
-    }
+    let whole = whole_traits(&units);
     // **Once per walk, not once per instance.** `whole` does not change while
     // the walk runs, and rebuilding the bindings for each of a program's
     // seven hundred instances cloned every impl's associated types seven
@@ -598,11 +648,7 @@ fn walk(db: &dyn Db, files: &[SourceFile], roots: Roots, own: Option<&[SourceFil
         }
 
         out.home.insert(owner, unit.file);
-        if let Some(hir) = khora_hir::body::bodies(db, unit.file)
-            .iter()
-            .find(|(n, _)| n == &instance.function)
-            .map(|(_, b)| b)
-        {
+        if let Some(hir) = khora_hir::body::emitted_body(db, unit.file, &instance.function) {
             errors_of(hir, &specialized, &mut raised);
         }
         out.instances.push((instance, specialized));
@@ -864,20 +910,7 @@ pub struct HandoffReach {
 /// only wraps it in more type structure.
 #[salsa::tracked(returns(ref))]
 pub fn handoff_reach(db: &dyn Db, root: SourceRoot) -> HandoffReach {
-    let units: Vec<Unit<'_>> = root
-        .files(db)
-        .iter()
-        .map(|f| Unit {
-            module: khora_hir::item_map(db, *f)
-                .module
-                .clone()
-                .unwrap_or_else(|| ModulePath::new(Vec::new())),
-            file: *f,
-            types: crate::type_map(db, *f),
-            checked: crate::checked(db, *f),
-            scope: khora_hir::file_scope(db, *f),
-        })
-        .collect();
+    let units = units(db, root.files(db));
 
     // Every generic body, by (unit, name), with its parameters and flags.
     let mut flags: HashMap<(usize, String), Vec<bool>> = HashMap::new();
@@ -1104,20 +1137,7 @@ const MAX_LEND_DEPTH: usize = 16;
 /// A call through a trait method is not followed.
 #[salsa::tracked(returns(ref))]
 pub fn lend_reach(db: &dyn Db, root: SourceRoot) -> LendReach {
-    let units: Vec<Unit<'_>> = root
-        .files(db)
-        .iter()
-        .map(|f| Unit {
-            module: khora_hir::item_map(db, *f)
-                .module
-                .clone()
-                .unwrap_or_else(|| ModulePath::new(Vec::new())),
-            file: *f,
-            types: crate::type_map(db, *f),
-            checked: crate::checked(db, *f),
-            scope: khora_hir::file_scope(db, *f),
-        })
-        .collect();
+    let units = units(db, root.files(db));
 
     // Where a lend is, and the element it lends there.
     type Origin = (usize, String, khora_hir::body::ExprId);

@@ -983,6 +983,7 @@ fn covers(declared: &[String], written: &[&str]) -> bool {
 // Checker` was 2,350 — a new reader looking for where a call's arguments are
 // checked had no way to find it but to read the file. Roadmap 9.6.3.
 mod check;
+mod constants;
 mod exports;
 mod forging;
 mod imports;
@@ -995,6 +996,7 @@ mod preview;
 mod queries;
 mod standard_library;
 mod syntax;
+mod undetermined;
 mod unresolved;
 
 pub use foreign::{can_raise, foreign_obstacle, foreign_signature_obstacle};

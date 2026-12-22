@@ -400,6 +400,9 @@ impl<'a> Ctx<'a> {
             || self.is_own_lambda(only)
             || self.is_enclosing_lambda(only)
             || self.constants.iter().any(|(name, _)| name == only)
+            // A constant has fields and methods, wherever it is declared; a
+            // function, which is what else a file imports, has neither.
+            || self.is_imported_const(only)
             // A name a failed import asked for is that import's, not a
             // capability this closure needs: inventing one made the checker
             // say it could not find it, after the import had. `lower_expr`
@@ -411,6 +414,15 @@ impl<'a> Ctx<'a> {
         }
 
         self.invented_capability(only, range)
+    }
+
+    /// Whether `name` is a constant this file imported.
+    fn is_imported_const(&self, name: &str) -> bool {
+        self.map.item(name).is_none()
+            && matches!(
+                self.scope.get(name),
+                Some(crate::Resolution::Item { kind: crate::ItemKind::Const, .. })
+            )
     }
 
     /// The local standing for a capability this lambda takes as evidence.
@@ -588,7 +600,16 @@ impl<'a> Ctx<'a> {
                 );
             }
             if let Some(resolution) = self.scope.get(only) {
-                return self.add_expr(Expr::Path(resolution.clone()), range);
+                let named = self.add_expr(Expr::Path(resolution.clone()), range);
+                // **Another module's constant is called, not inlined.** Its
+                // initializer's names are the other file's, and this one has
+                // no way to read them. It costs a call per mention, where a
+                // mention in the constant's own file costs a copy; both make
+                // the value afresh each time. See `const_bodies`.
+                if self.is_imported_const(only) {
+                    return self.add_call(Expr::Call { callee: named, args: Vec::new() }, range);
+                }
+                return named;
             }
             if self.scope.is_poisoned(only) {
                 return self.add_expr(Expr::Unresolved(only.clone()), range);

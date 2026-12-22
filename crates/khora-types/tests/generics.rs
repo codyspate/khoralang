@@ -156,6 +156,19 @@ fn an_undetermined_type_parameter_is_refused_where_it_is_written() {
     );
 }
 
+/// **The line it says to write is one that can be written.** An inherent
+/// function is filed under `#Map::new`, and the message offered
+/// ``let value: TheType = #Map::new(..)``.
+#[test]
+fn an_undetermined_call_is_named_as_it_is_written() {
+    let source = "module m;\n\
+         pub trait Bound { fn how(self) -> Int; }\n\
+         pub type Map<A> = | Empty | One(value: A);\n\
+         impl<A: Bound> Map<A> { pub fn new() -> Map<A> { Map::Empty } }\n\
+         pub fn main() -> Int { let value = Map::new(); 0 }\n";
+    assert_reports(source, "`let value: TheType = Map::new(..)`");
+}
+
 /// **A parameter with no bound is not the same question.** An unconstrained
 /// row is the empty row and nothing dispatches on it, which is why
 /// `Router::bound<'ef>` -- a row declared and never mentioned again -- is

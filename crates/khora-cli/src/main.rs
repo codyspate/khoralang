@@ -2402,7 +2402,7 @@ fn bench_one(path: &Path, filter: Option<&str>, no_cache: bool) -> Result<bool> 
 /// inline form is unreadable.
 #[cfg(feature = "llvm")]
 type CompileHarness =
-    fn(&dyn khora_db::Db, SourceRoot, &Path, &[SourceFile]) -> Result<(), Vec<khora_hir::HirError>>;
+    fn(&dyn khora_db::Db, SourceRoot, &Path, &[SourceFile]) -> Result<(), Vec<khora_codegen_llvm::BuildError>>;
 
 /// Builds a harness executable and runs it.
 ///
@@ -2578,7 +2578,7 @@ fn build_harness(
     let (slot, reused) = cache_lookup(&wanted, &target, no_cache);
     if !reused {
         if let Err(errors) = compile(&db as &dyn khora_db::Db, root, &target, &own) {
-            report_build_errors(&db, &inputs, &errors);
+            report_build_errors(&inputs, &errors);
             return Ok(None);
         }
         cache_record(&slot, &target, None);
@@ -2896,7 +2896,7 @@ fn build_one(
             Ok(true)
         }
         Err(errors) => {
-            report_build_errors(&db, &inputs, &errors);
+            report_build_errors(&inputs, &errors);
             Ok(false)
         }
     }
@@ -3725,79 +3725,37 @@ fn load(path: &Path) -> Result<Loaded> {
     Ok((db, inputs, root, natives))
 }
 
-/// Reports what the backend refused.
+/// Prints what stopped a build, each error in the file it is in.
 ///
-/// A span is only meaningful against the file it came from, and these errors
-/// do not carry one — so the first source is used and the count is printed
-/// either way.
+/// **What this prevents: a caret under a line that has nothing to do with
+/// the error.** Every error was once drawn in `inputs[0]`, which for a
+/// package is a `std` file: `khora test` pointed at line 155 of a 154-line
+/// file. An error the front end found was then given its own file by asking
+/// each file for its diagnostics again, and one only code generation finds
+/// still was not. Both kinds now say which file they are in.
+///
+/// An error with no file -- "this package has no `main` function", the
+/// linker -- is printed with no place at all, because a wrong one is worse.
 #[cfg(feature = "llvm")]
-/// Prints what stopped a build, against the file each error is actually in.
-///
-/// **It used to print all of them against `inputs[0]`.** A `HirError` carries
-/// a `TextRange` and no file, so every error a build reported was rendered at
-/// its own byte offsets *in whichever file happened to be first* — which for a
-/// package of any size is a different file, with different text at those
-/// offsets, and the caret under a line that has nothing to do with it. One
-/// report of this had `khora test` pointing at line 155 of a 154-line file, at
-/// doc comments in a module the error was not in.
-///
-/// `khora check` has always been right, because it asks each file for its own
-/// diagnostics and prints them there. This now does the same, which is also
-/// why it takes the database: re-deriving is exact rather than approximate.
-/// The compiler returns early with precisely the union of the per-file
-/// diagnostics when any exist, so nothing is lost and nothing is invented.
-///
-/// The fallback is for the errors that belong to no file — "this program has
-/// no `main` function", a module the backend could not lower — which arise
-/// only once the per-file set has come back empty.
 fn report_build_errors(
-    db: &KhoraDatabase,
     inputs: &[(PathBuf, String, SourceFile)],
-    errors: &[khora_hir::HirError],
+    errors: &[khora_codegen_llvm::BuildError],
 ) {
-    let mut shown = 0usize;
     for (path, text, file) in inputs {
-        let mine = khora_types::diagnostics(db, *file);
-        if mine.is_empty() {
-            continue;
-        }
-        eprintln!("{}", render_hir_errors(path, text, mine));
-        eprintln!();
-        shown += mine.len();
-    }
-
-    if shown == 0 {
-        // **An error with no location must not borrow somebody else's.**
-        //
-        // This rendered every backend error against `inputs[0]`, which is
-        // whatever file sorts first -- `std/clock_native.kh`. So the whole
-        // entry-point family, which reports at `TextRange::empty(0)` because
-        // a `Signature` carries no span, arrived as
-        //
-        //     error: `main` cannot take parameters yet ...
-        //      --> /.../std/clock_native.kh:1:1
-        //       |
-        //     1 | module std::clock;
-        //
-        // pointing at a standard-library file the author never opened and
-        // quoting a line with nothing to do with the problem. A message with
-        // no span is not improved by being given a wrong one. Roadmap 16.5.
-        let (located, adrift): (Vec<_>, Vec<_>) = errors
+        let mine: Vec<khora_hir::HirError> = errors
             .iter()
-            .cloned()
-            .partition(|e| !(e.range.is_empty() && usize::from(e.range.start()) == 0));
-        if !located.is_empty() {
-            let (path, text, _) = &inputs[0];
-            eprintln!("{}", render_hir_errors(path, text, &located));
-            eprintln!();
+            .filter(|e| e.file == Some(*file))
+            .map(|e| khora_hir::HirError { message: e.message.clone(), range: e.range })
+            .collect();
+        if !mine.is_empty() {
+            eprintln!("{}\n", render_hir_errors(path, text, &mine));
         }
-        for error in &adrift {
-            eprintln!("error: {}", error.message);
-            eprintln!();
-        }
-        shown = errors.len();
     }
-    eprintln!("{shown} error(s)");
+    let known = |file: &SourceFile| inputs.iter().any(|(_, _, input)| input == file);
+    for error in errors.iter().filter(|e| !e.file.as_ref().is_some_and(known)) {
+        eprintln!("error: {}\n", error.message);
+    }
+    eprintln!("{} error(s)", errors.len());
 }
 
 #[cfg(not(feature = "llvm"))]

@@ -930,6 +930,28 @@ pub fn bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
     out
 }
 
+/// Every body in `file` that code generation compiles under a name of its
+/// own: its functions, methods, tests and benches, and each constant another
+/// module may use ([`crate::is_importable_const`]).
+///
+/// **[`bodies`] is the functions alone**, which is what an editor and the
+/// lints ask about. Anything deciding what a build does wants this one: with
+/// [`bodies`], a constant reached from another module has a call to it and
+/// nothing behind the call.
+pub fn emitted_bodies(db: &dyn Db, file: SourceFile) -> impl Iterator<Item = &(String, Body)> {
+    let exported = |(_, body): &&(String, Body)| {
+        let root = body.root.map(|root| body.expr(root));
+        // The tail is what `const_bodies` gives an importable one.
+        matches!(root, Some(Expr::Block { tail: Some(_), .. }))
+    };
+    bodies(db, file).iter().chain(const_bodies(db, file).iter().filter(exported))
+}
+
+/// The one of [`emitted_bodies`] compiled under `name`.
+pub fn emitted_body<'a>(db: &'a dyn Db, file: SourceFile, name: &str) -> Option<&'a Body> {
+    emitted_bodies(db, file).find(|(n, _)| n == name).map(|(_, body)| body)
+}
+
 /// The `const` declarations of a file, by name, in declaration order.
 fn file_constants(parse: &khora_syntax::Parse) -> Vec<(String, ast::ConstDecl)> {
     parse
@@ -963,8 +985,14 @@ fn file_constants(parse: &khora_syntax::Parse) -> Vec<(String, ast::ConstDecl)> 
 ///
 /// Each body is `{ let _: <annotation> = <initializer>; }`, so the
 /// annotation, when there is one, is checked against the initializer the way
-/// a `let`'s is. Nothing past the checker reads these: a constant has no
-/// symbol, and code generation still compiles each mention.
+/// a `let`'s is. Within the file, nothing past the checker reads these: code
+/// generation compiles each mention.
+///
+/// **One another module may use ends in the value it made**, `{ let LIMIT:
+/// Int = 7; LIMIT }`, and is compiled as a function of no arguments that a
+/// mention in the other module calls ([`Ctx::lower_segments`]). It is not
+/// inlined there, because its initializer's names mean what they mean here:
+/// a private function, or an import the other file does not have.
 ///
 /// **What it costs:** one lowering and one inference per constant per file,
 /// on top of one per mention. Not cached separately from the file's syntax.
@@ -1012,10 +1040,15 @@ pub fn const_bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
             };
             let init = ctx.lower_expr(&initializer);
             let range = decl.syntax().text_range();
-            let pat = ctx.add_pat(Pat::Wildcard, range);
+            let (pat, tail) = if crate::is_importable_const(decl) {
+                let made = ctx.declare(name.clone(), false, range);
+                (ctx.add_pat(Pat::Bind(made), range), Some(ctx.add_expr(Expr::Local(made), range)))
+            } else {
+                (ctx.add_pat(Pat::Wildcard, range), None)
+            };
             let ty = decl.ty().as_ref().map(TypeRef::of_syntax);
             let stmts = vec![Stmt::Let { pat, ty, init: Some(init) }];
-            ctx.body.root = Some(ctx.add_expr(Expr::Block { stmts, tail: None }, range));
+            ctx.body.root = Some(ctx.add_expr(Expr::Block { stmts, tail }, range));
             Some((name.clone(), ctx.body))
         })
         .collect()

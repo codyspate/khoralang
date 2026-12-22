@@ -156,6 +156,7 @@ pub(crate) fn plain_counts_forced() -> bool {
 pub use backend::{
     compile, compile_benches, compile_benches_of, compile_library, compile_library_with,
     compile_tests, compile_tests_of, compile_with, link_everything, verify_for_target,
+    BuildError,
 };
 pub use toolchain::Profile;
 pub use toolchain::{set_natives, Natives};

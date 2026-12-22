@@ -978,13 +978,12 @@ fn a_foreign_function_may_diverge() {
     );
 }
 
-/// **An imported `const` has no type, and the message used to blame the
-/// compiler.**
+/// **An imported `const` with no annotation has no type, and the message used
+/// to blame the compiler.**
 ///
-/// A constant's type comes from inferring over its initializer, and the type
-/// map that carries a module's exports is built from syntax before anything is
-/// inferred — so nothing records what an exported `const` is. What came back
-/// was the catch-all:
+/// The type map that carries a module's exports is built from syntax, before
+/// anything is inferred, so a constant's type travels only if it is written.
+/// What came back was the catch-all:
 ///
 /// ```text
 /// the type of this expression was never worked out, and nothing else was
@@ -992,11 +991,10 @@ fn a_foreign_function_may_diverge() {
 /// compiler worth reporting
 /// ```
 ///
-/// which for this case is both true and useless. It *is* a gap, it is a known
-/// one, and sending somebody to write it up costs them an hour and tells
-/// nobody anything. The cookbook shows `const fixed_clock = handler for Clock`
-/// as the way to write a test double, so this is met by people following the
-/// documentation.
+/// which sends somebody to write up a report where a word would do. The
+/// cookbook shows `const fixed_clock = handler for Clock` as the way to write a
+/// test double, so this is met by people following the documentation.
+/// `imported_consts.rs` has the annotated case.
 #[test]
 fn an_imported_const_says_why_it_has_no_type() {
     let db = KhoraDatabase::new();
@@ -1019,9 +1017,8 @@ fn an_imported_const_says_why_it_has_no_type() {
         "the message should name the constant: {found:?}"
     );
     assert!(
-        found.iter().any(|e| e.contains("does not")
-            || e.contains("nothing records what an exported one is")),
-        "and say why: {found:?}"
+        found.iter().any(|e| e.contains("`pub const answer: TheType = ..`")),
+        "and say what to write: {found:?}"
     );
     assert!(
         !found.iter().any(|e| e.contains("gap in the compiler")),
