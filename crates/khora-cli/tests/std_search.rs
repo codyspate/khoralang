@@ -115,3 +115,29 @@ fn nothing_private_is_offered() {
         "`allow_read` is a private helper in `std::fs`: {said}"
     );
 }
+
+/// **`with` and `raises` are what a Khora signature is for.** The declaration
+/// was cut at its first `{`, which for much of `std` opens the `with` row and
+/// not the body, so `retry` ended at a bare `with`.
+#[test]
+fn a_signature_keeps_what_it_needs_and_how_it_fails() {
+    let (ok, said) = search(&["retry", "--limit", "40"]);
+    assert!(ok, "{said}");
+    let retry = said.split("--- std::resilience::retry (").nth(1).expect("`retry` is listed");
+    let retry = retry.split("\n--- ").next().expect("its entry");
+    assert!(retry.contains("clock: Clock, random: Random }"), "the row: {retry}");
+    assert!(retry.trim_end().ends_with("raises 'er"), "and the failure, and nothing of the body: {retry}");
+}
+
+/// A method with no `pub` is as private as a function with none: `tail_byte`
+/// is `String`'s own helper. One a trait gives has no `pub` to write and is
+/// callable, so it stays.
+#[test]
+fn a_private_method_is_not_offered() {
+    let (ok, said) = search(&["tail_byte", "--limit", "50"]);
+    assert!(ok, "{said}");
+    assert!(!said.contains("::tail_byte"), "{said}");
+    let (ok, said) = search(&["Int::show", "--limit", "50"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Int::show (method, from Show)"), "{said}");
+}

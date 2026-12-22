@@ -143,6 +143,11 @@ and writes a page per module into `docs/api` beside the `khora.toml`. Name
 sources or a destination when you want different ones, as in
 `khora doc src --out reference`.
 
+A page's path is its module's without the package's name: `app::util` is
+`util.md`. Documenting several packages into one directory keeps the name, so
+`one::util` and `two::util` are `one/util.md` and `two/util.md`. Where two
+pages would differ only in case, the second is numbered, as in `util-2.md`.
+
 It keeps a `.khora-doc` record beside the pages listing the ones it generated.
 That is what lets a later run delete the page of a module you removed without
 touching anything it did not write, so a hand-written file in the same

@@ -31,6 +31,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::requirement::Bound;
 use khora_manifest::{address, Manifest, Requirement, Version};
 
 use crate::hash::ContentHash;
@@ -48,6 +49,10 @@ pub struct Installed {
     pub revision: String,
     /// The `version = ".."` requirement written, if one was.
     pub requirement: Option<String>,
+    /// The release that requirement selects on its own, which is what a
+    /// caller reporting `version` has to resolve to: see
+    /// [`crate::resolve_at`]. `None` for a `rev`.
+    pub selected: Option<Version>,
     /// What the manifest edit came to.
     pub outcome: Outcome,
 }
@@ -126,22 +131,22 @@ pub fn install(
     // Parsed only to fail early on a manifest this cannot safely edit.
     Manifest::load(manifest_path).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let (revision, pin) = match asked {
-        Asked::Rev(rev) => (fetch::resolve_revision(url, rev)?, Pin::Rev(rev.to_string())),
+    let (revision, pin, selected) = match asked {
+        Asked::Rev(rev) => (fetch::resolve_revision(url, rev)?, Pin::Rev(rev.to_string()), None),
         Asked::Version(text) => {
             let requirement = Requirement::parse(text).map_err(|why| anyhow::anyhow!("{why}"))?;
             let tags = tags_of(url, subdir, store)?;
             let Some(tag) = versions::lowest_accepted(&tags, &requirement) else {
                 bail!("{}", no_release(url, subdir, &tags, Some(&requirement)));
             };
-            (tag.commit.clone(), Pin::Version(requirement.to_string()))
+            (tag.commit.clone(), Pin::Version(requirement.to_string()), Some(tag.version.clone()))
         }
         Asked::NewestRelease => {
             let tags = tags_of(url, subdir, store)?;
             let Some(tag) = tags.iter().rev().find(|t| t.version.pre.is_none()) else {
                 bail!("{}", no_release(url, subdir, &tags, None));
             };
-            (tag.commit.clone(), Pin::Version(tag.version.to_string()))
+            (tag.commit.clone(), Pin::Version(tag.version.to_string()), Some(tag.version.clone()))
         }
     };
     let offered = inspect(url, &revision, subdir, store)?;
@@ -167,7 +172,70 @@ pub fn install(
         Pin::Version(text) => Some(text),
         Pin::Rev(_) => None,
     };
-    Ok(Installed { name: offered.name, version: offered.version, revision, requirement, outcome })
+    Ok(Installed { name: offered.name, version: offered.version, revision, requirement, selected, outcome })
+}
+
+/// The manifests and the lockfile as they were before a command changed them.
+///
+/// **What this prevents: a failed `khora update` or `khora install` leaving a
+/// project that no longer builds.** The manifest has to be written before it
+/// can be resolved, since resolution reads it from the disk, and a conflict
+/// is only known afterward; the raised requirement stayed behind, and every
+/// build failed on it as the update had.
+///
+/// It holds the files in memory, so a process killed between the write and
+/// [`Before::put_back`] still leaves the change. Fetched packages stay in the
+/// store, where nothing refers to them.
+pub struct Before {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Before {
+    /// Reads what a change to the manifest at `manifest_path` could touch: it,
+    /// each member's for a workspace root, and the lockfile that governs it.
+    pub fn of(manifest_path: &Path) -> Result<Before> {
+        let manifests = manifests_of(manifest_path)?.into_iter().map(|(path, _)| path);
+        let mut files = Vec::new();
+        // The manifest named, again: a workspace root is not among the
+        // packages `manifests_of` lists.
+        for path in manifests.chain([manifest_path.to_path_buf(), crate::resolve::lock_path_for(manifest_path)]) {
+            let text = match std::fs::read(&path) {
+                Ok(text) => Some(text),
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
+                Err(why) => return Err(why).with_context(|| format!("reading {}", path.display())),
+            };
+            files.push((path, text));
+        }
+        Ok(Before { files })
+    }
+
+    /// Writes back each file that has changed since, removing one that was
+    /// not there, and answers whether any had. One that cannot be written
+    /// does not keep the others from being: the error is the first, after all
+    /// of them were tried.
+    pub fn put_back(&self) -> Result<bool> {
+        let mut changed = false;
+        let mut failed = None;
+        for (path, before) in &self.files {
+            if std::fs::read(path).ok() == *before {
+                continue;
+            }
+            changed = true;
+            let done = match before {
+                Some(text) => std::fs::write(path, text),
+                None => std::fs::remove_file(path),
+            };
+            if let Err(why) = done.with_context(|| format!("putting {} back as it was", path.display())) {
+                failed.get_or_insert(why);
+            }
+        }
+        failed.map_or(Ok(changed), Err)
+    }
+
+    /// Whether any of the files is different now.
+    pub fn changed(&self) -> bool {
+        self.files.iter().any(|(path, before)| std::fs::read(path).ok() != *before)
+    }
 }
 
 /// The refusal for a repository with no release a request can take.
@@ -416,6 +484,17 @@ pub struct OtherLine {
     pub suggested: String,
 }
 
+/// A release `khora update` did not take because the requirement is exact.
+#[derive(Debug, Clone)]
+pub struct Pinned {
+    /// The dependency.
+    pub name: String,
+    /// The requirement as written, `=0.1.0`.
+    pub written: String,
+    /// The newest release on its line.
+    pub newest: Version,
+}
+
 /// What `khora update` did to the manifests.
 #[derive(Debug, Clone, Default)]
 pub struct Updated {
@@ -425,11 +504,17 @@ pub struct Updated {
     pub newest_already: Vec<(String, Version)>,
     /// Newer releases on other lines, named and not taken.
     pub other_lines: Vec<OtherLine>,
+    /// Exact pins with a newer release, named and not raised.
+    pub pinned: Vec<Pinned>,
 }
 
 /// Raises the `version` requirements of the manifest at `manifest_path` (or
 /// of every member, for a workspace root) to the newest release on each
 /// requirement's own line: `names`, or every one when `names` is empty.
+///
+/// **An exact requirement, `=1.2.0`, is never raised**, named or not: it was
+/// written to stay on that release, and moving it is an edit of the manifest
+/// and not an update within it.
 ///
 /// **A name the manifests do not declare** but the lockfile holds at a
 /// version -- a dependency of a dependency -- gains a requirement in the
@@ -463,6 +548,9 @@ pub fn update(manifest_path: &Path, store: &Store, names: &[String]) -> Result<U
             let target = newest_on_line(&tags, &requirement);
             note_other_line(name, &tags, target.as_ref().unwrap_or(&requirement.minimum), &mut updated);
             match target {
+                Some(newest) if newest > requirement.minimum && requirement.bound == Bound::Exact => {
+                    updated.pinned.push(Pinned { name: name.clone(), written: written.to_string(), newest });
+                }
                 Some(newest) if newest > requirement.minimum => {
                     let raised = requirement.raised_to(&newest).to_string();
                     text = with_requirement(&text, name, &raised).ok_or_else(|| {
@@ -584,7 +672,27 @@ fn note_other_line(name: &str, tags: &[Tag], on: &Version, updated: &mut Updated
 
 #[cfg(test)]
 mod tests {
-    use super::{entry_line, with_entry, with_requirement, Outcome, Pin};
+    use super::{entry_line, with_entry, with_requirement, Before, Outcome, Pin};
+
+    /// A file that cannot be put back is an error, and not the end of it: the
+    /// lockfile after it in the list is still restored.
+    #[test]
+    fn one_file_that_cannot_be_put_back_does_not_stop_the_rest() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (manifest, lock) = (dir.path().join("khora.toml"), dir.path().join("khora.lock"));
+        std::fs::write(&manifest, "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").expect("writing");
+        std::fs::write(&lock, "before").expect("writing");
+        let before = Before::of(&manifest).expect("both read");
+        assert!(!before.changed());
+
+        std::fs::remove_file(&manifest).expect("removing");
+        std::fs::create_dir(&manifest).expect("a directory in its place");
+        std::fs::write(&lock, "after").expect("writing");
+        assert!(before.changed());
+        let why = before.put_back().expect_err("a directory cannot be written");
+        assert!(why.to_string().contains("khora.toml"), "{why}");
+        assert_eq!(std::fs::read_to_string(&lock).expect("reading"), "before");
+    }
 
     fn with_dependency(text: &str, name: &str, url: &str, rev: &str, subdir: Option<&str>) -> (String, Outcome) {
         with_entry(text, name, &entry_line(name, url, &Pin::Rev(rev.to_string()), subdir))

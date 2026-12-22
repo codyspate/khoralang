@@ -46,8 +46,9 @@ use crate::lock::{LockedPackage, Lockfile};
 ///
 /// `name` and `version` are the root package's, from its manifest — the
 /// component the bill of materials is *for*, as distinct from the components
-/// it lists.
-pub fn cyclonedx(lock: &Lockfile, name: &str, version: &str) -> String {
+/// it lists. `tool` is the version of the toolchain writing it, from the
+/// caller: this crate's own is `0.5.0` in a build released as `0.5.0-rc.2`.
+pub fn cyclonedx(lock: &Lockfile, name: &str, version: &str, tool: &str) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"bomFormat\": \"CycloneDX\",\n");
@@ -60,7 +61,7 @@ pub fn cyclonedx(lock: &Lockfile, name: &str, version: &str) -> String {
     out.push_str("      {\n");
     out.push_str("        \"vendor\": \"khora\",\n");
     out.push_str("        \"name\": \"khora\",\n");
-    let _ = writeln!(out, "        \"version\": {}", quote(env!("CARGO_PKG_VERSION")));
+    let _ = writeln!(out, "        \"version\": {}", quote(tool));
     out.push_str("      }\n");
     out.push_str("    ],\n");
     out.push_str("    \"component\": {\n");
@@ -124,12 +125,15 @@ fn component(out: &mut String, package: &LockedPackage) {
     let _ = writeln!(out, "      \"bom-ref\": {},", quote(&package.name));
     let _ = writeln!(out, "      \"name\": {},", quote(&package.name));
 
-    // **The revision is the version, for a git package.** A tag can be moved
-    // and a branch certainly does; the lockfile pins a full commit id for
-    // exactly that reason, and an SBOM naming anything softer would describe a
-    // build nobody can reproduce.
-    if let Some(revision) = &package.revision {
-        let _ = writeln!(out, "      \"version\": {},", quote(revision));
+    // **A release has its version, and a `rev` its commit.** A scanner
+    // matches advisories by comparing versions, and a commit id compares with
+    // nothing, so a released package given only that was one no advisory could
+    // match. The commit is not lost: a tag can be moved, and the purl says
+    // which commit this version was. A package taken by `rev` has no version
+    // that anybody released, and the commit is the honest answer.
+    let version = package.version.as_ref().or(package.revision.as_ref());
+    if let Some(version) = version {
+        let _ = writeln!(out, "      \"version\": {},", quote(version));
     }
 
     if let Some(checksum) = &package.checksum {
@@ -169,7 +173,14 @@ fn component(out: &mut String, package: &LockedPackage) {
         out.push_str("      ],\n");
     }
 
-    let _ = write!(out, "      \"purl\": {}", quote(&purl(&package.name, package.revision.as_deref())));
+    let mut purl = purl(&package.name, version.map(String::as_str));
+    if let (Some(_), Some(url), Some(revision)) = (&package.version, &package.url, &package.revision) {
+        // The form SPDX gives a download location, where a package that is
+        // not the whole repository is named by its directory after a `#`.
+        let inside = package.path.as_deref().map(|path| format!("#{path}")).unwrap_or_default();
+        purl.push_str(&format!("?vcs_url={}", encode(&format!("git+{url}@{revision}{inside}"))));
+    }
+    let _ = write!(out, "      \"purl\": {}", quote(&purl));
     out.push_str("\n    }");
 }
 
@@ -254,15 +265,16 @@ mod tests {
 
     #[test]
     fn an_empty_lockfile_is_still_a_document() {
-        let out = cyclonedx(&lock(Vec::new()), "app", "1.0.0");
+        let out = cyclonedx(&lock(Vec::new()), "app", "1.0.0", "0.5.0-rc.2");
         assert!(out.contains("\"bomFormat\": \"CycloneDX\""));
         assert!(out.contains("\"name\": \"app\""));
         assert!(out.contains("\"components\": [\n  ],"), "an empty list, not a broken one: {out}");
+        assert!(out.contains("\"version\": \"0.5.0-rc.2\""), "the candidate that wrote it: {out}");
     }
 
     #[test]
     fn a_package_carries_its_revision_and_its_checksum() {
-        let out = cyclonedx(&lock(vec![git("router", "abc123", &[])]), "app", "1.0.0");
+        let out = cyclonedx(&lock(vec![git("router", "abc123", &[])]), "app", "1.0.0", "0.5.0-rc.2");
         assert!(out.contains("\"version\": \"abc123\""), "the commit is the version: {out}");
         assert!(out.contains("\"alg\": \"SHA-256\""));
         assert!(out.contains("pkg:generic/router@abc123"));
@@ -278,6 +290,7 @@ mod tests {
             &lock(vec![git("zebra", "z", &[]), git("alpha", "a", &[])]),
             "app",
             "1.0.0",
+            "0.5.0-rc.2",
         );
         let alpha = out.find("\"alpha\"").expect("alpha is listed");
         let zebra = out.find("\"zebra\"").expect("zebra is listed");
@@ -290,6 +303,7 @@ mod tests {
             &lock(vec![git("router", "r", &["logging"]), git("logging", "l", &[])]),
             "app",
             "1.0.0",
+            "0.5.0-rc.2",
         );
         assert!(out.contains("\"ref\": \"app\""), "the root is a node: {out}");
         assert!(out.contains("\"ref\": \"router\""));
@@ -312,7 +326,7 @@ mod tests {
             dependencies: Vec::new(),
             reach: None,
         };
-        let out = cyclonedx(&lock(vec![package]), "app", "1.0.0");
+        let out = cyclonedx(&lock(vec![package]), "app", "1.0.0", "0.5.0-rc.2");
         assert!(out.contains("khora:unpinned"), "{out}");
         assert!(!out.contains("SHA-256"), "and no hash it does not have: {out}");
     }
@@ -321,8 +335,8 @@ mod tests {
     /// that is the whole point of there not being one.
     #[test]
     fn the_same_lockfile_renders_the_same_bytes() {
-        let one = cyclonedx(&lock(vec![git("router", "r", &[])]), "app", "1.0.0");
-        let two = cyclonedx(&lock(vec![git("router", "r", &[])]), "app", "1.0.0");
+        let one = cyclonedx(&lock(vec![git("router", "r", &[])]), "app", "1.0.0", "0.5.0-rc.2");
+        let two = cyclonedx(&lock(vec![git("router", "r", &[])]), "app", "1.0.0", "0.5.0-rc.2");
         assert_eq!(one, two);
         assert!(!one.contains("timestamp"), "no clock in a reproducible artifact: {one}");
     }
@@ -331,7 +345,7 @@ mod tests {
     fn a_name_that_would_break_the_json_is_escaped() {
         let mut package = git("odd", "r", &[]);
         package.name = "he said \"hi\"\\".to_string();
-        let out = cyclonedx(&lock(vec![package]), "app", "1.0.0");
+        let out = cyclonedx(&lock(vec![package]), "app", "1.0.0", "0.5.0-rc.2");
         assert!(out.contains(r#"he said \"hi\"\\"#), "{out}");
         // And the purl percent-encodes rather than escaping.
         assert!(out.contains("pkg:generic/he%20said%20%22hi%22%5C@r"), "{out}");
