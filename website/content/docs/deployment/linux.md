@@ -19,7 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh
 That downloads the release for this platform, checks it against the published
 `.sha256`, unpacks it into `~/.khora`, and appends a `PATH` line to whichever of
 `~/.profile`, `~/.bashrc` and `~/.zshrc` already exist. Nothing is compiled,
-nothing needs root, and `rm -rf ~/.khora` undoes it.
+nothing needs root. To undo it, `rm -rf ~/.khora` and delete that line, which is
+marked `# added by the Khora installer`.
 
 For a build machine, pin the version and leave the shell profiles alone. For a
 published candidate, substitute its full version (`0.5.0-rc.2`) in both this

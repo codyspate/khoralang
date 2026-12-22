@@ -151,6 +151,21 @@ pub struct Settled {
     pub recorded: Vec<Recorded>,
     /// Packages with no record that `--locked` kept from getting one.
     pub unrecorded: Vec<String>,
+    /// What the lockfile becomes in this toolchain's format, **not written**:
+    /// the caller writes it to [`Resolution::lock_path`] when its command
+    /// succeeds, and `recorded` is true from then on.
+    ///
+    /// What this prevents: a toolchain somebody is only trying locking the
+    /// one they had out of the project. An older toolchain refuses this
+    /// format, a first check with a newer one usually fails, and after it
+    /// moving the pin back was not enough to go back. Waiting costs nothing
+    /// that is held: every commit is pinned already, and until it is written
+    /// each run records the same thing again.
+    ///
+    /// `None` when there is nothing to say in the new format. Its number
+    /// protects `version` and `reach` from a toolchain that would drop them,
+    /// and a lockfile with neither has nothing to protect.
+    pub upgrade: Option<Lockfile>,
 }
 
 /// Compares each package's reach with `khora.lock`, records what `approval`
@@ -243,8 +258,10 @@ pub fn settle(resolution: &Resolution, approval: Approval<'_>) -> Result<Settled
                 });
                 entry.reach = Some(now);
             }
-            // `khora approve` of other packages leaves this one alone.
-            (false, false, _) if !matches!(approval, Approval::Build { .. }) => {}
+            // `khora approve` of other packages leaves this one alone, unless
+            // nothing is recorded yet: the record it is about to write would
+            // make this one's absence read as a record somebody deleted.
+            (false, false, _) if recorded_before && !matches!(approval, Approval::Build { .. }) => {}
             (false, false, None) if !recorded_before => {
                 settled.recorded.push(Recorded {
                     name: package.name.clone(),
@@ -288,6 +305,13 @@ pub fn settle(resolution: &Resolution, approval: Approval<'_>) -> Result<Settled
             }
         }
         bail!("{}", refusal(&grew, resolution));
+    }
+
+    if resolution.upgrade && matches!(approval, Approval::Build { .. }) {
+        lockfile.normalize();
+        let gains = lockfile.packages.iter().any(|p| p.version.is_some() || p.reach.is_some());
+        settled.upgrade = gains.then_some(lockfile);
+        return Ok(settled);
     }
 
     if lockfile != resolution.lockfile {

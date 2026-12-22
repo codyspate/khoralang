@@ -8,11 +8,17 @@
 # thing written outside that directory is a PATH line appended to whichever of
 # ~/.profile, ~/.bashrc and ~/.zshrc already exist.
 #
-# **Run this once.** After it, `khora` manages itself: `khora update` gets the
-# next release, `khora toolchain install` gets a particular one, and
+# **Run this once.** After it, `khora` manages itself: `khora toolchain update`
+# gets the next release, `khora toolchain install` gets a particular one, and
 # `khora toolchain default` chooses between them. There is no second program to
 # learn -- what this script exists for is the moment before there is a `khora`
 # at all.
+#
+# Running it again replaces the `khora` on the PATH, which nothing else does.
+# It replaces only what a release holds. Every installed toolchain, the package
+# store and the cache stay, and the version it replaces is kept as a toolchain,
+# because a project may be pinned to it. The default is cleared, so that
+# `khora --version` is what was just installed.
 #
 #     --pre                 the newest release, candidates included
 #     --version 0.2.0-rc.1  a particular release, latest or not
@@ -34,8 +40,8 @@
 #
 # **A script piped into a shell is a thing to read first**, and this one is
 # short on purpose. It fetches two files, verifies the second against the
-# first, and unpacks. No root, no package manager, and `rm -rf ~/.khora` undoes
-# it.
+# first, and unpacks. No root and no package manager. `rm -rf ~/.khora` and
+# deleting the PATH line, which carries a mark saying whose it is, undo it.
 set -eu
 
 # **Not `sed "$0"`, which is how this was written and why `--help` was broken.**
@@ -69,11 +75,20 @@ newest release that is not one -- so it never reaches a candidate, and --pre
 is how somebody volunteers to test. It means "candidates as well", not
 "candidates only".
 
-Nothing is compiled, nothing needs root, and `rm -rf ~/.khora` undoes it.
+Run again, it replaces the khora on the PATH and keeps every other installed
+toolchain, the version it replaces included.
+
+Nothing is compiled and nothing needs root. To uninstall, `rm -rf ~/.khora`
+and delete the PATH line marked "added by the Khora installer" from your shell
+profile.
 END
 }
 
 REPO="codyspate/khoralang"
+
+# With this set, `cd` looks for a relative directory somewhere else first, and
+# prints where it went.
+unset CDPATH
 
 # **The oldest glibc the published Linux build runs on.** Not a preference: a
 # glibc program carries the symbol versions of the machine that compiled it,
@@ -531,8 +546,28 @@ case "$NUMBER" in
 esac
 
 WORK=$(mktemp -d)
+STAGE=""
+LOCK=""
+KEEP_STAGE=0
+CREATED=0
 # Removed however this exits, including the failure paths below.
-trap 'rm -rf "$WORK"' EXIT INT TERM
+finish() {
+    status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    rm -rf "$WORK"
+    [ -z "$STAGE" ] || [ "$KEEP_STAGE" -eq 1 ] || rm -rf "$STAGE"
+    [ -z "$LOCK" ] || rm -f "$LOCK"
+    # Only when it is empty, which is when nothing was installed into it.
+    [ "$CREATED" -eq 0 ] || rmdir "$HOME_DIR" 2> /dev/null || true
+    exit "$status"
+}
+trap finish EXIT
+# A trap on a signal runs and then carries on with the script unless it exits,
+# and carrying on after Ctrl-C is an install nobody wants.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 say "  downloading"
 fetch "$BASE/$BUNDLE" "$WORK/$BUNDLE" \
@@ -549,6 +584,44 @@ say "  verifying"
 verify "$WORK/$BUNDLE" "$WORK/$BUNDLE.sha256"
 
 say "  unpacking into $HOME_DIR"
+[ -d "$HOME_DIR" ] || CREATED=1
+mkdir -p "$HOME_DIR"
+# Absolute, because the check below runs `khora` from another directory and
+# the PATH line written into a profile has to work from anywhere.
+HOME_DIR=$(cd "$HOME_DIR" && pwd)
+# **Somebody else's `bin` is not this script's to replace.** `--to /usr/local`
+# names a directory of other programs, and moving its `bin` aside takes all of
+# them off the PATH.
+if [ -d "$HOME_DIR/bin" ] && [ ! -e "$HOME_DIR/bin/khora" ]; then
+    die "$HOME_DIR/bin exists and has no khora in it, so $HOME_DIR is not a Khora
+install, and installing there would replace that bin. Choose another directory:
+--to ~/.khora is the usual one"
+fi
+# The same for a `README` or a `LICENSE-MIT` where there is no `bin` at all,
+# such as `--to .` in a project. A Khora install that lost its `bin` still has
+# its own README, and one whose replacement was killed still has the staging
+# directory; both are for this script to repair.
+ours() {
+    [ -e "$HOME_DIR/bin/khora" ] && return 0
+    for left in "$HOME_DIR"/.installing.*; do
+        [ -e "$left" ] && return 0
+    done
+    [ -f "$HOME_DIR/README" ] || return 1
+    word=""
+    read -r word rest < "$HOME_DIR/README" || true
+    [ "$word" = "Khora" ]
+}
+for name in std targets licenses LICENSE-MIT LICENSE-APACHE README; do
+    if [ -e "$HOME_DIR/$name" ] && ! ours; then
+        die "$HOME_DIR/$name is there and no khora is, so $HOME_DIR is not a Khora
+install, and installing there would replace it. Choose another directory:
+--to ~/.khora is the usual one"
+    fi
+done
+# **Unpacked beside what it replaces, not in the temporary directory.** `/tmp`
+# is often another filesystem, where a move is a copy that can run out of room
+# halfway; from here every move below is a rename.
+STAGE=$(mktemp -d "$HOME_DIR/.installing.XXXXXX")
 # **`--no-same-owner`, or this fails when run as root.**
 #
 # The archives are built by CI and carry that machine's uid -- `runner/runner`,
@@ -566,32 +639,9 @@ say "  unpacking into $HOME_DIR"
 # Being explicit is also the right answer rather than merely a working one: a
 # toolchain unpacked into `$HOME` should belong to whoever is installing it,
 # and the build machine's uids mean nothing on this side.
-tar --no-same-owner -xzf "$WORK/$BUNDLE" -C "$WORK"
-# Replaced rather than merged: a file left over from an older release is a file
-# the new compiler was never tested against.
-rm -rf "$HOME_DIR"
-mkdir -p "$(dirname "$HOME_DIR")"
-mv "$WORK/$NAME" "$HOME_DIR"
-# Absolute, because the check below runs `khora` from another directory and
-# the PATH line written into a profile has to work from anywhere.
-HOME_DIR=$(cd "$HOME_DIR" && pwd)
-
-# --- PATH -------------------------------------------------------------------
-
-BIN="$HOME_DIR/bin"
-case ":$PATH:" in
-    *":$BIN:"*) ON_PATH=1 ;;
-    *) ON_PATH=0 ;;
-esac
-
-if [ "$ON_PATH" -eq 0 ] && [ "$MODIFY_PATH" -eq 1 ]; then
-    for profile in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
-        [ -f "$profile" ] || continue
-        grep -q "$BIN" "$profile" 2>/dev/null && continue
-        printf '\n# Added by the Khora installer\nexport PATH="%s:$PATH"\n' "$BIN" >> "$profile"
-        say "  added $BIN to $profile"
-    done
-fi
+tar --no-same-owner -xzf "$WORK/$BUNDLE" -C "$STAGE"
+NEW="$STAGE/$NAME"
+[ -f "$NEW/bin/khora" ] || die "$BUNDLE holds no $NAME/bin/khora, so it is not a Khora release"
 
 # **The one command that proves the install is the one whose failure used to
 # be discarded.** This line was
@@ -615,14 +665,16 @@ fi
 # to another version `--version` answered "this project pins Khora X, which is
 # not installed" -- and this check reported a working toolchain as one that
 # "cannot run on this machine". `curl | sh` from inside a project is ordinary.
-if VERSION_LINE=$(cd "$WORK" && "$BIN/khora" --version 2>&1); then
+#
+# **Before anything is replaced, and as itself.** A build that cannot start must
+# not take the place of one that can. `KHORA_TOOLCHAIN` is what `khora` sets
+# when it hands over to another toolchain; without it, the new binary would
+# hand this over to the default toolchain, and the wrong one would answer.
+if ! VERSION_LINE=$(cd "$WORK" && KHORA_TOOLCHAIN="$NUMBER" "$NEW/bin/khora" --version 2>&1); then
     say ""
-    say "Installed. $VERSION_LINE"
-else
+    say "  Khora $NUMBER cannot run here, so it was not installed."
     say ""
-    say "  Unpacked into $HOME_DIR, and it cannot run here."
-    say ""
-    say "  Running \`$BIN/khora --version\` said:"
+    say "  Running its \`khora --version\` said:"
     # Indented by hand rather than through `sed`, which this script has not
     # asked for anywhere else and does not need to start depending on here.
     printf '%s\n' "$VERSION_LINE" | while IFS= read -r line; do
@@ -654,19 +706,253 @@ else
     say "  Please report this, with the lines above:"
     say "    https://github.com/$REPO/issues"
     say ""
-    say "  What was unpacked is still at $HOME_DIR."
-    say "  Remove it with: rm -rf $HOME_DIR"
-    die "the installed toolchain cannot run on this machine"
+    die "the downloaded toolchain cannot run on this machine; nothing was changed"
+fi
+
+# --- replace ----------------------------------------------------------------
+
+# **What a release holds, which is all an install may replace.** This used to
+# be `rm -rf "$HOME_DIR"`, and that directory also holds `toolchains/`, the
+# default, the package store, the cache and the index: every other installed
+# version went with the one being replaced, and each project pinned to one
+# stopped.
+#
+# The list is for the *old* release, whose files have to go even where the new
+# one has none of that name; what the new one holds is read from it. `bin` is
+# apart because its order matters, below. A file at the top of some past
+# release that is in neither is left where it is.
+OTHERS="std targets licenses LICENSE-MIT LICENSE-APACHE README"
+for path in "$NEW"/*; do
+    name=${path##*/}
+    case " bin $OTHERS " in
+        *" $name "*) ;;
+        *) OTHERS="$OTHERS $name" ;;
+    esac
+done
+
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# **One replacement at a time.** Two at once each move the other's parts, and a
+# `mv` onto a directory that has appeared since goes *inside* it: the result
+# was a `std/std`, one version's compiler beside another's library, and two
+# scripts that both said "Installed". Only this part is held, which is a dozen
+# renames, so the second waits for a moment and then replaces the first.
+#
+# The file names the process that holds it, so that one left by a run that was
+# killed is seen for what it is. `kill -0` cannot ask about another user's
+# process, and `/proc`, where there is one, can.
+lock() {
+    tries=0
+    until (set -C && echo "$$" > "$HOME_DIR/.installing.lock") 2> /dev/null; do
+        holder=""
+        read -r holder 2> /dev/null < "$HOME_DIR/.installing.lock" || true
+        if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null && [ ! -e "/proc/$holder" ]; then
+            rm -f "$HOME_DIR/.installing.lock"
+        elif [ "$tries" -ge 30 ]; then
+            die "another install into $HOME_DIR is under way (process ${holder:-unknown}).
+If there is none, delete $HOME_DIR/.installing.lock and run this again"
+        else
+            sleep 1
+        fi
+        tries=$((tries + 1))
+    done
+    LOCK="$HOME_DIR/.installing.lock"
+}
+lock
+
+# Only a run killed between two renames leaves this, and nothing else says
+# where two hundred megabytes went.
+INTERRUPTED=""
+for left in "$HOME_DIR"/.installing.*/old; do
+    [ ! -d "$left" ] || INTERRUPTED="${left%/old}"
+done
+
+# The version being replaced, from the first line of the README that
+# `package.sh` writes: `Khora 0.4.0 — x86_64-unknown-linux-gnu`. Read rather
+# than asked of the binary, which may be the reason for reinstalling. Empty
+# when it does not say, and it becomes a directory's name, so anything but a
+# version is no answer.
+OLD=""
+if [ -f "$HOME_DIR/README" ] && [ -f "$HOME_DIR/bin/khora" ]; then
+    read -r word OLD rest < "$HOME_DIR/README" || true
+    [ "$word" = "Khora" ] || OLD=""
+    case "$OLD" in
+        *[!0-9A-Za-z.+-]*|[!0-9]*) OLD="" ;;
+    esac
+fi
+
+# Whether this directory is the one `khora` reads toolchains from. Under
+# `--to /opt/khora` it usually is not, and a toolchain kept there would be
+# found by nothing.
+READS="${KHORA_HOME:-$HOME/.khora}"
+if [ -d "$HOME_DIR/toolchains" ]; then
+    IS_HOME=1
+elif [ -d "$READS" ] && [ "$(cd "$READS" && pwd -P)" = "$(cd "$HOME_DIR" && pwd -P)" ]; then
+    IS_HOME=1
+else
+    IS_HOME=0
+fi
+
+KEEP=0
+if [ -n "$OLD" ] && [ "$OLD" != "$NUMBER" ] && [ "$IS_HOME" -eq 1 ] \
+    && [ ! -e "$HOME_DIR/toolchains/$OLD" ]; then
+    KEEP=1
+fi
+
+# **Replaced rather than merged, and by renames alone.** A file left over from
+# an older release is a file the new compiler was never tested against. The old
+# parts are moved aside, not deleted, until the new ones are all in place, so a
+# failure at any point can be undone by moving them back.
+#
+# `bin` goes first and comes back last, so a run killed outright between two
+# renames, which nothing here can undo, leaves no `khora` rather than one
+# beside another version's `std`. Running this again repairs that, and what it
+# had set aside is in `.installing.*/old`.
+PLACED=""
+replace() {
+    mkdir "$STAGE/old" || return 1
+    for name in bin $OTHERS; do
+        there "$HOME_DIR/$name" || continue
+        mv "$HOME_DIR/$name" "$STAGE/old/$name" || return 1
+    done
+    # **No default after an install.** A default sends every directory without
+    # a pin to that toolchain, so with one left from before, the version just
+    # installed would run nowhere, and `khora --version` would contradict the
+    # line printed below.
+    if there "$HOME_DIR/default"; then
+        mv "$HOME_DIR/default" "$STAGE/default" || return 1
+    fi
+    for name in $OTHERS bin; do
+        there "$NEW/$name" || continue
+        mv "$NEW/$name" "$HOME_DIR/$name" || return 1
+        PLACED="$PLACED $name"
+    done
+    # **The version replaced is a toolchain like the others**, and a project
+    # may be pinned to it. The one the first install put here was never under
+    # `toolchains/`, so without this an upgrade loses exactly that one. It
+    # costs the disk an install takes, until `khora toolchain remove`.
+    if [ "$KEEP" -eq 1 ]; then
+        mkdir -p "$HOME_DIR/toolchains" || return 1
+        mv "$STAGE/old" "$HOME_DIR/toolchains/$OLD" || return 1
+    fi
+}
+
+restore() {
+    for name in $PLACED; do
+        mv "$HOME_DIR/$name" "$NEW/$name" || return 1
+    done
+    for name in $OTHERS bin; do
+        there "$STAGE/old/$name" || continue
+        mv "$STAGE/old/$name" "$HOME_DIR/$name" || return 1
+    done
+    if there "$STAGE/default"; then
+        mv "$STAGE/default" "$HOME_DIR/default" || return 1
+    fi
+    # Where `toolchains` is a link to another disk, the last move is a copy,
+    # which can stop halfway. What it leaves would pass for the kept version
+    # the next time, and the whole one would then be deleted.
+    if [ "$KEEP" -eq 1 ]; then
+        rm -rf "$HOME_DIR/toolchains/$OLD"
+        rmdir "$HOME_DIR/toolchains" 2> /dev/null || true
+    fi
+}
+
+# A dozen renames, which a signal must not stop in the middle.
+trap '' HUP INT TERM
+if ! replace; then
+    if restore; then
+        die "could not replace what is in $HOME_DIR, for the reason above. It is as it was"
+    fi
+    KEEP_STAGE=1
+    die "could not replace what is in $HOME_DIR, and could not put it all back.
+The parts not put back are in $STAGE/old; move them into $HOME_DIR"
+fi
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+rm -f "$LOCK"
+LOCK=""
+
+WAS_DEFAULT=""
+if [ -f "$STAGE/default" ]; then
+    read -r WAS_DEFAULT < "$STAGE/default" || true
+fi
+
+# --- PATH -------------------------------------------------------------------
+
+BIN="$HOME_DIR/bin"
+case ":$PATH:" in
+    *":$BIN:"*) ON_PATH=1 ;;
+    *) ON_PATH=0 ;;
+esac
+
+# **The mark is on the line itself**, so that somebody uninstalling can find
+# the one line to delete. It was a comment on the line above, and nothing said
+# there was anything to delete.
+MARK="# added by the Khora installer"
+PROFILES=""
+# `HOME` may be unset where `KHORA_HOME` is not, in a container or a service.
+for profile in "${HOME:-}/.profile" "${HOME:-}/.bashrc" "${HOME:-}/.zshrc"; do
+    [ -f "$profile" ] || continue
+    if ! grep -qF "$BIN" "$profile" 2> /dev/null; then
+        [ "$ON_PATH" -eq 0 ] && [ "$MODIFY_PATH" -eq 1 ] || continue
+        # Khora is installed by now, and a profile that cannot be written to is
+        # no reason to report otherwise.
+        if ! printf '\nexport PATH="%s:$PATH"  %s\n' "$BIN" "$MARK" >> "$profile"; then
+            say "  could not add $BIN to $profile"
+            continue
+        fi
+        say "  added $BIN to $profile"
+    fi
+    PROFILES="$PROFILES
+         $profile"
+done
+
+say ""
+say "Installed. $VERSION_LINE"
+if [ "$KEEP" -eq 1 ]; then
+    say ""
+    say "  Khora $OLD, which this replaces, is kept for projects pinned to it."
+    say "  To delete it: khora toolchain remove $OLD"
+elif [ -n "$OLD" ] && [ "$OLD" != "$NUMBER" ] && [ "$IS_HOME" -eq 0 ]; then
+    say ""
+    say "  This replaced Khora $OLD. A project pinned to it needs:"
+    say "    khora toolchain install $OLD"
+fi
+if [ -n "$WAS_DEFAULT" ] && [ "$WAS_DEFAULT" != "$NUMBER" ]; then
+    say ""
+    say "  Your default was Khora $WAS_DEFAULT. A directory with no pin runs"
+    say "  $NUMBER from here on. To go back: khora toolchain default $WAS_DEFAULT"
+fi
+if [ -n "$INTERRUPTED" ]; then
+    say ""
+    say "  An earlier install here was killed partway. What it had set aside is"
+    say "  in $INTERRUPTED"
+    say "  Nothing uses it, and it can be deleted."
 fi
 if [ "$ON_PATH" -eq 0 ]; then
     say ""
-    say "  Open a new shell, or for this one:"
+    # "Open a new shell" is only true when something a new shell reads names
+    # the directory.
+    if [ -n "$PROFILES" ]; then
+        say "  Open a new shell, or for this one:"
+    elif [ "$MODIFY_PATH" -eq 0 ]; then
+        say "  khora is not on your PATH, and --no-modify-path leaves that to you:"
+    else
+        say "  No shell profile was changed: none of ~/.profile, ~/.bashrc and"
+        say "  ~/.zshrc exists and can be written to. A new shell will not find"
+        say "  khora until the file yours reads at startup has this line:"
+    fi
     say "    export PATH=\"$BIN:\$PATH\""
 fi
 say ""
-say "  khora --help        what it can do"
-say "  khora build .       compile the package in this directory"
-say "  khora update        get the next release, when there is one"
+say "  khora --help             what it can do"
+say "  khora build .            compile the package in this directory"
+# Before 0.5 there is no `khora toolchain update`, and `khora update` is it.
+case "$NUMBER" in
+    0.[0-4].*) say "  khora update             get the next release, when there is one" ;;
+    *)         say "  khora toolchain update   get the next release, when there is one" ;;
+esac
 
 case "$NUMBER" in
     *-*)
@@ -676,4 +962,11 @@ case "$NUMBER" in
         ;;
 esac
 say ""
-say "  Uninstall with: rm -rf $HOME_DIR"
+if [ -z "$PROFILES" ]; then
+    say "  Uninstall with: rm -rf \"$HOME_DIR\""
+else
+    say "  Uninstall in two steps:"
+    say "    1. rm -rf \"$HOME_DIR\""
+    say "    2. delete the line that names $BIN, marked"
+    say "       \"${MARK#\# }\", from:$PROFILES"
+fi

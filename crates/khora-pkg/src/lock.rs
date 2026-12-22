@@ -107,8 +107,9 @@ pub struct Lockfile {
 /// that knows format 1 and dropped on its next write -- the floors a
 /// re-resolution keeps, and the reach a build holds a dependency to -- so a
 /// lockfile that has them says 2, and that toolchain refuses it rather than
-/// losing them. Format 1 still reads, and is written as 2 by the next
-/// resolution, with nothing it held dropped.
+/// losing them. Format 1 still reads, and is written as 2, with nothing it
+/// held dropped, when a dependency changes or when a command that builds or
+/// checks with it succeeds.
 pub const FORMAT_VERSION: u32 = 2;
 
 /// One resolved package.
