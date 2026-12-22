@@ -41,6 +41,7 @@ fn scripted(wire: Wire) -> Transport {
         String::byte_length(text)
       }
     },
+    deadline: fn _millis => (),
     shut: fn () => (),
   }
 }

@@ -28,12 +28,11 @@ import std::schema::{Encode, json_text};
 //!
 //! What neither does: content negotiation, multipart bodies, compression, or
 //! following a redirect. Each is absent deliberately rather than forgotten.
-//! Chunked transfer is *read* by the client, whole, and written by the server
-//! only for a streamed response (`Response::streamed`), which is the split
-//! real traffic has: a response of unknown length is ordinary and a request
-//! of unknown length is not.
+//! Chunked transfer is read whole at both ends, a request's body as much as an
+//! answer's, and written by the server only for a streamed response
+//! (`Response::streamed`).
 //!
-//! A connection is reached through a `Transport`, which is three closures, so
+//! A connection is reached through a `Transport`, which is four closures, so
 //! that the serving path is written once, `Router::listen` and
 //! `Router::listen_tls` differ only in what they hand it, and the client
 //! reuses both without knowing which it has.
@@ -561,6 +560,7 @@ impl Response {
       404 => "Not Found",
       405 => "Method Not Allowed",
       406 => "Not Acceptable",
+      408 => "Request Timeout",
       409 => "Conflict",
       410 => "Gone",
       413 => "Payload Too Large",
@@ -870,7 +870,13 @@ pub fn percent_decode(text: String) -> String {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// A request read off the wire.
+/// A request read off the wire: `text` is all of one, and nothing past it.
+///
+/// **It does not decide where the request ends.** [`request_length`] does,
+/// and refuses headers this would read leniently; a caller that parses bytes
+/// it has not asked about first can disagree with a proxy about them. The
+/// body is whatever follows the blank line, so a chunked one is still in its
+/// chunks unless a [`Connection`] read it.
 pub fn parse(text: String) -> Option<Request> {
   match String::split_once(text, "\r\n") {
     Option::None => Option::None,
@@ -1058,6 +1064,30 @@ pub fn default_limit() -> Int { 8192 }
 
 fn limit() -> Int { default_limit() }
 
+/// How long a client has to send a request's head, in milliseconds, unless a
+/// caller says otherwise: ten seconds, from the request's first byte to the
+/// blank line that ends its headers.
+///
+/// **A limit on each read does not bound this**, because every byte renews
+/// it: a client sending one byte a second held its connection for as long as
+/// it liked, and as many of them as [`default_connections`] kept everybody
+/// else out. `Connection::reading_within` and `Router::reading_within` take
+/// another.
+pub fn default_head_deadline() -> Int { 10000 }
+
+/// How long a client has to send a request's body, in milliseconds, unless a
+/// caller says otherwise: sixty seconds, from the end of the headers to the
+/// last byte of the body.
+///
+/// **A slow upload that is still moving is cut off by this too.** The default
+/// limit of 8 KB needs about a kilobit a second to make it, but a
+/// server that raises it with `holding` should ask what its slowest client
+/// sends in a minute: 1 MB needs 140 kbit/s, 10 MB needs 1.4 Mbit/s and
+/// 100 MB needs 14 Mbit/s. `Connection::reading_within` and
+/// `Router::reading_within` give more time, and what they give a slow client
+/// they give an idle one: it is how long either can hold a connection.
+pub fn default_body_deadline() -> Int { 60000 }
+
 /// How many connections a `Router` serves at once when
 /// `Router::serving_at_most` does not say: 256.
 ///
@@ -1077,8 +1107,8 @@ fn chunk() -> Int { 4096 }
 
 /// How to speak to one client, whatever is underneath.
 ///
-/// **Three closures rather than a socket handle**, because a plain connection
-/// and a TLS one differ in exactly these three operations and in nothing else
+/// **Four closures rather than a socket handle**, because a plain connection
+/// and a TLS one differ in exactly these four operations and in nothing else
 /// the router does. Before this the serving path took an `Int`, which is a
 /// socket, and there was no way to put a handshake in front of it without
 /// writing the whole path twice.
@@ -1102,6 +1132,15 @@ pub type Transport = {
   pub receive: (Array<U8>) -> Int,
   /// The text, all of it, or -1.
   pub transmit: (String) -> Int,
+  /// Makes every read give up, answering -1, once this many milliseconds
+  /// have passed from now, however many reads there are; zero clears it. A
+  /// [`Connection`] calls this when a request has started to arrive and is
+  /// not whole, and clears it before the request is answered.
+  ///
+  /// **A transport that cannot do it may do nothing**, and pays for it: the
+  /// connection looks at the clock after each read as well, so a client that
+  /// sends slowly is still cut off, but one read that never returns is not.
+  pub deadline: (Int) -> (),
   /// Ends the conversation and releases whatever is underneath.
   pub shut: () -> (),
 };
@@ -1111,6 +1150,7 @@ pub fn over_socket(connection: Int) -> Transport {
   {
     receive: fn buffer => receive(connection, buffer),
     transmit: fn text => transmit(connection, text),
+    deadline: fn millis => { let _ = set_deadline(connection, deadline_after(millis)); },
     shut: fn () => shut(connection),
   }
 }
@@ -1123,81 +1163,9 @@ pub fn over_tls(connection: TlsConnection) -> Transport {
   {
     receive: fn buffer => tls_receive(connection, buffer),
     transmit: fn text => tls_transmit(connection, text),
+    deadline: fn millis => { let _ = tls_set_deadline(connection, deadline_after(millis)); },
     shut: fn () => tls_shut(connection),
   }
-}
-
-/// Reads one request into `into`, and says how many bytes arrived.
-///
-/// Stops at whichever comes first: the body is as long as `Content-Length`
-/// promised, the peer closed, the buffer filled, or the read deadline passed.
-///
-/// **It used to stop on a short read as well, and that was a real interop
-/// failure.** A client is allowed to write its headers and its body separately
-/// — .NET's `HttpClient` does, and so does anything that sets a body from a
-/// stream — and the pause between the two reads as the end of the request. The
-/// server then answered `400` about a body that had not arrived yet, *before*
-/// the client had finished sending it. Reproduced with a socket and a
-/// three-hundred-millisecond sleep; curl never showed it, because curl writes
-/// small requests in one go.
-///
-/// The rule was there for a reason, which is why it survived: `receive` blocks,
-/// so "keep reading until the request is complete" and "keep reading forever"
-/// are the same loop when the client stops talking. What makes the honest
-/// version safe is the deadline `Router::accepting` sets before calling this —
-/// a client that goes quiet gets its socket closed instead of parking a fiber
-/// for the life of the process.
-fn read_request(transport: Transport, into: Array<U8>, from: Int, scratch: Array<U8>) -> Int {
-  // What the last request on this connection left behind. A client is allowed
-  // to send the next one before reading the last answer, so the bytes after a
-  // request's end are not spare — they are the beginning of the next.
-  let mut filled = from;
-  // Whether `Content-Length` promised more than the buffer holds.
-  let mut oversized = false;
-  // What was carried over may already be a whole request.
-  let mut want = request_length(into, filled);
-  let mut going = true;
-  while going {
-    if want >= 0 && filled >= want {
-      going = false;
-    } else if want > Array::length(into) {
-      // A promise bigger than the buffer cannot be kept, so there is nothing
-      // to wait for: the answer is 413 whatever else arrives. Deciding it here
-      // rather than after the deadline is what keeps a client claiming four
-      // gigabytes from holding a connection open for ten seconds — which is
-      // exactly what it did the first time this loop was allowed to wait.
-      oversized = true;
-      going = false;
-    } else if filled >= Array::length(into) {
-      going = false;
-    } else {
-      // Zero is the peer closing, negative is the read failing — and with a
-      // deadline set, "failing" includes "nothing arrived in time", which is
-      // what stops this waiting on a client that has gone away.
-      let read = transport.receive(scratch);
-      if read <= 0 {
-        going = false;
-      } else {
-        let room = Array::length(into) - filled;
-        let taken = if read > room { room } else { read };
-        copy_at(scratch, into, taken, filled);
-        filled = filled + taken;
-        if want < 0 {
-          want = request_length(into, filled);
-        }
-      }
-    }
-  }
-  // A full buffer is how `answer_bytes` recognizes a request that is too big,
-  // and a promise too big to keep means the same thing — so it is reported the
-  // same way rather than by a second channel. Nothing reads the buffer on that
-  // path; the 413 is decided before anything is parsed.
-  if oversized { Array::length(into) } else { filled }
-}
-
-/// Moves `count` bytes from `at` to the front, for the next request to grow on.
-fn shift_down(buffer: Array<U8>, at: Int, count: Int) -> () {
-  Array::copy_into(buffer, at, buffer, 0, count)
 }
 
 fn copy_at(from: Array<U8>, into: Array<U8>, count: Int, offset: Int) -> () {
@@ -1214,102 +1182,212 @@ fn byte_prefix(bytes: Array<U8>, count: Int) -> Array<U8> {
   out
 }
 
-/// How long the whole request should be, or negative while the headers are
-/// still arriving.
+/// Where a request ends, as far as its headers say: what [`request_length`]
+/// answers.
+///
+/// **What this prevents: a guess.** A length that cannot be read is not a
+/// body of zero bytes. Taken as one, the body that follows is read as the
+/// next request, and behind a proxy that framed it properly that is a request
+/// the proxy never saw. So a request whose end is not certain has a case of
+/// its own here, and a caller cannot add it to anything by mistake.
+pub type RequestLength =
+  /// The blank line that ends the headers has not arrived.
+  | Arriving
+  /// The request, headers and body, is this many bytes. More than were
+  /// passed in means the rest of the body is still to come.
+  | Counted(bytes: Int)
+  /// The body is chunked and starts at this byte. Where it ends is in the
+  /// chunks: [`Connection`] reads them, and a caller framing requests for
+  /// itself has to as well, or refuse.
+  | Chunked(body: Int)
+  /// Where this request ends cannot be known, or not safely. Answer with
+  /// `status`, close the connection, and **read nothing more from it as a
+  /// request**: whatever follows may be this one's body.
+  | Refused(status: Int, why: String);
+
+/// Where the request at the start of `bytes` ends, of which `filled` have
+/// arrived.
 ///
 /// **The framing primitive.** A reader needs to know when to stop, and HTTP
 /// answers that in two parts: the headers end at a blank line, and
-/// `Content-Length` says how much follows. Getting it wrong is not a bug that
-/// shows up in testing — it is a request truncated at a packet boundary, or two
-/// requests read as one — which is why this is exported rather than left for
-/// each framework to derive again.
+/// `Content-Length` or `Transfer-Encoding` says what follows. Getting it wrong
+/// is not a bug that shows up in testing — it is a request truncated at a
+/// packet boundary, or two requests read as one — which is why this is
+/// exported rather than left for each framework to derive again.
 ///
 /// [`Connection`] is this with a buffer around it, and is what most callers
 /// want.
-pub fn request_length(bytes: Array<U8>, filled: Int) -> Int {
-  let after = end_of_headers(bytes, filled);
-  if after < 0 {
-    -1
+///
+/// **What is refused**, because a proxy in front of this server may read it
+/// differently:
+///
+/// - with `400`, a `Content-Length` that is not digits alone (a sign, a list,
+///   anything after the digits, nothing at all, a number past `Int`), and
+///   more than one of them, equal or not;
+/// - with `400`, `Transfer-Encoding` beside `Content-Length`, or on a request
+///   that is not HTTP/1.1;
+/// - with `501`, a `Transfer-Encoding` other than `chunked`, once;
+/// - with `400`, a header line that is not a name, a colon and a value: a
+///   space before the colon, a line folded under the one above it, no colon,
+///   or a byte in the name that no header name has;
+/// - with `400`, a carriage return or a line feed without the other, or a
+///   NUL, anywhere in the head. This is answered as soon as it arrives, so
+///   lines ended with a bare `\n` are refused rather than waited on.
+///
+/// A `Content-Length` past what a caller can hold is not refused here: it is
+/// a certain length, and too large.
+pub fn request_length(bytes: Array<U8>, filled: Int) -> RequestLength {
+  let after = head_end(bytes, 0, filled);
+  if after == 0 {
+    RequestLength::Arriving
+  } else if after < 0 {
+    broken_line()
   } else {
-    let head = byte_prefix(bytes, after);
-    // Header bytes that are not text are a request nobody can answer, and
-    // saying it ends here turns that into a 400 rather than a trap inside
-    // `from_bytes`.
-    if Array::is_utf8(head) {
-      after + content_length(String::from_bytes(head))
-    } else {
-      after
-    }
+    framing(bytes, after)
   }
 }
 
-/// Where the body starts, or negative if the blank line has not arrived.
+/// The refusal for a head whose lines are not ended by `\r\n`.
+fn broken_line() -> RequestLength {
+  RequestLength::Refused(400, "a header line has a line break or a NUL inside it")
+}
+
+/// Where the body starts, 0 if the blank line has not arrived, or -1 for a
+/// carriage return or a line feed without the other, or a NUL.
 ///
-/// Searched over bytes rather than text, because the headers are only complete
+/// Looks at `bytes[from .. filled]`, and at the byte before `from`. A caller
+/// that asked before with fewer bytes passes one less than it had then, so
+/// that a head arriving a byte at a time is read once and not once per byte.
+///
+/// Read as bytes rather than text, because the headers are only complete
 /// once this says so: converting first would mean converting a fragment, and a
 /// fragment can split a character.
-fn end_of_headers(bytes: Array<U8>, filled: Int) -> Int {
-  let mut i = 0;
-  let mut found = -1;
-  while found < 0 && i + 3 < filled {
-    if U8::to_int(Array::get(bytes, i)) == 13
-    && U8::to_int(Array::get(bytes, i + 1)) == 10
-    && U8::to_int(Array::get(bytes, i + 2)) == 13
-    && U8::to_int(Array::get(bytes, i + 3)) == 10 {
-      found = i + 4;
+fn head_end(bytes: Array<U8>, from: Int, filled: Int) -> Int {
+  let mut i = from;
+  let mut found = 0;
+  let mut going = true;
+  while going && i < filled {
+    let c = U8::to_int(Array::get(bytes, i));
+    if c > 13 {
+      i = i + 1
+    } else if c == 13 {
+      if i + 1 == filled {
+        // What follows it decides, and has not arrived.
+        going = false
+      } else if U8::to_int(Array::get(bytes, i + 1)) != 10 {
+        found = -1;
+        going = false
+      } else if i > 0 && U8::to_int(Array::get(bytes, i - 1)) == 10 {
+        found = i + 2;
+        going = false
+      } else {
+        i = i + 2
+      }
+    } else if c == 0 || (c == 10 && (i == 0 || U8::to_int(Array::get(bytes, i - 1)) != 13)) {
+      found = -1;
+      going = false
     } else {
-      i = i + 1;
+      i = i + 1
     }
   }
   found
 }
 
-/// The body length `head`'s `Content-Length` promises, or zero.
+/// The body `bytes[.. after]`'s headers describe. `after` is what `head_end`
+/// answered, so every carriage return before it is the end of a line.
 ///
 /// **Read where it lies, without building the headers.** This runs on every
 /// request before it is parsed, and `parse` builds the header map anyway;
-/// building one here as well, to read one entry and throw the rest away, was
-/// two strings and a map insert per header, per request. Walking the lines
-/// and comparing each name in place allocates nothing.
+/// building one here as well, to read two entries and throw the rest away,
+/// would be two strings and a map insert per header, per request.
 ///
-/// It must answer what `Request::header(request, "content-length")` would
-/// answer, or the framing and the parsed request disagree about where the
-/// body ends: the same lines (from after the request line to the blank line),
-/// the same rule for a header (a colon inside the line; the name exactly,
-/// ignoring ASCII case, with no trimming), the last one winning, and the
-/// value's leading digits after leading spaces and tabs, as `digits_of` reads
-/// a trimmed value. `tests/std-suite/src/http_framing.kh` pins these.
-fn content_length(head: String) -> Int {
-  let first = String::find(head, "\r\n", 0);
-  if first < 0 {
-    0
+/// It must find the header `Request::header(request, "content-length")`
+/// finds, or the framing and the parsed request disagree about where the body
+/// ends: the same lines (from after the request line to the blank line), the
+/// same name (ignoring ASCII case) and the same value (without the blanks
+/// around it). Every line `parse` would drop or misname is refused here
+/// instead. `tests/std-suite/src/http_framing.kh` pins these.
+fn framing(bytes: Array<U8>, after: Int) -> RequestLength {
+  let first = line_end(bytes, 0);
+  let last = after - 2;
+  let mut at = first + 2;
+  let mut lengths = 0;
+  let mut length = 0;
+  let mut codings = 0;
+  let mut chunked = false;
+  let mut why = "";
+  while at < last {
+    let colon = name_end(bytes, at);
+    let end = line_end(bytes, colon);
+    if colon == at || U8::to_int(Array::get(bytes, colon)) != 58 {
+      why = "a header line is not a name followed by a colon"
+    } else if named(bytes, at, colon, "content-length") {
+      lengths = lengths + 1;
+      length = whole_number(bytes, colon + 1, end);
+      if length < 0 { why = "Content-Length is not a number" }
+    } else if named(bytes, at, colon, "transfer-encoding") {
+      codings = codings + 1;
+      let start = past_blanks(bytes, colon + 1, end);
+      chunked = named(bytes, start, before_blanks(bytes, start, end), "chunked")
+    };
+    at = if String::byte_length(why) == 0 { end + 2 } else { last };
+  }
+  if String::byte_length(why) > 0 {
+    RequestLength::Refused(400, why)
+  } else if lengths > 1 {
+    RequestLength::Refused(400, "more than one Content-Length")
+  } else if codings == 0 {
+    // A length within `Int` can still leave no room in it for the head. No
+    // buffer holds either, so the largest `Int` says the same thing.
+    let room = 9223372036854775807 - after;
+    RequestLength::Counted(if length > room { 9223372036854775807 } else { after + length })
+  } else if lengths > 0 {
+    RequestLength::Refused(400, "both Transfer-Encoding and Content-Length")
+  } else if first < 9 || !named(bytes, first - 9, first, " http/1.1") {
+    RequestLength::Refused(400, "Transfer-Encoding on a request that is not HTTP/1.1")
+  } else if codings > 1 || !chunked {
+    RequestLength::Refused(501, "a Transfer-Encoding other than chunked")
   } else {
-    let blank = String::find(head, "\r\n\r\n", first + 2);
-    let end = if blank < 0 { String::byte_length(head) } else { blank };
-    let mut length = 0;
-    let mut at = first + 2;
-    while at < end {
-      let found = String::find(head, "\r\n", at);
-      let line_end = if found < 0 || found > end { end } else { found };
-      let colon = String::find(head, ":", at);
-      if colon >= 0 && colon < line_end && named(head, at, colon, "content-length") {
-        length = digits_after_blanks(head, colon + 1, line_end);
-      };
-      at = line_end + 2;
-    }
-    length
+    RequestLength::Chunked(after)
   }
 }
 
-/// Whether `text[from .. to]` is `name`, ignoring ASCII case. `name` is
+/// Where the line holding `at` ends: the carriage return at or after it.
+fn line_end(bytes: Array<U8>, at: Int) -> Int {
+  let mut i = at;
+  while U8::to_int(Array::get(bytes, i)) != 13 { i = i + 1 }
+  i
+}
+
+/// Where the header name starting at `at` ends: the first byte no name has.
+fn name_end(bytes: Array<U8>, at: Int) -> Int {
+  let mut i = at;
+  while in_a_name(U8::to_int(Array::get(bytes, i))) { i = i + 1 }
+  i
+}
+
+/// Whether a header name may hold the byte `c`: a letter, a digit, or one of
+/// ``!#$%&'*+-.^_`|~`` (RFC 9110, section 5.6.2).
+///
+/// **What this prevents: a name a proxy reads and this server does not.** A
+/// `Content-Length` with a space, a tab or a control byte after it is that
+/// header to a reader that trims, and some other one to a reader that
+/// compares.
+fn in_a_name(c: Int) -> Bool {
+  (c >= 97 && c <= 122) || c == 45 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+  || c == 95 || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 46
+  || c == 94 || c == 96 || c == 124 || c == 126
+}
+
+/// Whether `bytes[from .. to]` is `name`, ignoring ASCII case. `name` is
 /// lowercase.
-fn named(text: String, from: Int, to: Int, name: String) -> Bool {
+fn named(bytes: Array<U8>, from: Int, to: Int, name: String) -> Bool {
   let count = String::byte_length(name);
   if to - from != count {
     false
   } else {
     let mut i = 0;
-    while i < count && lower_byte(String::byte(text, from + i)) == U8::to_int(String::byte(name, i)) {
+    while i < count && lower_byte(Array::get(bytes, from + i)) == U8::to_int(String::byte(name, i)) {
       i = i + 1;
     }
     i == count
@@ -1321,25 +1399,42 @@ fn lower_byte(byte: U8) -> Int {
   if c >= 65 && c <= 90 { c + 32 } else { c }
 }
 
-/// `digits_of(trimmed_between(text, from, to))`, without the slice: trailing
-/// blanks end the digits anyway, so only the leading ones need skipping.
-fn digits_after_blanks(text: String, from: Int, to: Int) -> Int {
-  let mut start = from;
-  while start < to && blank(String::byte(text, start)) {
-    start = start + 1;
-  }
-  let mut value = 0;
+/// The first byte of `bytes[from .. to]` that is not a space or a tab, or
+/// `to`.
+fn past_blanks(bytes: Array<U8>, from: Int, to: Int) -> Int {
+  let mut i = from;
+  while i < to && blank(Array::get(bytes, i)) { i = i + 1 }
+  i
+}
+
+/// `to`, moved back over the spaces and tabs that end `bytes[from .. to]`.
+fn before_blanks(bytes: Array<U8>, from: Int, to: Int) -> Int {
+  let mut i = to;
+  while i > from && blank(Array::get(bytes, i - 1)) { i = i - 1 }
+  i
+}
+
+/// The number `bytes[from .. to]` spells, blanks around it aside, or -1 if it
+/// is anything but one or more digits, or past `Int`.
+///
+/// **All of it or none.** Reading the digits at the front and stopping made
+/// `-5` nothing, `0x20` nothing and `5, 60` five, each a length the sender
+/// did not mean.
+fn whole_number(bytes: Array<U8>, from: Int, to: Int) -> Int {
+  let start = past_blanks(bytes, from, to);
+  let end = before_blanks(bytes, start, to);
+  let mut value = if start == end { -1 } else { 0 };
   let mut i = start;
-  let mut going = true;
-  while going && i < to {
-    let c = U8::to_int(String::byte(text, i));
-    // The same cap as `digits_of`, for the same reason: `value * 10` traps.
-    if c >= 48 && c <= 57 && value <= 100000000 {
-      value = value * 10 + (c - 48);
-      i = i + 1;
+  while value >= 0 && i < end {
+    let digit = U8::to_int(Array::get(bytes, i)) - 48;
+    // Asked before the arithmetic, which traps on overflow: the largest
+    // `Int` is 922337203685477580 tens and 7.
+    if digit < 0 || digit > 9 || value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+      value = -1
     } else {
-      going = false;
-    }
+      value = value * 10 + digit
+    };
+    i = i + 1
   }
   value
 }
@@ -1361,10 +1456,11 @@ fn digits_after_blanks(text: String, from: Int, to: Int) -> Int {
 ///
 /// **This is the layer between a socket and a router**, and it is public
 /// because a router is a matter of taste and this is not. Framing a request
-/// correctly — reading until it is whole, honoring `Content-Length`, holding
-/// what a pipelined client sent early, refusing one that will not fit — is the
-/// same work whatever shape the framework above it has, and it is the work that
-/// fails in production rather than in testing.
+/// correctly — reading until it is whole, by `Content-Length` or by chunks,
+/// holding what a pipelined client sent early, refusing one that will not fit
+/// or whose end is not certain, giving up on one that arrives too slowly — is
+/// the same work whatever shape the framework above it has, and it is the work
+/// that fails in production rather than in testing.
 ///
 /// `Router` is written against this and has no privileged access to anything
 /// below it. A framework with a different shape — middleware chain, effect
@@ -1382,17 +1478,34 @@ fn digits_after_blanks(text: String, from: Int, to: Int) -> Int {
 /// clock given to [`Connection::timed`].
 pub type Connection = {
   transport: Transport,
+  /// The request being read: its head, then its body with any chunk framing
+  /// taken out.
   buffer: Array<U8>,
-  /// Bytes of the *next* request that arrived with the last one. A pipelining
-  /// client sends two without waiting, and the second must not be dropped.
-  mut carried: Int,
   /// Where each socket read lands before it is copied into `buffer`.
   ///
-  /// **One per connection, so reading a request allocates nothing.** Nothing
-  /// holds it between reads: what arrived is copied out at once.
+  /// **One per connection, so reading a request allocates nothing.**
   ///
   /// What it costs: 4 KiB per open connection, beside `buffer`.
   scratch: Array<U8>,
+  /// `scratch[taken .. arrived]` has been read off the transport and belongs
+  /// to no request yet. A pipelining client sends two requests without
+  /// waiting, and **the second stays here until the first is answered**
+  /// rather than in `buffer`, where what did not fit beside the first was
+  /// dropped and the second then began somewhere inside itself.
+  mut taken: Int,
+  mut arrived: Int,
+  /// Milliseconds for a request's head, and for its body; none when not
+  /// positive.
+  mut head_within: Int,
+  mut body_within: Int,
+  /// The monotonic instant this part of the request has to have arrived by,
+  /// or -1 when none has been set.
+  mut by: Int,
+  /// How many more bytes of chunk extensions and trailers this request may
+  /// have.
+  mut spare: Int,
+  /// Whether nothing more here may be read as a request.
+  mut over: Bool,
   /// Where the `Date` header's time comes from. [`Clock::real`] unless the
   /// connection was made with [`Connection::timed`].
   clock: Clock,
@@ -1506,6 +1619,22 @@ fn month_name(month: Int) -> String {
   }
 }
 
+/// Why a request stopped arriving before it was whole.
+type Cut =
+  /// It took too long.
+  | Late
+  /// The client closed its side, or the connection broke.
+  | Short
+  /// It needs more room than the buffer has.
+  | Large
+  /// It cannot be read, or not safely.
+  | Unclear(status: Int, why: String);
+
+/// The refusal for a body that says it is chunked and is not framed so.
+fn unclear_chunk() -> Cut { Cut::Unclear(400, "the chunked body is malformed") }
+
+fn smaller(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
 /// What reading a connection produced.
 pub type Incoming =
   /// A whole request, and whether the client asked to keep the connection open.
@@ -1514,14 +1643,18 @@ pub type Incoming =
   /// caller, because the caller would have to fold the header's case and this
   /// has already done it.
   | Arrived(request: Request, keep: Bool)
-  /// The peer closed, or the read deadline passed. There is nothing to answer
-  /// and nothing to send.
+  /// The peer closed, or was silent for too long, between requests; or the
+  /// last request was [`Incoming::Rejected`]. There is nothing to answer and
+  /// nothing to send.
   | Ended
   /// Nothing usable arrived: send this and close.
   ///
   /// A client that could not be understood cannot be trusted about where its
   /// next request begins, so the connection cannot be reused whatever the
-  /// `Connection` header said.
+  /// `Connection` header said. **It is over once this has been answered**:
+  /// [`Connection::next`] is [`Incoming::Ended`] from then on, without
+  /// looking at what else arrived, and [`Connection::reply`] says
+  /// `Connection: close` whatever it is told.
   | Rejected(response: Response);
 
 impl Connection {
@@ -1547,9 +1680,33 @@ impl Connection {
   pub fn timed(transport: Transport, most: Int, clock: Clock) -> Connection {
     let buffer: Array<U8> = Array::new(most, 0);
     {
-      transport: transport, buffer: buffer, carried: 0, scratch: Array::new(chunk(), 0),
+      transport: transport, buffer: buffer, scratch: Array::new(chunk(), 0), taken: 0, arrived: 0,
+      head_within: default_head_deadline(), body_within: default_body_deadline(), by: -1, spare: 0, over: false,
       clock: clock, second: smallest_second(), date: "", request: "",
     }
+  }
+
+  /// This connection, giving a client `head` milliseconds to send a request's
+  /// headers and then `body` milliseconds to send its body.
+  ///
+  /// ```khora
+  /// let connection = Connection::holding(transport, 1048576) |> Connection::reading_within(5000, 120000);
+  /// ```
+  ///
+  /// [`default_head_deadline`] and [`default_body_deadline`] unless this is
+  /// called. A client that runs out is answered `408` and the connection is
+  /// closed. The head's time starts at its first byte, so a client that keeps
+  /// a connection open between requests is not using it up, and the body's
+  /// starts when the headers end. Zero or less means no limit.
+  ///
+  /// **Only the wait for the request is bounded**: not how long a handler
+  /// takes, nor how long the answer takes to send. The time is the machine's
+  /// monotonic clock, not the clock given to [`Connection::timed`], which is
+  /// for what `Date` says.
+  pub fn reading_within(self, head: Int, body: Int) -> Connection {
+    self.head_within = head;
+    self.body_within = body;
+    self
   }
 
   /// The `Date` to send with `response`: none when the handler set its own,
@@ -1570,48 +1727,291 @@ impl Connection {
 
   /// Reads until one request is whole, and says what arrived.
   ///
+  /// A body sent with `Transfer-Encoding: chunked` arrives as the bytes its
+  /// chunks carry, held to the same size as a counted one. The headers are as
+  /// the client sent them, and trailers are checked and dropped. What is
+  /// refused, and with what status, is listed at [`request_length`]; chunks
+  /// that are not framed as chunks are a `400` as well.
+  ///
   /// Blocks. Whether that blocks a thread, a fiber or the only thread there is
   /// belongs to the caller — see the note on [`Connection`].
   pub fn next(self) -> Incoming {
-    let filled = read_request(self.transport, self.buffer, self.carried, self.scratch);
-    let want = request_length(self.buffer, filled);
-    // Whether what is in the buffer is already a whole request.
-    let whole = want > 0 && want <= filled;
-    // **A read that added nothing is not always the end.** `read_request`
-    // returns immediately when the carry is already a whole request, which is
-    // what a pipelining client produces: two requests in one packet, the
-    // second sitting in the buffer while the first is answered. Reading
-    // "nothing new arrived" as "the client has gone" dropped it, and no test
-    // with `curl` in it could see that — `curl` waits for each answer before
-    // sending the next, so the carry is always empty.
-    if filled <= 0 || (filled == self.carried && !whole) {
-      // The client closed, or the deadline passed.
+    if self.over || !Connection::begun(self) {
       Incoming::Ended
     } else {
-      // A request whose length is not yet known is taken to be everything
-      // read so far, which is either a request without a body or one that
-      // will fail the size check below.
-      let length = if whole { want } else { filled };
-      if length >= Array::length(self.buffer) {
-        // The buffer filled before the request ended. Whether the client lied
-        // about its length or simply sent too much, the answer is the same.
-        Incoming::Rejected(Response::text(413, "request too large"))
-      } else {
-        let taken = byte_prefix(self.buffer, length);
-        // Held before parsing, so `next` leaves the connection ready whatever
-        // the parse decides. `prefix` copied, so moving the buffer underneath
-        // is safe.
-        self.carried = filled - length;
-        shift_down(self.buffer, length, self.carried);
-        if Array::is_utf8(taken) {
-          let text = String::from_bytes(taken);
-          self.request = text;
-          Connection::understood(text)
-        } else {
-          Incoming::Rejected(Response::text(400, "request was not text"))
-        }
+      let read = Result::Ok(Connection::read_request(self)!) catch { why => Result::Err(why) };
+      Connection::unhold(self);
+      match read {
+        Result::Ok(length) => {
+          let request = byte_prefix(self.buffer, length);
+          if Array::is_utf8(request) {
+            let text = String::from_bytes(request);
+            self.request = text;
+            match Connection::understood(text) {
+              Incoming::Arrived(request, keep) => Incoming::Arrived(request, keep),
+              Incoming::Rejected(response) => Connection::refuse(self, response),
+              Incoming::Ended => Incoming::Ended,
+            }
+          } else {
+            Connection::refuse(self, Response::text(400, "request was not text"))
+          }
+        },
+        Result::Err(Cut::Late) => Connection::refuse(self, Response::text(408, "the request took too long to arrive")),
+        Result::Err(Cut::Short) => Connection::refuse(self, Response::text(400, "the request ended before it was whole")),
+        Result::Err(Cut::Large) => Connection::refuse(self, Response::text(413, "request too large")),
+        Result::Err(Cut::Unclear(status, why)) => Connection::refuse(self, Response::text(status, why)),
       }
     }
+  }
+
+  /// `Rejected`, and the last thing this connection reads.
+  ///
+  /// **What this prevents: the rest of a refused request run as the next
+  /// one**, by a caller that answers a refusal and goes round its loop again.
+  fn refuse(self, response: Response) -> Incoming {
+    self.over = true;
+    Incoming::Rejected(response)
+  }
+
+  /// Waits for the first byte of a request, or answers false when none came:
+  /// the client closed, or said nothing for as long as one read may wait.
+  ///
+  /// No limit of this connection's applies, because nothing has begun.
+  fn begun(self) -> Bool {
+    if self.taken < self.arrived {
+      true
+    } else {
+      self.taken = 0;
+      self.arrived = 0;
+      let read = self.transport.receive(self.scratch);
+      if read > 0 { self.arrived = read } else {};
+      read > 0
+    }
+  }
+
+  /// Returns with something in `scratch` that no request has taken, waiting
+  /// for it if need be, or raises why there will be nothing.
+  ///
+  /// `within` is how many milliseconds this part of the request has, counted
+  /// from the first wait in it. **Set only when there is a wait**, so a
+  /// request that arrives whole, which is most of them, costs no clock read
+  /// and no call to the transport for it.
+  fn await_more(self, within: Int) -> () raises Cut {
+    if self.taken < self.arrived {
+    } else {
+      if within > 0 && self.by < 0 {
+        self.by = deadline_after(within);
+        self.transport.deadline(within)
+      } else {};
+      self.taken = 0;
+      self.arrived = 0;
+      let read = self.transport.receive(self.scratch);
+      // Asked of the clock as well as of the read, for a transport that does
+      // not keep deadlines.
+      if self.by >= 0 && khora_monotonic_millis() >= self.by {
+        raise Cut::Late
+      } else if read > 0 {
+        self.arrived = read
+      } else if read == 0 {
+        raise Cut::Short
+      } else {
+        // Silence past the per-read limit. A connection that broke answers
+        // the same, and nobody is there to read the 408 it gets.
+        raise Cut::Late
+      }
+    }
+  }
+
+  /// Lets go of the limit `await_more` put on the transport, if it did.
+  ///
+  /// **What this prevents: an answer cut off by the request's limit**, since
+  /// a deadline on a socket holds its writes too.
+  fn unhold(self) -> () {
+    if self.by >= 0 {
+      self.by = -1;
+      self.transport.deadline(0)
+    } else {}
+  }
+
+  /// Reads one request to the front of `buffer`, a chunked body without its
+  /// framing, and answers its length there.
+  ///
+  /// **Reads until the request is whole, not until a read comes up short.** A
+  /// client is allowed to write its headers and its body separately, and most
+  /// do, so a pause is not an end. What makes that safe is that the waiting
+  /// is bounded, by `head_within` and then by `body_within`.
+  fn read_request(self) -> Int raises Cut {
+    let into = self.buffer;
+    let most = Array::length(into);
+    let mut filled = 0;
+    let mut after = 0;
+    while after == 0 {
+      if filled == most { raise Cut::Large } else {};
+      Connection::await_more(self, self.head_within)!;
+      let count = smaller(most - filled, self.arrived - self.taken);
+      Array::copy_into(self.scratch, self.taken, into, filled, count);
+      after = head_end(into, if filled == 0 { 0 } else { filled - 1 }, filled + count);
+      filled = filled + count;
+      self.taken = self.taken + count
+    };
+    let length = if after < 0 { broken_line() } else { framing(into, after) };
+    match length {
+      RequestLength::Counted(bytes) => {
+        // Decided on the promise, before any of it arrives: a client claiming
+        // four gigabytes is not waited for.
+        if bytes >= most { raise Cut::Large } else {};
+        Connection::after_the_head(self, filled - after);
+        Connection::fill(self, after, bytes)!;
+        bytes
+      },
+      RequestLength::Chunked(body) => {
+        if body >= most { raise Cut::Large } else {};
+        Connection::after_the_head(self, filled - after);
+        Connection::read_chunks(self, body)!
+      },
+      RequestLength::Refused(status, why) => raise Cut::Unclear(status, why),
+      // Only `request_length` answers this, of a head that is not whole.
+      RequestLength::Arriving => raise Cut::Short,
+    }
+  }
+
+  /// Puts back `extra` bytes that arrived with the end of a head and are not
+  /// part of it, and ends the head's limit.
+  ///
+  /// They are still in `scratch`, just before `taken`: the head was not whole
+  /// until the piece they came in.
+  fn after_the_head(self, extra: Int) -> () {
+    self.taken = self.taken - extra;
+    Connection::unhold(self)
+  }
+
+  /// Copies what arrives into `buffer[from .. to]` until that is full.
+  fn fill(self, from: Int, to: Int) -> () raises Cut {
+    let mut filled = from;
+    while filled < to {
+      Connection::await_more(self, self.body_within)!;
+      let count = smaller(to - filled, self.arrived - self.taken);
+      Array::copy_into(self.scratch, self.taken, self.buffer, filled, count);
+      self.taken = self.taken + count;
+      filled = filled + count
+    }
+  }
+
+  /// Reads a chunked body into `buffer` from `body` on, and answers where it
+  /// ends there.
+  ///
+  /// **Not the client's reader, which is lenient**: it takes a size with
+  /// blanks around it and does not look at what ends a chunk, because an
+  /// answer it misreads is one bad answer. A request misread here leaves the
+  /// next one starting in the wrong place, so anything but the grammar is
+  /// refused, a line ended by a bare line feed above all: that is the one
+  /// proxies differ over.
+  ///
+  /// What the framing may cost: `spare`, which extensions and trailers are
+  /// taken from, starts at the size of the buffer. Without it a client could
+  /// send either for as long as `body_within` allowed.
+  fn read_chunks(self, body: Int) -> Int raises Cut {
+    let most = Array::length(self.buffer);
+    self.spare = most;
+    let mut filled = body;
+    let mut going = true;
+    while going {
+      let size = Connection::chunk_size(self)!;
+      if size == 0 {
+        Connection::drop_trailers(self)!;
+        going = false
+      } else if size >= most - filled {
+        raise Cut::Large
+      } else {
+        Connection::fill(self, filled, filled + size)!;
+        filled = filled + size;
+        Connection::expect(self, 13)!;
+        Connection::expect(self, 10)!
+      }
+    };
+    filled
+  }
+
+  /// Reads a chunk's size line: hexadecimal digits, then perhaps extensions,
+  /// which are dropped.
+  fn chunk_size(self) -> Int raises Cut {
+    let mut c = Connection::next_byte(self)!;
+    let mut size = 0;
+    let mut digits = 0;
+    let mut going = true;
+    while going {
+      match hex_value(U8::of(c)) {
+        Option::None => going = false,
+        Option::Some(digit) => {
+          // Fifteen digits are the most that cannot overflow an `Int`, and
+          // more than a client padding with zeros has been seen to send.
+          if digits == 15 { raise unclear_chunk() } else {};
+          size = size * 16 + digit;
+          digits = digits + 1;
+          c = Connection::next_byte(self)!
+        },
+      }
+    };
+    if digits == 0 { raise unclear_chunk() } else {};
+    // The grammar allows blanks before a `;` and nowhere else.
+    let mut blanks = false;
+    while c == 32 || c == 9 {
+      blanks = true;
+      c = Connection::spare_byte(self)!
+    };
+    if c == 59 { c = Connection::rest_of_line(self)! } else if blanks { raise unclear_chunk() } else {};
+    if c != 13 { raise unclear_chunk() } else {};
+    Connection::expect(self, 10)!;
+    size
+  }
+
+  /// Reads the trailers after the last chunk, and the blank line that ends
+  /// them. They are held to the form of a header line and then dropped: a
+  /// `Content-Length` among them says nothing about a body already read.
+  fn drop_trailers(self) -> () raises Cut {
+    let mut c = Connection::next_byte(self)!;
+    while c != 13 {
+      let mut unnamed = true;
+      while in_a_name(c) {
+        unnamed = false;
+        c = Connection::spare_byte(self)!
+      };
+      if unnamed || c != 58 { raise unclear_chunk() } else {};
+      Connection::rest_of_line(self)!;
+      Connection::expect(self, 10)!;
+      c = Connection::next_byte(self)!
+    };
+    Connection::expect(self, 10)!
+  }
+
+  /// Drops bytes up to a carriage return, and answers it.
+  fn rest_of_line(self) -> Int raises Cut {
+    let mut c = Connection::spare_byte(self)!;
+    while c != 13 {
+      if c == 10 || c == 0 { raise unclear_chunk() } else {};
+      c = Connection::spare_byte(self)!
+    };
+    c
+  }
+
+  /// One byte that must be `want`.
+  fn expect(self, want: Int) -> () raises Cut {
+    if Connection::next_byte(self)! != want { raise unclear_chunk() } else {}
+  }
+
+  /// One byte that will be dropped, paid for out of `spare`.
+  fn spare_byte(self) -> Int raises Cut {
+    if self.spare == 0 { raise Cut::Large } else {};
+    self.spare = self.spare - 1;
+    Connection::next_byte(self)!
+  }
+
+  /// The next byte of a chunked body's framing.
+  fn next_byte(self) -> Int raises Cut {
+    Connection::await_more(self, self.body_within)!;
+    let c = U8::to_int(Array::get(self.scratch, self.taken));
+    self.taken = self.taken + 1;
+    c
   }
 
   /// Parses one request, or the 400 to answer it with.
@@ -1641,7 +2041,8 @@ impl Connection {
   /// Renders `response` and sends it.
   ///
   /// `keep` decides the `Connection` header, and is what [`Incoming::Arrived`]
-  /// reported unless the caller has its own reason to close.
+  /// reported unless the caller has its own reason to close. After an
+  /// [`Incoming::Rejected`] it is taken as false.
   ///
   /// The two travel together because they are decided together: the answer's
   /// status and the request's `Connection` header are both known once, at the
@@ -1688,6 +2089,7 @@ impl Connection {
   /// the arm never runs for a plain answer. The streamed half is a function
   /// of its own so that this one stays small.
   fn answer(self, response: Response, keep: Bool, headless: Bool, contained: Bool) -> Int {
+    let keep = keep && !self.over;
     match response.stream {
       Option::None => {
         self.request = "";
@@ -1899,11 +2301,12 @@ pub type Route<'er> = {
 /// A router carries its handlers' failures, so mounting a route that can fail
 /// against the database widens the router's own failure row.
 ///
-/// **The three answers the router writes itself are `text/plain`**: 404 for a
-/// path nothing mounts, 405 for a path mounted under another method, and 413
-/// for a request over `limit`. None of them reaches a handler, so a service
-/// whose handlers all return a JSON error body still emits three plain-text
-/// ones, and a client that parses every response as JSON fails on exactly the
+/// **The answers the router writes itself are `text/plain`**: 404 for a path
+/// nothing mounts, 405 for a path mounted under another method, 413 for a
+/// request over `limit`, 408 for one that took too long to arrive, and 400 or
+/// 501 for one that cannot be read. None of them reaches a handler, so a
+/// service whose handlers all return a JSON error body still emits these in
+/// plain text, and a client that parses every response as JSON fails on exactly the
 /// responses it was not expecting. Nothing here configures them: a path that
 /// has to answer JSON for a method it does not want must mount that method and
 /// refuse inside the handler.
@@ -1916,6 +2319,10 @@ pub unstable type Router<'er> = {
   /// five functions that had no reason to carry a number. `Router::holding`
   /// is how it is set.
   pub limit: Int,
+  /// Milliseconds a client has to send a request's headers, and its body.
+  /// `Router::reading_within` sets them.
+  pub head_within: Int,
+  pub body_within: Int,
   /// Whether each request runs inside `contain`.
   ///
   /// **What this prevents: one bad request ending every request the server
@@ -1953,7 +2360,14 @@ fn bound_name(address: String, port: Int) -> String {
 impl Router {
   /// A router with no routes. The start of the pipeline.
   pub fn new<'er>() -> Router<'er> {
-    { routes: List::Nil, limit: default_limit(), contained: true, connections: default_connections() }
+    {
+      routes: List::Nil,
+      limit: default_limit(),
+      head_within: default_head_deadline(),
+      body_within: default_body_deadline(),
+      contained: true,
+      connections: default_connections(),
+    }
   }
 
   /// The same router, holding at most `most` bytes per request.
@@ -1973,7 +2387,47 @@ impl Router {
   ///   |> Router::post("/documents", SharedFn::of(store))
   /// ```
   pub fn holding<'er>(router: Router<'er>, most: Int) -> Router<'er> {
-    { routes: router.routes, limit: most, contained: router.contained, connections: router.connections }
+    {
+      routes: router.routes,
+      limit: most,
+      head_within: router.head_within,
+      body_within: router.body_within,
+      contained: router.contained,
+      connections: router.connections,
+    }
+  }
+
+  /// The same router, giving a client `head` milliseconds to send a request's
+  /// headers and then `body` milliseconds to send its body.
+  ///
+  /// ```khora
+  /// Router::new()
+  ///   |> Router::holding(10485760)
+  ///   |> Router::reading_within(10000, 300000)
+  ///   |> Router::post("/documents", SharedFn::of(store))
+  /// ```
+  ///
+  /// Ten seconds and sixty when this is not called
+  /// ([`default_head_deadline`], [`default_body_deadline`]). A client that
+  /// runs out is answered `408` and its connection is closed; one that sends
+  /// nothing at all for ten seconds is let go of sooner, whatever these say.
+  /// Over TLS the handshake has `head` milliseconds as well. Zero or less
+  /// means no limit.
+  ///
+  /// **Raise `body` with `holding`.** Sixty seconds is a limit on a slow
+  /// upload that is still moving, not only on a stalled one, and a router
+  /// that accepts 10 MB cuts off every client that sends less than 1.4
+  /// Mbit/s. What it costs is that a client sending nothing useful can hold
+  /// one of [`Router::serving_at_most`]'s connections for that long.
+  pub fn reading_within<'er>(router: Router<'er>, head: Int, body: Int) -> Router<'er> {
+    {
+      routes: router.routes,
+      limit: router.limit,
+      head_within: head,
+      body_within: body,
+      contained: router.contained,
+      connections: router.connections,
+    }
   }
 
   /// The same router, serving at most `most` connections at once.
@@ -2010,7 +2464,14 @@ impl Router {
   /// a message naming the value.
   pub fn serving_at_most<'er>(router: Router<'er>, most: Int) -> Router<'er> {
     if most < 1 { khora_connection_limit_fail(most) } else {};
-    { routes: router.routes, limit: router.limit, contained: router.contained, connections: most }
+    {
+      routes: router.routes,
+      limit: router.limit,
+      head_within: router.head_within,
+      body_within: router.body_within,
+      contained: router.contained,
+      connections: most,
+    }
   }
 
   /// The same router, with a trap in a handler ending the process.
@@ -2022,7 +2483,14 @@ impl Router {
   /// orchestrator -- has to start it again. Worth choosing when a process
   /// that has hit a bug should not be trusted to serve the next request.
   pub fn uncontained<'er>(router: Router<'er>) -> Router<'er> {
-    { routes: router.routes, limit: router.limit, contained: false, connections: router.connections }
+    {
+      routes: router.routes,
+      limit: router.limit,
+      head_within: router.head_within,
+      body_within: router.body_within,
+      contained: false,
+      connections: router.connections,
+    }
   }
 
   /// Mounts `handler` at `route` for `method`.
@@ -2051,6 +2519,8 @@ impl Router {
     {
       routes: List::Cons({ method: method, pattern: route, handler: handler }, router.routes),
       limit: router.limit,
+      head_within: router.head_within,
+      body_within: router.body_within,
       contained: router.contained,
       connections: router.connections,
     }
@@ -2539,14 +3009,17 @@ impl Router {
     let _ = Channel::offer(taken, connection);
     if connection == invalid_handle() {
     } else {
-      // The deadline goes on the socket before anything wraps it, because a
-      // handshake can hang exactly as a request can.
+      // The limits go on the socket before anything wraps it, because a
+      // handshake can hang exactly as a request can, and can be sent a byte
+      // at a time exactly as one can.
       set_receive_timeout(connection, 10000);
+      set_deadline(connection, deadline_after(router.head_within));
       hand.raw = false;
       match secured(settings, connection) {
         Option::None => (),
         Option::Some(held) => {
           Region::defer(closes, closing_tls(held));
+          tls_set_deadline(held, -1);
           Router::answering(router, over_tls(held))
         },
       }
@@ -2727,12 +3200,12 @@ impl Router {
   /// shutting down -- and cancellation unwinds without running the line below
   /// the block. The region runs on every exit.
   fn answering<'er>(router: Router<'er>, transport: Transport) -> () {
-    // `answer_on_holding` sets nothing on the socket: the ten-second read
-    // limit was set by the caller before anything wrapped it. `read_request`
-    // keeps reading until the request is complete, which is the only correct
-    // thing to do and is also how a fiber gets parked forever by a client
-    // that stops talking. Ten seconds is long enough that no real client
-    // notices and short enough that a half-open connection is not a leak.
+    // The ten-second limit on each read was set by the caller before anything
+    // wrapped the socket, and is what lets go of a client that opens a
+    // connection, or keeps one, and says nothing: long enough that no real
+    // client notices and short enough that a half-open connection is not a
+    // leak. A client that is saying something, slowly, renews it with every
+    // byte, and is `head_within`'s and `body_within`'s to end.
     Router::answer_on_holding(router, transport, router.limit) catch {
       _ => {
         let failed = Response::text(500, "handler failed");
@@ -2772,7 +3245,8 @@ impl Router {
   pub fn answer_on_holding<'er>(router: Router<'er>, transport: Transport, most: Int) -> ()
     raises 'er
   {
-    let connection = Connection::holding(transport, most);
+    let connection = Connection::holding(transport, most)
+      |> Connection::reading_within(router.head_within, router.body_within);
     let mut going = true;
     while going {
       match Connection::next(connection) {
@@ -3257,7 +3731,13 @@ extern fn khora_monotonic_millis() -> Int;
 
 /// The instant `millis` from now, or -1 for no deadline.
 fn deadline_after(millis: Int) -> Int {
-  if millis > 0 { khora_monotonic_millis() + millis } else { -1 }
+  if millis > 0 {
+    // A limit past the end of `Int` is no limit, and adding it would trap.
+    let now = khora_monotonic_millis();
+    if millis > 9223372036854775807 - now { -1 } else { now + millis }
+  } else {
+    -1
+  }
 }
 
 /// One call, start to finish.
@@ -3595,11 +4075,33 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int) -> Result<String, CallEr
   }
 }
 
+/// Where the body starts, or negative if the blank line has not arrived.
+///
+/// Searched over bytes rather than text, because the headers are only complete
+/// once this says so: converting first would mean converting a fragment, and a
+/// fragment can split a character.
+fn end_of_headers(bytes: Array<U8>, filled: Int) -> Int {
+  let mut i = 0;
+  let mut found = -1;
+  while found < 0 && i + 3 < filled {
+    if U8::to_int(Array::get(bytes, i)) == 13
+    && U8::to_int(Array::get(bytes, i + 1)) == 10
+    && U8::to_int(Array::get(bytes, i + 2)) == 13
+    && U8::to_int(Array::get(bytes, i + 3)) == 10 {
+      found = i + 4;
+    } else {
+      i = i + 1;
+    }
+  }
+  found
+}
+
 /// How long the whole answer is, or -1 while that is not yet knowable.
 ///
-/// Mirrors `request_length` and differs in the one way responses differ:
-/// `Transfer-Encoding: chunked` frames the body instead of a length, and an
-/// answer with neither is framed by the close.
+/// Not `request_length`, because an answer has a third way to end: one with
+/// neither a length nor chunks is framed by the close. It is also far less
+/// strict, since each answer has a connection of its own and nothing follows
+/// the one that is misread.
 fn answer_length(bytes: Array<U8>, filled: Int) -> Int {
   let after = end_of_headers(bytes, filled);
   if after < 0 {
@@ -3637,8 +4139,8 @@ fn is_chunked(head: String) -> Bool {
 
 /// `Content-Length`, or `None` when the head does not carry one.
 ///
-/// Distinct from the server's `content_length`, which answers zero for a
-/// missing header. For a *response* the difference matters: no header means
+/// Distinct from the server's `framing`, where a missing header is a body of
+/// zero bytes. For a *response* the difference matters: no header means
 /// "read until I close", and reading zero bytes instead would return an empty
 /// body for every HTTP/1.0 answer.
 fn declared_length(head: String) -> Option<Int> {

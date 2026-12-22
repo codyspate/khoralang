@@ -24,12 +24,11 @@ way after the first.
 
 What neither does: content negotiation, multipart bodies, compression, or
 following a redirect. Each is absent deliberately rather than forgotten.
-Chunked transfer is *read* by the client, whole, and written by the server
-only for a streamed response (`Response::streamed`), which is the split
-real traffic has: a response of unknown length is ordinary and a request
-of unknown length is not.
+Chunked transfer is read whole at both ends, a request's body as much as an
+answer's, and written by the server only for a streamed response
+(`Response::streamed`).
 
-A connection is reached through a `Transport`, which is three closures, so
+A connection is reached through a `Transport`, which is four closures, so
 that the serving path is written once, `Router::listen` and
 `Router::listen_tls` differ only in what they hand it, and the client
 reuses both without knowing which it has.
@@ -358,14 +357,15 @@ reasons gets what the client actually sent.
 pub type Transport = {
   pub receive: (Array<U8>) -> Int,
   pub transmit: (String) -> Int,
+  pub deadline: (Int) -> (),
   pub shut: () -> (),
 };
 ```
 
 How to speak to one client, whatever is underneath.
 
-**Three closures rather than a socket handle**, because a plain connection
-and a TLS one differ in exactly these three operations and in nothing else
+**Four closures rather than a socket handle**, because a plain connection
+and a TLS one differ in exactly these four operations and in nothing else
 the router does. Before this the serving path took an `Int`, which is a
 socket, and there was no way to put a handshake in front of it without
 writing the whole path twice.
@@ -401,6 +401,21 @@ pub transmit: (String) -> Int
 
 The text, all of it, or -1.
 
+#### deadline
+
+```khora
+pub deadline: (Int) ->()
+```
+
+Makes every read give up, answering -1, once this many milliseconds
+have passed from now, however many reads there are; zero clears it. A
+[`Connection`](#connection) calls this when a request has started to arrive and is
+not whole, and clears it before the request is answered.
+
+**A transport that cannot do it may do nothing**, and pays for it: the
+connection looks at the clock after each read as well, so a client that
+sends slowly is still cut off, but one read that never returns is not.
+
 #### shut
 
 ```khora
@@ -409,14 +424,76 @@ pub shut: () ->()
 
 Ends the conversation and releases whatever is underneath.
 
+### RequestLength
+
+```khora
+pub type RequestLength =
+  | Arriving
+  | Counted(bytes: Int)
+  | Chunked(body: Int)
+  | Refused(status: Int, why: String);
+```
+
+Where a request ends, as far as its headers say: what [`request_length`](#request_length)
+answers.
+
+**What this prevents: a guess.** A length that cannot be read is not a
+body of zero bytes. Taken as one, the body that follows is read as the
+next request, and behind a proxy that framed it properly that is a request
+the proxy never saw. So a request whose end is not certain has a case of
+its own here, and a caller cannot add it to anything by mistake.
+
+#### Arriving
+
+```khora
+| Arriving
+```
+
+The blank line that ends the headers has not arrived.
+
+#### Counted
+
+```khora
+| Counted(bytes: Int)
+```
+
+The request, headers and body, is this many bytes. More than were
+passed in means the rest of the body is still to come.
+
+#### Chunked
+
+```khora
+| Chunked(body: Int)
+```
+
+The body is chunked and starts at this byte. Where it ends is in the
+chunks: [`Connection`](#connection) reads them, and a caller framing requests for
+itself has to as well, or refuse.
+
+#### Refused
+
+```khora
+| Refused(status: Int, why: String)
+```
+
+Where this request ends cannot be known, or not safely. Answer with
+`status`, close the connection, and **read nothing more from it as a
+request**: whatever follows may be this one's body.
+
 ### Connection
 
 ```khora
 pub type Connection = {
   transport: Transport,
   buffer: Array<U8>,
-  mut carried: Int,
   scratch: Array<U8>,
+  mut taken: Int,
+  mut arrived: Int,
+  mut head_within: Int,
+  mut body_within: Int,
+  mut by: Int,
+  mut spare: Int,
+  mut over: Bool,
   clock: Clock,
   mut second: Int,
   mut date: String,
@@ -428,10 +505,11 @@ One connection, read a request at a time.
 
 **This is the layer between a socket and a router**, and it is public
 because a router is a matter of taste and this is not. Framing a request
-correctly — reading until it is whole, honoring `Content-Length`, holding
-what a pipelined client sent early, refusing one that will not fit — is the
-same work whatever shape the framework above it has, and it is the work that
-fails in production rather than in testing.
+correctly — reading until it is whole, by `Content-Length` or by chunks,
+holding what a pipelined client sent early, refusing one that will not fit
+or whose end is not certain, giving up on one that arrives too slowly — is
+the same work whatever shape the framework above it has, and it is the work
+that fails in production rather than in testing.
 
 `Router` is written against this and has no privileged access to anything
 below it. A framework with a different shape — middleware chain, effect
@@ -448,14 +526,14 @@ IMF-fixdate, formatted once a second for the connection: see
 [`Connection::reply`](#reply). The time comes from `Clock::real`, or from the
 clock given to [`Connection::timed`](#timed).
 
-#### carried
+#### buffer
 
 ```khora
-mut carried: Int
+buffer: Array<U8>
 ```
 
-Bytes of the *next* request that arrived with the last one. A pipelining
-client sends two without waiting, and the second must not be dropped.
+The request being read: its head, then its body with any chunk framing
+taken out.
 
 #### scratch
 
@@ -465,10 +543,56 @@ scratch: Array<U8>
 
 Where each socket read lands before it is copied into `buffer`.
 
-**One per connection, so reading a request allocates nothing.** Nothing
-holds it between reads: what arrived is copied out at once.
+**One per connection, so reading a request allocates nothing.**
 
 What it costs: 4 KiB per open connection, beside `buffer`.
+
+#### taken
+
+```khora
+mut taken: Int
+```
+
+`scratch[taken .. arrived]` has been read off the transport and belongs
+to no request yet. A pipelining client sends two requests without
+waiting, and **the second stays here until the first is answered**
+rather than in `buffer`, where what did not fit beside the first was
+dropped and the second then began somewhere inside itself.
+
+#### head_within
+
+```khora
+mut head_within: Int
+```
+
+Milliseconds for a request's head, and for its body; none when not
+positive.
+
+#### by
+
+```khora
+mut by: Int
+```
+
+The monotonic instant this part of the request has to have arrived by,
+or -1 when none has been set.
+
+#### spare
+
+```khora
+mut spare: Int
+```
+
+How many more bytes of chunk extensions and trailers this request may
+have.
+
+#### over
+
+```khora
+mut over: Bool
+```
+
+Whether nothing more here may be read as a request.
 
 #### clock
 
@@ -551,8 +675,9 @@ has already done it.
 | Ended
 ```
 
-The peer closed, or the read deadline passed. There is nothing to answer
-and nothing to send.
+The peer closed, or was silent for too long, between requests; or the
+last request was [`Incoming::Rejected`](#rejected). There is nothing to answer and
+nothing to send.
 
 #### Rejected
 
@@ -564,7 +689,10 @@ Nothing usable arrived: send this and close.
 
 A client that could not be understood cannot be trusted about where its
 next request begins, so the connection cannot be reused whatever the
-`Connection` header said.
+`Connection` header said. **It is over once this has been answered**:
+[`Connection::next`](#next) is [`Incoming::Ended`](#ended) from then on, without
+looking at what else arrived, and [`Connection::reply`](#reply) says
+`Connection: close` whatever it is told.
 
 ### Route
 
@@ -596,6 +724,8 @@ to carry — `Router<'er>` says only how its handlers can fail.
 pub unstable type Router<'er> = {
   pub routes: List<Route<'er>>,
   pub limit: Int,
+  pub head_within: Int,
+  pub body_within: Int,
   pub contained: Bool,
   pub connections: Int,
 };
@@ -604,11 +734,12 @@ pub unstable type Router<'er> = {
 A router carries its handlers' failures, so mounting a route that can fail
 against the database widens the router's own failure row.
 
-**The three answers the router writes itself are `text/plain`**: 404 for a
-path nothing mounts, 405 for a path mounted under another method, and 413
-for a request over `limit`. None of them reaches a handler, so a service
-whose handlers all return a JSON error body still emits three plain-text
-ones, and a client that parses every response as JSON fails on exactly the
+**The answers the router writes itself are `text/plain`**: 404 for a path
+nothing mounts, 405 for a path mounted under another method, 413 for a
+request over `limit`, 408 for one that took too long to arrive, and 400 or
+501 for one that cannot be read. None of them reaches a handler, so a
+service whose handlers all return a JSON error body still emits these in
+plain text, and a client that parses every response as JSON fails on exactly the
 responses it was not expecting. Nothing here configures them: a path that
 has to answer JSON for a method it does not want must mount that method and
 refuse inside the handler.
@@ -625,6 +756,15 @@ On the router because that is the only thing a caller holds: the limit
 belongs to `Connection`, and every path from `listen` to it goes through
 five functions that had no reason to carry a number. `Router::holding`
 is how it is set.
+
+#### head_within
+
+```khora
+pub head_within: Int
+```
+
+Milliseconds a client has to send a request's headers, and its body.
+`Router::reading_within` sets them.
 
 #### contained
 
@@ -1280,6 +1420,30 @@ For a test that has to know what `Date` will say, and for a server that
 keeps its own time: a fixed or a stepped clock is an ordinary `Clock`
 handler.
 
+#### reading_within
+
+```khora
+pub fn reading_within(self, head: Int, body: Int) -> Connection
+```
+
+This connection, giving a client `head` milliseconds to send a request's
+headers and then `body` milliseconds to send its body.
+
+```khora
+let connection = Connection::holding(transport, 1048576) |> Connection::reading_within(5000, 120000);
+```
+
+[`default_head_deadline`](#default_head_deadline) and [`default_body_deadline`](#default_body_deadline) unless this is
+called. A client that runs out is answered `408` and the connection is
+closed. The head's time starts at its first byte, so a client that keeps
+a connection open between requests is not using it up, and the body's
+starts when the headers end. Zero or less means no limit.
+
+**Only the wait for the request is bounded**: not how long a handler
+takes, nor how long the answer takes to send. The time is the machine's
+monotonic clock, not the clock given to [`Connection::timed`](#timed), which is
+for what `Date` says.
+
 #### next
 
 ```khora
@@ -1287,6 +1451,12 @@ pub fn next(self) -> Incoming
 ```
 
 Reads until one request is whole, and says what arrived.
+
+A body sent with `Transfer-Encoding: chunked` arrives as the bytes its
+chunks carry, held to the same size as a counted one. The headers are as
+the client sent them, and trailers are checked and dropped. What is
+refused, and with what status, is listed at [`request_length`](#request_length); chunks
+that are not framed as chunks are a `400` as well.
 
 Blocks. Whether that blocks a thread, a fiber or the only thread there is
 belongs to the caller — see the note on [`Connection`](#connection).
@@ -1312,7 +1482,8 @@ pub fn reply(self, response: Response, keep: Bool) -> Int
 Renders `response` and sends it.
 
 `keep` decides the `Connection` header, and is what [`Incoming::Arrived`](#arrived)
-reported unless the caller has its own reason to close.
+reported unless the caller has its own reason to close. After an
+[`Incoming::Rejected`](#rejected) it is taken as false.
 
 The two travel together because they are decided together: the answer's
 status and the request's `Connection` header are both known once, at the
@@ -1406,6 +1577,35 @@ Router::new()
   |> Router::holding(1048576)
   |> Router::post("/documents", SharedFn::of(store))
 ```
+
+#### reading_within
+
+```khora
+pub fn reading_within<'er>(router: Router<'er>, head: Int, body: Int) -> Router<'er>
+```
+
+The same router, giving a client `head` milliseconds to send a request's
+headers and then `body` milliseconds to send its body.
+
+```khora
+Router::new()
+  |> Router::holding(10485760)
+  |> Router::reading_within(10000, 300000)
+  |> Router::post("/documents", SharedFn::of(store))
+```
+
+Ten seconds and sixty when this is not called
+([`default_head_deadline`](#default_head_deadline), [`default_body_deadline`](#default_body_deadline)). A client that
+runs out is answered `408` and its connection is closed; one that sends
+nothing at all for ten seconds is let go of sooner, whatever these say.
+Over TLS the handshake has `head` milliseconds as well. Zero or less
+means no limit.
+
+**Raise `body` with `holding`.** Sixty seconds is a limit on a slow
+upload that is still moving, not only on a stalled one, and a router
+that accepts 10 MB cuts off every client that sends less than 1.4
+Mbit/s. What it costs is that a client sending nothing useful can hold
+one of [`Router::serving_at_most`](#serving_at_most)'s connections for that long.
 
 #### serving_at_most
 
@@ -2030,7 +2230,13 @@ input's length is always enough and there is nothing to grow.
 pub fn parse(text: String) -> Option<Request>
 ```
 
-A request read off the wire.
+A request read off the wire: `text` is all of one, and nothing past it.
+
+**It does not decide where the request ends.** [`request_length`](#request_length) does,
+and refuses headers this would read leniently; a caller that parses bytes
+it has not asked about first can disagree with a proxy about them. The
+body is whatever follows the blank line, so a chunked one is still in its
+chunks unless a [`Connection`](#connection) read it.
 
 ### default_limit
 
@@ -2062,6 +2268,40 @@ others allow, because the question it answers changed rather than
 disappeared. It is no longer "how much can we survive" but "how much may an
 unauthenticated client make a server hold", and that is a smaller number
 than the one the stack would now permit.
+
+### default_head_deadline
+
+```khora
+pub fn default_head_deadline() -> Int
+```
+
+How long a client has to send a request's head, in milliseconds, unless a
+caller says otherwise: ten seconds, from the request's first byte to the
+blank line that ends its headers.
+
+**A limit on each read does not bound this**, because every byte renews
+it: a client sending one byte a second held its connection for as long as
+it liked, and as many of them as [`default_connections`](#default_connections) kept everybody
+else out. `Connection::reading_within` and `Router::reading_within` take
+another.
+
+### default_body_deadline
+
+```khora
+pub fn default_body_deadline() -> Int
+```
+
+How long a client has to send a request's body, in milliseconds, unless a
+caller says otherwise: sixty seconds, from the end of the headers to the
+last byte of the body.
+
+**A slow upload that is still moving is cut off by this too.** The default
+limit of 8 KB needs about a kilobit a second to make it, but a
+server that raises it with `holding` should ask what its slowest client
+sends in a minute: 1 MB needs 140 kbit/s, 10 MB needs 1.4 Mbit/s and
+100 MB needs 14 Mbit/s. `Connection::reading_within` and
+`Router::reading_within` give more time, and what they give a slow client
+they give an idle one: it is how long either can hold a connection.
 
 ### default_connections
 
@@ -2100,21 +2340,40 @@ it — so there is nothing here that closes it a second time.
 ### request_length
 
 ```khora
-pub fn request_length(bytes: Array<U8>, filled: Int) -> Int
+pub fn request_length(bytes: Array<U8>, filled: Int) -> RequestLength
 ```
 
-How long the whole request should be, or negative while the headers are
-still arriving.
+Where the request at the start of `bytes` ends, of which `filled` have
+arrived.
 
 **The framing primitive.** A reader needs to know when to stop, and HTTP
 answers that in two parts: the headers end at a blank line, and
-`Content-Length` says how much follows. Getting it wrong is not a bug that
-shows up in testing — it is a request truncated at a packet boundary, or two
-requests read as one — which is why this is exported rather than left for
-each framework to derive again.
+`Content-Length` or `Transfer-Encoding` says what follows. Getting it wrong
+is not a bug that shows up in testing — it is a request truncated at a
+packet boundary, or two requests read as one — which is why this is
+exported rather than left for each framework to derive again.
 
 [`Connection`](#connection) is this with a buffer around it, and is what most callers
 want.
+
+**What is refused**, because a proxy in front of this server may read it
+differently:
+
+- with `400`, a `Content-Length` that is not digits alone (a sign, a list,
+  anything after the digits, nothing at all, a number past `Int`), and
+  more than one of them, equal or not;
+- with `400`, `Transfer-Encoding` beside `Content-Length`, or on a request
+  that is not HTTP/1.1;
+- with `501`, a `Transfer-Encoding` other than `chunked`, once;
+- with `400`, a header line that is not a name, a colon and a value: a
+  space before the colon, a line folded under the one above it, no colon,
+  or a byte in the name that no header name has;
+- with `400`, a carriage return or a line feed without the other, or a
+  NUL, anywhere in the head. This is answered as soon as it arrives, so
+  lines ended with a bare `\n` are refused rather than waited on.
+
+A `Content-Length` past what a caller can hold is not refused here: it is
+a certain length, and too large.
 
 ### matches
 
