@@ -984,6 +984,28 @@ pub fn type_map(db: &dyn Db, file: SourceFile) -> TypeMap {
                     },
                 );
             }
+            // What another module calls to get the constant's value. Never
+            // looked up in this file, where a mention is the initializer.
+            ast::Decl::Const(c) if khora_hir::is_importable_const(&c) => {
+                let name = match c.pat() {
+                    Some(ast::Pat::Ident(p)) => p.name().and_then(|n| n.ident()),
+                    _ => None,
+                };
+                let Some(name) = name else { continue };
+                map.signatures.insert(
+                    name,
+                    Signature {
+                        is_extern: false,
+                        generics: Vec::new(),
+                        bounds: Vec::new(),
+                        requires: Type::empty_row(),
+                        raises: Type::empty_row(),
+                        params: Vec::new(),
+                        ret: type_of_syntax(c.ty().as_ref(), &[], homes),
+                        names: Vec::new(),
+                    },
+                );
+            }
             // An effect *is* a record of function types — `effect Ledger
             // { get: String -> Int }` and `type Ledger = { get: (String) -> Int }`
             // describe the same value. Collecting it as one keeps handlers,
@@ -1570,7 +1592,10 @@ pub(crate) fn import_types(
         }
 
         match kind {
-            khora_hir::ItemKind::Function => {
+            // A constant with a type written on it is a function of no
+            // arguments to a file that imports it, and arrives as one; without
+            // one it has no signature to arrive.
+            khora_hir::ItemKind::Function | khora_hir::ItemKind::Const => {
                 // `entry` rather than `insert`: a file's own declaration wins
                 // over an import of the same name, which is what shadowing
                 // means everywhere else in the language.
@@ -1767,7 +1792,9 @@ pub(crate) fn import_types(
                     map.kinds.insert(local.clone(), kind.clone());
                 }
             }
-            _ => {}
+            // Neither is a type or has a signature. A `row`'s labels are read
+            // from the declaring file where a clause names it.
+            khora_hir::ItemKind::Row | khora_hir::ItemKind::Context => {}
         }
     }
 }

@@ -116,13 +116,19 @@ pub(crate) fn signature_of(
 ) -> Option<(khora_types::Signature, SourceFile)> {
     // Resolution first: it is the answer that is right about aliases and about
     // two modules declaring the same name.
-    if let Ok(khora_hir::Resolution::Item { module, name: item, .. }) =
+    if let Ok(khora_hir::Resolution::Item { module, name: item, kind }) =
         khora_hir::resolve_path(db, root, file, name)
     {
         let graph = khora_hir::module_graph(db, root);
         if let Some(target) = graph.file(&module) {
             if let Some(found) = khora_types::type_map(db, target).signatures.get(item.as_str()) {
-                return Some((found.clone(), target));
+                // A constant's own signature is of the function that makes its
+                // value. What `ADD(` calls is that value.
+                let found = match kind {
+                    khora_hir::ItemKind::Const => signature_of_value(&found.ret)?,
+                    _ => found.clone(),
+                };
+                return Some((found, target));
             }
         }
     }
@@ -135,6 +141,23 @@ pub(crate) fn signature_of(
         .get(key.as_str())
         .or_else(|| map.signatures.get(name.last()?.as_str()))?;
     Some((found.clone(), file))
+}
+
+/// The signature of calling a value of type `ty`, when that is a function.
+///
+/// With no parameter names, because a function type has none.
+fn signature_of_value(ty: &khora_types::Type) -> Option<khora_types::Signature> {
+    let khora_types::Type::Fn { params, ret, requires, raises } = ty else { return None };
+    Some(khora_types::Signature {
+        is_extern: false,
+        generics: Vec::new(),
+        bounds: Vec::new(),
+        requires: (**requires).clone(),
+        raises: (**raises).clone(),
+        params: params.clone(),
+        ret: (**ret).clone(),
+        names: Vec::new(),
+    })
 }
 
 /// The parameter names of `function`, read off its lowered body.

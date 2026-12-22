@@ -65,7 +65,7 @@ impl<'ctx> Backend<'ctx> {
         let body =
             khora_hir::body::Body::forwarding(resolution.clone(), params.len(), fallible, at);
         let types = khora_types::BodyTypes::forwarding(&body, shape);
-        self.pending_forwarders.push(Forwarder { name: name.clone(), target: symbol.to_string(), body, types });
+        self.pending_forwarders.push(Forwarder { name: name.clone(), target: symbol.to_string(), body, types, file: self.file });
         name
     }
 
@@ -81,7 +81,7 @@ impl<'ctx> Backend<'ctx> {
     /// parameters are handed to the callee, which owns them from there.
     pub(super) fn emit_pending_forwarders(&mut self, defined: &khora_perceus::Defined) {
         while let Some(forwarder) = self.pending_forwarders.pop() {
-            let Forwarder { name, target, body, types } = forwarder;
+            let Forwarder { name, target, body, types, file } = forwarder;
             let mut mono = khora_types::mono::Instances::default();
             for (_, expr) in body.exprs() {
                 if let khora_hir::body::Expr::Call { callee, .. } = expr {
@@ -94,7 +94,9 @@ impl<'ctx> Backend<'ctx> {
             let plan = khora_perceus::plan(&body, &types, defined, &self.unboxed.clone(), &stops, false);
             self.end_debug_scope();
             self.source = String::new();
+            self.file = file;
             crate::lower::emit_function(self, &name, &body, Some(&plan), &types, &mono);
+            self.file = None;
         }
     }
 

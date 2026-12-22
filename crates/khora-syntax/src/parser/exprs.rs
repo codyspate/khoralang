@@ -554,6 +554,34 @@ fn is_block_like(kind: SyntaxKind) -> bool {
     )
 }
 
+/// Whether a declaration that starts with a contextual keyword starts here.
+///
+/// Such a word is an ordinary name, and a declaration only with what one has
+/// next: `test "adds" {`, `row Deps =`. No expression is written that way.
+/// `derive(..)` is not among them, because a call is.
+fn at_contextual_decl(p: &Parser<'_>) -> bool {
+    (p.nth_at(1, STRING_LIT) && (p.at_contextual(TEST_KW) || p.at_contextual(BENCH_KW)))
+        || (p.nth_at(1, IDENT) && (p.at_contextual(CONTEXT_KW) || p.at_contextual(ROW_KW)))
+        || (p.at_contextual(UNSTABLE_KW) && p.nth(1).is_decl_start())
+}
+
+/// Whether a statement could start here.
+///
+/// **Not where a declaration does.** `fn g() { f()` followed by `pub fn h()`
+/// is missing a `}`, and calling that a missing `;` would send the reader to
+/// add one. `fn` begins a closure too, but a closure as a whole statement does
+/// nothing, so it is read as the declaration, and `derive(` after a statement
+/// with no `;` likewise.
+pub(super) fn at_statement(p: &Parser<'_>) -> bool {
+    !at_contextual_decl(p)
+        && !(p.nth_at(1, L_PAREN) && p.at_contextual(DERIVE_KW))
+        && p.at_any(&[
+            LET_KW, INT_LIT, FLOAT_LIT, DECIMAL_LIT, STRING_LIT, CHAR_LIT, TRUE_KW, FALSE_KW,
+            UNDERSCORE, IDENT, L_PAREN, L_BRACK, L_BRACE, RAISE_KW, WHILE_KW, FOR_KW, LOOP_KW,
+            BREAK_KW, CONTINUE_KW, RETURN_KW, WITH_KW, IF_KW, MATCH_KW,
+        ])
+}
+
 /// True where an expression cannot continue, so `break`, `continue` and
 /// `return` know whether a value follows them.
 fn at_expr_end(p: &Parser<'_>) -> bool {
@@ -802,7 +830,10 @@ pub(super) fn block(p: &mut Parser<'_>) -> CompletedMarker {
     let brace = p.open(L_BRACE);
     p.with_record_literals(|p| {
         loop {
-            if p.at(R_BRACE) || p.at(EOF) || !p.tick() {
+            // The next declaration, so this block's `}` is what is missing.
+            // Read as an expression, `test "adds" { .. }` was three statements
+            // that each lacked a `;`, and so was every test after it.
+            if p.at(R_BRACE) || p.at(EOF) || at_contextual_decl(p) || !p.tick() {
                 break;
             }
             if p.at(LET_KW) {
@@ -819,6 +850,19 @@ pub(super) fn block(p: &mut Parser<'_>) -> CompletedMarker {
                 stmt.complete(p, EXPR_STMT);
             } else if is_block_like(parsed.kind()) && !p.at(R_BRACE) {
                 // A block-like expression followed by more code is a statement.
+                stmt.complete(p, EXPR_STMT);
+            } else if at_statement(p) {
+                // Another statement, so this was one too and lacks its `;`.
+                // Read as the block's value it ended the block here, and what
+                // was reported was a `{` that is closed: "never closed", about
+                // a brace, and "expected a declaration" about the next line.
+                //
+                // Not said where something else already was: after `f(a b)`,
+                // stopped at `b` with "expected `)`", a `;` is not what is
+                // missing.
+                if !p.reported_here() {
+                    p.expect_semicolon();
+                }
                 stmt.complete(p, EXPR_STMT);
             } else {
                 // Otherwise this is the block's tail expression.

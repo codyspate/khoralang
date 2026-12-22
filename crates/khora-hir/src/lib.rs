@@ -609,6 +609,18 @@ pub fn module_imports(db: &dyn Db, file: SourceFile) -> Vec<ModulePath> {
     item_map(db, file).imports.iter().map(|i| i.path.clone()).collect()
 }
 
+/// Whether another module can use this constant: `pub`, with a type written
+/// on it and a value.
+///
+/// **The type is what makes the difference**, not a formality: a file learns
+/// what another declares from its syntax, before any initializer is inferred,
+/// so without one there is nothing to give the name over there. The one place
+/// this is decided, because lowering makes such a constant's body, the type
+/// map its signature, and one without the other is a call to nothing.
+pub fn is_importable_const(decl: &ast::ConstDecl) -> bool {
+    decl.is_exported() && decl.ty().is_some() && decl.initializer().is_some()
+}
+
 /// Import cycles, as the modules on them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportCycles {

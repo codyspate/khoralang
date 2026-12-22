@@ -62,6 +62,9 @@ pub(crate) struct Parser<'a> {
     depth: u32,
     events: Vec<Event>,
     errors: Vec<ParseError>,
+    /// The token the parser was at when it last reported an error. See
+    /// [`Parser::reported_here`].
+    last_error: Option<usize>,
     /// Cleared while parsing a `match` scrutinee, where a following `{` opens
     /// the arm list rather than a record literal.
     record_literals_allowed: bool,
@@ -134,6 +137,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             events: Vec::new(),
             errors,
+            last_error: None,
             record_literals_allowed: true,
             element_head: None,
             declaring_record: false,
@@ -351,6 +355,27 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// Consumes a `;`, or reports that one is missing and consumes nothing.
+    ///
+    /// **Where the `;` goes, when that is all that is wrong.** What was found
+    /// instead of it is usually the first word of the next line, and an error
+    /// there underlines a line with nothing wrong on it. When what follows
+    /// could not follow a `;` either, as the `~` in `let s = t ~ 1;`, that
+    /// token is the mistake and is what is pointed at.
+    pub(crate) fn expect_semicolon(&mut self) {
+        if self.eat(SEMICOLON) {
+            return;
+        }
+        let missing = self.at_any(&[R_BRACE, EOF]) || self.at_decl_start() || exprs::at_statement(self);
+        match self.pos.checked_sub(1) {
+            Some(last) if missing => {
+                let end = self.ranges[last].end();
+                self.error_at(TextRange::empty(end), "expected `;`");
+            }
+            _ => self.error("expected `;`"),
+        }
+    }
+
     // --- delimiters -------------------------------------------------------
 
     /// Consumes an opening delimiter, remembering where it was.
@@ -390,8 +415,18 @@ impl<'a> Parser<'a> {
 
     // --- diagnostics ------------------------------------------------------
 
+    /// Whether an error was reported on arriving at the current token, so that
+    /// another one here would be about the same mistake.
+    ///
+    /// Asked of the token and not of where the error points: `{ a: 1 b: 2 }`
+    /// stops at `b` and is reported at its `{`.
+    pub(crate) fn reported_here(&self) -> bool {
+        self.last_error == Some(self.pos)
+    }
+
     /// Reports at a range other than the current token.
     pub(crate) fn error_at(&mut self, range: TextRange, message: impl Into<String>) {
+        self.last_error = Some(self.pos);
         let message = message.into();
         if self.errors.last().is_some_and(|e| e.range == range && e.message == message) {
             return;
@@ -400,6 +435,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn error(&mut self, message: impl Into<String>) {
+        self.last_error = Some(self.pos);
         let range = self.current_range();
         let message = message.into();
         // Suppress duplicates at the same offset: nested rules usually report

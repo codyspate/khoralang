@@ -68,10 +68,7 @@ pub(super) fn counts_non_atomically(
     // And the original condition: a program that starts a fiber has workers.
     !program_can_spawn(mono, |instance| {
         let home = mono.home(&instance.symbol())?;
-        khora_hir::body::bodies(db, home)
-            .iter()
-            .find(|(n, _)| n == &instance.function)
-            .map(|(_, b)| b)
+        khora_hir::body::emitted_body(db, home, &instance.function)
     })
 }
 
@@ -104,7 +101,7 @@ pub(super) fn build(
     stop: Stop,
     profile: Profile,
     own: Option<&[SourceFile]>,
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     let _whole = crate::timings::Whole::start();
 
     let files = root.files(db);
@@ -113,9 +110,10 @@ pub(super) fn build(
         // for a `khora check` in the same process. On a cold build it has not,
         // and this is where that shows.
         let _phase = crate::timings::Phase::start("check");
-        let mut diagnostics: Vec<HirError> = Vec::new();
+        let mut diagnostics: Vec<BuildError> = Vec::new();
         for file in files {
-            diagnostics.extend(khora_types::diagnostics(db, *file).iter().cloned());
+            let found = khora_types::diagnostics(db, *file);
+            diagnostics.extend(found.iter().map(|error| BuildError::in_file(*file, error)));
         }
         if !diagnostics.is_empty() {
             return Err(diagnostics);
@@ -157,7 +155,8 @@ pub(super) fn build(
         }
     };
     if !mono.errors.is_empty() {
-        return Err(mono.errors.clone());
+        // About a chain of calls, which has no one place and is given none.
+        return Err(mono.errors.iter().map(|error| backend_error(error.message.clone())).collect());
     }
 
     let _lowering = crate::timings::Phase::start("lower");
@@ -263,14 +262,12 @@ pub(super) fn build(
 
     let body_of = |instance: &khora_types::mono::Instance| {
         let home = mono.home(&instance.symbol())?;
-        khora_hir::body::bodies(db, home)
-            .iter()
-            .find(|(n, _)| n == &instance.function)
-            .map(|(_, b)| b)
+        khora_hir::body::emitted_body(db, home, &instance.function)
     };
 
     for (instance, instance_types) in &mono.instances {
         let Some(body) = body_of(instance) else { continue };
+        backend.file = mono.home(&instance.symbol());
         declare_closures(&mut backend, &instance.symbol(), body, instance_types);
     }
 
@@ -304,6 +301,7 @@ pub(super) fn build(
             backend.poll_at_entry.contains(&symbol),
         );
         backend.source = source_of(db, mono, &instance.symbol());
+        backend.file = mono.home(&instance.symbol());
         enter_debug_scope(db, &mut backend, mono, instance, body, &instance.symbol(), None);
         crate::lower::emit_function(
             &mut backend,
@@ -354,9 +352,13 @@ pub(super) fn build(
             Some(body.range(site.expr)),
         );
         backend.source = source_of(db, mono, &owner.symbol());
+        backend.file = mono.home(&owner.symbol());
         crate::lower::emit_closure(&mut backend, &site, body, Some(&plan), owner_types, mono);
         backend.end_debug_scope();
     }
+
+    // What is reported from here on is about the program, not a body in it.
+    backend.file = None;
 
     // **The published C symbols, after every body exists.** A wrapper calls a
     // definition, so nothing may be emitted before the thing it forwards to.
@@ -413,8 +415,15 @@ pub(super) fn build(
             // some/file.kh` inside such a package is where it bites: the file
             // is built, the package's `main` runs, and the two are not the
             // same program.
-            let mains: Vec<&khora_types::mono::Instance> =
-                mono.instances.iter().map(|(i, _)| i).filter(|i| i.function == "main").collect();
+            let mains: Vec<&khora_types::mono::Instance> = mono
+                .instances
+                .iter()
+                .map(|(i, _)| i)
+                .filter(|i| {
+                    mono.home(&i.symbol())
+                        .is_some_and(|home| khora_types::mono::is_main(db, home, &i.function))
+                })
+                .collect();
             if mains.len() > 1 {
                 let named: Vec<String> = mains.iter().map(|i| i.module.to_string()).collect();
                 backend.error(
@@ -673,7 +682,7 @@ fn register_signatures(
     db: &dyn Db,
     files: &[SourceFile],
     mono: &khora_types::mono::Instances,
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     for file in files {
         for (symbol, signature) in &khora_types::type_map(db, *file).signatures {
             if signature.is_extern {
@@ -833,7 +842,7 @@ fn specialized_signature(
 /// with no layout yet reports `i64` as 4-byte aligned, and setting the real one
 /// afterwards does not go back and fix the instructions. The result still runs
 /// on x86, which is exactly what makes it easy to ship.
-fn target_machine(profile: Profile) -> Result<TargetMachine, Vec<HirError>> {
+fn target_machine(profile: Profile) -> Result<TargetMachine, Vec<BuildError>> {
     // **Every target inkwell was built with, not just this machine's.**
     // `initialize_native` is enough to compile for the host and nothing else,
     // which is what `docs/design/targets.md` recorded as the reason there was

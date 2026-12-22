@@ -280,8 +280,30 @@ impl BodyTypes {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Checked {
     pub errors: Vec<HirError>,
-    /// Per function, in declaration order.
+    /// Per function, in declaration order, and then per constant another
+    /// module may use: what [`khora_hir::body::emitted_bodies`] lists, less
+    /// a constant with an entry in [`Checked::unusable_constants`].
     pub bodies: Vec<(String, BodyTypes)>,
+    /// Each constant another module may import whose value cannot be made as
+    /// a function of its own, and the first reason.
+    ///
+    /// **Not in [`Checked::errors`], because the declaration is not always
+    /// wrong.** `pub const NOW: Int = f()!;` is fine named in this file from
+    /// a function that raises what `f` does, and has no such function around
+    /// it when another module names it. So the mention over there is what is
+    /// refused: see `crate::constants`.
+    pub unusable_constants: Vec<(String, HirError)>,
+}
+
+/// What one of the bodies [`checked`] goes through is being checked as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checking {
+    /// A function, method, test or bench.
+    Function,
+    /// A constant's initializer, for what [`Checker::kept`] allows.
+    Initializer,
+    /// A constant another module may use, as the function it will call.
+    Exported,
 }
 
 /// Checks a file, keeping both the diagnostics and the types.
@@ -380,11 +402,17 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
     // type is nobody's: the errors that depend on them are not kept.
     let constants = khora_hir::body::const_bodies(db, file);
     let in_std = crate::standard_library::is_std_file(db, file);
-    let all = khora_hir::body::bodies(db, file)
+    let functions = khora_hir::body::bodies(db, file);
+    // And those another module may use a second time, as the functions that
+    // module will call: at their annotation, and with nothing around them.
+    let exported = khora_hir::body::emitted_bodies(db, file).skip(functions.len());
+    let all = functions
         .iter()
-        .map(|b| (b, false))
-        .chain(constants.iter().map(|b| (b, true)));
-    for ((name, body), initializer) in all {
+        .map(|b| (b, Checking::Function))
+        .chain(constants.iter().map(|b| (b, Checking::Initializer)))
+        .chain(exported.map(|b| (b, Checking::Exported)));
+    for ((name, body), checking) in all {
+        let initializer = checking == Checking::Initializer;
         let mut unifier = Unifier::new().with_assoc(types.traits.assoc_bindings());
         let mut signature = match initializer {
             true => Signature {
@@ -552,13 +580,15 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
                 reported[at].message = better;
             }
         }
-        if !refused.contains(name) {
+        if checking == Checking::Exported {
+            // Lowering's errors first: they are reported at the declaration
+            // already, and leave the checker nothing sound to say.
+            if let Some(why) = body.errors.iter().chain(&reported).next() {
+                out.unusable_constants.push((name.clone(), why.clone()));
+                continue;
+            }
+        } else if !refused.contains(name) {
             out.errors.extend(reported);
-        }
-        // A constant's types are not published: nothing compiles its body,
-        // and its name is not a function's to be looked up under.
-        if initializer {
-            continue;
         }
         // Published types are zonked: a consumer should never see a variable,
         // and code generation cannot do anything with one.

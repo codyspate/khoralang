@@ -585,10 +585,7 @@ pub(crate) fn analyze(
         .iter()
         .filter_map(|(instance, types)| {
             let home = mono.home(&instance.symbol())?;
-            let body = khora_hir::body::bodies(db, home)
-                .iter()
-                .find(|(n, _)| n == &instance.function)
-                .map(|(_, b)| b)?;
+            let body = khora_hir::body::emitted_body(db, home, &instance.function)?;
             Some((instance.symbol(), body, types))
         })
         .collect();

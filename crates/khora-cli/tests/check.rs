@@ -772,6 +772,39 @@ fn a_build_error_names_the_file_it_is_in() {
     assert!(!output.contains("first.kh"), "and not in first.kh:\n{output}");
 }
 
+/// **And so does one only code generation finds.** Those carried no file, so
+/// they went on being drawn in whichever source sorted first -- a file of
+/// `std` -- after the errors of the front end had been given theirs. A binding
+/// of type `Never` is one the checker passes.
+#[cfg(feature = "llvm")]
+#[test]
+fn an_error_from_code_generation_names_the_file_it_is_in() {
+    let main = "module main;\nimport fixture::first::{helper};\n\n\
+                pub fn main() -> Int {\n  let _x = loop { };\n  helper()\n}\n";
+    let files = &[("khora.toml", MANIFEST), ("src/first.kh", PADDING), ("src/main.kh", main)];
+    let (ok, output) = command_on_package("wrong_file_backend", "build", files);
+
+    assert!(!ok, "a `Never` binding has no size:\n{output}");
+    assert!(output.contains("main.kh:5:7"), "the binding is in main.kh, line 5:\n{output}");
+    assert!(!output.contains("clock_native.kh"), "and not in std:\n{output}");
+}
+
+/// **`check` refuses a type nothing decides, at the program's own line.** It
+/// said "no errors", and `build` then blamed `_h`, a local of `List::length`'s,
+/// on a blank line of a `std` file the program does not import.
+#[test]
+fn an_undecided_type_is_refused_at_the_binding_to_annotate() {
+    let (ok, output) = check(
+        "undecided_type",
+        "module b1::main;\n\nimport std::core::{List, print};\n\n\
+         pub fn main() -> Int {\n  let xs = [];\n  print(\"${List::length(xs)}\");\n  0\n}\n",
+    );
+    assert!(!ok, "{output}");
+    assert!(output.contains("undecided_type.kh:6:7"), "{output}");
+    assert!(output.contains("let xs: List<TheType> = .."), "{output}");
+    assert!(output.contains("1 error(s)"), "{output}");
+}
+
 /// The same for `khora test`, which is where it was found.
 #[cfg(feature = "llvm")]
 #[test]

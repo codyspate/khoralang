@@ -53,6 +53,32 @@ use crate::runtime::{self, Runtime};
 use crate::toolchain;
 use crate::toolchain::Profile;
 
+/// Why a build stopped, and where.
+///
+/// **What the file prevents: an error shown in a file it is not in.** A build
+/// is whole-program, so a range alone could be an offset into any source in
+/// it, and `khora build` drew every one of these in whichever file sorted
+/// first: a mistake in `main.kh` was reported on a blank line of
+/// `std/clock_native.kh`. The front end's `HirError` needs no file because
+/// whoever asks for one asks about a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildError {
+    /// What to tell whoever wrote the program.
+    pub message: String,
+    /// The offending source, or empty where there is no file.
+    pub range: TextRange,
+    /// The file `range` is in. `None` for what belongs to no file: a missing
+    /// `main`, LLVM, the linker.
+    pub file: Option<SourceFile>,
+}
+
+impl BuildError {
+    /// An error the front end reported in `file`.
+    fn in_file(file: SourceFile, error: &HirError) -> BuildError {
+        BuildError { message: error.message.clone(), range: error.range, file: Some(file) }
+    }
+}
+
 /// CPU and feature set to generate for.
 ///
 /// Deliberately generic rather than the host's, matching `spike.rs`. §6.1
@@ -70,8 +96,8 @@ const FEATURES: &str = "";
 /// miscompilation.
 ///
 /// The same errors are how the backend reports what it cannot lower, carrying
-/// the source range of the offending expression. Failures in LLVM or the linker
-/// have no source position and are reported against the start of the file.
+/// the source range of the offending expression and the file it is in. Failures
+/// in LLVM or the linker have neither.
 ///
 /// # What it writes
 ///
@@ -87,7 +113,7 @@ const FEATURES: &str = "";
 /// [`crate::toolchain::runtime_archive`] locates. A missing archive is an error
 /// naming the command that produces it, not a link failure full of undefined
 /// symbols from Rust's `std`.
-pub fn compile(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<HirError>> {
+pub fn compile(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<BuildError>> {
     compile_with(db, root, out, Profile::from_env())
 }
 
@@ -102,7 +128,7 @@ pub fn compile_with(
     root: SourceRoot,
     out: &Path,
     profile: Profile,
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Main, Stop::AtExecutable, profile, None)
 }
 
@@ -116,7 +142,7 @@ pub fn compile_with(
 /// A C header is written beside `out`, from the same signatures the checker
 /// validated — generated rather than written, because a header that can drift
 /// from its source is a header that will.
-pub fn compile_library(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<HirError>> {
+pub fn compile_library(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<BuildError>> {
     compile_library_with(db, root, out, Profile::from_env())
 }
 
@@ -126,7 +152,7 @@ pub fn compile_library_with(
     root: SourceRoot,
     out: &Path,
     profile: Profile,
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Library, Stop::AtExecutable, profile, None)
 }
 
@@ -142,7 +168,7 @@ pub fn compile_library_with(
 /// Set `KHORA_TARGET` to choose the target. Verification is genuinely the last
 /// portable step: an unresolved symbol or a wrong calling convention still
 /// needs the real platform, and CI still builds on all three.
-pub fn verify_for_target(db: &dyn Db, root: SourceRoot) -> Result<(), Vec<HirError>> {
+pub fn verify_for_target(db: &dyn Db, root: SourceRoot) -> Result<(), Vec<BuildError>> {
     build(db, root, Path::new("verify-only"), Entry::Main, Stop::AtVerification, Profile::from_env(), None)
 }
 
@@ -159,7 +185,7 @@ pub fn verify_for_target(db: &dyn Db, root: SourceRoot) -> Result<(), Vec<HirErr
 /// For the host only: linking needs the target's libraries. Debug profile,
 /// because what is checked is that each symbol resolves, not how fast the
 /// result runs.
-pub fn link_everything(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<HirError>> {
+pub fn link_everything(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Main, Stop::EverythingLinked, Profile::Debug, None)
 }
 
@@ -169,7 +195,7 @@ pub fn link_everything(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), 
 /// it registers every `test` block and hands them to the runner, which gives
 /// each one a fiber of its own. Everything else — the same monomorphization,
 /// the same lowering — is shared, because a test body is a function body.
-pub fn compile_tests(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<HirError>> {
+pub fn compile_tests(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Tests, Stop::AtExecutable, Profile::from_env(), None)
 }
 
@@ -194,7 +220,7 @@ pub fn compile_tests_of(
     root: SourceRoot,
     out: &Path,
     own: &[SourceFile],
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Tests, Stop::AtExecutable, Profile::from_env(), Some(own))
 }
 
@@ -204,7 +230,7 @@ pub fn compile_tests_of(
 /// containing both would register each block with a harness that then has to
 /// decide which it is — and the decision already exists, in
 /// `khora_hir::TestKind`, at compile time.
-pub fn compile_benches(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<HirError>> {
+pub fn compile_benches(db: &dyn Db, root: SourceRoot, out: &Path) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Benches, Stop::AtExecutable, Profile::from_env(), None)
 }
 
@@ -215,7 +241,7 @@ pub fn compile_benches_of(
     root: SourceRoot,
     out: &Path,
     own: &[SourceFile],
-) -> Result<(), Vec<HirError>> {
+) -> Result<(), Vec<BuildError>> {
     build(db, root, out, Entry::Benches, Stop::AtExecutable, Profile::from_env(), Some(own))
 }
 
@@ -523,7 +549,10 @@ pub(crate) struct Backend<'ctx> {
     /// Whether the program attaches context to a failure anywhere. See
     /// [`Backend::noted`].
     attaches_context: bool,
-    pub errors: Vec<HirError>,
+    /// The file whose body is being emitted, which is the file a range handed
+    /// to [`Backend::error`] is in. `None` between bodies.
+    pub(crate) file: Option<SourceFile>,
+    pub errors: Vec<BuildError>,
 }
 
 /// A function with no Khora body, taken as a value: the body that forwards
@@ -535,6 +564,8 @@ pub(crate) struct Forwarder {
     target: String,
     body: khora_hir::body::Body,
     types: khora_types::BodyTypes,
+    /// Where the function was taken as a value, for an error in lowering this.
+    file: Option<SourceFile>,
 }
 
 /// One `(x) => ..` in the program, lifted to a function of its own.
@@ -644,6 +675,7 @@ impl<'ctx> Backend<'ctx> {
             error_taker: None,
             raised: raised::RaisedFns::default(),
             attaches_context: false,
+            file: None,
             errors: Vec::new(),
         }
     }
@@ -653,7 +685,7 @@ impl<'ctx> Backend<'ctx> {
     // -----------------------------------------------------------------------
 
     pub fn error(&mut self, message: impl Into<String>, range: TextRange) {
-        self.errors.push(HirError { message: message.into(), range });
+        self.errors.push(BuildError { message: message.into(), range, file: self.file });
     }
 
     // -----------------------------------------------------------------------
@@ -712,7 +744,7 @@ impl<'ctx> Backend<'ctx> {
         stop: Stop,
         library: bool,
         profile: Profile,
-    ) -> Result<(), Vec<HirError>> {
+    ) -> Result<(), Vec<BuildError>> {
         // Dumped before verification, so that a module which fails to verify is
         // still there to be read — that is precisely when it is wanted.
         if crate::emit_llvm_wanted() {
@@ -797,9 +829,8 @@ fn with_suffix(out: &Path, suffix: &str) -> PathBuf {
 /// A failure with no source position: LLVM, the linker, or a missing entry
 /// point.
 ///
-/// The signature of [`compile`] gives one error channel, and it is the one the
-/// front end uses, so these are reported against the start of the file. A
-/// renderer will show the first line; the message has to carry the detail.
-fn backend_error(message: impl Into<String>) -> HirError {
-    HirError { message: message.into(), range: TextRange::empty(0.into()) }
+/// No file and no range, so a renderer has only the message to show and the
+/// message has to carry the detail.
+fn backend_error(message: impl Into<String>) -> BuildError {
+    BuildError { message: message.into(), range: TextRange::empty(0.into()), file: None }
 }
