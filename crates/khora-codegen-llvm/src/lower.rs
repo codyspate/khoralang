@@ -23,7 +23,7 @@
 //! module unwraps all of them. A `BuilderError` means an unset insertion point
 //! or mismatched operand types: both are bugs in this file, never in the
 //! program being compiled. Anything a Khora program can cause goes through
-//! [`Backend::error`] and comes back as a `HirError`.
+//! [`Backend::error`] and comes back as a `BuildError`.
 
 use std::collections::HashMap;
 

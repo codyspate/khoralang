@@ -47,28 +47,23 @@ test "session uses the supplied clock" {
 }
 ```
 
-**Keep the double in the same file as the test, or make it a function.** A
-`const` has no declared type — its type comes from inferring over its
-initializer — and the type map that carries a module's exports is built from
-syntax, before anything is inferred. So nothing records what an exported `const`
-is, and a file that imports one gets a name with no type behind it.
-
-A function has a signature, and a signature is what travels:
+**To share the double between test files, write its type.** A module that imports
+a constant learns its type from the declaration, so one with no type written on
+it can be used only in its own file:
 
 ```khora
 // In another module, and usable from anywhere.
-pub fn fixed_clock() -> Clock {
-  handler for Clock {
-    unix_seconds: fn () => 1700000000,
-    unix_millis: fn () => 1700000000000,
-    monotonic_millis: fn () => 5000,
-    sleep: fn _millis => (),
-  }
-}
+pub const fixed_clock: Clock = handler for Clock {
+  unix_seconds: fn () => 1700000000,
+  unix_millis: fn () => 1700000000000,
+  monotonic_millis: fn () => 5000,
+  sleep: fn _millis => (),
+};
 ```
 
-Called at the use site — `with { clock: fixed_clock() }` — which also means each
-test gets its own, rather than sharing one value.
+Each mention makes the value again, so two tests never share one. A double that
+takes an argument, such as the time to report, is a function:
+`pub fn clock_at(seconds: Int) -> Clock`.
 
 Run it with the normal test runner:
 
