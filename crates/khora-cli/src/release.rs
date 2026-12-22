@@ -33,7 +33,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use khora_manifest::Version;
@@ -183,6 +182,7 @@ fn commits_by_member(
             &[
                 "log",
                 "--format=%s",
+                "--end-of-options",
                 &format!("{since}..HEAD"),
                 "--",
                 &member.to_string_lossy(),
@@ -275,7 +275,7 @@ fn write_notes(
 
 /// Runs git in `root` and returns its output.
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let done = Command::new("git")
+    let done = khora_pkg::git::command()
         .args(args)
         .current_dir(root)
         .output()

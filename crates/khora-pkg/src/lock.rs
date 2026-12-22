@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::address;
 use serde::{Deserialize, Serialize};
 
 use crate::hash::ContentHash;
@@ -163,8 +164,38 @@ pub struct LockedPackage {
     pub reach: Option<Vec<String>>,
 }
 
+impl LockedPackage {
+    /// Why this entry cannot be used as written, if it cannot.
+    ///
+    /// **A lockfile is a source of its own, not an echo of the manifests.**
+    /// `revision` goes to `git fetch` as it stands, and `khora update` of a
+    /// dependency's dependency takes `url` from here with no manifest beside
+    /// it. `checksum` names a directory in the store. A lockfile that came
+    /// with a repository somebody cloned is as much a stranger's as a
+    /// dependency's manifest is.
+    fn problem(&self) -> Option<String> {
+        // `path` is a repository's subdirectory only beside a `url`. A path
+        // package's is a directory anywhere, and is written and never read.
+        let subdir = self.url.as_ref().and(self.path.as_ref());
+        let checks: [(&str, Option<&String>, address::Problem); 5] = [
+            ("url", self.url.as_ref(), address::git_problem),
+            ("rev", self.rev.as_ref(), address::rev_problem),
+            ("revision", self.revision.as_ref(), address::rev_problem),
+            ("path", subdir, address::subdir_problem),
+            ("checksum", self.checksum.as_ref(), |sum| {
+                (!ContentHash::is_one(sum)).then(|| "is not a checksum Khora writes: 64 lowercase hex digits".to_string())
+            }),
+        ];
+        checks.into_iter().find_map(|(key, value, problem)| {
+            let value = value?;
+            problem(value).map(|why| format!("`{key} = \"{}\"` {why}", address::escaped(value)))
+        })
+    }
+}
+
 impl Lockfile {
-    /// Reads a lockfile, refusing one written by a newer toolchain.
+    /// Reads a lockfile, refusing one written by a newer toolchain, or one
+    /// naming a source no fetch should be handed.
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -180,6 +211,11 @@ impl Lockfile {
                 parsed.version,
                 FORMAT_VERSION
             );
+        }
+        for package in &parsed.packages {
+            if let Some(why) = package.problem() {
+                bail!("{}: `{}`'s {why}", path.display(), address::escaped(&package.name));
+            }
         }
         Ok(parsed)
     }

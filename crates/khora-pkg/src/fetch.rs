@@ -14,9 +14,9 @@
 //! somebody might expect to be able to commit in.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::address::escaped_lines;
 
 /// The full commit id `rev` names in `url`.
 ///
@@ -48,7 +48,7 @@ pub fn resolve_ref(url: &str, rev: &str) -> Result<Named> {
         return Ok(Named { id: rev.to_string(), branch: false });
     }
 
-    let out = git(&["ls-remote", url, rev], None)
+    let out = git(&["ls-remote", "--", url, rev], None)
         .with_context(|| format!("asking {url} what `{rev}` is"))?;
     let Some(line) = out.lines().next() else {
         bail!("{url} has no `{rev}`. Check the tag or branch name")
@@ -64,12 +64,15 @@ pub fn resolve_ref(url: &str, rev: &str) -> Result<Named> {
 /// Checks `rev` out of `url` into `into`, which must already exist and be empty.
 pub fn checkout(url: &str, rev: &str, into: &Path) -> Result<()> {
     git(&["init", "--quiet"], Some(into))?;
-    git(&["remote", "add", "origin", url], Some(into))?;
+    git(&["remote", "add", "--", "origin", url], Some(into))?;
 
     // `--depth 1` of one revision: no history, no other branches. A tag or a
     // branch name would work here too, but `rev` is a full commit id by the
     // time it arrives, because `resolve_revision` ran first.
-    git(&["fetch", "--quiet", "--depth", "1", "origin", rev], Some(into))
+    //
+    // **Behind `--`, because `fetch` reads an option wherever it finds one**,
+    // after the repository included, and this `rev` may be a lockfile's.
+    git(&["fetch", "--quiet", "--depth", "1", "--", "origin", rev], Some(into))
         .with_context(|| format!("fetching {rev} from {url}"))?;
     git(&["checkout", "--quiet", "--detach", "FETCH_HEAD"], Some(into))
         .with_context(|| format!("checking out {rev}"))?;
@@ -83,7 +86,7 @@ pub fn checkout(url: &str, rev: &str, into: &Path) -> Result<()> {
 }
 
 fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = crate::git::command();
     command.args(args);
     if let Some(dir) = cwd {
         command.current_dir(dir);
@@ -98,7 +101,39 @@ fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("`git {}` failed:\n{}", args.join(" "), stderr.trim());
+        bail!("`git {}` failed:\n{}", args.join(" "), escaped_lines(stderr.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **For the value the checks upstream miss**: handed to git as it is, an
+    /// option is a repository or a revision that does not exist. Each would
+    /// create the marker.
+    #[test]
+    fn a_value_that_is_an_option_is_not_one_to_git() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let marker = tmp.path().join("ran");
+        let option = format!("--upload-pack=touch {};", marker.display());
+        let repository = tmp.path().join("repository");
+        std::fs::create_dir(&repository).expect("a directory");
+        git(&["init", "--quiet"], Some(&repository)).expect("a repository");
+        let url = repository.display().to_string();
+        let staged = |name: &str| {
+            let at = tmp.path().join(name);
+            std::fs::create_dir(&at).expect("a directory");
+            at
+        };
+
+        resolve_ref(&option, "main").expect_err("no such repository");
+        assert!(!marker.exists(), "ls-remote ran its repository");
+        checkout(&url, &option, &staged("by-rev")).expect_err("no such revision");
+        assert!(!marker.exists(), "fetch ran its revision");
+        let why = checkout(&option, "main", &staged("by-url")).expect_err("no such repository");
+        assert!(!marker.exists(), "the remote's address was run");
+        assert!(format!("{why:#}").contains("fetching main"), "`remote add` took it for an option: {why:#}");
+    }
 }

@@ -24,9 +24,11 @@
 
 mod compilation;
 mod fetch;
+pub mod git;
 mod hash;
 pub mod index;
 mod install;
+mod links;
 mod lock;
 pub mod reach;
 mod resolve;

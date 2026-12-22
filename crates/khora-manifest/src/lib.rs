@@ -45,6 +45,7 @@
 
 use std::path::Path;
 
+pub mod address;
 mod audit;
 mod denial;
 mod error;
@@ -300,7 +301,8 @@ impl Manifest {
     }
 }
 
-/// Refuses a dependency entry that cannot mean what it says.
+/// Refuses a dependency entry that cannot mean what it says, or that says
+/// something no fetch should be handed.
 ///
 /// **What this prevents: a `version` resolved against the wrong thing, or not
 /// at all.** A version is a tag in a repository, so without `git` there is
@@ -308,7 +310,35 @@ impl Manifest {
 /// would be silently dropped. Here rather than in the resolver so that
 /// `check`, every build and the editor refuse it alike, before anything is
 /// fetched.
+///
+/// **And before git is started.** The values here reach a command line, and
+/// the manifest being read may be a dependency's: see [`address`].
 fn check_dependency(name: &str, dependency: &crate::model::Dependency) -> Result<(), ManifestError> {
+    let shown = address::escaped(name);
+    if name.chars().any(address::unprintable) {
+        return Err(ManifestError::invalid_value(
+            &format!("dependencies.{shown}"),
+            "a dependency is named what its package is, and that is letters, digits and underscores".to_string(),
+        ));
+    }
+    let checks: [(&str, &Option<String>, address::Problem); 5] = [
+        ("git", &dependency.git, address::git_problem),
+        ("rev", &dependency.rev, address::rev_problem),
+        ("tag", &dependency.tag, address::rev_problem),
+        ("subdir", &dependency.subdir, address::subdir_problem),
+        ("path", &dependency.path, |path| {
+            path.chars().any(address::unprintable).then(|| "has a control character in it".to_string())
+        }),
+    ];
+    for (key, value, problem) in checks {
+        let Some(value) = value.as_deref() else { continue };
+        if let Some(why) = problem(value) {
+            return Err(ManifestError::invalid_value(
+                &format!("dependencies.{shown}.{key}"),
+                format!("`{}` {why}", address::escaped(value)),
+            ));
+        }
+    }
     if dependency.package.is_some() {
         return Err(ManifestError::invalid_value(
             &format!("dependencies.{name}.package"),

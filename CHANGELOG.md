@@ -12,6 +12,64 @@ it will behave differently now.
 
 ## Unreleased
 
+### Breaking
+
+- Some forms of a dependency's `git`, `rev`, `tag` and `subdir` are refused,
+  in every manifest, in `khora.lock` and by `khora install`. For `git`: a
+  transport other than `https`, `ssh`, `http`, `git` and `file` (write
+  `ssh://` for `git+ssh://`, and `https://` for `ftp://`); a scheme in capital
+  letters (write `https://`); `<helper>::<address>`, or an address git's
+  `insteadOf` rewrites to one (fetch the repository with git and name the
+  local copy by its path); a space or an encoded control character in an
+  address that is not local (write `%20` for a space). For `rev` and `tag`: a
+  value that starts with `-` or holds a space, `..` or any of `: ? * [ \`,
+  such as `HEAD:x` or `v1.*`; write the name of the branch or tag, or the
+  commit id. For `subdir`: a value that starts with `./`, `/` or `-`, or holds
+  `..`, `//`, `:` or `\`; write the path from the repository's root,
+  `packages/x`. A symbolic link in a fetched package that leads out of its
+  repository, or in a circle, is refused as well (see Fixed), and so are
+  directories nested more than 256 deep, links counted; its author has to
+  commit the files. `khora publish` works over the same five transports, so an
+  `origin` behind another remote helper has to be tagged and pushed with git.
+
+### Fixed
+
+- **A manifest could have git run a command.** A dependency's `git` value that
+  began with `-` was read by git as an option, and `--upload-pack=<command>`
+  ran the command, during `khora check` and everything else that resolves
+  dependencies. The manifest did not have to be yours: a dependency's own
+  dependencies are fetched the same way. So could the `url` and `revision` of
+  a `khora.lock` and an address given to `khora install`. Every `git`, `rev`,
+  `tag` and `subdir` is checked before git is started, wherever it comes from,
+  and passed to git where it cannot be an option. The refusal names the file
+  and the key, with control characters written out.
+- **Packages and the index are fetched over `https`, `ssh`, `http`, `git` and
+  `file` only**, whatever git's configuration allows. An address naming
+  another transport (`ext::`, `ftp://`, a `git-remote-*` program) is refused,
+  and so is an `insteadOf` rewrite onto one. `GIT_ALLOW_PROTOCOL`, where it is
+  set, can narrow the list and not widen it.
+- **A package fetched with git could point at this machine's directories.**
+  Its `path` dependencies could be absolute, climb out with `..` or go through
+  a symbolic link, and whatever package was there was compiled in, with no
+  `publish = true` asked of it. They have to stay inside the package's own
+  repository. `subdir` has to as well, symbolic links included.
+- **Symbolic links in a package fetched with git were followed anywhere.** A
+  linked directory or `.kh` file had this machine's files compiled into the
+  program, a linked `khora.toml` was read from wherever it led, and links in a
+  circle could keep a resolution walking them without end. A link a build
+  would read through has to lead inside the package's repository, and the
+  refusal names the package and the link.
+- A `checksum` in `khora.lock` that was a path, such as `../../x`, had that
+  directory built as the package it stood for. A `checksum` that is not 64
+  lowercase hex digits is refused.
+- `khora install` wrote an address, `--rev` or `--subdir` holding a `"` or a
+  `\` into `khora.toml` as it stood, which broke the manifest or added keys to
+  it. They are written as escaped TOML strings.
+- `khora check`, `fmt`, `task` and `release` passed a `--since` value beginning
+  with `-` to git as an option: `--output=<file>` wrote the file, and the
+  check reported that nothing had changed. `--since` and `khora publish` need
+  git 2.24 or later for this; fetching packages does not.
+
 ## 0.5.0-rc.2 — 2026-12-20
 
 0.5.0-rc.1 was tagged and never released: its release build failed two

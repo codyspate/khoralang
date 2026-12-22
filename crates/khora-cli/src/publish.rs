@@ -31,7 +31,6 @@
 //! larger bump than needed.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use khora_doc::api_diff::{self, Bump, Change};
@@ -142,11 +141,11 @@ pub fn publish(path: &Path, dry_run: bool) -> Result<bool> {
         println!("  git push origin refs/tags/{tag}");
         return Ok(true);
     }
-    git(&top, &["tag", "-a", &tag, "-m", &message, &head])?;
-    if let Err(why) = git(&top, &["push", "--quiet", "origin", &format!("refs/tags/{tag}")]) {
+    git(&top, &["tag", "-a", "-m", &message, "--", &tag, &head])?;
+    if let Err(why) = git(&top, &["push", "--quiet", "--", "origin", &format!("refs/tags/{tag}")]) {
         // A tag only this machine has is one somebody will push later by
         // accident, from whatever the commit is by then.
-        let _ = git(&top, &["tag", "-d", &tag]);
+        let _ = git(&top, &["tag", "-d", "--", &tag]);
         return Err(why.context(format!("pushing `{tag}`; the local tag was deleted again")));
     }
     println!();
@@ -235,7 +234,7 @@ fn agrees(
 fn committed_package(top: &Path, rev: &str, subdir: Option<&str>) -> Result<(String, Version)> {
     let scratch = Scratch::new("publish-manifest")?;
     for manifest in manifest_chain(subdir) {
-        let Ok(text) = git(top, &["show", &format!("{rev}:{manifest}")]) else { continue };
+        let Ok(text) = git(top, &["show", "--end-of-options", &format!("{rev}:{manifest}")]) else { continue };
         let at = scratch.0.join(&manifest);
         if let Some(parent) = at.parent() {
             std::fs::create_dir_all(parent)?;
@@ -277,7 +276,7 @@ fn on_remote(top: &Path, head: &str, origin: Option<&str>, found: &mut Findings)
         .map(|(id, _)| id)
         .collect();
     let reachable = heads.iter().any(|id| {
-        *id == head || git(top, &["merge-base", "--is-ancestor", head, id]).is_ok()
+        *id == head || git(top, &["merge-base", "--is-ancestor", "--", head, id]).is_ok()
     });
     if !reachable {
         found.refuse(format!(
@@ -377,9 +376,9 @@ fn api(
     version: &Version,
     found: &mut Findings,
 ) -> Result<()> {
-    if git(top, &["cat-file", "-e", &format!("{}^{{commit}}", previous.commit)]).is_err() && has_origin {
+    if git(top, &["cat-file", "-e", "--", &format!("{}^{{commit}}", previous.commit)]).is_err() && has_origin {
         // Into FETCH_HEAD only: no ref is created in somebody's repository.
-        git(top, &["fetch", "--quiet", "origin", &format!("refs/tags/{}", previous.name)])
+        git(top, &["fetch", "--quiet", "--", "origin", &format!("refs/tags/{}", previous.name)])
             .with_context(|| format!("fetching `{}` to compare with", previous.name))?;
     }
     let before = api_at(top, &previous.commit, subdir).with_context(|| format!("reading the API at `{}`", previous.name))?;
@@ -465,10 +464,10 @@ fn api_at(top: &Path, rev: &str, subdir: Option<&str>) -> Result<Vec<khora_doc::
         Some(inner) => format!("{inner}/src"),
         None => "src".to_string(),
     };
-    let listing = git(top, &["ls-tree", "-r", "--name-only", rev, "--", &source])?;
+    let listing = git(top, &["ls-tree", "-r", "--name-only", "--end-of-options", rev, "--", &source])?;
     let mut modules = Vec::new();
     for file in listing.lines().filter(|f| f.ends_with(".kh")) {
-        let text = git(top, &["show", &format!("{rev}:{file}")])?;
+        let text = git(top, &["show", "--end-of-options", &format!("{rev}:{file}")])?;
         let parsed = khora_syntax::parse(&text);
         if !parsed.ok() {
             bail!("{file} does not parse at {rev}");
@@ -537,7 +536,7 @@ fn index_hint(name: &str, origin: Option<&str>, subdir: Option<&str>) {
 
 /// Runs git in `cwd`, answering its standard output.
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = khora_pkg::git::command()
         .args(args)
         .current_dir(cwd)
         .output()

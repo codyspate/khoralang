@@ -43,6 +43,14 @@ impl ContentHash {
         Self(hex.into())
     }
 
+    /// Whether `text` is a digest as this writes one: 64 lowercase hex digits.
+    ///
+    /// **What this prevents: a path where a digest belongs.** It is joined to
+    /// the store's directory, and `../../x` there is a package nobody fetched.
+    pub(crate) fn is_one(text: &str) -> bool {
+        text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     /// The whole digest, which is also the directory name in the store.
     pub fn as_str(&self) -> &str {
         &self.0

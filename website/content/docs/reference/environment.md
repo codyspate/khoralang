@@ -155,7 +155,7 @@ Where `khora search` and `khora install <name>` find the package index: a git re
 
 **Default:** `https://github.com/codyspate/khora-index`.
 
-**Value:** a git URL, or the path of a local git repository. A copy is kept under `KHORA_HOME/index`, one per location, and fetched again when it is a day old or when `khora search --refresh` asks.
+**Value:** a git URL, or the path of a local git repository, in the forms [`git`](/docs/reference/manifest/#dependencies--other-packages) takes in a manifest. A copy is kept under `KHORA_HOME/index`, one per location, and fetched again when it is a day old or when `khora search --refresh` asks.
 
 ### `KHORA_RELEASE_REPO`
 

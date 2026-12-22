@@ -30,7 +30,7 @@ its own `version` rather than inheriting a workspace's.
 
 ## `khora publish`
 
-Run it in the package, on the commit to release:
+Run it in the package, on the commit to release, with git 2.24 or later:
 
 ```bash
 khora publish --dry-run   # every check, and nothing tagged

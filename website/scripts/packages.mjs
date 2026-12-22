@@ -124,10 +124,10 @@ export function manifestLine(entry, version) {
   return `${entry.name} = { git = "${entry.git}"${requirement}${subdir} }`;
 }
 
-async function readIndex(location) {
+export async function readIndex(location) {
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'khora-index-'));
   try {
-    execFileSync('git', ['clone', '--quiet', '--depth', '1', location, scratch], { stdio: ['ignore', 'ignore', 'pipe'] });
+    execFileSync('git', ['clone', '--quiet', '--depth', '1', '--', location, scratch], { stdio: ['ignore', 'ignore', 'pipe'] });
     const directory = path.join(scratch, 'packages');
     const files = (await readdir(directory).catch(() => [])).filter((f) => f.endsWith('.toml')).sort();
     const entries = [];
@@ -140,10 +140,10 @@ async function readIndex(location) {
   }
 }
 
-function releaseOf(entry) {
+export function releaseOf(entry) {
   const prefix = entry.subdir ? `${entry.subdir.replace(/\/+$/, '')}/` : '';
   try {
-    const listing = execFileSync('git', ['ls-remote', '--tags', entry.git, `refs/tags/${prefix}v*`], {
+    const listing = execFileSync('git', ['ls-remote', '--tags', '--', entry.git, `refs/tags/${prefix}v*`], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
