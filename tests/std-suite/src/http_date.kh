@@ -28,6 +28,7 @@ fn scripted(wire: Wire) -> Transport {
       },
     },
     transmit: fn text => { wire.written = List::Cons(text, wire.written); String::byte_length(text) },
+    deadline: fn _millis => (),
     shut: fn () => (),
   }
 }
