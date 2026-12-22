@@ -12,10 +12,24 @@ it will behave differently now.
 
 ## Unreleased
 
-**Coming from 0.4.0, run the installer first.** The `khora` on your `PATH` stays
-0.4.0 until the installer replaces it; no `khora` command does, and a toolchain
-installed by one goes beside it. 0.4.0 is kept as a toolchain, so projects
-pinned to it still build.
+## 0.5.0-rc.3 — 2026-12-22
+
+**rc.3 fixes two security problems, both present in 0.4.0 and in rc.2.** A
+package's git address could run a command on the machine that resolved it, and
+a server built on `std::net::http` could be made to run a request hidden inside
+another one's body. The entries are the first two under Fixed.
+
+**Coming from rc.2**, run the installer again with `--pre`, move each project's
+`[toolchain] version` to `0.5.0-rc.3` and any `rev = "v0.5.0-rc.2"` to
+`v0.5.0-rc.3`, and rebuild every service that uses `std::net::http`. A service
+that takes large uploads has to allow for the new sixty-second limit on a
+request's body. Most of the other Breaking entries refuse something that was
+reported as done and was not.
+
+**Coming from 0.4.0**, read the rc.2 section as well, and run the installer
+first. The `khora` on your `PATH` stays 0.4.0 until the installer replaces it;
+no `khora` command does, and a toolchain installed by one goes beside it. 0.4.0
+is kept as a toolchain, so projects pinned to it still build.
 
     curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
 
@@ -28,7 +42,7 @@ a 0.5.0 candidate puts every unpinned directory on 0.4.0; `khora new` pins
 **With a release candidate, install the packages in this repository by its
 tag**, with the candidate's own version:
 
-    khora install postgres --rev v0.5.0-rc.2
+    khora install postgres --rev v0.5.0-rc.3
 
 Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
 0.4, which a candidate cannot compile.
@@ -52,61 +66,75 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   directories nested more than 256 deep, links counted; its author has to
   commit the files. `khora publish` works over the same five transports, so an
   `origin` behind another remote helper has to be tagged and pushed with git.
+
+- A `rev` that is only the end of a name, such as `main` for the branch
+  `feature/main` or `tags/v1` for the tag `v1`, is refused, naming what the
+  repository has. For a name that a tag and a branch share, `rev` now takes the
+  tag; write `refs/heads/<name>` for the branch.
+
+- A package name that is a keyword (`match`), a word held for a later Khora
+  (`yield`), `_`, `std` or `khora` is refused in `khora.toml`. No other package
+  could import or depend on one. Rename the package and its `module` lines.
+
+- `khora publish` refuses releases it used to make: see its entries under
+  Fixed. The ones that need a decision are a dependency moved to another
+  line, which needs the version bump of any other breaking change, and a
+  generated source file that git ignores, which has to be committed.
+
+- An entry of `[workspace] members` with no wildcard has to name a package. One
+  that did not was skipped, and `khora test` reported the members it found as
+  clean. Correct the entry or remove it. A pattern, `packages/*`, may still
+  match nothing.
+
+- A server refuses requests it used to answer: see the request smuggling
+  entry under Fixed. The ones an honest client may send are a header line with
+  no colon or with a space before it, a name with a character no header name
+  has, a line ended by `\n` alone, `Content-Length` twice with one value, and
+  any `Transfer-Encoding` but `chunked`. A request cut off before its end is
+  `400` or `408`; a handler was given what had arrived.
+
+- A request has to arrive in time: ten seconds for its headers from their
+  first byte, then sixty for its body. An upload that takes longer is cut off
+  with a `408` even while it is moving; `Router::reading_within` allows more.
+
 - `std::net::http::request_length` answers a `RequestLength` -- `Arriving`,
   `Counted(bytes)`, `Chunked(body)` or `Refused(status, why)` -- and not an
   `Int` that was -1 for the first and could not say the last two. Match on it.
+
 - `std::net::http::Transport` has a fourth closure, `deadline: (Int) -> ()`,
   which makes every read give up that many milliseconds from now, or clears
   that at zero. A program that writes a `Transport` record out adds it;
   `deadline: fn _millis => ()` is allowed, and leaves a single read that never
   returns unbounded. `Router` has two more public fields, `head_within` and
   `body_within`.
-- A server refuses requests it used to answer: see the first entry under
-  Fixed. The ones an honest client may send are a header line with no colon or
-  with a space before it, a name with a character no header name has, a line
-  ended by `\n` alone, `Content-Length` twice with one value, and any
-  `Transfer-Encoding` but `chunked`. A request cut off before its end is
-  `400` or `408`; a handler was given what had arrived.
-- A request has to arrive in time: ten seconds for its headers from their
-  first byte, then sixty for its body. An upload that takes longer is cut off
-  with a `408` even while it is moving; `Router::reading_within` allows more.
-- A package name that is a keyword (`match`), a word held for a later Khora
-  (`yield`), `_`, `std` or `khora` is refused in `khora.toml`. No other package
-  could import or depend on one. Rename the package and its `module` lines.
-- A `rev` that is only the end of a name, such as `main` for the branch
-  `feature/main` or `tags/v1` for the tag `v1`, is refused, naming what the
-  repository has. For a name that a tag and a branch share, `rev` now takes the
-  tag; write `refs/heads/<name>` for the branch.
-- `khora publish` refuses releases it used to make: see its entries under
-  Fixed. The ones that need a decision are a dependency moved to another
-  line, which needs the version bump of any other breaking change, and a
-  generated source file that git ignores, which has to be committed.
-- An entry of `[workspace] members` with no wildcard has to name a package. One
-  that did not was skipped, and `khora test` reported the members it found as
-  clean. Correct the entry or remove it. A pattern, `packages/*`, may still
-  match nothing.
+
+- `khora build` refuses a program with an undecided type in a function nothing
+  calls, such as `let xs = []; List::length(xs)`. It compiled only what `main`
+  reaches and so passed over it. Annotate the binding the error names (see
+  Fixed).
+
 - `khora check` on a directory with no Khora code is an error. It checked the
   standard library and exited 0. That includes a directory that only holds
   packages and is not a workspace root: name a package, or list them in a
   root's `members`. `khora test` refuses the same directories, where it said
   `no tests` and exited 0; a package with code and no tests still passes.
+
 - `khora doc` over more than one package writes each page under its package's
   name, `one/util.md` where it was `util.md` (see Fixed). Links to those pages
   have to change, and the next run deletes the old ones. Documenting one
   package writes the same paths as before, unless it has a module named after
   itself, `p::p`.
+
 - `khora bench --filter` exits 1 when it matches none of the benchmarks there
   are, as `khora test --filter` does. At a workspace root that is asked of each
   member that has benchmarks, so name the member the filter is for.
+
 - `khora update` leaves an exact requirement, `"=0.1.0"`, alone and names the
   newer release. It raised it to `"=0.1.1"`.
+
 - `khora sbom` gives a dependency taken by `version` that version, where it
   gave the commit id; the commit is in the `purl`, as `vcs_url`, with the
   package's directory when it is not the whole repository.
-- `khora build` refuses a program with an undecided type in a function nothing
-  calls, such as `let xs = []; List::length(xs)`. It compiled only what `main`
-  reaches and so passed over it. Annotate the binding the error names (see
-  Fixed).
 
 ### Fixed
 
@@ -119,32 +147,7 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   `tag` and `subdir` is checked before git is started, wherever it comes from,
   and passed to git where it cannot be an option. The refusal names the file
   and the key, with control characters written out.
-- **Packages and the index are fetched over `https`, `ssh`, `http`, `git` and
-  `file` only**, whatever git's configuration allows. An address naming
-  another transport (`ext::`, `ftp://`, a `git-remote-*` program) is refused,
-  and so is an `insteadOf` rewrite onto one. `GIT_ALLOW_PROTOCOL`, where it is
-  set, can narrow the list and not widen it.
-- **A package fetched with git could point at this machine's directories.**
-  Its `path` dependencies could be absolute, climb out with `..` or go through
-  a symbolic link, and whatever package was there was compiled in, with no
-  `publish = true` asked of it. They have to stay inside the package's own
-  repository. `subdir` has to as well, symbolic links included.
-- **Symbolic links in a package fetched with git were followed anywhere.** A
-  linked directory or `.kh` file had this machine's files compiled into the
-  program, a linked `khora.toml` was read from wherever it led, and links in a
-  circle could keep a resolution walking them without end. A link a build
-  would read through has to lead inside the package's repository, and the
-  refusal names the package and the link.
-- A `checksum` in `khora.lock` that was a path, such as `../../x`, had that
-  directory built as the package it stood for. A `checksum` that is not 64
-  lowercase hex digits is refused.
-- `khora install` wrote an address, `--rev` or `--subdir` holding a `"` or a
-  `\` into `khora.toml` as it stood, which broke the manifest or added keys to
-  it. They are written as escaped TOML strings.
-- `khora check`, `fmt`, `task` and `release` passed a `--since` value beginning
-  with `-` to git as an option: `--output=<file>` wrote the file, and the
-  check reported that nothing had changed. `--since` and `khora publish` need
-  git 2.24 or later for this; fetching packages does not.
+
 - **Request smuggling: a server built on `std::net::http` could be made to run
   a request hidden inside another one's body.** It ignored
   `Transfer-Encoding`, took a `Content-Length` it could not read (`-5`, `0x20`)
@@ -162,6 +165,42 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   colon, folded under the one above, without a colon or with a character in
   its name that none has; for a bare `\n` or `\r` or a NUL in the headers;
   and for a malformed chunk. `501` for any other `Transfer-Encoding`.
+
+- **Packages and the index are fetched over `https`, `ssh`, `http`, `git` and
+  `file` only**, whatever git's configuration allows. An address naming
+  another transport (`ext::`, `ftp://`, a `git-remote-*` program) is refused,
+  and so is an `insteadOf` rewrite onto one. `GIT_ALLOW_PROTOCOL`, where it is
+  set, can narrow the list and not widen it.
+
+- **A package fetched with git could point at this machine's directories.**
+  Its `path` dependencies could be absolute, climb out with `..` or go through
+  a symbolic link, and whatever package was there was compiled in, with no
+  `publish = true` asked of it. They have to stay inside the package's own
+  repository. `subdir` has to as well, symbolic links included.
+
+- **Symbolic links in a package fetched with git were followed anywhere.** A
+  linked directory or `.kh` file had this machine's files compiled into the
+  program, a linked `khora.toml` was read from wherever it led, and links in a
+  circle could keep a resolution walking them without end. A link a build
+  would read through has to lead inside the package's repository, and the
+  refusal names the package and the link.
+
+- A `checksum` in `khora.lock` that was a path, such as `../../x`, had that
+  directory built as the package it stood for. A `checksum` that is not 64
+  lowercase hex digits is refused.
+
+- `khora check`, `fmt`, `task` and `release` passed a `--since` value beginning
+  with `-` to git as an option: `--output=<file>` wrote the file, and the
+  check reported that nothing had changed. `--since` and `khora publish` need
+  git 2.24 or later for this; fetching packages does not.
+
+- `khora install` took `C:\repo`, and `user@host:path` for any user but `git`,
+  for the name of a package in the index.
+
+- `khora install` wrote an address, `--rev` or `--subdir` holding a `"` or a
+  `\` into `khora.toml` as it stood, which broke the manifest or added keys to
+  it. They are written as escaped TOML strings.
+
 - A client that sent a byte at a time held its connection for ever, since each
   byte renewed the ten-second limit on a read, and 256 of them kept everybody
   else out of a server with the default limits. The headers and the body each
@@ -169,11 +208,42 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   the answer is `408`. It covers the TLS handshake too, and a limit set with
   `std::net::tls::set_receive_timeout` is on a whole `receive`, not on each
   packet of the record it is waiting for.
+
 - A pipelined request was read from somewhere in its middle when the one
   before it nearly filled the buffer: the bytes that did not fit beside it
   were dropped.
+
 - A request whose client closed or fell silent before its body was complete
   was given to the handler with the part that had arrived. It is refused.
+
+- `khora check` passed a program that left a type undecided where a build needs
+  it, and `khora build` refused it inside `std`: `let xs = [];` followed by
+  `List::length(xs)` was "the type of `_h` is not determined", about a local of
+  `List::length`'s. Both refuse it at the program's own line and give the
+  annotation to write, `let xs: List<TheType> = ..`. An undecided type nothing
+  needs, such as the error type of a `Result::Ok(3)` that is only matched, is
+  still accepted.
+
+- An error that only code generation finds was shown in whichever source file
+  sorted first, usually `std/clock_native.kh`, on a line with nothing to do with
+  it. `khora build`, `khora test` and `khora bench` show it in the file it is in.
+
+- `pub const LIMIT: Int = 7;` could not be used from another module: "nothing
+  worked out its type". A constant with its type written on it can be, a record,
+  a list and a function included, and its value may use what is private to its
+  own module. One with no type is still refused there, and the message says to
+  write it. One whose value can raise or needs a capability is refused there too.
+
+- A missing `;` was reported as "this `{` is never closed", about a brace that
+  is, and "expected a declaration" about the next line. It is "expected `;`",
+  after the statement that lacks it. A `let`, `import` or other declaration
+  without its `;` is reported at its own end rather than at the start of the
+  next line. A missing `}` before a `test`, `bench`, `row` or `context` is that
+  one error, without "expected a declaration" after it.
+
+- The message for a call whose type nothing decides named `Map::new` as
+  `#Map::new`, in the line it said to write.
+
 - `install.sh` and `install.ps1`, run over an existing install, deleted the
   whole of `KHORA_HOME`: every other toolchain, the default, the package store,
   the cache and the package index. A project pinned to a version that had been
@@ -186,18 +256,28 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   installers run at once take turns. An install into a directory whose `bin` has
   no `khora` in it, or that has somebody else's `README` or license files and no
   `khora`, is refused.
+
 - `install.sh` with `KHORA_HOME` set and `HOME` unset installed and then stopped
   with an error. With `CDPATH` exported, a relative `--to` could name another
   directory.
+
 - After the installer, `khora --version` is the version it printed. A default
   chosen earlier is cleared, and the command that selects it again is printed.
   It used to be deleted with everything else.
+
 - The installer says "open a new shell" only when a new shell will find
   `khora`. With no shell profile to add a line to, or with `--no-modify-path`
   (`-NoModifyPath`), it says so and gives the line. The line it adds to a
   profile ends in `# added by the Khora installer`, and the closing message
   gives both steps of uninstalling: deleting the directory and deleting that
   line, naming the files it is in.
+
+- `khora toolchain link` accepted any file. It runs the file with `--version`
+  and refuses one that does not answer as Khora within 30 seconds.
+
+- `khora toolchain install` of a version that was never released says so, where
+  it said the build might still be on its way.
+
 - `--locked` is accepted by every command that resolves dependencies: `check`,
   `build`, `run`, `test`, `bench`, `tree`, `why`, `graph`, `task`, `publish`,
   `fmt` and `release` (for `--since`) and `install` with no name or URL, as well
@@ -205,127 +285,130 @@ Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
   documented for all of them. `why`, `graph`, `--since` and the ordering of a
   workspace's tasks also ignored `KHORA_LOCKED` and could write the lockfile
   under it. `khora task` passes either on to the commands a task runs.
+
 - With `KHORA_LOCKED` set, `khora update`, `khora approve` and `khora install`
   with a name or URL fail before they change anything. `update` and `approve`
   wrote the lockfile, and `install` edited `khora.toml` and then failed.
+
 - `khora run . -- --locked` gives `--locked` to the program and does not lock
   the build. `--locked` was looked for in the whole command line.
+
 - A command that fails no longer rewrites a format 1 `khora.lock` as format 2
   when the dependencies have not changed. Trying a newer toolchain on a 0.4.0
   project locked 0.4.0 out of it at the first failing `khora check`. The
-  lockfile is upgraded by the first `check`, `build`, `run`, `test`, `bench` or
-  `install` that succeeds, and not by `tree`, `why`, `graph` or `sbom`.
+  lockfile is upgraded by the first `check`, `build`, `run`, `test`, `bench`,
+  `install`, `update` or `approve` that succeeds, and not by `tree`, `why`,
+  `graph`, `sbom` or `publish`.
+
 - `khora approve` of one dependency, in a project whose lockfile records no
   dependency's reach yet, records the others too and prints them. The next build
   took their missing records for deleted ones and refused them.
+
+- Offline, with a lockfile whose packages are not in the store, the error names
+  the missing package. It advised keeping the lockfile.
+
+- **`khora install <url> --version <older>` said it had installed the older
+  release and went on building the newer one**, because the version in
+  `khora.lock` was kept as a floor. The lockfile moves to the version asked
+  for. Where another package needs a later one, the command fails and names it.
+
+- A requirement lowered by hand in `khora.toml` still keeps the locked version,
+  as documented, and every build now says so and gives the command that moves
+  it.
+
+- **A failed `khora update` or `khora install` left the new requirement in
+  `khora.toml`**, so a project that had built did not. Both files are put back
+  when the result cannot be resolved. An update refused because a dependency
+  reaches more keeps the new version, for `khora approve`, and says that it
+  does.
+
+- `khora update --path` and `khora install --path` with a path that does not
+  exist changed the project in the working directory, and outside one `update`
+  went on to the toolchain's updater. It is an error.
+
+- On a release candidate, `khora install <name>` says that the package release
+  it took may have been made for the stable version before, and gives the
+  `--rev` command for a package from Khora's own repository.
+
+- **`rev = "main"` could lock the branch `a/main`** when a repository had both,
+  without a word. A `rev` is a whole name now: a tag, a branch, `HEAD`, or a ref
+  written out (`refs/heads/main`). A lockfile keeps the commit it holds, and
+  `khora update` moves it.
+
+- `rev = "<tag>"` recorded the id of an annotated tag in `khora.lock` rather
+  than the commit it names. A lockfile that holds one keeps working, and
+  `khora update` records the commit.
+
+- Fetching a package with `GIT_DIR` set, as git sets it for some hooks, worked
+  on that repository instead of on the copy.
+
 - **`khora publish` checked the working tree and tagged the commit.** A source
   file git ignores was in the one and not in the other, so every check said ok
   and no dependent compiled. The checks run on a copy of the commit, and the
   tests inside it. They also check a program that depends on the package,
   resolved without its `khora.lock` and compiled without its `src/bin`, which
   catches a requirement lower than what the package uses.
+
 - **`khora publish` released packages nobody could import.** A `module` line
   outside the package's name, left behind by a rename, is refused, and
   `khora check` warns about it in a package with `publish = true`.
+
 - **`khora publish` let some breaking changes out as a patch**: a type in a
-  signature swapped for one of the same name from another module, a trait
-  function that lost its default body, and a dependency moved to another line,
-  such as from `"1.1"` to `"2.0"`, which a program still using the old line
-  cannot build beside.
-- **`khora publish` did not see some other breaking changes**: a removed `impl`
-  with nothing in it, or in a file that declares neither its trait nor its
-  type; a capability added to a private `row` that a public function is written
-  `with`; a change in a module outside `src`, in a file whose name is not
-  ASCII, or in only one platform's file (`socket_windows.kh`).
+  signature swapped for one of the same name from another module; a trait
+  function that lost its default body; a removed `impl` with nothing in it, or
+  in a file that declares neither its trait nor its type; a capability added to
+  a private `row` that a public function is written `with`; a change in a
+  module outside `src`, in a file whose name is not ASCII, or in only one
+  platform's file (`socket_windows.kh`); and a dependency moved to another
+  line, such as from `"1.1"` to `"2.0"`, which a program still using the old
+  line cannot build beside.
+
 - **`khora publish` asked for a new major version when nothing broke**: for any
   new public variant type, trait or effect, for a renamed import, for an `impl`
   moved to another file, for `unstable` taken off an item, and for changes to
   programs in `src/bin`.
+
 - `khora publish` could never release a package again after a release that this
   toolchain cannot parse. A release that starts a new line now can.
+
 - `khora publish` called a version published when an interrupted run had left
   its tag in the repository and not on `origin`. It says to delete the tag.
+
 - `khora publish` accepted 0.0.3 after 0.0.5.
+
 - `khora new` made packages that could not compile, from names such as `match`
   and `9lives`. It asks the manifest's own rule about a name.
-- `rev = "<tag>"` recorded the id of an annotated tag in `khora.lock` rather
-  than the commit it names. A lockfile that holds one keeps working, and
-  `khora update` records the commit.
-- **`rev = "main"` could lock the branch `a/main`** when a repository had both,
-  without a word. A `rev` is a whole name now: a tag, a branch, `HEAD`, or a ref
-  written out (`refs/heads/main`). A lockfile keeps the commit it holds, and
-  `khora update` moves it.
-- Fetching a package with `GIT_DIR` set, as git sets it for some hooks, worked
-  on that repository instead of on the copy.
-- **`khora install <url> --version <older>` said it had installed the older
-  release and went on building the newer one**, because the version in
-  `khora.lock` was kept as a floor. The lockfile moves to the version asked
-  for. Where another package needs a later one, the command fails and names it.
-- A requirement lowered by hand in `khora.toml` still keeps the locked version,
-  as documented, and every build now says so and gives the command that moves
-  it.
-- **A failed `khora update` or `khora install` left the new requirement in
-  `khora.toml`**, so a project that had built did not. Both files are put back
-  when the result cannot be resolved. An update refused because a dependency
-  reaches more keeps the new version, for `khora approve`, and says that it
-  does.
+
 - **`khora graph` left out dependencies of dependencies**, `--dot` included. A
   `--path` with no package in it exited 0.
+
+- `khora why` at a workspace root said that nothing depends on anything. It
+  answers for every member. In a member, it no longer lists reasons that belong
+  to another member.
+
 - **`khora doc` wrote two modules to one page and kept the second.**
   `one::util` and `two::util` were both `util.md`, and `p` and `p::p` both
   `p.md`. Two modules whose pages differ only in case are `Util.md` and
   `util-2.md`, since Windows and macOS hold one of `Util.md` and `util.md`.
+
 - `khora doc` deleted a file outside its directory if the `.khora-doc` record
   there named one.
-- `khora run some/package --cwd some/package`, the use its help describes, did
-  not find the program it had built.
+
 - `khora std search`, and the same search in `khora mcp`, cut a signature off
   at the `{` of its `with` row, losing the row and the `raises`, and listed
   private methods.
-- `khora why` at a workspace root said that nothing depends on anything. It
-  answers for every member. In a member, it no longer lists reasons that belong
-  to another member.
+
+- `khora run some/package --cwd some/package`, the use its help describes, did
+  not find the program it had built.
+
 - `khora task build` at a workspace root stopped at the first library. It
   builds the programs and names the libraries it passes over.
-- `khora update --path` and `khora install --path` with a path that does not
-  exist changed the project in the working directory, and outside one `update`
-  went on to the toolchain's updater. It is an error.
+
 - `khora build --out` naming an existing directory is refused before compiling.
   It showed the linker's error and left an object file behind.
-- `khora toolchain link` accepted any file. It runs the file with `--version`
-  and refuses one that does not answer as Khora within 30 seconds.
-- `khora toolchain install` of a version that was never released says so, where
-  it said the build might still be on its way.
-- Offline, with a lockfile whose packages are not in the store, the error names
-  the missing package. It advised keeping the lockfile.
+
 - `khora sbom` names the release candidate that wrote the document, where it
   said `0.5.0` for `0.5.0-rc.2`.
-- On a release candidate, `khora install <name>` says that the package release
-  it took may have been made for the stable version before, and gives the
-  `--rev` command for a package from Khora's own repository.
-- `khora check` passed a program that left a type undecided where a build needs
-  it, and `khora build` refused it inside `std`: `let xs = [];` followed by
-  `List::length(xs)` was "the type of `_h` is not determined", about a local of
-  `List::length`'s. Both refuse it at the program's own line and give the
-  annotation to write, `let xs: List<TheType> = ..`. An undecided type nothing
-  needs, such as the error type of a `Result::Ok(3)` that is only matched, is
-  still accepted.
-- An error that only code generation finds was shown in whichever source file
-  sorted first, usually `std/clock_native.kh`, on a line with nothing to do with
-  it. `khora build`, `khora test` and `khora bench` show it in the file it is in.
-- `pub const LIMIT: Int = 7;` could not be used from another module: "nothing
-  worked out its type". A constant with its type written on it can be, a record,
-  a list and a function included, and its value may use what is private to its
-  own module. One with no type is still refused there, and the message says to
-  write it. One whose value can raise or needs a capability is refused there too.
-- A missing `;` was reported as "this `{` is never closed", about a brace that
-  is, and "expected a declaration" about the next line. It is "expected `;`",
-  after the statement that lacks it. A `let`, `import` or other declaration
-  without its `;` is reported at its own end rather than at the start of the
-  next line. A missing `}` before a `test`, `bench`, `row` or `context` is that
-  one error, without "expected a declaration" after it.
-- The message for a call whose type nothing decides named `Map::new` as
-  `#Map::new`, in the line it said to write.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

@@ -20,7 +20,7 @@ has the table.
 **With a 0.5.0 release candidate, install it by the candidate's tag:**
 
 ```bash
-khora install postgres --rev v0.5.0-rc.2
+khora install postgres --rev v0.5.0-rc.3
 ```
 
 `0.2` is tagged when Khora 0.5.0 is released. Until then the newest release is

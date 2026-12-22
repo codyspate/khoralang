@@ -193,10 +193,12 @@ What the check cannot see:
 - **Another platform's build.** `khora check` and `khora test` run for the
   platform you publish from. The API comparison covers the files of all of
   them (`socket_windows.kh`), but nothing compiles the others.
+- **A public constant with no type.** `pub const LIMIT = 7;` passes, and no
+  other module can use it. Write the type: `pub const LIMIT: Int = 7;`.
 - **A signature only written differently**, such as a parameter renamed or a
-  row reordered, and a record that gained a field: the text changed, so it is
-  reported as a change. Each of these errors asks for a larger bump than
-  needed, never a smaller one.
+  row reordered, a record that gained a field, and a public constant given
+  another value: the text changed, so it is reported as a change. Each of
+  these errors asks for a larger bump than needed, never a smaller one.
 
 ## Listing the package in the index
 
