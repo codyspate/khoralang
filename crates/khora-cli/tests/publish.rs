@@ -400,6 +400,11 @@ fn a_release_only_its_own_repository_can_compile_is_refused() {
     assert!(output.contains("`base` does not declare `two`"), "{output}");
     assert!(output.contains("a publish would refuse: 1 problem(s)"), "only that:\n{output}");
     assert!(output.contains("\n  - a program that depends on this release does not compile"), "{output}");
+    // The command that moves the held version is for the project: it named
+    // the copy the checks run on, which is deleted before it can be read.
+    let moves = output.lines().find(|line| line.contains("--version \"1.0\"")).expect("the note's command");
+    let project = khora_manifest::readable(repo.canonicalize().expect("the project"));
+    assert!(moves.ends_with(&format!(" --path {}", project.display())), "{moves}");
 
     says(&repo, "kit", "0.1.0", &on(tmp.path(), "base", "1.1"));
     write(&repo.join("src/lib.kh"), "module kit;\n\nimport kit::tool::{two};\n\n/// Four.\npub fn four() -> Int { two() + two() }\n");
@@ -604,6 +609,46 @@ fn a_previous_release_that_does_not_parse_is_got_past_by_a_new_line() {
         assert_eq!(ok, passes, "{output}");
         assert!(output.contains(says_so), "{output}");
     }
+}
+
+/// **A member's release is read from a commit, with the root above it.** Its
+/// version is the root's, and the root names other members, which are not
+/// beside it where only the manifests are read. One the commit does not have
+/// at all is refused: nobody who clones it can check the member either.
+#[test]
+fn a_member_of_a_workspace_is_released() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let repo = library(tmp.path(), "group", "0.1.0", "", "");
+    std::fs::remove_dir_all(repo.join("src")).expect("the root is no package");
+    let root = |members: &str| {
+        write(
+            &repo.join("khora.toml"),
+            &format!(
+                "[workspace]\nmembers = [{members}]\n\n[workspace.package]\nversion = \"0.1.0\"\n\n\
+                 [toolchain]\nversion = \"{}\"\n",
+                khora_toolchain::RUNNING
+            ),
+        );
+    };
+    for name in ["one", "two"] {
+        let member = repo.join("packages").join(name);
+        let manifest = format!("[package]\nname = \"{name}\"\nversion.workspace = true\npublish = true\n");
+        write(&member.join("khora.toml"), &manifest);
+        write(&member.join("src/lib.kh"), &format!("module {name};\n\n/// One.\npub fn one() -> Int {{\n  1\n}}\n"));
+    }
+    root("\"packages/one\", \"packages/two\"");
+    commit(&repo, "0.1.0");
+    let args = ["publish", "--dry-run", "--locked", "--path", "packages/one"];
+    let (ok, output) = khora(&repo, &home, &args);
+    assert!(ok, "{output}");
+    assert!(output.contains("git tag -a packages/one/v0.1.0"), "{output}");
+
+    root("\"packages/one\", \"packages/three\"");
+    commit(&repo, "a member that was not added");
+    let (ok, output) = khora(&repo, &home, &args);
+    assert!(!ok, "{output}");
+    assert!(output.contains("\n  - `khora check` failed") && output.contains("`packages/three` is not a package"), "{output}");
 }
 
 /// What the environment tells git is about the author's repository and where

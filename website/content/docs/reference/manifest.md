@@ -93,7 +93,7 @@ version = "0.5.0"
 
 | Key | Value |
 | --- | --- |
-| `members` | Globs matching member directories. A directory matches only if it has a `khora.toml`. |
+| `members` | Member directories, each a path or a pattern whose last character is `*`. A pattern matches the directories that have a `khora.toml`, and may match none. A path with no `khora.toml` in it is an error, so a misspelled member is not skipped. |
 | `exclude` | Globs removed from what `members` matched. |
 | `package` | Values members may inherit — `version`, `authors`, `publish`. |
 | `permissions` | A grants table members may take whole. |
@@ -419,6 +419,8 @@ depends_on = ["fmt", "check", "test"]
 ```
 
 `khora task migrate` runs one; `khora task` with no argument lists them with their descriptions.
+
+At a workspace root, `khora task build` builds each member that has a program and names the libraries it passes over, which `khora check` compiles.
 
 A task with no `run` is a grouping, which is what `ci` above is — unless its name is one of the toolchain's own verbs, in which case it runs that. So `depends_on = ["fmt", "check", "test"]` works without declaring three tasks that only say what `khora fmt`, `khora check` and `khora test` already do.
 

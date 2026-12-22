@@ -20,6 +20,7 @@ use khora_manifest::LintLevel;
 mod affected;
 #[cfg(feature = "llvm")]
 mod cache;
+mod dependencies;
 mod publish;
 mod release;
 mod task;
@@ -761,7 +762,7 @@ fn dispatch() -> Result<ExitCode> {
                 (_, _, true) => Some(release::Step::Patch),
                 _ => None,
             };
-            let members = workspace_members(std::slice::from_ref(&path)).with_context(|| {
+            let members = workspace_members(std::slice::from_ref(&path))?.with_context(|| {
                 format!(
                     "{} is not a workspace root, and a release is about a workspace",
                     path.display()
@@ -792,7 +793,7 @@ fn dispatch() -> Result<ExitCode> {
         }
         Command::Task { name, path, since, locked: _ } => match name {
             Some(name) => {
-                let members = match workspace_members(std::slice::from_ref(&path)) {
+                let members = match workspace_members(std::slice::from_ref(&path))? {
                     Some(members) => {
                         Some(narrow(std::slice::from_ref(&path), &members, since.as_deref())?)
                     }
@@ -809,14 +810,14 @@ fn dispatch() -> Result<ExitCode> {
         Command::New { path, lib } => workspace_cmds::new(&path, lib).map(|()| true),
         Command::Why { name, path, locked: _ } => workspace_cmds::why(&path, &name).map(|()| true),
         Command::Graph { path, dot, locked: _ } => {
-            let members = workspace_members(std::slice::from_ref(&path));
-            workspace_cmds::graph(&path, members.as_deref(), dot).map(|()| true)
+            workspace_cmds::graph(&path, dot).map(|()| true)
         }
         Command::Approve { names, all, path } => {
             workspace_cmds::approve(&path, (!all).then_some(names.as_slice())).map(|()| true)
         }
         Command::Tree { path, locked: _ } => workspace_cmds::tree(&path).map(|()| true),
         Command::Update { dependencies, path, pre } => {
+            dependencies::must_exist(&path)?;
             if toolchain_update_spelled_old(&dependencies, &path, pre) {
                 eprintln!(
                     "note: `khora update` updates a project's dependencies; the toolchain's own \
@@ -850,7 +851,7 @@ fn dispatch() -> Result<ExitCode> {
 /// loop written in shell, with a comment explaining the workaround.
 fn check(paths: &[PathBuf], since: Option<&str>, fix: bool) -> Result<bool> {
     let paths = &here_if_empty(paths);
-    if let Some(members) = workspace_members(paths) {
+    if let Some(members) = workspace_members(paths)? {
         let members = narrow(paths, &members, since)?;
         return over_members(&members, "check", |directory| {
             let directory = std::slice::from_ref(directory);
@@ -1122,14 +1123,18 @@ fn here_if_empty(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// fanning either of them out would make the report incomprehensible. And only
 /// a root named *directly*: being inside a workspace does not mean a bare
 /// `khora check .` in one member should check all of them.
-fn workspace_members(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let [only] = paths else { return None };
-    let manifest = if only.is_dir() { only.join("khora.toml") } else { return None };
-    let found = khora_manifest::read_workspace(&manifest).ok().flatten()?;
-    if found.members.is_empty() {
-        return None;
+///
+/// **A root that cannot be read, or names a member that is not there, is an
+/// error and not "no workspace".** Answering `None` for it ran the command on
+/// the root as if it were a package, or on the members that were found.
+fn workspace_members(paths: &[PathBuf]) -> Result<Option<Vec<PathBuf>>> {
+    let [only] = paths else { return Ok(None) };
+    let manifest = only.join("khora.toml");
+    if !manifest.is_file() {
+        return Ok(None);
     }
-    Some(found.members)
+    let found = khora_manifest::read_workspace(&manifest).map_err(|why| anyhow::anyhow!("{}", why.with_file(&manifest)))?;
+    Ok(found.map(|workspace| workspace.members).filter(|members| !members.is_empty()))
 }
 
 /// Runs `each` over every member, reporting per member and failing if any did.
@@ -1207,10 +1212,57 @@ fn check_files(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Dependencies)> {
         }
     }
 
-    if files.is_empty() {
-        anyhow::bail!("no `.kh` files found");
+    // **What was named, and not what came with it.** `files` holds `std` too,
+    // so it is never empty: `khora check` in a directory with no code said
+    // `checked 24 file(s): no errors`, and a CI step in the wrong directory
+    // was green.
+    for root in paths {
+        // `check . packages/one` has named something to check under `.`, and
+        // that is asked for its code in its own turn.
+        let named_below = paths.iter().any(|other| under(root, other) && !same_file(root, other));
+        if !named_below {
+            has_code(root, "check")?;
+        }
     }
     Ok((files, dependencies))
+}
+
+/// An error if `root` is a directory with no Khora code of its own, for the
+/// commands whose success would read as "all of it was looked at".
+///
+/// A toolchain kept under `root` is not its code: a CI job that puts
+/// `KHORA_HOME` in its working directory has a `std` there.
+fn has_code(root: &Path, verb: &str) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut own = Vec::new();
+    walk(root, &mut own, Files::OfEveryTarget)?;
+    if let Some(std_dir) = khora_db::standard_library().filter(|dir| under(root, dir) && !same_file(root, dir)) {
+        own.retain(|file| !under(&std_dir, file));
+    }
+    // The walk leaves `src/bin` out, for a build's sake.
+    let programs = package_of(root).map(|package| binaries(&package)).unwrap_or_default();
+    if !own.is_empty() || programs.iter().any(|program| under(root, program)) {
+        return Ok(());
+    }
+    let hint = match package_below(root) {
+        Some(package) => {
+            format!(" itself. There is a package below it, to be named: `khora {verb} {}`", package.display())
+        }
+        None => String::new(),
+    };
+    anyhow::bail!("no `.kh` files found in {}{hint}", root.display())
+}
+
+/// The first package under `root`, for a message: a walk stops at a manifest,
+/// so a directory that only holds packages has nothing of its own.
+fn package_below(root: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    entries.into_iter().filter(|p| p.is_dir() && !passed_over(p)).find_map(|directory| {
+        if directory.join("khora.toml").is_file() { Some(directory) } else { package_below(&directory) }
+    })
 }
 
 fn check_one(paths: &[PathBuf]) -> Result<bool> {
@@ -1610,6 +1662,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
             Ok(true)
         }
         ToolchainCommand::Link { version, path } => {
+            khora_toolchain::reported_version(&path)?;
             let at = khora_toolchain::link(&version, &path)?;
             println!("registered Khora {version} at {}", at.display());
             Ok(true)
@@ -2040,7 +2093,7 @@ fn lsp() -> Result<()> {
 /// Formats files in place, or reports which would change.
 fn fmt(paths: &[PathBuf], check: bool, since: Option<&str>) -> Result<bool> {
     let paths = &here_if_empty(paths);
-    if let Some(members) = workspace_members(paths) {
+    if let Some(members) = workspace_members(paths)? {
         let members = narrow(paths, &members, since)?;
         let verb = if check { "check formatting" } else { "format" };
         return over_members(&members, verb, |directory| {
@@ -2197,7 +2250,7 @@ fn test(path: &Path, filter: Option<&str>, no_cache: bool, format: TestFormat) -
 /// build is reported as an error case in JUnit; in JSON it has no events, and
 /// the exit status and stderr say why.
 fn reported_tests(path: &Path, filter: Option<&str>, no_cache: bool, format: TestFormat) -> Result<bool> {
-    let members = workspace_members(std::slice::from_ref(&path.to_path_buf()));
+    let members = workspace_members(std::slice::from_ref(&path.to_path_buf()))?;
     let packages = members.clone().unwrap_or_else(|| vec![path.to_path_buf()]);
     let mut suites = Vec::new();
     let mut all = true;
@@ -2244,6 +2297,7 @@ fn test_reported(
     name: &str,
 ) -> Result<test_report::Suite> {
     use std::process::Stdio;
+    has_code(path, "test")?;
     let built = build_harness(path, no_cache, "khora-tests", cache::Kind::Tests, khora_codegen_llvm::compile_tests_of)?;
     let Some(target) = built else {
         return Ok(test_report::Suite::not_built(name, "the tests did not compile; the errors are on stderr"));
@@ -2303,7 +2357,7 @@ fn over_workspace(
     verb: &str,
     mut each: impl FnMut(&Path) -> Result<bool>,
 ) -> Result<bool> {
-    match workspace_members(std::slice::from_ref(&path.to_path_buf())) {
+    match workspace_members(std::slice::from_ref(&path.to_path_buf()))? {
         Some(members) => over_members(&members, verb, |member| each(member)),
         None => each(path),
     }
@@ -2316,6 +2370,7 @@ fn over_workspace(
 /// — which is the first thing anyone wants and would otherwise need a flag.
 #[cfg(feature = "llvm")]
 fn test_one(path: &Path, filter: Option<&str>, no_cache: bool) -> Result<bool> {
+    has_code(path, "test")?;
     harness(path, filter, no_cache, "khora-tests", cache::Kind::Tests, khora_codegen_llvm::compile_tests_of)
 }
 
@@ -2396,6 +2451,7 @@ fn run_harness(target: &Path, filter: Option<&str>, cwd: Option<&Path>) -> Resul
 /// read the original's, and pass on a file the copy does not have.
 #[cfg(feature = "llvm")]
 fn test_inside(directory: &Path) -> Result<bool> {
+    has_code(directory, "test")?;
     let compile = khora_codegen_llvm::compile_tests_of;
     match build_harness(directory, false, "khora-tests", cache::Kind::Tests, compile)? {
         Some(target) => run_harness(&target, None, Some(directory)),
@@ -2787,6 +2843,16 @@ fn build_one(
     let target = out
         .map(|given| named_as_asked(given, lib))
         .unwrap_or_else(|| default_output(path, &entry.0, lib));
+    // Before anything is compiled: the linker's own words for this are "cannot
+    // open output file", after it has left an object file beside the directory.
+    if target.is_dir() {
+        let inside = default_output(path, &entry.0, lib);
+        anyhow::bail!(
+            "{} is a directory, and the output is one file. Name it: `--out {}`",
+            target.display(),
+            target.join(inside.file_name().unwrap_or_default()).display()
+        );
+    }
     make_room_for(&target)?;
 
     // **Everything the output depends on**, which is the source plus the
@@ -3209,7 +3275,14 @@ fn run_program(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
-    let mut command = std::process::Command::new(&target);
+    // **Absolute when the program starts somewhere else.** A relative path to
+    // it is looked for from there, so `khora run some/package --cwd
+    // some/package`, the use the help describes, found no program.
+    let program = match cwd {
+        Some(_) => std::path::absolute(&target).with_context(|| format!("finding {}", target.display()))?,
+        None => target.clone(),
+    };
+    let mut command = std::process::Command::new(&program);
     command.args(args);
     if let Some(directory) = cwd {
         // Checked here rather than left to the spawn, because "the program
@@ -3246,7 +3319,7 @@ fn run_program(
 /// them into one executable is not a reading of anything.
 #[cfg(feature = "llvm")]
 fn one_program(path: &Path, verb: &str) -> Result<()> {
-    let Some(members) = workspace_members(std::slice::from_ref(&path.to_path_buf())) else {
+    let Some(members) = workspace_members(std::slice::from_ref(&path.to_path_buf()))? else {
         return Ok(());
     };
     let names: Vec<String> = members.iter().map(|m| m.display().to_string()).collect();
@@ -4046,7 +4119,7 @@ fn package_denials(directory: &Path, manifest: &Path) -> khora_db::PackageDenial
 /// Adds a file, or everything under a directory.
 fn gather(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if root.is_dir() {
-        walk(root, out)
+        walk(root, out, Files::OfThisTarget)
     } else {
         out.push(root.to_path_buf());
         Ok(())
@@ -4109,7 +4182,7 @@ fn dependencies_of(root: &Path) -> Result<Vec<PathBuf>> {
     }
 
     for note in &resolution.notes {
-        note_once(note.clone());
+        note_once(publish::of_the_project(note));
     }
 
     // After the extern check, which refuses a declaration the manifest does
@@ -4557,7 +4630,12 @@ fn sbom(path: &Path, out: Option<&Path>) -> Result<()> {
             manifest_path.display()
         )
     })?;
-    let document = khora_pkg::cyclonedx(&resolution.lockfile, &subject.name, &subject.version);
+    let document = khora_pkg::cyclonedx(
+        &resolution.lockfile,
+        &subject.name,
+        &subject.version,
+        khora_toolchain::RUNNING,
+    );
     match out {
         Some(file) => std::fs::write(file, document)
             .with_context(|| format!("writing {}", file.display())),
@@ -4653,27 +4731,18 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
         read.push(khora_doc::module_of(&parsed.source_file()));
     }
 
-    let mut pages: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut undocumented: Vec<String> = Vec::new();
+    let mut modules: Vec<(String, khora_doc::Module)> = Vec::new();
     for module in khora_doc::merge(read) {
         let Some(module_path) = module.path.clone() else { continue };
         if module.doc.is_empty() {
             undocumented.push(module_path.clone());
         }
-        // `std::net::socket` becomes `net/socket.md`, so the sidebar nests the
-        // way the module path does. The leading segment is the package and is
-        // already the name of the directory this writes into.
-        let mut segments: Vec<&str> = module_path.split("::").collect();
-        if segments.len() > 1 {
-            segments.remove(0);
-        }
-        let mut file = out.to_path_buf();
-        for segment in &segments[..segments.len() - 1] {
-            file.push(segment);
-        }
-        file.push(format!("{}.md", segments[segments.len() - 1]));
-        pages.insert(file, khora_doc::markdown(&module));
+        modules.push((module_path, module));
     }
+    let names = page_names(&modules.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>());
+    let pages: BTreeMap<PathBuf, String> =
+        modules.iter().map(|(path, module)| (out.join(&names[path.as_str()]), khora_doc::markdown(module))).collect();
 
     // **Only what this command wrote is this command's to delete.** The
     // stale-page sweep used to take every `.md` under `--out`, which is
@@ -4754,6 +4823,61 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Where a module's page goes, relative to the directory being written.
+///
+/// `std::net::socket` becomes `net/socket.md`, so the sidebar nests the way
+/// the module path does. The leading segment is the package and is already
+/// the name of the directory this writes into -- unless `with_package`, where
+/// it is `std/net/socket.md`.
+fn page_of(module_path: &str, with_package: bool) -> PathBuf {
+    let mut segments: Vec<&str> = module_path.split("::").collect();
+    if segments.len() > 1 && !with_package {
+        segments.remove(0);
+    }
+    let last = segments.pop().unwrap_or_default();
+    let mut file: PathBuf = segments.iter().collect();
+    file.push(format!("{last}.md"));
+    file
+}
+
+/// Each module's page, relative to the directory being written, no two the
+/// same file.
+///
+/// **On Windows and macOS `Util.md` and `util.md` are one file**, so the page
+/// of `p::Util` was replaced by that of `p::util` there, and a tree committed
+/// from Linux could not be checked out. The second in order is `util-2.md`,
+/// which no module can be called, and is so on every system: the tree is the
+/// same wherever it is generated.
+fn page_names<'a>(module_paths: &[&'a str]) -> BTreeMap<&'a str, PathBuf> {
+    let with_package = !one_package_suffices(module_paths);
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let mut names = BTreeMap::new();
+    for path in module_paths.iter().copied().collect::<BTreeSet<_>>() {
+        let mut page = page_of(path, with_package);
+        let mut count = 2;
+        while !taken.insert(page.to_string_lossy().to_lowercase()) {
+            page = page_of(&format!("{path}-{count}"), with_package);
+            count += 1;
+        }
+        names.insert(path, page);
+    }
+    names
+}
+
+/// Whether these modules' pages can leave the package's name out of their
+/// paths: they are one package's, and no two would be one file.
+///
+/// **What this prevents: a page written over another one.** `one::util` and
+/// `two::util` were both `util.md`, and so were `p` and `p::p`; the second
+/// replaced the first, and the count said nothing was missing. It decides for
+/// all of them together, so that a page's path does not depend on which other
+/// package happens to have a module of the same name.
+fn one_package_suffices(module_paths: &[&str]) -> bool {
+    let packages: BTreeSet<&str> = module_paths.iter().filter_map(|path| path.split("::").next()).collect();
+    let pages: BTreeSet<PathBuf> = module_paths.iter().map(|path| page_of(path, false)).collect();
+    packages.len() <= 1 && pages.len() == module_paths.len()
+}
+
 /// The `.kh` files to document, which is not the same set a build would use.
 ///
 /// Two differences from [`collect_sources`], and both matter.
@@ -4816,6 +4940,10 @@ const DOC_OWNED: &str = ".khora-doc";
 /// directions: a directory this command has never written to loses nothing,
 /// and the first run after this file was introduced adopts the tree by
 /// recording it rather than by deleting it.
+///
+/// A line that is not a page under `out` is passed over. This command writes
+/// none, and the record is a committed file that anybody can edit: `../notes.md`
+/// in it had `khora doc` delete a file outside the directory.
 fn owned_pages(out: &Path) -> BTreeSet<PathBuf> {
     let Ok(text) = std::fs::read_to_string(out.join(DOC_OWNED)) else {
         return BTreeSet::new();
@@ -4823,6 +4951,11 @@ fn owned_pages(out: &Path) -> BTreeSet<PathBuf> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            let page = Path::new(line);
+            page.extension().is_some_and(|e| e == "md")
+                && page.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
         .map(|line| out.join(line))
         .collect()
 }
@@ -4905,6 +5038,10 @@ fn toolchain_update_spelled_old(dependencies: &[String], path: &Path, pre: bool)
 /// new version reaches more is refused exactly as a build refuses it, and the
 /// refusal names the `khora approve` to run; the manifest and the lockfile
 /// keep the new versions, so the next build refuses the same way until then.
+/// They have to: put back, they would leave `khora approve` nothing to approve.
+///
+/// **A resolution that fails puts them back**, since nothing the person can
+/// approve would make it succeed. See [`khora_pkg::Before`].
 fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
     changes_the_lockfile("update")?;
     let manifest_path = nearest_manifest(path).with_context(|| {
@@ -4914,20 +5051,58 @@ fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
     let lock_before = khora_pkg::lock_path_for(&manifest_path);
     let before = khora_pkg::Lockfile::read(&lock_before).unwrap_or_default();
 
-    let updated = khora_pkg::update(&manifest_path, &store, names)?;
+    // A workspace root depends on nothing itself: each member is resolved,
+    // and held to its approvals, against the one lockfile.
+    let members = khora_manifest::read_workspace(&manifest_path)
+        .map_err(|why| anyhow::anyhow!("{}", why.with_file(&manifest_path)))?
+        .map(|w| w.members)
+        .unwrap_or_default();
+    let manifests: Vec<PathBuf> = if members.is_empty() {
+        vec![manifest_path.clone()]
+    } else {
+        members.iter().map(|m| m.join("khora.toml")).collect()
+    };
+    let moving = if names.is_empty() { khora_pkg::Moving::All } else { khora_pkg::Moving::These(names) };
+
+    let files = khora_pkg::Before::of(&manifest_path)?;
+    let updated =
+        khora_pkg::update(&manifest_path, &store, names).map_err(|why| dependencies::undone(&files, &[], why))?;
     // `./khora.toml` reads as `khora.toml`: the file in the directory the
     // command ran in.
     let shown = |path: &Path| path.strip_prefix(".").unwrap_or(path).display().to_string();
-    for raised in &updated.raised {
-        match &raised.from {
-            Some(from) => println!("{}: version \"{from}\" -> \"{}\" in {}", raised.name, raised.to, shown(&raised.manifest)),
-            None => println!(
+    let raises: Vec<String> = updated
+        .raised
+        .iter()
+        .map(|raised| match &raised.from {
+            Some(from) => {
+                format!("{}: version \"{from}\" -> \"{}\" in {}", raised.name, raised.to, shown(&raised.manifest))
+            }
+            None => format!(
                 "{}: added version \"{}\" to {}, since it is a dependency of a dependency",
                 raised.name,
                 raised.to,
                 shown(&raised.manifest)
             ),
-        }
+        })
+        .collect();
+    // Resolving any member resolves the workspace, so a conflict is found
+    // here, before a word is printed about requirements that did not stay.
+    let resolve = |manifest: &Path| {
+        khora_pkg::resolve_moving(manifest, &store, moving).map_err(|why| dependencies::undone(&files, &raises, why))
+    };
+    // Kept for its member's turn below: resolved a second time, a package new
+    // to the lockfile is one that was already there, with no record of its
+    // reach to hold it to.
+    let mut first = Some(resolve(&manifests[0])?);
+    for line in &raises {
+        println!("{line}");
+    }
+    for pinned in &updated.pinned {
+        println!(
+            "{}: \"{}\" is an exact pin, which `khora update` leaves alone; {} is out. To take it, change the \
+             requirement in khora.toml",
+            pinned.name, pinned.written, pinned.newest
+        );
     }
     for (name, newest) in &updated.newest_already {
         println!("{name}: {newest} is the newest release its requirement's line has");
@@ -4940,23 +5115,18 @@ fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
         );
     }
 
-    // A workspace root depends on nothing itself: each member is resolved,
-    // and held to its approvals, against the one lockfile.
-    let members = khora_manifest::read_workspace(&manifest_path).ok().flatten().map(|w| w.members).unwrap_or_default();
-    let manifests: Vec<PathBuf> = if members.is_empty() {
-        vec![manifest_path.clone()]
-    } else {
-        members.iter().map(|m| m.join("khora.toml")).collect()
-    };
-    let moving = if names.is_empty() { khora_pkg::Moving::All } else { khora_pkg::Moving::These(names) };
     let mut lock_path = lock_before;
     for manifest in &manifests {
-        let resolution = khora_pkg::resolve_moving(manifest, &store, moving)?;
+        let resolution = match first.take() {
+            Some(resolution) => resolution,
+            None => resolve(manifest)?,
+        };
         for note in &resolution.notes {
             note_once(note.clone());
         }
         lock_path = resolution.lock_path.clone();
-        let settled = khora_pkg::reach::settle(&resolution, khora_pkg::reach::Approval::Build { locked: false })?;
+        let settled = khora_pkg::reach::settle(&resolution, khora_pkg::reach::Approval::Build { locked: false })
+            .map_err(|why| dependencies::kept(&files, !raises.is_empty(), why))?;
         report_reach(&settled, &resolution.lock_path);
     }
 
@@ -4992,7 +5162,13 @@ fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
 /// here would be an index with none of the review that makes one worth
 /// trusting, and writing the index's name into the manifest would make every
 /// build depend on it.
+///
+/// **It reports what was locked, and only once it is.** The entry has to be
+/// written before it can be resolved, so a version that another package rules
+/// out, or a conflict, is found after; `khora.toml` is put back then, and
+/// nothing has been said about adding anything.
 fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>, path: &Path) -> Result<()> {
+    dependencies::must_exist(path)?;
     let manifest_path = nearest_manifest(path).with_context(|| {
         format!(
             "no `khora.toml` in {} or any directory above it, and installing is about a \
@@ -5001,8 +5177,10 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
         )
     })?;
     let store = khora_pkg::Store::open()?;
+    let mut advice = None;
+    let mut changing = None;
 
-    if let Some(url) = url {
+    let resolution = if let Some(url) = url {
         changes_the_lockfile(&format!("install {url}"))?;
         let (address, subdir, looked_up) = if looks_like_a_url(url) {
             (url.to_string(), subdir.map(str::to_string), None)
@@ -5016,7 +5194,22 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
             let entry = from_index(url, &store)?;
             (entry.git, entry.subdir, Some(url))
         };
-        let done = khora_pkg::install(&manifest_path, &address, asked, subdir.as_deref(), looked_up, &store)?;
+        let before = khora_pkg::Before::of(&manifest_path)?;
+        // Put back here too: a disk that fills up while `khora.toml` is being
+        // written leaves half of it.
+        let done = khora_pkg::install(&manifest_path, &address, asked, subdir.as_deref(), looked_up, &store)
+            .map_err(|why| dependencies::undone(&before, &[], why))?;
+        let resolution = match &done.selected {
+            Some(version) => {
+                khora_pkg::resolve_at(&manifest_path, &store, locked_requested(), &done.name, version)
+            }
+            None => khora_pkg::resolve(&manifest_path, &store, locked_requested()),
+        }
+        .map_err(|why| dependencies::undone(&before, &[], why))?;
+        if let (Some(name), khora_pkg::Asked::NewestRelease) = (looked_up, asked) {
+            advice = dependencies::may_not_fit(khora_toolchain::RUNNING, name, &done.version, &address, path);
+        }
+        changing = Some((before, done.outcome != khora_pkg::Outcome::Unchanged));
         let verb = done.outcome.verb();
         println!(
             "{verb} {} {} in {}",
@@ -5029,9 +5222,10 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
             None => println!("  {address} at {}", done.revision),
         }
         println!("  import {}::...", done.name);
-    }
-
-    let resolution = khora_pkg::resolve(&manifest_path, &store, locked_requested())?;
+        resolution
+    } else {
+        khora_pkg::resolve(&manifest_path, &store, locked_requested())?
+    };
     let count = resolution.packages.len();
     println!(
         "{count} {} resolved",
@@ -5047,7 +5241,11 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
     let settled = khora_pkg::reach::settle(
         &resolution,
         khora_pkg::reach::Approval::Build { locked: locked_requested() },
-    )?;
+    )
+    .map_err(|why| match &changing {
+        Some((before, written)) => dependencies::kept(before, *written, why),
+        None => why,
+    })?;
     if let Some(upgraded) = &settled.upgrade {
         hold_upgrade(&resolution.lock_path, upgraded, Vec::new());
     }
@@ -5056,6 +5254,9 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
         for (item, place) in &recorded.added {
             println!("  + {item}  {place}");
         }
+    }
+    if let Some(advice) = advice {
+        eprintln!("note: {advice}");
     }
     Ok(())
 }
@@ -5267,11 +5468,49 @@ pub(crate) fn binaries(package: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// Whether a package has a program for `khora build` to make: one in
+/// `src/bin`, or a function named `main`.
+///
+/// A file that does not parse counts as one. What it declares is not known,
+/// and the build is what says what is wrong with it; taken for a library, a
+/// broken program would be passed over and the build called a success.
+pub(crate) fn has_program(package: &Path) -> bool {
+    let mut files = Vec::new();
+    if !binaries(package).is_empty() || gather(package, &mut files).is_err() {
+        return true;
+    }
+    files.iter().any(|file| {
+        let Ok(text) = std::fs::read_to_string(file) else { return true };
+        let parsed = khora_syntax::parse(&text);
+        !parsed.ok()
+            || parsed.source_file().decls().any(|declaration| match declaration {
+                khora_syntax::ast::Decl::Fn(function) => {
+                    function.name().and_then(|name| name.ident()).is_some_and(|name| name == "main")
+                }
+                _ => false,
+            })
+    })
+}
+
+/// Which files a [`walk`] takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Files {
+    /// What a build here compiles.
+    OfThisTarget,
+    /// Those for other targets as well, for asking whether there is any code.
+    OfEveryTarget,
+}
+
+/// A directory no walk looks into, by name.
+fn passed_over(directory: &Path) -> bool {
+    directory.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git")
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: Files) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git") {
+            if passed_over(&path) {
                 continue;
             }
             // **A manifest is a package boundary, and a walk stops at one.**
@@ -5297,12 +5536,12 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if is_bin_dir(&path) {
                 continue;
             }
-            walk(&path, out)?;
+            walk(&path, out, wanted)?;
         } else if path.extension().is_some_and(|e| e == "kh") {
             // A file whose name carries a target suffix belongs to that target
             // only — `socket_windows.kh` is not read at all elsewhere, so two
             // files may declare the same module. `khora_db::selected_for_target`.
-            if khora_db::selected_for_target(&path, khora_db::host_target()) {
+            if wanted == Files::OfEveryTarget || khora_db::selected_for_target(&path, khora_db::host_target()) {
                 out.push(path);
             }
         }

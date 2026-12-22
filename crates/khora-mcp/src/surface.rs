@@ -15,8 +15,11 @@
 //! checked by `khora fmt --check` in the baseline. That is a reasonable thing
 //! to depend on.
 
+use std::collections::HashMap;
+
 use khora_db::{Db, SourceFile};
-use khora_hir::{ItemKind, ModulePath};
+use khora_hir::{ItemKind, ItemMap, Method, ModulePath};
+use khora_syntax::ast::{AstNode, FnDecl};
 
 /// One public item, as an agent should see it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -42,6 +45,7 @@ pub fn public_items(db: &dyn Db, file: SourceFile) -> Vec<Entry> {
     let map = khora_hir::item_map(db, file);
     let Some(module) = map.module.as_ref() else { return Vec::new() };
     let text = file.text(db);
+    let functions = functions_of(db, file);
 
     let mut out = Vec::new();
     for item in map.items.iter().filter(|i| i.is_public) {
@@ -51,7 +55,10 @@ pub fn public_items(db: &dyn Db, file: SourceFile) -> Vec<Entry> {
             module: spell(module),
             name: item.name.clone(),
             kind: describe(item.kind).to_string(),
-            signature: signature_of(&text[start..end], item.kind),
+            signature: match functions.get(&start) {
+                Some(function) => signature_of(&text[start..function.end]),
+                None => signature_of(&text[start..end]),
+            },
             doc: doc_above(text, start),
         });
     }
@@ -67,7 +74,7 @@ pub fn public_items(db: &dyn Db, file: SourceFile) -> Vec<Entry> {
     // caller writes it, so a search for either half finds it.
     for method in map.methods.iter() {
         let start = usize::from(method.range.start()).min(text.len());
-        let end = usize::from(method.range.end()).min(text.len());
+        let Some(function) = functions.get(&start).filter(|f| callable(map, method, f)) else { continue };
         out.push(Entry {
             module: spell(module),
             name: format!("{}::{}", method.type_name, method.name),
@@ -75,11 +82,51 @@ pub fn public_items(db: &dyn Db, file: SourceFile) -> Vec<Entry> {
                 Some(trait_name) => format!("method, from {trait_name}"),
                 None => "method".to_string(),
             },
-            signature: signature_of(&text[start..end], ItemKind::Function),
+            signature: signature_of(&text[start..function.end]),
             doc: doc_above(text, start),
         });
     }
     out
+}
+
+/// What the syntax tree says of one function and the item map does not.
+struct Function {
+    /// Where its signature ends: the start of its body, or its own end.
+    end: usize,
+    /// Whether it is written `pub`.
+    exported: bool,
+}
+
+/// Every function in a file, methods included, by where it starts.
+///
+/// **From the tree and not from the text.** A signature was cut at the first
+/// `{` or `=`, and the `{` of `with { clock: Clock }` comes before the body's:
+/// every function whose row was written out lost it, and its `raises` with it.
+fn functions_of(db: &dyn Db, file: SourceFile) -> HashMap<usize, Function> {
+    khora_db::parse(db, file)
+        .syntax()
+        .descendants()
+        .filter_map(FnDecl::cast)
+        .map(|function| {
+            let range = function.syntax().text_range();
+            let end = function.body().map_or(range.end(), |body| body.syntax().text_range().start());
+            (usize::from(range.start()), Function { end: usize::from(end), exported: function.is_exported() })
+        })
+        .collect()
+}
+
+/// Whether another module can call `method`.
+///
+/// An inherent one has to say `pub`. A trait's has no `pub` to write and is
+/// as public as the trait. Neither can be reached through a type or a trait
+/// that this module declares and keeps to itself.
+fn callable(map: &ItemMap, method: &Method, function: &Function) -> bool {
+    let kept = |name: &str| map.item(name).is_some_and(|item| !item.is_public);
+    let offered = match method.trait_name.as_deref() {
+        Some(trait_name) => !kept(trait_name),
+        None => function.exported,
+    };
+    offered && !kept(&method.type_name)
 }
 
 /// `std::core`, which is how an `import` spells it.
@@ -101,20 +148,13 @@ fn describe(kind: ItemKind) -> &'static str {
 
 /// The declaration without whatever follows it.
 ///
-/// A function is cut at its body, because the body is not the interface. A type
-/// or a trait keeps everything: its cases and its methods *are* the interface,
-/// and they are short. Anything long is truncated rather than dumped, since an
-/// agent reading a hundred-line record learns nothing it did not learn in the
-/// first ten.
-fn signature_of(text: &str, kind: ItemKind) -> String {
-    let cut = match kind {
-        ItemKind::Function => text
-            .find(['{', '='])
-            .map(|at| text[..at].trim_end())
-            .unwrap_or(text),
-        _ => text,
-    };
-    let trimmed = cut.trim();
+/// A function's body is not the interface, and `text` arrives without it: see
+/// [`functions_of`]. A type or a trait keeps everything: its cases and its
+/// methods *are* the interface, and they are short. Anything long is truncated
+/// rather than dumped, since an agent reading a hundred-line record learns
+/// nothing it did not learn in the first ten.
+fn signature_of(text: &str) -> String {
+    let trimmed = text.trim();
 
     const LIMIT: usize = 40;
     let lines: Vec<&str> = trimmed.lines().collect();
@@ -181,30 +221,70 @@ mod tests {
         assert_eq!(doc_above(text, at), "");
     }
 
+    /// Each public item of `text`, as `name: signature`.
+    fn offered(text: &str) -> Vec<String> {
+        let db = khora_db::KhoraDatabase::new();
+        let file = SourceFile::new(&db, std::path::PathBuf::from("m.kh"), text.to_string());
+        khora_db::SourceRoot::new(&db, vec![file]);
+        public_items(&db, file).into_iter().map(|e| format!("{}: {}", e.name, e.signature)).collect()
+    }
+
     /// The body is not the interface.
     #[test]
     fn a_function_is_cut_at_its_body() {
-        let decl = "pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}";
-        assert_eq!(signature_of(decl, ItemKind::Function), "pub fn add(a: Int, b: Int) -> Int");
+        assert_eq!(
+            offered("module m;\n\npub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n"),
+            ["add: pub fn add(a: Int, b: Int) -> Int"]
+        );
     }
 
     #[test]
     fn a_declaration_with_no_body_survives_whole() {
-        let decl = "pub fn opaque(a: Int) -> Int;";
-        assert_eq!(signature_of(decl, ItemKind::Function), "pub fn opaque(a: Int) -> Int;");
+        assert_eq!(
+            offered("module m;\n\npub fn opaque(a: Int) -> Int;\n"),
+            ["opaque: pub fn opaque(a: Int) -> Int;"]
+        );
+    }
+
+    /// The row's `{` is not the body's.
+    #[test]
+    fn a_written_out_row_and_what_follows_it_are_kept() {
+        assert_eq!(
+            offered("module m;\n\npub fn save(p: String) -> () with { w: Disk } raises Full {\n  w.put(p)!\n}\n"),
+            ["save: pub fn save(p: String) -> () with { w: Disk } raises Full"]
+        );
+    }
+
+    /// What another module cannot call is not offered: a method without
+    /// `pub`, and any method of a type or a trait the module keeps to itself.
+    #[test]
+    fn only_methods_another_module_can_call_are_offered() {
+        let names: Vec<String> = offered(
+            "module m;\n\npub type Box = { n: Int };\ntype Hidden = { n: Int };\n\
+             pub trait Size { fn size(self) -> Int; }\ntrait Inner { fn inner(self) -> Int; }\n\
+             impl Box {\n  pub fn open(self) -> Int { self.n }\n  fn helper(self) -> Int { 1 }\n}\n\
+             impl Hidden {\n  pub fn peek(self) -> Int { self.n }\n}\n\
+             impl Size for Box {\n  fn size(self) -> Int { 1 }\n}\n\
+             impl Inner for Box {\n  fn inner(self) -> Int { 1 }\n}\n",
+        )
+        .into_iter()
+        .filter(|line| line.contains("::"))
+        .map(|line| line.split(": ").next().unwrap_or_default().to_string())
+        .collect();
+        assert_eq!(names, ["Box::open", "Box::size"]);
     }
 
     /// A type's cases *are* its interface, so they stay.
     #[test]
     fn a_type_keeps_its_cases() {
         let decl = "pub type Option<A> = | Some(value: A) | None;";
-        assert_eq!(signature_of(decl, ItemKind::Type), decl);
+        assert_eq!(signature_of(decl), decl);
     }
 
     #[test]
     fn something_enormous_is_truncated_rather_than_dumped() {
         let decl = "  x: Int,\n".repeat(200);
-        let out = signature_of(&decl, ItemKind::Type);
+        let out = signature_of(&decl);
         assert!(out.lines().count() < 50, "{} lines", out.lines().count());
         assert!(out.contains("more lines"), "{out}");
     }

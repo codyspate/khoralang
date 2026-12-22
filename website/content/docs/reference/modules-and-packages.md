@@ -232,6 +232,23 @@ cannot check. With no URL or name, `khora install` fetches and locks whatever
 the manifest already declares, which is the command to run after cloning a
 project.
 
+**The version given with `--version` is the version built**, older or newer
+than the one in `khora.lock`: the lockfile moves to the lowest release the
+requirement accepts. This is how to back out a release:
+
+```bash
+khora install https://github.com/someone/colors --version 1.2.0
+```
+
+Where another package needs a later release, the command fails and names it.
+A dependency that cannot be resolved, for that reason or another, leaves
+`khora.toml` and `khora.lock` as they were.
+
+On a pre-release toolchain, installing by name says that the release it took
+may have been made for the stable version before, and for a package from
+Khora's own repository it gives the command that takes the one made for this
+toolchain.
+
 `khora update` raises requirements:
 
 ```bash
@@ -251,16 +268,20 @@ colors: 2.0.0 is out, on another line; `khora update` stays on 1.x. Moving lines
 
 The manifest is what changes, not only the lockfile, because a library's
 manifest is what the programs that depend on it read: raising a minimum there
-is how a fix reaches them. A `rev` that names a branch moves to the branch's
-head. A project pinned to a toolchain older than 0.5 has `khora update`
+is how a fix reaches them. An exact requirement, `"=1.2.0"`, stays where it
+is, and the newer release is named. If the result cannot be resolved, the
+command fails and puts `khora.toml` and `khora.lock` back as they were. A
+`rev` that names a branch moves to the branch's head. A project pinned to a toolchain older than 0.5 has `khora update`
 refused, since there `update` meant the toolchain's own update; move the pin
 to update its dependencies. **Updating is not approving**: a dependency already in `khora.lock`
 whose new version [reaches more](#what-each-dependency-reaches) is refused,
-and the refusal gives the `khora approve` to run.
+and the refusal gives the `khora approve` to run. The new version stays in
+`khora.toml` and `khora.lock` for that command to approve.
 
 `khora why <package>` explains what pulled something in, `khora graph` draws
 the whole thing, and `khora tree` shows each package, its version, and [what
-it reaches](#what-each-dependency-reaches).
+it reaches](#what-each-dependency-reaches). At a workspace root, `why` and
+`graph` answer for every member.
 
 ### Finding packages
 
@@ -314,7 +335,9 @@ commits the lockfile records are fetched by id and checked against its
 checksums, so `--locked` works there too. When a requirement is raised or a
 dependency is added, versions are selected again, and the versions the
 lockfile records are kept as floors, so nothing moves down unless a
-requirement moved away from it.
+requirement moved away from it. Lowering a requirement by hand from `"1.4"` to
+`"1.2"` therefore goes on building the locked 1.4.0; the build says so, and
+gives the `khora install --version` that moves it.
 
 **A moved tag stops the resolution.** If a tag the lockfile recorded now
 points at another commit, a build from the lockfile keeps using the recorded

@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use khora_manifest::address::escaped_lines;
 use khora_manifest::{Requirement, Version};
 use sha2::{Digest, Sha256};
@@ -64,14 +64,18 @@ pub fn tags(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Result<Vec<Tag
     let named = || format!("{url}{}", subdir.map(|s| format!(" ({s})")).unwrap_or_default());
 
     let listing = if offline() {
-        std::fs::read_to_string(&cache).with_context(|| {
-            format!(
+        match std::fs::read_to_string(&cache) {
+            Ok(text) => text,
+            // Without the operating system's "No such file or directory",
+            // which reads as something wrong with the project.
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => bail!(
                 "listing the versions of {} offline: no listing is cached at {}. Resolve once \
-                 with the network, or keep the lockfile, which needs no listing at all",
+                 with the network",
                 named(),
                 cache.display()
-            )
-        })?
+            ),
+            Err(why) => bail!("listing the versions of {} offline: reading {}: {why}", named(), cache.display()),
+        }
     } else {
         let pattern = format!("refs/tags/{prefix}v*");
         let output = crate::git::command()
@@ -105,6 +109,13 @@ pub fn tags(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Result<Vec<Tag
         }
     };
     Ok(parse_listing(&listing, &prefix))
+}
+
+/// The version tags of the last listing kept for the package at `subdir` in
+/// `url`, lowest first. Asks nobody; empty where none was kept.
+pub(crate) fn kept(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Vec<Tag> {
+    let listing = std::fs::read_to_string(cache_file(cache_dir, url, subdir)).unwrap_or_default();
+    parse_listing(&listing, &tag_prefix(subdir))
 }
 
 /// Reads `git ls-remote` output into version tags, lowest first.

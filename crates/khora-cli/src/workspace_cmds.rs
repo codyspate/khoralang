@@ -3,7 +3,7 @@
 //! Small commands, each the answer to a question people ask constantly
 //! in a monorepo and currently answer by reading files. Roadmap 14.21.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -216,19 +216,22 @@ fn shared_fields(directory: &Path) -> Shared {
 ///
 /// A chain from something the workspace declares down to the package asked
 /// about, because "`postgres` is here" is not the question — "who wants it" is.
+///
+/// **At a workspace root the question is about every member.** A root depends
+/// on nothing itself, and resolving only it answered that nothing in the
+/// build did.
 pub fn why(path: &Path, name: &str) -> Result<()> {
     let store = khora_pkg::Store::open()?;
-    let manifest = manifest_of(path)?;
-    let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
-
-    let mut askers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for package in &resolution.packages {
-        askers
-            .insert(package.name.as_str(), package.requested_by.iter().map(String::as_str).collect());
+    let mut asked: Vec<(String, khora_pkg::Resolution)> = Vec::new();
+    for manifest in subjects(path)? {
+        let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
+        asked.push((name_of(&manifest)?, resolution));
     }
 
-    let Some(target) = resolution.packages.iter().find(|p| p.name == name) else {
-        let known: Vec<&str> = resolution.packages.iter().map(|p| p.name.as_str()).collect();
+    let Some(target) = asked.iter().find_map(|(_, r)| r.packages.iter().find(|p| p.name == name)) else {
+        let known: BTreeSet<&str> =
+            asked.iter().flat_map(|(_, r)| r.packages.iter().map(|p| p.name.as_str())).collect();
+        let known: Vec<&str> = known.into_iter().collect();
         if known.is_empty() {
             bail!("nothing in this build depends on anything, so `{name}` is not here either");
         }
@@ -239,98 +242,136 @@ pub fn why(path: &Path, name: &str) -> Result<()> {
         Some(version) => println!("{} {version} ({})", target.name, target.source),
         None => println!("{} ({})", target.name, target.source),
     }
-    // Every path back, breadth-first, so the shortest explanation comes first.
-    // A package reached three ways has three reasons and printing one of them
-    // is how somebody removes a dependency and finds it still there.
-    let mut printed = BTreeSet::new();
-    let mut queue: Vec<Vec<&str>> = vec![vec![name]];
-    while let Some(chain) = queue.pop() {
-        let here = *chain.last().expect("a non-empty chain");
-        match askers.get(here) {
-            Some(holders) if !holders.is_empty() => {
-                for holder in holders {
-                    if chain.contains(holder) {
-                        continue;
-                    }
-                    let mut longer = chain.clone();
-                    longer.push(holder);
-                    queue.push(longer);
-                }
-            }
-            // Nobody in `packages` asked for it, so whoever did is a member or
-            // the root: the end of the chain.
-            _ => {
-                let mut readable: Vec<&str> = chain.clone();
-                readable.reverse();
-                let line = readable.join(" -> ");
-                if printed.insert(line.clone()) {
-                    println!("  {line}");
-                }
-            }
-        }
+    let mut reasons: Vec<Vec<&str>> =
+        asked.iter().flat_map(|(subject, resolution)| chains(resolution, subject, name)).collect();
+    // Stable, so members keep the workspace's order among chains as long as
+    // each other.
+    reasons.sort_by_key(Vec::len);
+    for chain in reasons {
+        println!("  {}", chain.join(" -> "));
     }
     Ok(())
 }
 
-/// Draws the member graph.
-pub fn graph(path: &Path, members: Option<&[PathBuf]>, dot: bool) -> Result<()> {
-    let store = khora_pkg::Store::open()?;
-    let subjects: Vec<PathBuf> = match members {
-        Some(members) => members.to_vec(),
-        None => vec![path.to_path_buf()],
-    };
-
-    let mut rows: Vec<(String, Vec<String>)> = Vec::new();
-    for subject in &subjects {
-        let manifest = subject.join("khora.toml");
-        if !manifest.is_file() {
+/// Every chain from `subject` down to `name`, shortest first.
+///
+/// A package reached three ways has three reasons and printing one of them is
+/// how somebody removes a dependency and finds it still there.
+///
+/// **Only through what `subject` builds.** The one lockfile is the whole
+/// workspace's, so a package's askers include members `subject` never
+/// reaches, and their reasons are not its.
+fn chains<'a>(resolution: &'a khora_pkg::Resolution, subject: &'a str, name: &'a str) -> Vec<Vec<&'a str>> {
+    let mut found = Vec::new();
+    let mut queue: VecDeque<Vec<&str>> = VecDeque::from([vec![name]]);
+    while let Some(chain) = queue.pop_front() {
+        let here = *chain.last().expect("a non-empty chain");
+        if here == subject && chain.len() > 1 {
+            found.push(chain.into_iter().rev().collect());
             continue;
         }
-        let name = match Manifest::load(&manifest) {
-            Ok(parsed) => parsed
-                .manifest
-                .package()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| subject.display().to_string()),
-            Err(why) => bail!("{why}"),
-        };
+        let Some(package) = resolution.packages.iter().find(|p| p.name == here) else { continue };
+        let holders: BTreeSet<&str> = package.requested_by.iter().map(String::as_str).collect();
+        for holder in holders.into_iter().filter(|holder| !chain.contains(holder)) {
+            queue.push_back(chain.iter().copied().chain([holder]).collect());
+        }
+    }
+    found
+}
+
+/// The manifests a question about `path` is about: each member's at a
+/// workspace root, and otherwise its own.
+fn subjects(path: &Path) -> Result<Vec<PathBuf>> {
+    let manifest = manifest_of(path)?;
+    let members = khora_manifest::read_workspace(&manifest)
+        .map_err(|why| anyhow::anyhow!("{}", why.with_file(&manifest)))?
+        .map(|workspace| workspace.members)
+        .unwrap_or_default();
+    if members.is_empty() {
+        return Ok(vec![manifest]);
+    }
+    Ok(members.iter().map(|member| member.join("khora.toml")).collect())
+}
+
+/// The package's name, or for a root with no members yet, its directory.
+fn name_of(manifest: &Path) -> Result<String> {
+    let parsed = Manifest::load(manifest).map_err(|why| anyhow::anyhow!("{why}"))?;
+    Ok(match parsed.manifest.package() {
+        Some(package) => package.name.clone(),
+        None => manifest.parent().unwrap_or(Path::new(".")).display().to_string(),
+    })
+}
+
+/// Draws the dependency graph of the package at `path`, or of every member.
+///
+/// **All of it.** It drew what each package asked for directly and stopped,
+/// so a dependency of a dependency was nowhere in the drawing, and nothing
+/// said it had been left out.
+pub fn graph(path: &Path, dot: bool) -> Result<()> {
+    let store = khora_pkg::Store::open()?;
+    let mut drawings: Vec<(String, khora_pkg::Resolution)> = Vec::new();
+    for manifest in subjects(path)? {
         let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
-        // Direct dependencies only. The transitive set is what `khora why`
-        // answers one package at a time; a graph that drew every edge would be
-        // unreadable at exactly the size where somebody needs one.
-        let direct: Vec<String> = resolution
-            .packages
-            .iter()
-            .filter(|package| package.requested_by.contains(&name))
-            .map(|package| package.name.clone())
-            .collect();
-        rows.push((name, direct));
+        drawings.push((name_of(&manifest)?, resolution));
     }
 
     if dot {
         println!("digraph khora {{");
         println!("  rankdir=LR;");
-        for (name, direct) in &rows {
-            println!("  {:?};", name);
-            for to in direct {
-                println!("  {:?} -> {:?};", name, to);
+        // A set, because members share dependencies and an edge drawn once
+        // per member that reaches it is a line of a different thickness.
+        let mut edges: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (name, resolution) in &drawings {
+            println!("  {name:?};");
+            let mut left = vec![name.as_str()];
+            let mut walked = BTreeSet::new();
+            while let Some(holder) = left.pop() {
+                if !walked.insert(holder) {
+                    continue;
+                }
+                for child in asked_for_by(resolution, holder) {
+                    edges.insert((holder, &child.name));
+                    left.push(&child.name);
+                }
             }
+        }
+        for (from, to) in edges {
+            println!("  {from:?} -> {to:?};");
         }
         println!("}}");
         return Ok(());
     }
 
-    for (name, direct) in &rows {
+    for (name, resolution) in &drawings {
         println!("{name}");
-        for (at, to) in direct.iter().enumerate() {
-            let last = at + 1 == direct.len();
-            println!("{} {to}", if last { "└──" } else { "├──" });
-        }
+        outline(resolution, name, "", &mut BTreeSet::new());
     }
-    if rows.iter().all(|(_, direct)| direct.is_empty()) {
+    if drawings.iter().all(|(_, resolution)| resolution.packages.is_empty()) {
         println!("\nnothing depends on anything yet");
     }
     Ok(())
+}
+
+/// The packages `holder` asked for, by name.
+fn asked_for_by<'a>(resolution: &'a khora_pkg::Resolution, holder: &str) -> Vec<&'a khora_pkg::Resolved> {
+    let mut children: Vec<&khora_pkg::Resolved> =
+        resolution.packages.iter().filter(|p| p.requested_by.iter().any(|h| h == holder)).collect();
+    children.sort_by(|a, b| a.name.cmp(&b.name));
+    children
+}
+
+/// Draws the names under `holder`, each package's own dependencies once.
+fn outline(resolution: &khora_pkg::Resolution, holder: &str, prefix: &str, drawn: &mut BTreeSet<String>) {
+    let children = asked_for_by(resolution, holder);
+    for (at, child) in children.iter().enumerate() {
+        let (fork, under) = if at + 1 == children.len() { ("└── ", "    ") } else { ("├── ", "│   ") };
+        if !drawn.insert(child.name.clone()) {
+            println!("{prefix}{fork}{}  (above)", child.name);
+            continue;
+        }
+        println!("{prefix}{fork}{}", child.name);
+        outline(resolution, &child.name, &format!("{prefix}{under}"), drawn);
+    }
 }
 
 /// `khora approve`: records what the named dependencies reach, or every one.
@@ -342,7 +383,10 @@ pub fn approve(path: &Path, names: Option<&[String]>) -> Result<()> {
     crate::changes_the_lockfile("approve")?;
     let store = khora_pkg::Store::open()?;
     let manifest = manifest_of(path)?;
-    let members = khora_manifest::read_workspace(&manifest).ok().flatten().map(|w| w.members).unwrap_or_default();
+    let members = khora_manifest::read_workspace(&manifest)
+        .map_err(|why| anyhow::anyhow!("{}", why.with_file(&manifest)))?
+        .map(|w| w.members)
+        .unwrap_or_default();
     if members.is_empty() {
         let resolution = khora_pkg::resolve(&manifest, &store, crate::locked_requested())?;
         let approval = match names {
@@ -453,9 +497,7 @@ fn branch(
     prefix: &str,
     drawn: &mut BTreeSet<String>,
 ) {
-    let mut children: Vec<&khora_pkg::Resolved> =
-        resolution.packages.iter().filter(|p| p.requested_by.iter().any(|h| h == holder)).collect();
-    children.sort_by(|a, b| a.name.cmp(&b.name));
+    let children = asked_for_by(resolution, holder);
     for (at, child) in children.iter().enumerate() {
         let last = at + 1 == children.len();
         let (fork, under) = if last { ("└── ", "    ") } else { ("├── ", "│   ") };
@@ -510,11 +552,12 @@ fn enclosing_root(directory: &Path) -> Option<PathBuf> {
     khora_manifest::enclosing(directory).map(|found| found.root)
 }
 
+/// Whether the workspace at `root` lists `directory`.
+///
+/// Through [`khora_manifest::enclosing`], which does not mind a member that is
+/// not there yet: `khora new` is what makes them, one at a time.
 fn lists(root: &Path, directory: &Path) -> bool {
-    khora_manifest::read_workspace(&root.join("khora.toml"))
-        .ok()
-        .flatten()
-        .is_some_and(|found| found.members.iter().any(|member| same(member, directory)))
+    khora_manifest::enclosing(root).is_some_and(|found| found.members.iter().any(|member| same(member, directory)))
 }
 
 fn same(left: &Path, right: &Path) -> bool {

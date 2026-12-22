@@ -118,6 +118,40 @@ fn a_member_is_listed_by_name_when_no_pattern_fits() {
     assert_eq!(names(&found.members), vec!["cli"]);
 }
 
+/// A member inherits, and is not a root: asking is not an error.
+#[test]
+fn a_member_that_inherits_is_not_a_workspace() {
+    let dir = scratch("inheriting_member");
+    root(&dir, "members = [\"alpha\"]\n[workspace.package]\nversion = \"0.4.0\"\n");
+    std::fs::create_dir_all(dir.join("alpha")).expect("a directory");
+    std::fs::write(dir.join("alpha/khora.toml"), "[package]\nname = \"alpha\"\nversion.workspace = true\n")
+        .expect("a manifest");
+    let found = khora_manifest::read_workspace(&dir.join("alpha/khora.toml")).expect("the manifest reads");
+    assert!(found.is_none());
+}
+
+/// A member named outright and not there is an error naming the entry; the
+/// walk upwards from a member that is there still finds the workspace, or it
+/// would be in none and grow a lockfile of its own.
+#[test]
+fn a_member_named_and_not_there_is_an_error() {
+    let dir = scratch("missing_member");
+    package(&dir.join("packages").join("core"), "core");
+    for (entry, why) in [("packages/reprot", "`packages/reprot/khora.toml`"), ("packages/*/x", "only wildcard")] {
+        root(&dir, &format!("members = [\"packages/core\", \"{entry}\"]\n"));
+        let error = khora_manifest::read_workspace(&dir.join("khora.toml")).expect_err("a member is missing");
+        let text = error.to_string();
+        assert!(text.contains(&format!("`{entry}`")) && text.contains(why), "{text}");
+        assert!(text.contains("khora.toml: `workspace.members`"), "{text}");
+
+        let found = khora_manifest::enclosing(&dir.join("packages/core")).expect("the workspace above");
+        assert_eq!(names(&found.members), vec!["core"]);
+        assert!(found.complete().is_err());
+    }
+    root(&dir, "members = [\"packages/core\", \"examples/*\"]\n");
+    khora_manifest::read_workspace(&dir.join("khora.toml")).expect("a pattern may match nothing");
+}
+
 #[test]
 fn a_member_finds_the_workspace_above_it() {
     // Upwards from the member: the member's own manifest is passed over rather
