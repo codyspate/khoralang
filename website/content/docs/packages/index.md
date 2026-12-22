@@ -45,9 +45,17 @@ with a newer toolchain may use `std` that yours lacks:
 | `prometheus` | `packages/prometheus` | `0.1` | — |
 | `plugin_host` | `packages/plugin-host` | `0.1` | — |
 
-The 0.5 versions are tagged when Khora 0.5.0 is released; until then, with a
-release candidate, name a package by its tag instead —
-`rev = "v0.5.0-rc.2"` with a `0.5.0-rc.2` toolchain. `khora.lock`
+The 0.5 versions are tagged when Khora 0.5.0 is released. **Until then, with a
+release candidate, install a package by the candidate's own tag**, here for a
+`0.5.0-rc.2` toolchain:
+
+```bash
+khora install postgres --rev v0.5.0-rc.2
+```
+
+which writes `rev = "v0.5.0-rc.2"` in place of `version`. Without `--rev` it
+takes the newest release, the one for Khora 0.4, which a candidate may be unable
+to compile. `khora.lock`
 records the commit each dependency resolved to, so a build stays reproducible
 whatever is tagged later. The full set of dependency keys is in [the manifest
 reference](/docs/reference/manifest/).

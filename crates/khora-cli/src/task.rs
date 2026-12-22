@@ -237,6 +237,7 @@ fn shell(directory: &Path, command: &str) -> Result<bool> {
         c.arg("-c").arg(command);
         c
     };
+    crate::pass_on_locked(&mut process);
     let status = process
         .current_dir(directory)
         .status()
@@ -251,7 +252,9 @@ fn shell(directory: &Path, command: &str) -> Result<bool> {
 /// a freshly built compiler out of `target/debug` should get that one.
 fn khora(directory: &Path, verb: &str) -> Result<bool> {
     let exe = std::env::current_exe().context("finding this executable")?;
-    let status = Command::new(exe)
+    let mut process = Command::new(exe);
+    crate::pass_on_locked(&mut process);
+    let status = process
         .arg(verb)
         .arg(".")
         .current_dir(directory)
@@ -273,7 +276,7 @@ fn in_dependency_order(members: &[PathBuf]) -> Vec<PathBuf> {
     for member in members {
         let mut directories = BTreeSet::new();
         if let Some(store) = &store {
-            if let Ok(resolution) = khora_pkg::resolve(&member.join("khora.toml"), store, false) {
+            if let Ok(resolution) = khora_pkg::resolve(&member.join("khora.toml"), store, crate::locked_requested()) {
                 for directory in resolution.directories() {
                     directories.insert(canonical(&directory));
                 }

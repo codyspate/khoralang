@@ -62,8 +62,16 @@ pub fn select(root: &Path, members: &[PathBuf], since: &str) -> Result<Selection
     for member in members {
         let mut directories = vec![absolute(&member.clone())];
         if let Ok(store) = khora_pkg::Store::open() {
-            if let Ok(resolution) = khora_pkg::resolve(&member.join("khora.toml"), &store, false) {
-                directories.extend(resolution.directories().into_iter().map(|d| absolute(&d)));
+            let locked = crate::locked_requested();
+            match khora_pkg::resolve(&member.join("khora.toml"), &store, locked) {
+                Ok(resolution) => {
+                    directories.extend(resolution.directories().into_iter().map(|d| absolute(&d)));
+                }
+                // Under `--locked` a refusal is an answer. Passed over, a
+                // member whose dependencies are unknown would be left out as
+                // unaffected, and nothing would then resolve it and refuse.
+                Err(why) if locked => return Err(why),
+                Err(_) => {}
             }
         }
         reach.push((member.clone(), directories));

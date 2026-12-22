@@ -37,7 +37,9 @@ irm https://raw.githubusercontent.com/codyspate/khoralang/main/install.ps1 | iex
 ```
 
 Downloads a toolchain into `~/.khora`, checks it against the published
-checksum, and puts `bin` on your PATH. `rm -rf ~/.khora` undoes it. Read either
+checksum, and puts `bin` on your PATH. Run again, it replaces that `khora` and
+keeps every other installed toolchain. `rm -rf ~/.khora` and deleting the PATH
+line it marked undo it. Read either
 script before running it; both are short, need no root, and install no
 packages.
 

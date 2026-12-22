@@ -345,10 +345,42 @@ requirements before, and otherwise says what is missing. When a repository
 cannot be reached without `--offline`, the last listing of its tags is used,
 with a warning.
 
+#### `--locked`
+
+`--locked` refuses to change `khora.lock`: a command that would have to write
+one, or change the one there, fails and says so. It is what CI wants, since a
+build that needs a new resolution is a build whose lockfile was not committed.
+
+```bash
+khora build . --locked
+khora test . --locked
+```
+
+Every command that resolves dependencies takes it: `check`, `build`, `run`,
+`test`, `bench`, `sbom`, `tree`, `why`, `graph`, `task`, `publish`, `fmt` and
+`release` (for `--since`), and `install` with no name or URL. `doc` takes it
+too and has nothing to refuse, since it reads only your sources. `khora task`
+passes it on to the commands the task runs. `khora update`, `khora approve` and
+`khora install <name>` do not take it, because changing the lockfile is what
+they do; with `KHORA_LOCKED` set they fail and change nothing.
+
+An argument after `--` belongs to the program: `khora run . -- --locked` does
+not lock the build.
+
+[`KHORA_LOCKED`](/docs/reference/environment/#khora_locked) says the same for
+every command in a job. In a project pinned to a toolchain older than 0.5, use
+the variable: there the flag exists only on `khora sbom`.
+
+#### Lockfile format
+
 The lockfile format is `version = 2`. Format 1, written by Khora 0.4, still
-reads, and the next resolution writes it as format 2 with nothing dropped; a
-toolchain that reads only format 1 refuses format 2 rather than reading it
-and losing the versions and reach it does not know.
+reads. It becomes format 2, with nothing dropped, when a dependency changes or
+when a `check`, `build`, `run`, `test`, `bench` or `install` that uses it
+succeeds. **A command that fails leaves it in format 1**, and so do `tree`,
+`why`, `graph` and `sbom`, so trying a newer toolchain on a project does not by
+itself stop the older one building it. A toolchain that reads only format 1
+refuses format 2 rather than reading it and losing the versions and reach it
+does not know.
 
 Commit the lockfile for applications and anywhere else reproducible builds
 matter, and review a lockfile change like any other dependency change.
@@ -430,8 +462,8 @@ dependency has nothing to compare with: the build records what it reaches
 and prints every item, so it is on the terminal when you chose it.
 
 A lockfile written before reach was recorded -- no entry has a `reach` -- is
-filled in by the next build, which says so in one line per package; that is
-never a reason to refuse. An entry with no `reach` in a lockfile whose other
+filled in by the next build that succeeds, which says so in one line per
+package; that is never a reason to refuse. An entry with no `reach` in a lockfile whose other
 entries have one is a record somebody deleted, and is held to nothing
 approved: growth is refused, and under `--locked` the entry itself is an
 error. Under `--locked` nothing is written, and growth is still refused.
