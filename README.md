@@ -176,8 +176,8 @@ name and verifies the certificate against the machine's own trust store.
 
 `std::net::http` is deliberately layered, so its `Router` is replaceable rather
 than merely optional: the codec (`parse`, `Response`, `matches`) and the
-connection layer (`Connection`, which does the reading, `Content-Length`
-framing and keep-alive) are public, and `Router` is written against them with
+connection layer (`Connection`, which does the reading, `Content-Length` and
+chunked framing and keep-alive) are public, and `Router` is written against them with
 nothing reserved. Nothing below the accept loop spawns, so a framework can be
 synchronous, pooled, or fiber-per-connection as it chooses.
 `crates/khora-codegen-llvm/tests/http_layers.rs` is a second framework of a
@@ -192,7 +192,7 @@ those, because it has no way to know which origins a service trusts.
 ### What it does not have yet
 
 - **No streamed request bodies and no multipart bodies** in `std::net::http`
-  (the client reads a chunked response), and a body must be UTF-8 text. A
+  (a chunked body is read whole, at both ends), and a body must be UTF-8 text. A
   response can be streamed (`Response::streamed`, and `Sse` for server-sent
   events). A request is capped at 8 KB by default, headers and
   body together; `Router::holding` and `Connection::holding` each take another,

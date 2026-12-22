@@ -393,6 +393,37 @@ pub(crate) fn put_deadline(socket: Socket, by: Option<std::time::Instant>, expir
     });
 }
 
+/// Runs `read`, which may read `socket` several times, inside the time
+/// `socket`'s per-read limit gives one read.
+///
+/// **What this prevents: a limit on a read that a slow peer renews from
+/// inside it.** A TLS read answers only once a whole record is in, and takes
+/// it off the socket in as many reads as it arrives in. Held to the limit one
+/// socket read at a time, a peer sending a record a byte at a time kept a
+/// single read of the session going for as long as it liked, where the same
+/// bytes on a plain socket would have come back one by one.
+///
+/// The limit is put in the deadline's place for the length of the call, unless
+/// the owner's deadline is sooner. What it costs: three looks at the table of
+/// limits where a limit is set, and one where none is.
+pub(crate) fn as_one_read<T>(socket: Socket, read: impl FnOnce() -> T) -> T {
+    let before = limits_of(socket);
+    let Some(millis) = before.per_read else { return read() };
+    let one = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    if before.by.is_some_and(|by| by <= one) {
+        return read();
+    }
+    change_limits(socket, |limits| limits.by = Some(one));
+    let done = read();
+    // `ran_out` stays as the read left it: a limit did pass. `expired` does
+    // not, because the owner's deadline, if it has one, is still to come.
+    change_limits(socket, |limits| {
+        limits.by = before.by;
+        limits.expired = before.expired;
+    });
+    done
+}
+
 /// Why [`connect_by`] has no socket to give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gave {

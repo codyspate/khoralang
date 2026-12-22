@@ -28,6 +28,7 @@ fn scripted(pieces: List<String>) -> Transport {
       },
     },
     transmit: fn text => String::byte_length(text),
+    deadline: fn _millis => (),
     shut: fn () => (),
   }
 }

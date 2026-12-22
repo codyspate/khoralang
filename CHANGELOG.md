@@ -31,6 +31,24 @@ it will behave differently now.
   directories nested more than 256 deep, links counted; its author has to
   commit the files. `khora publish` works over the same five transports, so an
   `origin` behind another remote helper has to be tagged and pushed with git.
+- `std::net::http::request_length` answers a `RequestLength` -- `Arriving`,
+  `Counted(bytes)`, `Chunked(body)` or `Refused(status, why)` -- and not an
+  `Int` that was -1 for the first and could not say the last two. Match on it.
+- `std::net::http::Transport` has a fourth closure, `deadline: (Int) -> ()`,
+  which makes every read give up that many milliseconds from now, or clears
+  that at zero. A program that writes a `Transport` record out adds it;
+  `deadline: fn _millis => ()` is allowed, and leaves a single read that never
+  returns unbounded. `Router` has two more public fields, `head_within` and
+  `body_within`.
+- A server refuses requests it used to answer: see the first entry under
+  Fixed. The ones an honest client may send are a header line with no colon or
+  with a space before it, a name with a character no header name has, a line
+  ended by `\n` alone, `Content-Length` twice with one value, and any
+  `Transfer-Encoding` but `chunked`. A request cut off before its end is
+  `400` or `408`; a handler was given what had arrived.
+- A request has to arrive in time: ten seconds for its headers from their
+  first byte, then sixty for its body. An upload that takes longer is cut off
+  with a `408` even while it is moving; `Router::reading_within` allows more.
 
 ### Fixed
 
@@ -69,6 +87,35 @@ it will behave differently now.
   with `-` to git as an option: `--output=<file>` wrote the file, and the
   check reported that nothing had changed. `--since` and `khora publish` need
   git 2.24 or later for this; fetching packages does not.
+- **Request smuggling: a server built on `std::net::http` could be made to run
+  a request hidden inside another one's body.** It ignored
+  `Transfer-Encoding`, took a `Content-Length` it could not read (`-5`, `0x20`)
+  as 0, and let the last of several win. The body was then lost, with a `200`,
+  and its bytes were read as the next request on the connection. Behind a
+  proxy that framed the request correctly, that hidden request reached the
+  server without the proxy having checked it: past its authentication, its
+  path rules or its log. **Every server on 0.5.0-rc.2 or earlier that a proxy
+  forwards untrusted requests to should be upgraded.** Now a chunked body is
+  decoded, under the same size limit as a counted one, and a request whose
+  length is not certain is refused, its connection is closed and nothing after
+  it is read. `400` for a `Content-Length` that is not digits alone, is past
+  `Int` or is given twice; for `Transfer-Encoding` beside `Content-Length` or
+  on a request that is not HTTP/1.1; for a header line with a space before the
+  colon, folded under the one above, without a colon or with a character in
+  its name that none has; for a bare `\n` or `\r` or a NUL in the headers;
+  and for a malformed chunk. `501` for any other `Transfer-Encoding`.
+- A client that sent a byte at a time held its connection for ever, since each
+  byte renewed the ten-second limit on a read, and 256 of them kept everybody
+  else out of a server with the default limits. The headers and the body each
+  have a limit of their own, `Router::reading_within(head, body)`, and past it
+  the answer is `408`. It covers the TLS handshake too, and a limit set with
+  `std::net::tls::set_receive_timeout` is on a whole `receive`, not on each
+  packet of the record it is waiting for.
+- A pipelined request was read from somewhere in its middle when the one
+  before it nearly filled the buffer: the bytes that did not fit beside it
+  were dropped.
+- A request whose client closed or fell silent before its body was complete
+  was given to the handler with the part that had arrived. It is refused.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

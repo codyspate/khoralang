@@ -359,6 +359,10 @@ It is set on the socket underneath, where the reactor's timer lives; TLS
 never learns about it. A read that runs out fails, which every caller here
 already treats as a connection to give up on.
 
+**A read here is one [`receive`](#receive), not one packet.** Nothing can be handed
+over until a whole TLS record is in, and a peer that sends one a byte at a
+time does not get more time with each byte.
+
 ### set_deadline
 
 ```khora

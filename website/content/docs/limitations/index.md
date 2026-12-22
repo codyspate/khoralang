@@ -265,6 +265,40 @@ producer learns that its client has gone only when it next writes, so one that
 waits a long time between writes holds its connection that long. There is no
 HTTP/2, no WebSocket, and no compression.
 
+**A body is framed by `Content-Length` or by `Transfer-Encoding: chunked`, and a
+request whose end is not certain is refused and its connection closed.**
+Nothing after a refused request is read as another. A chunked body reaches the
+handler whole and without its chunks, held to the same size as a counted one;
+chunk extensions and trailers are dropped. Refused with `400`:
+
+- a `Content-Length` that is not digits alone — a sign, a list, anything after
+  the digits, nothing at all, a number too large for `Int` — or more than one
+  `Content-Length`, even when they agree;
+- `Transfer-Encoding` beside `Content-Length`, or on a request that is not
+  HTTP/1.1;
+- a header line that is not a name, a colon and a value: a space before the
+  colon, a line folded under the one above it, no colon, a character that no
+  header name may have;
+- a line ended by a bare line feed or a bare carriage return, or a NUL in the
+  headers. `printf 'GET / HTTP/1.1\n\n' | nc` is refused, not answered;
+- a chunk that is not framed as one, and a request that stops before its end.
+
+Any `Transfer-Encoding` other than `chunked`, alone and once, is `501`. There
+is no `100 Continue`: a client that sends `Expect: 100-continue` waits until it
+gives up on the interim answer and sends the body anyway.
+
+**A client has ten seconds to send a request's headers, from their first byte,
+and sixty more to send its body.** Past either it is answered `408` and the
+connection is closed, and so is a client that goes silent for ten seconds in
+the middle of a request. A connection that is silent for ten seconds between
+requests is closed with no answer. Sixty seconds cuts off a large upload that
+is slow and still moving: 1 MB needs 140 kbit/s and 10 MB needs 1.4 Mbit/s.
+`Router::reading_within(head, body)` sets both limits. The ten seconds of
+silence cannot be changed. A client still sending when it is refused may find
+the connection broken before it reads the answer; over TLS a large upload
+usually does. How long an answer takes to send is not limited, so
+a client that stops reading a large one holds its connection.
+
 **The server serves 256 connections at once unless it is told otherwise.**
 `Router::serving_at_most(n)` sets another number for `Router::listen` and the
 TLS form; an accepted connection is a fiber that is inside your handler (or a

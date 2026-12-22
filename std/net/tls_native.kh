@@ -241,6 +241,10 @@ pub fn transmit_bytes(connection: TlsConnection, bytes: Array<U8>) -> Int {
 /// It is set on the socket underneath, where the reactor's timer lives; TLS
 /// never learns about it. A read that runs out fails, which every caller here
 /// already treats as a connection to give up on.
+///
+/// **A read here is one [`receive`], not one packet.** Nothing can be handed
+/// over until a whole TLS record is in, and a peer that sends one a byte at a
+/// time does not get more time with each byte.
 pub fn set_receive_timeout(connection: TlsConnection, millis: Int) -> Bool {
   khora_tls_set_timeout(connection.session, millis) == I32::of(0)
 }

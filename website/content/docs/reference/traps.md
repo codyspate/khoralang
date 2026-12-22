@@ -333,8 +333,9 @@ request is external input until a schema has read it. `std::schema` rejects a
 port outside 1 to 65535 as a 400; the same value multiplied inside a handler
 traps, and the client gets a 500 that says nothing useful. Arithmetic on such a
 value can use the `checked_*` forms above, which answer `None` where `*` would
-trap. This is the reason the standard library's own HTTP reader caps a
-`Content-Length` before multiplying it, answering 413 rather than trapping.
+trap. This is the reason the standard library's own HTTP reader checks a
+`Content-Length` before multiplying it, answering 400 or 413 rather than
+trapping.
 
 **Watch the trap budget.** Once the process has contained 1,000 traps in 60
 seconds, the next one ends it with status 134. A bug a client can reach over and
