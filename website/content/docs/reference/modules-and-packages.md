@@ -403,10 +403,11 @@ the variable: there the flag exists only on `khora sbom`.
 
 The lockfile format is `version = 2`. Format 1, written by Khora 0.4, still
 reads. It becomes format 2, with nothing dropped, when a dependency changes or
-when a `check`, `build`, `run`, `test`, `bench` or `install` that uses it
-succeeds. **A command that fails leaves it in format 1**, and so do `tree`,
-`why`, `graph` and `sbom`, so trying a newer toolchain on a project does not by
-itself stop the older one building it. A toolchain that reads only format 1
+when a `check`, `build`, `run`, `test`, `bench`, `install`, `update` or
+`approve` that uses it succeeds. **A command that fails leaves it in
+format 1**, and so do `tree`, `why`, `graph`, `sbom` and `publish`, so trying
+a newer toolchain on a project does not by itself stop the older one building
+it. A toolchain that reads only format 1
 refuses format 2 rather than reading it and losing the versions and reach it
 does not know.
 

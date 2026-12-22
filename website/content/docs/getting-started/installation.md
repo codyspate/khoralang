@@ -385,10 +385,10 @@ On macOS or Linux, choose the newest published version including candidates, or 
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
-curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.5.0-rc.2
+curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.5.0-rc.3
 ```
 
-A candidate has its own version and pin, such as `0.5.0-rc.2`: use it in an
+A candidate has its own version and pin, such as `0.5.0-rc.3`: use it in an
 application manifest's `[toolchain] version` for candidate testing, and pin
 packages from the same release tag.
 `--version` takes the version without the leading `v`, and works for any published release, candidate or not.
@@ -412,7 +412,7 @@ A project built with a candidate pins it by its full name. `khora new` writes th
 
 ```toml
 [toolchain]
-version = "0.5.0-rc.2"
+version = "0.5.0-rc.3"
 ```
 
 When you are ready to write code, continue with [Your first Khora project](/docs/getting-started/first-project/).

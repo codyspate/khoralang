@@ -169,7 +169,7 @@ same base image. A [static executable](#static-executables-musl) has no floor.
 
 A published release provides one archive per triple and a checksum
 beside it, named for the tag. For a release candidate, replace both `0.5.0`
-strings with its full version, such as `0.5.0-rc.1`:
+strings with its full version, such as `0.5.0-rc.3`:
 
 ```text
 https://github.com/codyspate/khoralang/releases/download/v0.5.0/khora-0.5.0-x86_64-unknown-linux-gnu.tar.gz
