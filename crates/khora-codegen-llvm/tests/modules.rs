@@ -600,3 +600,59 @@ pub fn lookup(name: String) -> Int {
     assert_eq!(ran.stdout, "42\n0\n42\n");
     assert_eq!(ran.code, Some(0));
 }
+
+/// **A constant is usable outside the file that declares it.** The mention
+/// there was refused for having no type, with the type written beside the
+/// name. What runs is a function made of the constant, so this asks for the
+/// value of each kind of one: a number, a record, a list, a function, and a
+/// constant written in terms of a private one and of another module's. And
+/// that each mention's value is released, since each makes its own.
+#[test]
+fn a_constant_of_another_module_has_its_value() {
+    let lib = "module lib;
+pub type Config = { pub host: String, pub port: Int };
+pub type List<A> = | Cons(head: A, tail: List<A>) | Nil;
+const BASE: Int = 3;
+fn hidden(n: Int) -> Int { n * 100 }
+pub const LIMIT: Int = 7;
+pub const DERIVED: Int = LIMIT + BASE + hidden(1);
+pub const CONFIG: Config = { host: \"ho\" + \"st\", port: LIMIT };
+pub const LIST: List<Int> = List::Cons(4, List::Cons(LIMIT, List::Nil));
+pub const EMPTY: List<Int> = List::Nil;
+pub const TWICE: (Int) -> Int = fn x => x * 2;
+pub const NAMED: (Int) -> Int = hidden;
+pub fn sum(xs: List<Int>) -> Int {
+  match xs { List::Nil => 0, List::Cons(x, rest) => x + sum(rest) }
+}
+";
+    let middle = "module middle;
+import lib::{LIMIT};
+pub const NEXT: Int = LIMIT + 1;
+";
+    let main = "module main;
+import lib::{Config, LIMIT as MOST, DERIVED, CONFIG, LIST, EMPTY, TWICE, NAMED, sum};
+import middle::{NEXT};
+fn print(value: Int);
+extern fn khora_live_count() -> Int;
+impl String { fn byte_length(self) -> Int; }
+const HERE = MOST * 2;
+
+fn work() -> () {
+  print(MOST);
+  print(DERIVED);
+  print(HERE);
+  print(NEXT);
+  print(String::byte_length(CONFIG.host) + CONFIG.port);
+  print(sum(LIST) + sum(EMPTY));
+  print(TWICE(5));
+  print(NAMED(2));
+  let port = fn () => CONFIG.port;
+  print(port());
+}
+
+fn main() -> Int { work(); khora_live_count() }
+";
+    let ran = run("imported_constants", &[("lib", lib), ("middle", middle), ("main", main)]);
+    assert_eq!(ran.stdout, "7\n110\n14\n8\n11\n11\n10\n200\n7\n");
+    assert_eq!(ran.code, Some(0), "every value a mention made was released");
+}

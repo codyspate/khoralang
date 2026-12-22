@@ -5632,6 +5632,29 @@ fn signature_help_shows_an_extern_functions_labels() {
     assert!(label.contains("value: Int"), "the label, not just the type: {help}");
 }
 
+/// **A constant that holds a function is called at the function's type.** It
+/// is also compiled as a function of no arguments, for the modules that import
+/// it, and help showed that one: `ADD() -> (Int, Int) -> Int`.
+#[test]
+fn signature_help_on_a_constant_is_of_the_function_it_holds() {
+    let lib = "module lib;\n\npub const ADD: (Int, Int) -> Int = fn (a, b) => a + b;\npub const LIMIT: Int = 7;\n";
+    let text = "module main;\nimport lib::{ADD, LIMIT};\n\nfn go() -> Int { ADD(\n}\nfn no() -> Int { LIMIT(\n}\n";
+    let w = workspace(&[("src/main.kh", text), ("src/lib.kh", lib)]);
+    let file = w.root.join("src/main.kh");
+
+    let replies = session(&[
+        initialize(&w.root),
+        did_open(&file, text),
+        signature_help(&file, 3, 21, 2),
+        signature_help(&file, 5, 23, 3),
+        exit(),
+    ]);
+
+    let help = result_of(&replies, 2);
+    assert_eq!(help.pointer("/signatures/0/label"), Some(&json!("ADD(Int, Int) -> Int")), "{help}");
+    assert!(result_of(&replies, 3).is_null(), "a number takes no arguments");
+}
+
 /// A labeled argument moves nothing, so the comma count is still the
 /// parameter the cursor is in.
 #[test]

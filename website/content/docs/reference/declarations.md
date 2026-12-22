@@ -94,6 +94,11 @@ A module-level binding is a `const`, not a `let`. `const mut` is invalid; Khora 
 Reach for `const` for a genuine constant — a limit, a protocol value, a fixed
 default — and for `let` for a value computed while a function runs.
 
+The type may be left out of a constant used only in its own module. Another
+module can use a `pub const` when its type is written, as on `DEFAULT_PORT`, and
+its value may name what is private to the module that declares it. One whose
+value can raise is refused there. The value is made again at each mention.
+
 A constant is made outside any `with`, so its value cannot need a capability:
 `const STORE = sql_store();`, where `sql_store` needs `db`, is refused wherever
 `STORE` is mentioned, even inside a `with { db: .. }` or a function whose own

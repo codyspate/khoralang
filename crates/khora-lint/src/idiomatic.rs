@@ -390,10 +390,10 @@ fn a_string_here(piece: &SyntaxNode, typed: &[(&Body, &BodyTypes)]) -> bool {
 /// type.** `s + "!"` tells the checker `s` is a `String`, and `b == true`
 /// tells it `b` is a `Bool`. `"${s}!"` and `b` do not, because a hole takes
 /// anything printable and a bare `b` takes anything. In a closure nobody
-/// calls, or an arm that never matches, nothing else decides it either: the
-/// fixed program passes `khora check` and fails to build, with "the type of
-/// `s` is not determined". The backstop in `fixing` cannot see that, because
-/// the error comes from building, not checking.
+/// calls, or an arm that never matches, nothing else decides it either, and
+/// the fixed program is refused for a type nothing decides. The backstop in
+/// `fixing` withholds such a fix once it has been made and checked; this
+/// keeps it from being offered.
 ///
 /// A lint that asks "is anything else pinning it" would be a second checker,
 /// so this refuses every such use, and a fix whose replacement pins the type

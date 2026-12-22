@@ -106,7 +106,7 @@ pub fn reached_generics(db: &dyn Db, root: SourceRoot) -> HashSet<(ModulePath, S
     let mut reached: HashSet<(ModulePath, String)> = HashSet::new();
     let mut queue: Vec<(SourceFile, String)> = Vec::new();
     for file in root.files(db) {
-        for (name, _) in khora_hir::body::bodies(db, *file) {
+        for (name, _) in khora_hir::body::emitted_bodies(db, *file) {
             if !is_generic(db, *file, name) {
                 queue.push((*file, name.clone()));
             }
@@ -117,10 +117,7 @@ pub fn reached_generics(db: &dyn Db, root: SourceRoot) -> HashSet<(ModulePath, S
         if !visited.insert((file, name.clone())) {
             continue;
         }
-        let Some((_, body)) = khora_hir::body::bodies(db, file).iter().find(|(n, _)| *n == name)
-        else {
-            continue;
-        };
+        let Some(body) = khora_hir::body::emitted_body(db, file, &name) else { continue };
         for (_, expr) in body.exprs() {
             let Expr::Path(Resolution::Item { module, name, kind: ItemKind::Function }) = expr
             else {
@@ -166,7 +163,7 @@ pub(crate) fn unimplemented_function_errors(db: &dyn Db, file: SourceFile) -> Ve
     let checked = crate::queries::checked(db, file);
 
     let mut found = Vec::new();
-    for (function, body) in khora_hir::body::bodies(db, file) {
+    for (function, body) in khora_hir::body::emitted_bodies(db, file) {
         if is_generic(db, file, function) {
             let reached = reached_generics(db, root);
             let live = here.as_ref().is_some_and(|m| reached.contains(&(m.clone(), function.clone())));

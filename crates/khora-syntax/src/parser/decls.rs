@@ -219,7 +219,7 @@ fn module_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(MODULE_KW);
     path(p);
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, MODULE_DECL);
 }
 
@@ -257,7 +257,7 @@ fn import_decl(p: &mut Parser<'_>) {
     } else {
         p.error("expected `::{...}` after the module path");
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, IMPORT_DECL);
 }
 
@@ -343,7 +343,7 @@ fn type_decl(p: &mut Parser<'_>) {
             p.declaring_record = false;
         }
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, TYPE_DECL);
 }
 
@@ -482,7 +482,7 @@ fn assoc_type_decl(p: &mut Parser<'_>) {
     if p.eat(EQ) {
         type_(p);
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, ASSOC_TYPE_DECL);
 }
 
@@ -579,7 +579,7 @@ fn row_decl(p: &mut Parser<'_>) {
             p.error("a `row` is a set of labeled capabilities: `row Deps = { db: Db };`");
         }
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, ROW_DECL);
 }
 
@@ -637,7 +637,7 @@ fn fn_decl(p: &mut Parser<'_>) {
         }
         p.eat(SEMICOLON);
     } else {
-        p.expect(SEMICOLON);
+        p.expect_semicolon();
     }
     m.complete(p, FN_DECL);
 }
@@ -708,7 +708,7 @@ pub(super) fn let_decl(p: &mut Parser<'_>) {
     if p.expect(EQ) && expr(p).is_none() {
         p.error("expected an initializer expression");
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, LET_DECL);
 }
 
@@ -747,6 +747,6 @@ pub(super) fn const_decl(p: &mut Parser<'_>) {
     if p.expect(EQ) && expr(p).is_none() {
         p.error("expected an initializer expression");
     }
-    p.expect(SEMICOLON);
+    p.expect_semicolon();
     m.complete(p, CONST_DECL);
 }

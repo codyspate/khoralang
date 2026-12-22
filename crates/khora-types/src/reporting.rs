@@ -187,6 +187,16 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     all.extend(check_file(db, file).iter().cloned());
     all.extend(crate::mono::handoff_errors(db, file));
     all.extend(crate::lending::lending_errors(db, file));
+    all.extend(crate::constants::mention_errors(db, file));
+    // **Last, and only of a file with nothing else wrong with it.** A call
+    // that did not resolve leaves its arguments undecided, and saying so
+    // would be a second error for that mistake, about the symptom.
+    if all.is_empty() {
+        if let Some(root) = khora_db::source_root(db) {
+            let undetermined = crate::undetermined::undetermined_types(db, root);
+            all.extend(undetermined.iter().filter(|(f, _)| *f == file).map(|(_, e)| e.clone()));
+        }
+    }
 
     // **The same sentence at the same span, twice, is one mistake.** A missing
     // `!` on a fallible call whose result is method-chained reached the
@@ -308,13 +318,14 @@ pub(crate) fn unpinned_closure_errors(db: &dyn Db, file: SourceFile) -> Vec<HirE
 /// Bool);` is the builtin, here as there.
 ///
 /// Every named body is asked, methods included, because the backend refuses
-/// the builtin in a method as it does in a function. A `test` or `bench` body
+/// the builtin in a method as it does in a function, and a constant another
+/// module may use is one of its functions. A `test` or `bench` body
 /// is not asked: the backend does not refuse it there.
 pub(crate) fn assert_outside_a_test_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     use khora_hir::body::Expr;
 
     let mut found = Vec::new();
-    for (owner, body) in khora_hir::body::bodies(db, file) {
+    for (owner, body) in khora_hir::body::emitted_bodies(db, file) {
         if khora_hir::is_test(owner) {
             continue;
         }
