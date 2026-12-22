@@ -12,6 +12,27 @@ it will behave differently now.
 
 ## Unreleased
 
+**Coming from 0.4.0, run the installer first.** The `khora` on your `PATH` stays
+0.4.0 until the installer replaces it; no `khora` command does, and a toolchain
+installed by one goes beside it. 0.4.0 is kept as a toolchain, so projects
+pinned to it still build.
+
+    curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
+
+(`installrc.ps1` on Windows; without `--pre` once 0.5.0 is released.) Until
+then 0.4.0 answers these itself, in every project: `khora update` installs the
+newest *stable* release and makes it the default, which in a project pinned to
+a 0.5.0 candidate puts every unpinned directory on 0.4.0; `khora new` pins
+0.4.0; and `khora toolchain update` does not exist.
+
+**With a release candidate, install the packages in this repository by its
+tag**, with the candidate's own version:
+
+    khora install postgres --rev v0.5.0-rc.2
+
+Without `--rev`, `khora install postgres` takes 0.1.0, the release for Khora
+0.4, which a candidate cannot compile.
+
 ### Breaking
 
 - Some forms of a dependency's `git`, `rev`, `tag` and `subdir` are refused,
@@ -116,6 +137,50 @@ it will behave differently now.
   were dropped.
 - A request whose client closed or fell silent before its body was complete
   was given to the handler with the part that had arrived. It is refused.
+- `install.sh` and `install.ps1`, run over an existing install, deleted the
+  whole of `KHORA_HOME`: every other toolchain, the default, the package store,
+  the cache and the package index. A project pinned to a version that had been
+  installed stopped. They replace only what a release holds (`bin`, `std`,
+  `targets`, `licenses`, the license files and `README`), each part whole, so an
+  old `std` file is never left among new ones. The version replaced is kept as a
+  toolchain, since a project may be pinned to it; it takes the disk space of one
+  toolchain until `khora toolchain remove`. A failure partway puts back what was
+  there, and a release that cannot run on the machine replaces nothing. Two
+  installers run at once take turns. An install into a directory whose `bin` has
+  no `khora` in it, or that has somebody else's `README` or license files and no
+  `khora`, is refused.
+- `install.sh` with `KHORA_HOME` set and `HOME` unset installed and then stopped
+  with an error. With `CDPATH` exported, a relative `--to` could name another
+  directory.
+- After the installer, `khora --version` is the version it printed. A default
+  chosen earlier is cleared, and the command that selects it again is printed.
+  It used to be deleted with everything else.
+- The installer says "open a new shell" only when a new shell will find
+  `khora`. With no shell profile to add a line to, or with `--no-modify-path`
+  (`-NoModifyPath`), it says so and gives the line. The line it adds to a
+  profile ends in `# added by the Khora installer`, and the closing message
+  gives both steps of uninstalling: deleting the directory and deleting that
+  line, naming the files it is in.
+- `--locked` is accepted by every command that resolves dependencies: `check`,
+  `build`, `run`, `test`, `bench`, `tree`, `why`, `graph`, `task`, `publish`,
+  `fmt` and `release` (for `--since`) and `install` with no name or URL, as well
+  as `sbom`, which was the only one; and by `doc`, which resolves nothing. It was
+  documented for all of them. `why`, `graph`, `--since` and the ordering of a
+  workspace's tasks also ignored `KHORA_LOCKED` and could write the lockfile
+  under it. `khora task` passes either on to the commands a task runs.
+- With `KHORA_LOCKED` set, `khora update`, `khora approve` and `khora install`
+  with a name or URL fail before they change anything. `update` and `approve`
+  wrote the lockfile, and `install` edited `khora.toml` and then failed.
+- `khora run . -- --locked` gives `--locked` to the program and does not lock
+  the build. `--locked` was looked for in the whole command line.
+- A command that fails no longer rewrites a format 1 `khora.lock` as format 2
+  when the dependencies have not changed. Trying a newer toolchain on a 0.4.0
+  project locked 0.4.0 out of it at the first failing `khora check`. The
+  lockfile is upgraded by the first `check`, `build`, `run`, `test`, `bench` or
+  `install` that succeeds, and not by `tree`, `why`, `graph` or `sbom`.
+- `khora approve` of one dependency, in a project whose lockfile records no
+  dependency's reach yet, records the others too and prints them. The next build
+  took their missing records for deleted ones and refused them.
 
 ## 0.5.0-rc.2 — 2026-12-20
 

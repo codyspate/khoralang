@@ -107,8 +107,13 @@ pub struct Resolution {
     pub packages: Vec<Resolved>,
     /// What should be on disk after this resolution.
     pub lockfile: Lockfile,
-    /// Whether the lockfile differs from the one that was read.
+    /// Whether the lockfile differs from the one that was read, and was
+    /// written.
     pub changed: bool,
+    /// Whether `lockfile` is the one on disk in this toolchain's format: the
+    /// same packages at the same commits, with what the older format did not
+    /// record. **Not written here**; see [`crate::reach::Settled::upgrade`].
+    pub upgrade: bool,
     /// Member lockfiles that are no longer read, because the root holds the
     /// only one now.
     ///
@@ -219,9 +224,6 @@ fn resolve_inner(
     let lock_path = lock_dir.join(lock::LOCKFILE);
     let existing =
         if lock_path.is_file() { Lockfile::read(&lock_path)? } else { Lockfile::default() };
-    // **A lockfile in an older format is rewritten in this one**, so that an
-    // older toolchain refuses it rather than reading it and dropping what it
-    // does not know (`version`, `reach`) on its next write.
     let older_format = lock_path.is_file() && existing.version < lock::FORMAT_VERSION;
 
     let root = read_manifest(manifest_path)?;
@@ -341,22 +343,33 @@ fn resolve_inner(
     // **A lockfile from before `rev` was recorded is not out of date for
     // lacking it.** Recording it is a rewrite, and refusing that rewrite under
     // `--locked` would fail every CI build on a lockfile that still pins
-    // exactly what the manifest asks for. So `--locked` compares as if the
-    // new entries had no `rev` where the old ones had none, and leaves them so.
-    // An older format alone is no difference either: `--locked` writes nothing.
-    if changed && locked {
-        for entry in &mut lockfile.packages {
-            if before.get(&entry.name).is_some_and(|old| old.rev.is_none()) {
-                entry.rev = None;
-            }
+    // exactly what the manifest asks for. So it is compared as if the new
+    // entries had no `rev` where the old ones had none. An older format alone
+    // is no difference either.
+    let mut as_recorded = lockfile.clone();
+    for entry in &mut as_recorded.packages {
+        if before.get(&entry.name).is_some_and(|old| old.rev.is_none()) {
+            entry.rev = None;
         }
-        changed = before != lockfile;
-        if changed {
+    }
+    let same_pins = before == as_recorded;
+
+    let mut upgrade = false;
+    if changed && locked {
+        if !same_pins {
             bail!(
                 "the lockfile does not match the manifest, and `--locked` says not to change \
                  it. Run the build without `--locked` and commit the result"
             );
         }
+        lockfile = as_recorded;
+        changed = false;
+    } else if older_format && same_pins {
+        // **Left for the command to write once it has succeeded.** Written
+        // here, trying a newer toolchain on a project locked the older one
+        // out of it at the first failing check.
+        upgrade = true;
+        changed = false;
     }
     if changed {
         lockfile.write(&lock_path)?;
@@ -371,7 +384,7 @@ fn resolve_inner(
     let packages =
         resolved.into_iter().filter(|(name, _)| wanted.contains(name)).map(|(_, p)| p).collect();
 
-    Ok(Resolution { packages, lockfile, changed, stray_locks, lock_path, notes: walk.notes })
+    Ok(Resolution { packages, lockfile, changed, upgrade, stray_locks, lock_path, notes: walk.notes })
 }
 
 /// Where the lockfile governing the manifest at `manifest_path` is: beside
