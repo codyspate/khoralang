@@ -333,9 +333,11 @@ With the value `0`, every wake goes to the shared queue. That costs a signal to 
 
 ## Variables that are not knobs
 
-Two names reach a compiled program and are deliberately not documented above, because setting them is not supported:
+`khora` sets **`KHORA_TOOLCHAIN`** and **`KHORA_TOOLCHAIN_FINAL`** itself, on the toolchain it hands a command to, so that a command is handed over twice at most. They do not choose a version: the project's [pin](/docs/reference/manifest/#how-the-pin-is-found) does. With `KHORA_TOOLCHAIN` set by hand, a pin is followed as usual and your default toolchain is not; with both set, `khora` runs the command itself whatever the project pins. `khora` removes both from its environment when it starts, so a task, or a program under `khora run`, `khora test` or `khora bench`, does not see them.
+
+Two more names reach a compiled program and are deliberately not documented above, because setting them is not supported:
 
 - **`KHORA_UNBOXED`** turns off flat layout for small values, across the whole program. Whether a value is laid out inline or behind a header is a compiler decision; it is reachable this way because separating a miscompile from the change that exposed it needed a switch, not because anybody should set it.
 - **`KHORA_NO_SIGNALS`** stops the signal watcher from installing. A program running with it set does not shut down gracefully on `SIGTERM` or `SIGINT`, and nothing reports that it did not.
 
-Both are recorded as decisions still to be made rather than as settings. The rest of the `KHORA_*` names in the source are test and packaging scaffolding — they configure the repository's own soak tests and release builds, and do nothing in a shell.
+These two are recorded as decisions still to be made rather than as settings. The rest of the `KHORA_*` names in the source are test and packaging scaffolding — they configure the repository's own soak tests and release builds, and do nothing in a shell.

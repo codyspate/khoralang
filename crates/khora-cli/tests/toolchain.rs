@@ -1,7 +1,7 @@
 //! The shim, from outside.
 //!
 //! `khora-toolchain` unit-tests the deciding; this drives the real executable,
-//! because the part worth testing is what happens *before* argument parsing.
+//! because the part worth testing is what happens *before* the command runs.
 //! Every test gets its own `KHORA_HOME`, passed to the child rather than set in
 //! this process, so they can run in parallel and none can see a real
 //! installation.
@@ -568,4 +568,454 @@ fn a_root_says_the_pin_is_its_own() {
     assert!(ok, "{output}");
     assert!(output.contains("this project pins it"), "{output}");
     assert!(!output.contains("the workspace pins it"), "{output}");
+}
+
+// --- the project a command names ---------------------------------------------
+
+/// A project `name` beside [`world`]'s own, pinned to `pin` unless it is
+/// `None`.
+fn beside(w: &World, name: &str, pin: Option<&str>) -> std::path::PathBuf {
+    let at = w.home.with_file_name(name);
+    put_project(&at, name, pin);
+    at
+}
+
+fn put_project(at: &Path, name: &str, pin: Option<&str>) {
+    std::fs::create_dir_all(at.join("src")).expect("a src directory");
+    let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    if let Some(version) = pin {
+        manifest.push_str(&format!("\n[toolchain]\nversion = \"{version}\"\n"));
+    }
+    std::fs::write(at.join("khora.toml"), manifest).expect("writing the manifest");
+    std::fs::write(at.join("src").join("main.kh"), format!("module {name}::main;\n")).expect("writing the source");
+}
+
+/// Installs a stand-in for `version` that says it ran, and with what.
+///
+/// [`link`] files this very executable under another version, which cannot say
+/// which of the two answered. A shell script can.
+#[cfg(unix)]
+fn stand_in(w: &World, version: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = w.home.join("toolchains").join(version).join("bin");
+    std::fs::create_dir_all(&bin).expect("the bin directory");
+    let exe = bin.join("khora");
+    std::fs::write(&exe, format!("#!/bin/sh\necho \"{version} ran, told $KHORA_TOOLCHAIN: $*\"\n")).expect("the script");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// **Every command that takes a project is run by that project's pin**, from
+/// the directory above it. Each was run by the default instead.
+///
+/// `other` pins something else, and is named wherever a command line has a
+/// place for a path that is not the project: an option's value, and what comes
+/// after `--`.
+#[cfg(unix)]
+#[test]
+fn a_command_is_run_by_the_pin_of_the_project_it_names() {
+    let w = world(Some("0.98.0"));
+    beside(&w, "other", Some("0.97.0"));
+    stand_in(&w, "0.98.0");
+    stand_in(&w, "0.97.0");
+    let above = w.project.parent().expect("a parent");
+    for line in [
+        "check project",
+        "check project/src/main.kh",
+        "check --since other project",
+        "lex project/src/main.kh",
+        "parse project/src/main.kh --no-trivia",
+        "fmt --check project",
+        "test project",
+        "test --filter other project",
+        "bench project",
+        "build project",
+        "build -o other project",
+        "build --out=other project",
+        "--offline build project",
+        "sbom -o other project",
+        "doc --out other project/src",
+        "run project",
+        "run project -- other",
+        "run --cwd other project",
+        "tree project",
+        "install --path project",
+        "install other --path=project",
+        "task other --path project",
+        "why other --path project",
+        "graph --path project",
+        "approve other --path project",
+        "release --since other --path project",
+        "update other --path project",
+        "publish --path project",
+    ] {
+        let args: Vec<&str> = line.split(' ').collect();
+        let (ok, output) = khora(&w, above, &args);
+        assert!(ok && output.contains(&format!("0.98.0 ran, told 0.98.0: {line}\n")), "`{line}`: {output}");
+    }
+}
+
+/// A pin that is not installed stops the command from outside the project as
+/// it does from inside. `khora check app` compiled it with the default and
+/// said `no errors`.
+#[test]
+fn a_missing_pin_stops_a_command_that_names_the_project() {
+    let w = world(Some("9.9.9"));
+    let above = w.project.parent().expect("a parent");
+    for args in [&["check", "project"][..], &["check", "project/src/main.kh"][..], &["tree", "project"][..]] {
+        let (ok, output) = khora(&w, above, args);
+        assert!(!ok && output.contains("pins Khora 9.9.9, which is not installed"), "{args:?}: {output}");
+    }
+}
+
+/// And so does a project that pins nothing, for the same reason.
+#[test]
+fn a_project_with_no_pin_is_refused_when_it_is_named() {
+    let w = world(None);
+    let (ok, output) = khora(&w, w.project.parent().expect("a parent"), &["check", "project"]);
+    assert!(!ok && output.contains("does not say which Khora"), "{output}");
+}
+
+/// **A path that does not exist is reported as that**, and not as the pin of
+/// the directory it would have been in: there is nothing there to run, by any
+/// version.
+#[test]
+fn a_path_that_does_not_exist_is_not_reported_as_a_pin() {
+    let w = world(Some("9.9.9"));
+    beside(&w, "bare", None);
+    beside(&w, "broken", Some("not a version"));
+    beside(&w, "older", Some("0.4.0"));
+    beside(&w, "current", Some(RUNNING));
+    let above = w.project.parent().expect("a parent");
+    for (cwd, line, named) in [
+        ("project", "check nosuch", "nosuch"),
+        ("project", "build nosuch/src/main.kh", "nosuch/src/main.kh"),
+        ("project", "graph --path nosuch", "nosuch"),
+        ("bare", "check nosuch", "nosuch"),
+        ("broken", "check nosuch", "nosuch"),
+        ("older", "update --path nosuch", "nosuch"),
+        ("older", "publish --path nosuch", "nosuch"),
+        (".", "check project/nosuch.kh", "project/nosuch.kh"),
+        (".", "check current project/nosuch.kh", "project/nosuch.kh"),
+    ] {
+        let args: Vec<&str> = line.split(' ').collect();
+        let (ok, output) = khora(&w, &above.join(cwd), &args);
+        assert!(!ok, "in {cwd}, `{line}`: {output}");
+        assert_eq!(output.trim_end(), format!("khora: there is no `{named}`"), "in {cwd}, `{line}`");
+    }
+    // A path that is there is still refused for the pin.
+    let (ok, output) = khora(&w, &w.project, &["check", "src"]);
+    assert!(!ok && output.contains("pins Khora 9.9.9"), "{output}");
+}
+
+/// **A file in no project is not run by the pin of the directory the command
+/// is typed in.** That pin is not installed here, so consulting it would stop
+/// the command.
+#[test]
+fn a_file_in_no_project_does_not_take_the_working_directory_s_pin() {
+    let w = world(Some("9.9.9"));
+    std::fs::write(w.home.with_file_name("loose.kh"), "module loose;\n").expect("a file in no project");
+    let (ok, output) = khora(&w, &w.project, &["fmt", "--check", "../loose.kh"]);
+    assert!(ok, "{output}");
+}
+
+/// **What was typed, and the exit status, survive a hand-over.** On Windows
+/// there is no `exec`: a child process gets the arguments as one quoted line,
+/// and its status has to be passed on.
+#[test]
+fn arguments_and_the_exit_status_survive_a_hand_over() {
+    let w = world(Some("0.99.0"));
+    link(&w, "0.99.0");
+    let name = r#"a "quoted" name, 'single', a trailing \"#;
+    let (ok, output) = khora(&w, &w.project, &["task", name]);
+    assert!(!ok && output.contains(&format!("no task called `{name}`")), "{output}");
+
+    // The status of a line refused by the parser, which is not the 1 that
+    // every other failure gives.
+    let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+        .args(["check", "--no such \"option\""])
+        .current_dir(&w.project)
+        .env("KHORA_HOME", &w.home)
+        .output()
+        .expect("running khora");
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// **The lockfile of a project pinned to an older version is left as that
+/// version wrote it.** The default upgraded it to a format the pinned one
+/// cannot read, which locked the project out of its own toolchain.
+#[cfg(unix)]
+#[test]
+fn naming_a_project_does_not_upgrade_its_lockfile() {
+    let w = world(Some("0.98.0"));
+    beside(&w, "dep", None);
+    stand_in(&w, "0.98.0");
+    let manifest = w.project.join("khora.toml");
+    let text = std::fs::read_to_string(&manifest).expect("the manifest");
+    std::fs::write(&manifest, format!("{text}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n")).expect("the manifest");
+    let depmanifest = w.home.with_file_name("dep").join("khora.toml");
+    let text = std::fs::read_to_string(&depmanifest).expect("the manifest");
+    std::fs::write(&depmanifest, text.replace("version = \"0.1.0\"\n", "version = \"0.1.0\"\npublish = true\n"))
+        .expect("the manifest");
+    let lock = w.project.join("khora.lock");
+    let old = "version = 1\n\n[[package]]\nname = \"dep\"\nsource = \"path\"\npath = \"../dep\"\n";
+    std::fs::write(&lock, old).expect("the lockfile");
+
+    let (ok, output) = khora(&w, w.project.parent().expect("a parent"), &["check", "project"]);
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::read_to_string(&lock).expect("the lockfile"), old, "{output}");
+}
+
+/// **The named project's pin, and not the one of the directory the command is
+/// typed in**, where the two differ. The outer pin is not installed, so a
+/// command that consulted it would stop.
+#[cfg(unix)]
+#[test]
+fn a_nested_project_is_run_by_its_own_pin_and_not_the_outer_one() {
+    let w = world(Some("9.9.9"));
+    put_project(&w.project.join("inner"), "inner", Some("0.98.0"));
+    put_project(&w.project.join("same"), "same", Some(RUNNING));
+    stand_in(&w, "0.98.0");
+
+    let (ok, output) = khora(&w, &w.project, &["check", "inner"]);
+    assert!(ok && output.contains("0.98.0 ran, told 0.98.0: check inner"), "{output}");
+    let (ok, output) = khora(&w, &w.project.join("inner"), &["check", ".."]);
+    assert!(!ok && output.contains("pins Khora 9.9.9"), "{output}");
+
+    // The version already running, which is not handed anything.
+    let (ok, output) = khora(&w, &w.project, &["check", "same"]);
+    assert!(ok && output.contains("no errors"), "{output}");
+}
+
+/// **One hand-over, whatever the toolchain that receives it would decide.**
+/// This executable, filed as 0.99.0, looks the pin up again and finds one that
+/// is not its own version; a working directory pinning a third is no
+/// invitation to go there either.
+#[test]
+fn a_named_project_is_handed_over_once() {
+    let w = world(Some("9.9.9"));
+    put_project(&w.project.join("inner"), "inner", Some("0.99.0"));
+    link(&w, "0.99.0");
+    let (ok, output) = khora(&w, &w.project, &["check", "inner"]);
+    assert!(ok && output.contains("no errors"), "{output}");
+}
+
+/// **A line this build cannot parse goes to the working directory's pin**,
+/// whole: a newer version may know the option. Nothing in it is taken for the
+/// project, since a parser that does not know an option does not know which
+/// words belong to it.
+#[cfg(unix)]
+#[test]
+fn a_line_that_does_not_parse_goes_to_the_working_directory_s_pin() {
+    let w = world(Some("0.98.0"));
+    put_project(&w.project.join("inner"), "inner", Some("0.97.0"));
+    stand_in(&w, "0.98.0");
+    stand_in(&w, "0.97.0");
+    for line in ["check inner --from-a-later-version", "invented inner"] {
+        let args: Vec<&str> = line.split(' ').collect();
+        let (ok, output) = khora(&w, &w.project, &args);
+        assert!(ok && output.contains(&format!("0.98.0 ran, told 0.98.0: {line}\n")), "{output}");
+    }
+}
+
+/// **Two projects with two pins are refused, and both are named.** One
+/// process is one compiler, so running either would break the other's pin.
+#[test]
+fn two_projects_with_different_pins_are_refused() {
+    let w = world(Some("0.99.0"));
+    beside(&w, "other", Some(RUNNING));
+    beside(&w, "third", Some("0.99.0"));
+    let above = w.project.parent().expect("a parent");
+    std::fs::write(above.join("loose.kh"), "module loose;\n").expect("a file in no project");
+    link(&w, "0.99.0");
+    for command in ["check", "fmt", "doc"] {
+        let (ok, output) = khora(&w, above, &[command, "project", "other"]);
+        assert!(!ok, "{command}: {output}");
+        assert!(
+            output.contains("`project` pins Khora 0.99.0") && output.contains(&format!("`other` pins Khora {RUNNING}")),
+            "{command}: {output}"
+        );
+    }
+    // The same pin twice is one compiler, and a file in no project has no say.
+    let (ok, output) = khora(&w, above, &["fmt", "--check", "project", "third", "loose.kh"]);
+    assert!(ok, "{output}");
+}
+
+/// The commands that are never handed over are found wherever the options
+/// are: `--offline` in front hid them, and a missing pin then refused the
+/// command that repairs it.
+#[test]
+fn an_option_in_front_does_not_hide_a_toolchain_command() {
+    let w = world(Some("9.9.9"));
+    let (ok, output) = khora(&w, &w.project, &["--offline", "toolchain", "list"]);
+    assert!(ok, "{output}");
+}
+
+// --- a toolchain reached by the wrong pin ------------------------------------
+
+/// Runs `khora` as a toolchain that was handed the command: with the variable
+/// every version sets when it hands over, and what `more` adds.
+fn handed(w: &World, cwd: &Path, args: &[&str], more: &[(&str, &str)]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+        .args(args)
+        .current_dir(cwd)
+        .env("KHORA_HOME", &w.home)
+        .env("KHORA_TOOLCHAIN", RUNNING)
+        .envs(more.iter().copied())
+        .output()
+        .expect("running khora");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// Files this executable under `version`, behind a script that logs each start
+/// and runs it with `args`, which is shell: `"$@"` for the line as it came.
+///
+/// It is a toolchain that never agrees that it is what the pin asked for,
+/// which is the one that would be handed to forever.
+#[cfg(unix)]
+fn mislinked(w: &World, version: &str, args: &str) {
+    stand_in(w, version);
+    let log = w.home.join("starts");
+    let exe = w.home.join("toolchains").join(version).join("bin").join("khora");
+    let script = format!(
+        "#!/bin/sh\necho {version} >> '{}'\n[ $(wc -l < '{0}') -gt 5 ] && exit 9\nexec '{}' {args}\n",
+        log.display(),
+        env!("CARGO_BIN_EXE_khora")
+    );
+    std::fs::write(&exe, script).expect("the script");
+}
+
+/// The toolchains [`mislinked`] logged since the last call, in order.
+#[cfg(unix)]
+fn starts(w: &World) -> Vec<String> {
+    let log = w.home.join("starts");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::write(&log, "").expect("emptying the log");
+    text.lines().map(String::from).collect()
+}
+
+/// **A toolchain an older `khora` chose hands the command on to the project's
+/// pin.** 0.4.0 looks only at the working directory, so with it on the `PATH`
+/// `khora build app` reached the machine's default, which kept it.
+#[cfg(unix)]
+#[test]
+fn a_toolchain_the_project_does_not_pin_hands_the_command_on() {
+    let w = world(Some("0.98.0"));
+    stand_in(&w, "0.98.0");
+    let above = w.project.parent().expect("a parent");
+    for line in ["check project", "run project -- other", "tree project", "graph --path project"] {
+        let args: Vec<&str> = line.split(' ').collect();
+        let (ok, output) = handed(&w, above, &args, &[]);
+        assert!(ok && output.contains(&format!("0.98.0 ran, told 0.98.0: {line}\n")), "`{line}`: {output}");
+    }
+}
+
+/// And it refuses what the first one would have, had it looked.
+#[test]
+fn a_toolchain_that_was_handed_the_command_still_refuses_a_bad_pin() {
+    let w = world(Some("9.9.9"));
+    beside(&w, "bare", None);
+    beside(&w, "other", Some(RUNNING));
+    let above = w.project.parent().expect("a parent");
+    let (ok, output) = handed(&w, above, &["check", "project"], &[]);
+    assert!(!ok && output.contains("pins Khora 9.9.9, which is not installed"), "{output}");
+    let (ok, output) = handed(&w, above, &["check", "bare"], &[]);
+    assert!(!ok && output.contains("does not say which Khora"), "{output}");
+    let (ok, output) = handed(&w, above, &["check", "project", "other"], &[]);
+    assert!(!ok && output.contains("`project` pins Khora 9.9.9 and `other` pins"), "{output}");
+}
+
+/// **Two hand-overs at most, whatever is installed under the names.** Every
+/// toolchain here reports a version nobody pinned, so none ever finds itself
+/// to be the right one, and only the count stops them.
+#[cfg(unix)]
+#[test]
+fn a_command_is_handed_over_twice_at_most() {
+    let w = world(Some("0.97.0"));
+    put_project(&w.project.join("inner"), "inner", Some("0.98.0"));
+    put_project(&w.project.join("newest"), "newest", Some("latest"));
+    mislinked(&w, "0.97.0", "check inner");
+    mislinked(&w, "0.98.0", "\"$@\"");
+    mislinked(&w, "0.99.0", "\"$@\"");
+
+    // By the project's pin, twice, because the first arrival does not know
+    // itself.
+    let (ok, output) = khora(&w, &w.project, &["check", "inner"]);
+    assert!(ok && output.contains("no errors"), "{output}");
+    assert_eq!(starts(&w), ["0.98.0", "0.98.0"], "{output}");
+    let (ok, output) = khora(&w, &w.project, &["check", "newest"]);
+    assert!(ok && output.contains("no errors"), "{output}");
+    assert_eq!(starts(&w), ["0.99.0", "0.99.0"], "{output}");
+
+    // A line only the working directory's version can read, which finds the
+    // project in it and hands it on.
+    let (ok, output) = khora(&w, &w.project, &["check", "inner", "--from-a-later-version"]);
+    assert!(ok && output.contains("no errors"), "{output}");
+    assert_eq!(starts(&w), ["0.97.0", "0.98.0"], "{output}");
+}
+
+/// **A toolchain asked about itself answers for itself.** The installer and
+/// `khora toolchain link` run a new binary's `--version` with the variable
+/// set, from a directory that may pin another version.
+#[test]
+fn a_version_question_is_not_handed_on() {
+    let w = world(Some("9.9.9"));
+    let (ok, output) = handed(&w, &w.project, &["--version"], &[]);
+    assert!(ok && output.starts_with(&format!("khora {RUNNING} ")), "{output}");
+}
+
+/// **The variables of a hand-over stop at the toolchain it reached.** Left in
+/// the environment, they told a `khora` in a task's shell line that it had been
+/// handed the command, and it built a project with a version the project does
+/// not pin.
+#[cfg(unix)]
+#[test]
+fn a_task_does_not_inherit_the_hand_over() {
+    let w = world(Some(RUNNING));
+    beside(&w, "other", Some("0.98.0"));
+    stand_in(&w, "0.98.0");
+    let khora = env!("CARGO_BIN_EXE_khora");
+    let manifest = w.project.join("khora.toml");
+    let text = std::fs::read_to_string(&manifest).expect("the manifest");
+    let tasks = format!(
+        "{text}\n[tasks]\nseen = {{ run = \"env | grep ^KHORA_TOOLCHAIN || echo none seen\" }}\n\
+         named = {{ run = \"{khora} check ../other\" }}\n\
+         inside = {{ run = \"cd ../other && {khora} check .\" }}\n"
+    );
+    std::fs::write(&manifest, tasks).expect("the manifest");
+    let twice = [("KHORA_TOOLCHAIN_FINAL", RUNNING)];
+    for (task, wanted) in [
+        ("seen", "none seen"),
+        ("named", "0.98.0 ran, told 0.98.0: check ../other"),
+        ("inside", "0.98.0 ran, told 0.98.0: check ."),
+    ] {
+        let (ok, output) = handed(&w, &w.project, &["task", task], &twice);
+        assert!(ok && output.contains(wanted), "{task}: {output}");
+        assert!(!output.contains("KHORA_TOOLCHAIN="), "{task}: {output}");
+        assert!(!output.contains("KHORA_TOOLCHAIN_FINAL="), "{task}: {output}");
+    }
+}
+
+/// Nor does a program, a test or a benchmark: any of them may start a `khora`.
+#[cfg(feature = "llvm")]
+#[test]
+fn a_program_does_not_inherit_the_hand_over() {
+    let w = world(Some(RUNNING));
+    std::fs::write(
+        w.project.join("src").join("main.kh"),
+        "module app::main;\n\nimport std::core::{print};\nimport std::env::{Env, EnvError, variable_or};\n\n\
+         fn seen() -> () raises EnvError {\n  with { env: Env::real() } {\n    \
+         let first = variable_or(\"KHORA_TOOLCHAIN\", \"unset\")!;\n    \
+         let second = variable_or(\"KHORA_TOOLCHAIN_FINAL\", \"unset\")!;\n    \
+         print(\"first ${first}, second ${second}\");\n  }\n}\n\n\
+         pub fn main() -> Int {\n  seen()! catch { _ => print(\"denied\") };\n  0\n}\n\n\
+         test \"seen\" {\n  seen()! catch { _ => print(\"denied\") };\n}\n\n\
+         bench \"seen\" {\n  seen()! catch { _ => print(\"denied\") };\n}\n",
+    )
+    .expect("the source");
+    for command in ["run", "test", "bench"] {
+        let (ok, output) = handed(&w, &w.project, &[command, "."], &[("KHORA_TOOLCHAIN_FINAL", RUNNING)]);
+        assert!(ok && output.contains("first unset, second unset"), "{command}: {output}");
+        assert!(!output.contains(&format!("first {RUNNING}")), "{command}: {output}");
+    }
 }

@@ -2129,9 +2129,11 @@ Ordered by value, not by §6's numbering.
 
   Toolchains live in `$KHORA_HOME/toolchains/<version>/bin/`, the same root the
   package store uses, so a machine has one Khora directory rather than two.
-  `khora` hands over to the pinned version **before argument parsing**, so a
-  project pinning a version with flags this build has never heard of still
-  works — which is the whole point of a pin.
+  `khora` hands over to the version pinned by **the project the command names**,
+  or by the working directory when it names none. A line this build cannot
+  parse goes to the working directory's pin, so inside a project pinning a
+  version with flags this build has never heard of, those flags still work —
+  which is the whole point of a pin.
 
   **A missing pinned version stops the build.** Falling back is the exact
   failure the feature exists to prevent: a build that quietly used a different

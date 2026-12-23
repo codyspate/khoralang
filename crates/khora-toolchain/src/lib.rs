@@ -74,12 +74,25 @@ pub const RUNNING: &str = match option_env!("KHORA_RELEASE") {
 /// with no `git` and no repository still gets the version and the target.
 pub const VERSION_LINE: &str = env!("KHORA_VERSION_LINE");
 
-/// Set to the version being run, so a shim cannot re-exec forever.
+/// Set on a toolchain that was handed a command, to the version it was filed
+/// under, so `khora` cannot re-exec forever.
 ///
 /// A link pointing at the wrong binary, or a toolchain whose reported version
 /// disagrees with the directory it is filed under, would otherwise be an
 /// infinite chain of `exec`s that looks like a hang.
+///
+/// It says that a hand-over happened, and not that it was the right one: up to
+/// 0.5.0-rc.3 they choose by the working directory and never by the project
+/// named. [`FINAL`] is what ends the chain.
 pub const ACTIVE: &str = "KHORA_TOOLCHAIN";
+
+/// Set beside [`ACTIVE`] on a toolchain that was handed a command by one that
+/// had been handed it too. That one keeps the command whatever it is.
+///
+/// A second name rather than a second meaning for `ACTIVE`, whose value every
+/// published version sets the same way. Those up to 0.5.0-rc.3 do not read this
+/// one, and need not: `ACTIVE` alone stops them.
+pub const FINAL: &str = "KHORA_TOOLCHAIN_FINAL";
 
 /// Where toolchains and the package store live.
 ///
@@ -337,10 +350,10 @@ pub enum Decision {
 
 /// Decides what a `khora` invocation should do about the project's pin.
 ///
-/// `active` is the value of [`ACTIVE`] in the environment: once a handover has
-/// happened, the second process must proceed even if it disagrees about its own
-/// version, or a mislinked toolchain becomes an infinite chain of `exec`s.
-pub fn decide(pin: Option<&str>, running: &str, active: Option<&str>, have: &[Toolchain]) -> Decision {
+/// About one process only. A toolchain filed under a version it does not
+/// report is told to hand over to itself every time it asks, so whoever acts
+/// on the answer has to count; see [`ACTIVE`] and [`FINAL`].
+pub fn decide(pin: Option<&str>, running: &str, have: &[Toolchain]) -> Decision {
     let Some(wanted) = pin else { return Decision::Proceed };
     // **A channel is resolved here, against what is installed.** `latest` is
     // not a version anybody can hand over to, and it must become one before
@@ -363,10 +376,6 @@ pub fn decide(pin: Option<&str>, running: &str, active: Option<&str>, have: &[To
         },
     };
     if wanted == running {
-        return Decision::Proceed;
-    }
-    // Already handed over once. Whatever we are, we are what was asked for.
-    if active.is_some() {
         return Decision::Proceed;
     }
     match have.iter().find(|t| t.version == wanted) {
@@ -597,18 +606,18 @@ mod tests {
 
     #[test]
     fn no_pin_proceeds() {
-        assert_eq!(decide(None, "0.1.0", None, &have(&["0.2.0"])), Decision::Proceed);
+        assert_eq!(decide(None, "0.1.0", &have(&["0.2.0"])), Decision::Proceed);
     }
 
     #[test]
     fn a_pin_naming_the_running_version_proceeds() {
-        assert_eq!(decide(Some("0.1.0"), "0.1.0", None, &[]), Decision::Proceed);
+        assert_eq!(decide(Some("0.1.0"), "0.1.0", &[]), Decision::Proceed);
     }
 
     #[test]
     fn a_pin_naming_another_installed_version_hands_over() {
         let installed = have(&["0.1.0", "0.2.0"]);
-        match decide(Some("0.2.0"), "0.1.0", None, &installed) {
+        match decide(Some("0.2.0"), "0.1.0", &installed) {
             Decision::Handover(t) => assert_eq!(t.version, "0.2.0"),
             other => panic!("expected a handover, got {other:?}"),
         }
@@ -617,7 +626,7 @@ mod tests {
     /// The whole point of the feature: never silently use a different compiler.
     #[test]
     fn a_pin_naming_nothing_installed_is_refused() {
-        let decision = decide(Some("9.9.9"), "0.1.0", None, &have(&["0.1.0"]));
+        let decision = decide(Some("9.9.9"), "0.1.0", &have(&["0.1.0"]));
         match decision {
             Decision::Missing { wanted, available } => {
                 assert_eq!(wanted, "9.9.9");
@@ -625,18 +634,6 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-    }
-
-    /// A mislinked toolchain would otherwise be an infinite chain of `exec`s,
-    /// which presents as a hang rather than as an error.
-    #[test]
-    fn a_second_handover_never_happens() {
-        let installed = have(&["0.2.0"]);
-        assert_eq!(
-            decide(Some("0.2.0"), "0.1.0", Some("0.2.0"), &installed),
-            Decision::Proceed,
-            "the environment says a handover already happened"
-        );
     }
 
     #[test]

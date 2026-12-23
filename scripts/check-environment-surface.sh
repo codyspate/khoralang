@@ -56,9 +56,13 @@ page = pathlib.Path(sys.argv[1])
 # variable become supported -- the check then demands a documented entry.
 INTERNAL = {
     "KHORA_TOOLCHAIN":
-        "set by `khora` on the child it re-execs, so a shim cannot exec forever. "
-        "A protocol between two processes rather than an input; a value set by "
-        "hand makes toolchain handover stop without saying so.",
+        "set by `khora` on the toolchain it hands a command to, so a shim cannot "
+        "exec forever. A protocol between two processes rather than an input; "
+        "the page says what a value set by hand does, under the variables that "
+        "are not knobs.",
+    "KHORA_TOOLCHAIN_FINAL":
+        "set beside `KHORA_TOOLCHAIN` on the second hand-over, which is the "
+        "last. The same protocol, and the same place on the page.",
     "KHORA_RELEASE":
         "read at compile time by `crates/khora-toolchain/build.rs` so a packaged "
         "binary reports the tag it was published as. `scripts/package.sh` sets "

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 use khora_diagnostics::{
     render_hir_errors, render_hir_errors_as, render_parse_errors, Severity,
@@ -599,6 +599,43 @@ impl Command {
             | Command::Search { .. } => false,
         }
     }
+
+    /// What this command works on, for [`hand_over_if_pinned`] to look the pin
+    /// up from. Empty is the working directory, and `None` is a command that is
+    /// never handed over, which that function gives the reasons for.
+    ///
+    /// Only the project itself: `khora build -o out` and `khora run --cwd data`
+    /// name directories too, and what those pin says nothing about the program.
+    /// Every variant is written out, because a new command with a path that was
+    /// missed here would be run by whatever version the caller's directory
+    /// asks for, and say nothing.
+    fn project(&self) -> Option<&[PathBuf]> {
+        match self {
+            Command::Check { paths, .. } | Command::Fmt { paths, .. } | Command::Doc { paths, .. } => Some(paths),
+            Command::Lex { path }
+            | Command::Parse { path, .. }
+            | Command::Test { path, .. }
+            | Command::Bench { path, .. }
+            | Command::Build { path, .. }
+            | Command::Sbom { path, .. }
+            | Command::Run { path, .. }
+            | Command::Tree { path, .. }
+            | Command::Install { path, .. }
+            | Command::Task { path, .. }
+            | Command::Why { path, .. }
+            | Command::Graph { path, .. }
+            | Command::Approve { path, .. }
+            | Command::Release { path, .. }
+            | Command::Update { path, pre: false, .. }
+            | Command::Publish { path, .. } => Some(std::slice::from_ref(path)),
+            Command::Mcp
+            | Command::Std { .. }
+            | Command::Lsp { .. }
+            | Command::Cache { .. }
+            | Command::Search { .. } => Some(&[]),
+            Command::Toolchain { .. } | Command::New { .. } | Command::Update { pre: true, .. } => None,
+        }
+    }
 }
 
 /// How much stack the compiler gets to walk a program with.
@@ -632,8 +669,15 @@ impl Command {
 const COMPILER_STACK: usize = 512 * 1024 * 1024;
 
 /// Everything the process does, once it has a stack big enough to do it on.
-fn run() -> ExitCode {
-    match dispatch() {
+fn run(handed: Handed) -> ExitCode {
+    // Parsed first and complained about last: a project pinning a version
+    // whose flags this build does not recognize must still work, so a line
+    // that is refused here is offered to that version before the refusal is
+    // printed.
+    let line = parse_line();
+    hand_over_if_pinned(line.as_ref().ok().map(|(name, cli)| (name.as_str(), &cli.command)), handed);
+    let (_, cli) = line.unwrap_or_else(|why| why.exit());
+    match dispatch(cli) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("khora: {err:#}");
@@ -642,17 +686,65 @@ fn run() -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
-    // Before anything else, including argument parsing: a project pinning a
-    // version whose flags this build does not recognize must still work.
-    hand_over_if_pinned();
+/// The command line, with the name of its command.
+///
+/// `Cli::try_parse`, spelled out for the name: clap knows which word was the
+/// command, and taking the first one is wrong for `khora --offline update`.
+fn parse_line() -> std::result::Result<(String, Cli), clap::Error> {
+    let mut command = Cli::command();
+    let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
+    let name = matches.subcommand_name().unwrap_or_default().to_string();
+    let cli = Cli::from_arg_matches_mut(&mut matches).map_err(|why| why.format(&mut command))?;
+    Ok((name, cli))
+}
 
+/// How often this command had been handed over when it got here, which is what
+/// ends the chain in [`hand_over_if_pinned`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handed {
+    /// Somebody typed it.
+    Never,
+    /// By a `khora` that may be too old to look at the project it names.
+    Once,
+    /// By one that had been handed it too.
+    Twice,
+}
+
+impl Handed {
+    /// Read from the environment, **and taken out of it**.
+    ///
+    /// Left there, the variables reached whatever this process starts, and a
+    /// `khora` in a task's shell line, or started by a program under `khora
+    /// run`, took itself to be handed its command and ignored the pin.
+    /// Removed here rather than where each child is started, so that a new way
+    /// of starting one cannot forget. What an older toolchain starts still
+    /// sees `KHORA_TOOLCHAIN`.
+    ///
+    /// Called before any other thread exists, since the environment belongs to
+    /// the process.
+    fn take() -> Handed {
+        let set = |name| std::env::var_os(name).is_some();
+        let handed = match (set(khora_toolchain::ACTIVE), set(khora_toolchain::FINAL)) {
+            (true, true) => Handed::Twice,
+            (true, false) => Handed::Once,
+            // No `khora` sets the second alone, so this one is left over from
+            // something else and stops nothing.
+            (false, _) => Handed::Never,
+        };
+        std::env::remove_var(khora_toolchain::ACTIVE);
+        std::env::remove_var(khora_toolchain::FINAL);
+        handed
+    }
+}
+
+fn main() -> ExitCode {
+    let handed = Handed::take();
     // On a thread of our own, for the stack. `main`'s is fixed by the loader
     // before any of this runs, so the size can only be asked for here.
     let worker = std::thread::Builder::new()
         .name("khora".to_string())
         .stack_size(COMPILER_STACK)
-        .spawn(run);
+        .spawn(move || run(handed));
 
     match worker {
         // A panic has already printed itself on the way out.
@@ -660,7 +752,7 @@ fn main() -> ExitCode {
         // No thread to be had, which is a machine in trouble rather than a
         // program in trouble. Carry on where we are: a small stack is better
         // than refusing to compile at all.
-        Err(_) => run(),
+        Err(_) => run(handed),
     }
 }
 
@@ -729,8 +821,7 @@ enum ToolchainCommand {
 /// **An `ExitCode` rather than a bool**, because `khora run` has to hand back
 /// the program's own status. Every other command still answers "did it work",
 /// and is mapped at the bottom; only the one that needs a number returns one.
-fn dispatch() -> Result<ExitCode> {
-    let cli = Cli::parse();
+fn dispatch(cli: Cli) -> Result<ExitCode> {
     if cli.offline {
         khora_pkg::set_offline(true);
     }
@@ -1728,7 +1819,6 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                     match khora_toolchain::decide(
                         Some(&wanted),
                         khora_toolchain::RUNNING,
-                        None,
                         &installed,
                     ) {
                         khora_toolchain::Decision::Proceed => {
@@ -1853,16 +1943,54 @@ fn unpinned_message(manifest: &Path) -> String {
 
 /// Hands this invocation to the toolchain the project pins, if that is not us.
 ///
-/// **Before `clap` sees anything**, so that a project pinning a version with
-/// subcommands or flags this build has never heard of still works — which is
-/// the whole point of a pin. Parsing first would reject the arguments before
-/// the toolchain that understands them ever ran.
+/// **The project is the one the command names**, and the working directory
+/// only when it names none. `khora build app` typed beside `app` was built by
+/// the machine's default: an `app` pinned to 0.4.0 got a release candidate's
+/// compiler, its lockfile went to a format 0.4.0 cannot read, and a pin to a
+/// version that was not installed went unnoticed.
+///
+/// `line` is the command and its name, or `None` where `clap` rejected the
+/// arguments. **A rejected line is still handed over**, by the working
+/// directory's pin, so that a project pinning a version with subcommands or
+/// flags this build has never heard of works from inside it. From outside it
+/// does not: which word is the project is a question only that version's
+/// parser could answer, so there the reader gets this build's refusal, or the
+/// working directory's version.
+///
+/// **A toolchain that was handed the command looks again, once.** The one that
+/// chose it may have looked in the wrong place: up to 0.5.0-rc.3 they read the
+/// working directory's pin whatever the command names, and so does this build
+/// for a line it rejects. Where the project named pins another version, the
+/// command goes there, and that is the last time.
+///
+/// **It ends because hand-overs are counted, not because versions agree.**
+/// [`Handed`] goes from never to once to twice and nowhere else, and a process
+/// at twice returns at the top. A version up to 0.5.0-rc.3 stops sooner, at
+/// the first variable. So there are three processes at most, and nothing
+/// about them matters to that: which versions are installed, how many, what
+/// each is filed under, or whether `latest` means the same to all of them. A
+/// pin that is not installed ends it at once, with an error. What agreement
+/// between versions buys is only that the usual number is one: the toolchain a
+/// pin names finds its own version there and carries on.
+///
+/// **What this does not reach is an older version that was handed the
+/// command by an older one**: 0.4.0 on the `PATH` with 0.3.0 the default, say.
+/// Neither looks at the project named.
 ///
 /// Returns only when this process should carry on. On Unix the handover
 /// replaces the process; on Windows there is no `exec`, so it runs the child
 /// and exits with its status. The difference is visible if you look at a
 /// process tree and nowhere else.
-fn hand_over_if_pinned() {
+fn hand_over_if_pinned(line: Option<(&str, &Command)>, handed: Handed) {
+    let more = match (handed, line) {
+        (Handed::Never, _) => khora_toolchain::ACTIVE,
+        (Handed::Once, Some(_)) => khora_toolchain::FINAL,
+        // Handed over for the working directory's pin already, if it has one,
+        // and there is no project to read out of a rejected line. `--version`
+        // is one of those, and the installer and `khora toolchain link` ask it
+        // of a new binary with the variable set so that it answers for itself.
+        (Handed::Once, None) | (Handed::Twice, _) => return,
+    };
     // **`khora toolchain ...` never hands over.** It is about the machine
     // rather than the project, and handing it over makes the situation it
     // exists for unrecoverable: inside a project whose pinned version is
@@ -1878,20 +2006,39 @@ fn hand_over_if_pinned() {
     // `khora new` is the third: it runs *before* there is a project, so there
     // is nothing for it to be dispatched by, and the pin it is about to write
     // should be the version somebody chose to run.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    // Outside a project there is no pin to hand over to, so `--pre` is the
-    // only old spelling this has to recognize.
-    let toolchain_update = args.first().map(String::as_str) == Some("update") && args.iter().any(|a| a == "--pre");
-    if toolchain_update || matches!(args.first().map(String::as_str), Some("toolchain") | Some("new")) {
-        return;
-    }
+    let raw = || std::env::args_os().skip(1);
+    let (name, project) = match line {
+        Some((name, command)) => (name.to_string(), command.project()),
+        // Only the first word is read, which is the command in every line that
+        // starts with one.
+        None => {
+            let name = raw().next().unwrap_or_default().to_string_lossy().into_owned();
+            // Outside a project there is no pin to hand over to, so `--pre` is
+            // the only old spelling this has to recognize.
+            let exempt = matches!(name.as_str(), "toolchain" | "new") || (name == "update" && raw().any(|a| a == "--pre"));
+            (name, (!exempt).then_some(&[][..]))
+        }
+    };
+    let Some(project) = project else { return };
+    // **A path that is not there is what is wrong with the command**, whatever
+    // the directory above it pins. `khora build ap` typed inside a project was
+    // answered with a pin nobody asked about, and nothing said there is no
+    // `ap`. Only in place of a refusal: a command that goes ahead, here or in
+    // another version, reports the path itself.
+    let refuse = |why: String| -> ! {
+        match project.iter().find(|path| matches!(path.try_exists(), Ok(false))) {
+            Some(path) => eprintln!("khora: there is no `{}`", path.display()),
+            None => eprintln!("khora: {why}"),
+        }
+        std::process::exit(1)
+    };
 
-    // A handover already happened, so we are what was asked for. Re-deciding
-    // here is how a mislinked toolchain becomes an infinite chain of `exec`s
-    // that presents as a hang.
-    let active = std::env::var(khora_toolchain::ACTIVE).ok();
-    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let status = khora_toolchain::pin_status(&here);
+    let installed = khora_toolchain::installed().unwrap_or_default();
+    let status = if project.is_empty() {
+        khora_toolchain::pin_status(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    } else {
+        one_pin(project, &installed).unwrap_or_else(|why| refuse(why))
+    };
     let pin = match &status {
         khora_toolchain::Pin::Found(version) => Some(version.clone()),
         _ => None,
@@ -1908,8 +2055,9 @@ fn hand_over_if_pinned() {
     // work anywhere. The other two failures are both real and read differently,
     // so they are reported differently.
     //
-    // Skipped once a handover has happened: the process that handed over
-    // already checked, and failing here would report it twice.
+    // Asked of a toolchain that was handed the command too: the `khora` that
+    // handed it over may have looked at another directory. It cannot be said
+    // twice, since one that refuses hands nothing over.
     //
     // **`khora lsp` is exempt**, and it is the one exemption that is about the
     // reader rather than about recovery. An editor starts the server by running
@@ -1920,13 +2068,10 @@ fn hand_over_if_pinned() {
     // pin still selects the server's version when there is a pin -- that is
     // decided below -- and the first `khora check` in a terminal still says
     // what is missing, in a place somebody is reading.
-    let editor = matches!(std::env::args().nth(1).as_deref(), Some("lsp"));
-    if active.is_none() && !editor {
+    let editor = name == "lsp";
+    if !editor {
         match &status {
-            khora_toolchain::Pin::Missing(manifest) => {
-                eprintln!("khora: {}", unpinned_message(manifest));
-                std::process::exit(1);
-            }
+            khora_toolchain::Pin::Missing(manifest) => refuse(unpinned_message(manifest)),
             // **Reported here because nowhere else reports it.** The rest of
             // the CLI defers a manifest error that carries a line and a column
             // to "`khora check` on the manifest", which does not exist:
@@ -1934,10 +2079,7 @@ fn hand_over_if_pinned() {
             // survivable while the manifest was optional decoration. It is not
             // now that a project without a readable pin is a project that
             // cannot say which compiler builds it.
-            khora_toolchain::Pin::Unreadable(why) => {
-                eprintln!("khora: {why}");
-                std::process::exit(1);
-            }
+            khora_toolchain::Pin::Unreadable(why) => refuse(why.clone()),
             khora_toolchain::Pin::Found(_) | khora_toolchain::Pin::NoProject => {}
         }
     }
@@ -1958,17 +2100,18 @@ fn hand_over_if_pinned() {
     //
     // rustup draws the same line by a different mechanism: its shims are what
     // redirect, and a binary you built yourself is never a shim.
+    //
+    // **Nor does a default move a command that was handed over.** It was
+    // chosen already, by a `khora` that had the same default to go by.
     let wanted = match pin {
         Some(version) => Some(version),
-        None if managed_binary() => khora_toolchain::install::default_version(),
+        None if handed == Handed::Never && managed_binary() => khora_toolchain::install::default_version(),
         None => None,
     };
 
-    let installed = khora_toolchain::installed().unwrap_or_default();
     let decision = khora_toolchain::decide(
         wanted.as_deref(),
         khora_toolchain::RUNNING,
-        active.as_deref(),
         &installed,
     );
 
@@ -1978,7 +2121,7 @@ fn hand_over_if_pinned() {
     // default, with nothing said about why. `--pre` returned above, so
     // `update` here is the dependency spelling. Refused for a pin that is not
     // installed too: installing it would only lead here.
-    if args.first().map(String::as_str) == Some("update") {
+    if name == "update" {
         let older = match &decision {
             khora_toolchain::Decision::Proceed => None,
             khora_toolchain::Decision::Handover(target) => Some(target.version.as_str()),
@@ -1986,12 +2129,11 @@ fn hand_over_if_pinned() {
             khora_toolchain::Decision::Missing { wanted, .. } => from_pin.then_some(wanted.as_str()),
         };
         if let Some(version) = older.filter(|version| update_meant_the_toolchain(version)) {
-            eprintln!(
-                "khora: this project pins khora {version}, where `update` updated the toolchain: \
+            refuse(format!(
+                "this project pins khora {version}, where `update` updated the toolchain: \
                  run `khora toolchain update` for that, or move the pin to 0.5 to update \
                  dependencies"
-            );
-            std::process::exit(1);
+            ));
         }
     }
 
@@ -1999,18 +2141,17 @@ fn hand_over_if_pinned() {
     // 0.5**, which has neither: it would answer "unrecognized subcommand",
     // which reads as a typo rather than as the pin. Refused with the reason,
     // installed pin or not, like `update` above.
-    if let Some(command @ ("publish" | "search")) = args.first().map(String::as_str) {
+    if let command @ ("publish" | "search") = name.as_str() {
         let older = match &decision {
             khora_toolchain::Decision::Proceed => None,
             khora_toolchain::Decision::Handover(target) => Some(target.version.as_str()),
             khora_toolchain::Decision::Missing { wanted, .. } => from_pin.then_some(wanted.as_str()),
         };
         if let Some(version) = older.filter(|version| update_meant_the_toolchain(version)) {
-            eprintln!(
-                "khora: `khora {command}` needs Khora 0.5; this project pins khora {version}. Move \
+            refuse(format!(
+                "`khora {command}` needs Khora 0.5; this project pins khora {version}. Move \
                  the pin to 0.5 or later to use it here"
-            );
-            std::process::exit(1);
+            ));
         }
     }
 
@@ -2025,13 +2166,14 @@ fn hand_over_if_pinned() {
             );
         }
         khora_toolchain::Decision::Missing { wanted, available } => {
-            eprintln!("khora: {}", khora_toolchain::missing_message(&wanted, &available));
-            std::process::exit(1);
+            refuse(khora_toolchain::missing_message(&wanted, &available));
         }
         khora_toolchain::Decision::Handover(target) => {
-            let args: Vec<String> = std::env::args().skip(1).collect();
             let mut command = std::process::Command::new(&target.binary);
-            command.args(&args).env(khora_toolchain::ACTIVE, &target.version);
+            command
+                .args(raw())
+                .env(khora_toolchain::ACTIVE, &target.version)
+                .env(more, &target.version);
 
             #[cfg(unix)]
             {
@@ -2053,6 +2195,46 @@ fn hand_over_if_pinned() {
             }
         }
     }
+}
+
+/// What the projects a command names say about which Khora to run, as one
+/// answer, or why there is none.
+///
+/// **Two that need two compilers are refused**: one process is one compiler,
+/// and picking either would build the other project with a version it does not
+/// pin. What is compared is the toolchain each pin comes to on this machine,
+/// so `latest` beside the version it means is not a disagreement.
+///
+/// A path in no project has no say. One in a project that pins nothing, or
+/// whose manifest cannot be read, is the answer for all of them, because that
+/// command would be refused in there.
+fn one_pin(
+    project: &[PathBuf],
+    installed: &[khora_toolchain::Toolchain],
+) -> std::result::Result<khora_toolchain::Pin, String> {
+    use khora_toolchain::Pin;
+    let mut first: Option<(&Path, String)> = None;
+    for path in project {
+        let wanted = match khora_toolchain::pin_status(path) {
+            Pin::NoProject => continue,
+            unanswered @ (Pin::Missing(_) | Pin::Unreadable(_)) => return Ok(unanswered),
+            Pin::Found(wanted) => wanted,
+        };
+        let comes_to = |pin: &str| khora_toolchain::decide(Some(pin), khora_toolchain::RUNNING, installed);
+        match &first {
+            None => first = Some((path, wanted)),
+            Some((_, pinned)) if comes_to(pinned) == comes_to(&wanted) => {}
+            Some((other, pinned)) => {
+                return Err(format!(
+                    "`{}` pins Khora {pinned} and `{}` pins Khora {wanted}, and one command is run by \
+                     one version. Run it once for each",
+                    other.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(first.map_or(Pin::NoProject, |(_, version)| Pin::Found(version)))
 }
 
 /// Whether `version` predates the split of `khora update` into the

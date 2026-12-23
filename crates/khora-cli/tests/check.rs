@@ -229,13 +229,15 @@ fn a_path_dependency_comes_from_the_manifest() {
     .expect("a fixture");
     std::fs::write(
         root.join("app/khora.toml"),
-        "[package]
+        pinned(
+            "[package]
 name = \"app\"
 version = \"0.1.0\"
 
 [dependencies]
 \"acme.greet\" = { path = \"../greet\" }
 ",
+        ),
     )
     .expect("a manifest");
     std::fs::write(
@@ -285,13 +287,15 @@ pub fn deck() -> Deck { { cards: Vector::from_list([7, 8, 9]) } }
     .expect("a fixture");
     std::fs::write(
         root.join("app/khora.toml"),
-        "[package]
+        pinned(
+            "[package]
 name = \"app\"
 version = \"0.1.0\"
 
 [dependencies]
 \"acme.cards\" = { path = \"../cards\" }
 ",
+        ),
     )
     .expect("a manifest");
     std::fs::write(
@@ -357,13 +361,15 @@ fn a_dependencys_tests_are_not_part_of_this_build() {
     .expect("a fixture");
     std::fs::write(
         root.join("app/khora.toml"),
-        "[package]
+        pinned(
+            "[package]
 name = \"app\"
 version = \"0.1.0\"
 
 [dependencies]
 \"acme.greet\" = { path = \"../greet\" }
 ",
+        ),
     )
     .expect("a manifest");
     std::fs::write(
@@ -446,13 +452,15 @@ test \"parse returns seven\" {
     .expect("a fixture");
     std::fs::write(
         root.join("app/khora.toml"),
-        "[package]
+        pinned(
+            "[package]
 name = \"app\"
 version = \"0.1.0\"
 
 [dependencies]
 csv = { path = \"../csv\" }
 ",
+        ),
     )
     .expect("a manifest");
     std::fs::write(
@@ -513,13 +521,15 @@ fn a_version_dependency_says_what_is_missing() {
     std::fs::create_dir_all(&dir).expect("a workspace");
     std::fs::write(
         dir.join("khora.toml"),
-        "[package]
+        pinned(
+            "[package]
 name = \"app\"
 version = \"0.1.0\"
 
 [dependencies]
 \"acme.json\" = { version = \"1.0.0\" }
 ",
+        ),
     )
     .expect("a manifest");
     std::fs::write(dir.join("main.kh"), "module app::main;\n/// The entry point.\npub fn main() -> Int { 0 }\n")
@@ -549,10 +559,12 @@ fn a_manifest_warning_is_printed_and_is_not_fatal() {
     std::fs::create_dir_all(dir.join("src")).expect("a package");
     std::fs::write(
         dir.join("khora.toml"),
-        "[package]{n}name = {q}warned{q}{n}version = {q}0.1.0{q}{n}{n}[fmt]{n}         explicit-semicolons = true{n}future-knob = 3{n}"
-            .replace("{n}", "
+        pinned(
+            &"[package]{n}name = {q}warned{q}{n}version = {q}0.1.0{q}{n}{n}[fmt]{n}         explicit-semicolons = true{n}future-knob = 3{n}"
+                .replace("{n}", "
 ")
-            .replace("{q}", "\""),
+                .replace("{q}", "\""),
+        ),
     )
     .expect("a manifest");
     std::fs::write(
@@ -603,7 +615,18 @@ fn check_package(name: &str, files: &[(&str, &str)]) -> (bool, String) {
     (out.status.success(), text)
 }
 
-const MANIFEST: &str = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n";
+/// Pinned to the binary under test: a project named on the command line is held
+/// to its pin, and one that pins nothing is refused before it is checked.
+const MANIFEST: &str = concat!(
+    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n[toolchain]\nversion = \"",
+    env!("CARGO_PKG_VERSION"),
+    "\"\n"
+);
+
+/// `manifest` with the pin [`MANIFEST`] has.
+fn pinned(manifest: &str) -> String {
+    format!("{manifest}\n[toolchain]\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"))
+}
 
 /// **Two files may not declare the same module, and `check` says so.**
 ///
@@ -2289,7 +2312,7 @@ fn a_dependency_named_std_may_not_call_contain_with() {
             ("dep/src/lib.kh", &dependency),
             (
                 "app/khora.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nstd = { path = \"../dep\" }\n",
+                &pinned("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nstd = { path = \"../dep\" }\n"),
             ),
             (
                 "app/src/main.kh",
@@ -2357,7 +2380,7 @@ fn a_dependency_spelled_through_the_std_directory_is_not_std() {
         std::fs::create_dir_all(app.join("src")).expect("the app's src");
         std::fs::write(
             app.join("khora.toml"),
-            format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ninner = {{ path = \"{spelled}\" }}\n"),
+            pinned(&format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ninner = {{ path = \"{spelled}\" }}\n")),
         )
         .expect("the app's manifest");
         std::fs::write(
@@ -2488,8 +2511,10 @@ fn two_dependencies_disagreeing_about_a_c_symbol_are_told_at_the_import() {
             ("lc/src/lib.kh", &lc),
             (
                 "app/khora.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
-                 la = { path = \"../la\" }\nlc = { path = \"../lc\" }\n",
+                &pinned(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                     la = { path = \"../la\" }\nlc = { path = \"../lc\" }\n",
+                ),
             ),
             (
                 "app/src/main.kh",

@@ -19,7 +19,8 @@ fn package(root: &std::path::Path, name: &str, version: &str, dependencies: &str
         root.join("khora.toml"),
         format!(
             "[package]\nname = \"{name}\"\nversion = \"{version}\"\n\
-             {dependencies}"
+             {dependencies}\n[toolchain]\nversion = \"{}\"\n",
+            khora_toolchain::RUNNING,
         ),
     )
     .expect("writing a manifest");

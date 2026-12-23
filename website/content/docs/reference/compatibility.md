@@ -15,7 +15,7 @@ Khora is `0.x`. It may break. This page says when, how you find out, and what 1.
 version = "0.5.0"
 ```
 
-A pin that cannot be satisfied fails loudly. It never silently runs a different compiler — the toolchain shim hands over before argument parsing, and `khora toolchain which` tells you which build answered and why.
+A pin that cannot be satisfied fails loudly. It never silently runs a different compiler — `khora` hands the command to the version that [the project it names](/docs/reference/manifest/#how-the-pin-is-found) pins, before doing any of it, and `khora toolchain which` tells you which build answers and why.
 
 **Between releases, nothing is guaranteed** — but nothing breaks silently either:
 

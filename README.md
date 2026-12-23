@@ -238,8 +238,10 @@ A project says which Khora builds it, in the same file as everything else:
 version = "0.1.0"
 ```
 
-`khora` hands over to that version before it parses an argument, so a project
-pinning a release with flags your build has never heard of still works. A
+`khora` hands the command to the version the project it names pins, so
+`khora build app` and `cd app && khora build .` run the same compiler. Inside
+the project, flags your build has never heard of still work: a line it cannot
+parse goes to the working directory's version. A
 version that is not installed **stops the build** rather than falling back —
 quietly using a different compiler than the one the project asked for is worse
 than no pin at all, because it looks like it worked.

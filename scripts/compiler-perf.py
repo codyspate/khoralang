@@ -187,7 +187,15 @@ def clean(path):
             os.remove(target)
 
 
-def generated(where, instantiations):
+def running(khora):
+    """The version `khora` reports, for the `[toolchain]` pin of a project it
+    is handed: one with no pin, or another's, is refused or built by something
+    that is not being measured."""
+    version = subprocess.run([khora, "--version"], capture_output=True, text=True, check=True)
+    return version.stdout.split()[1]
+
+
+def generated(where, instantiations, pin):
     """A package whose one job is to instantiate a generic many times.
 
     Each `Box<A>` at a distinct `A` is a specialization the back end has to
@@ -198,7 +206,8 @@ def generated(where, instantiations):
     src = os.path.join(where, "src")
     os.makedirs(src, exist_ok=True)
     with open(os.path.join(where, "khora.toml"), "w") as f:
-        f.write('[package]\nname = "mono"\nversion = "0.1.0"\n')
+        f.write('[package]\nname = "mono"\nversion = "0.1.0"\n'
+                f'\n[toolchain]\nversion = "{pin}"\n')
     lines = [
         "module mono::main;",
         "",
@@ -236,17 +245,16 @@ def edited(khora, runs=5):
     editing finds: a warm file cache and a cache that has the previous
     build, which the edit makes a miss.
     """
-    version = subprocess.run([khora, "--version"], capture_output=True, text=True, check=True)
-    running = version.stdout.split()[1]
+    pin = running(khora)
     with tempfile.TemporaryDirectory() as tmp:
         where = os.path.join(tmp, "khq")
         shutil.copytree(SUBJECT, where, ignore=shutil.ignore_patterns("build"))
         manifest = os.path.join(where, "khora.toml")
         with open(manifest) as f:
             text = f.read()
-        text = text.replace("version.workspace = true", f'version = "{running}"')
+        text = text.replace("version.workspace = true", f'version = "{pin}"')
         text = text.replace("[fmt]\nworkspace = true\n", "")
-        text += f'\n[toolchain]\nversion = "{running}"\n'
+        text += f'\n[toolchain]\nversion = "{pin}"\n'
         with open(manifest, "w") as f:
             f.write(text)
         entry = os.path.join(where, "src", "main.kh")
@@ -344,7 +352,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for count in (10, 50, 200, 400):
             where = os.path.join(tmp, f"mono{count}")
-            generated(where, count)
+            generated(where, count, running(khora))
             run = timed([khora, "build", where, "--no-cache"], ROOT)
             per = run["seconds"] / count * 1000
             scaling.append({"instantiations": count, **run, "ms_each": round(per, 3)})

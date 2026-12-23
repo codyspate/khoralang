@@ -288,6 +288,7 @@ project pinned to a newer version:
 | `khora update` | Installs the newest stable release and makes it the default. In a project pinned to a 0.5.0 candidate, that moves every unpinned directory to 0.4.0; it does not touch the project's dependencies |
 | `khora new` | Writes a pin for 0.4.0, whatever your default is |
 | `khora toolchain update` | `error: unrecognized subcommand 'update'` |
+| `khora build app`, and any command given a project's path | Goes to the version the directory you are in pins, or else to your default, and that version hands it on to the one `app/khora.toml` pins if it is 0.5.0-rc.4 or later. If it is older, or there is neither a pin nor a default, `app`'s pin is ignored |
 
 If `khora update` has moved your default, running the installer clears that
 too. Then move the project's `[toolchain] version`, and the `rev` or `version`
@@ -326,6 +327,8 @@ version = "0.5.0"
 
 A project pin takes precedence over your machine default. If the pinned version is not installed, Khora stops rather than silently building the project with a different compiler.
 
+The pin that counts is the one of the project you name: `khora build app` uses `app`'s, from whichever directory you run it. A command that names no project uses the working directory's. [How the pin is found](/docs/reference/manifest/#how-the-pin-is-found) has the details.
+
 `latest` and `latest.rc` are accepted in place of a version, and mean the newest toolchain installed on this machine, release candidates excluded or included. They resolve whenever they are read, so they are not reproducible — write a version for a project you want built the same way twice.
 
 That makes the compiler version part of the reproducible project configuration:
@@ -334,7 +337,7 @@ That makes the compiler version part of the reproducible project configuration:
 khora toolchain which
 ```
 
-shows which version the current directory selects.
+shows which version the current directory selects, and `khora toolchain which app` which one `app` does.
 
 ## Uninstall
 

@@ -43,9 +43,17 @@ There are no ranges. A range needs a resolver, and a resolver reintroduces the t
 
 Both resolve against installed toolchains and never over the network. Asking a server which release is newest would put a request in front of every command, including the ones your editor makes while you type. `khora toolchain update` is what makes a new toolchain available; a channel only decides which of the ones already present to run.
 
-### Where the pin is written
+### How the pin is found
 
-The pin is found by walking up from wherever you are to the nearest manifest that has one, so in a workspace it belongs at the root and members inherit it. Two members of one workspace pinning different compilers is not a thing anybody means, and a member that repeats the root's pin has written the same answer twice in two places that can drift apart.
+**From the project the command works on, and not from where you typed it.** That is the file or directory you name, or the value of `--path` for the commands that take one, and the working directory when you name neither. `khora build app` and `cd app && khora build .` are run by the same version.
+
+From there Khora walks up to the nearest manifest that has a pin, so in a workspace it belongs at the root and members inherit it. Two members of one workspace pinning different compilers is not a thing anybody means, and a member that repeats the root's pin has written the same answer twice in two places that can drift apart. `khora toolchain which app` prints the version `app` gets, and why.
+
+- `khora check`, `khora fmt` and `khora doc` take several paths. If those need different versions the command is refused, naming two that disagree; run it once for each.
+- A file or directory with no `khora.toml` above it has no pin, and gets your default toolchain.
+- An option that your `khora` does not know is an error, unless the working directory's pin names a version that does know it: a command line that cannot be read is handed to that version. To use an option that only the pinned version has, run the command inside the project.
+- The language server takes the pin of the directory the editor starts it in. In VS Code that is the folder you open.
+- `khora new`, `khora toolchain` and `khora update --pre` ignore pins.
 
 ## `[package]` — what this is
 

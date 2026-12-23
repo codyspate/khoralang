@@ -777,6 +777,7 @@ fn doc_keeps_a_page_for_every_module_of_two_packages() {
     assert!(read(&out.join("one.md")).contains("title: one\n"));
 
     // One package's pages stay where they were.
+    write(&w.at("p/one/khora.toml"), &pinned(&read(&w.at("p/one/khora.toml"))));
     let (ok, output) = w.khora(w.tmp.path(), &["doc", "p/one", "--out", "alone"]);
     assert!(ok, "{output}");
     assert!(w.at("alone/util.md").is_file(), "{output}");

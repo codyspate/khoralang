@@ -73,21 +73,21 @@ fn a_directory_that_is_not_a_version_is_not_a_candidate() {
 #[test]
 fn a_channel_with_no_answer_proceeds() {
     assert_eq!(Channel::Stable.newest("0.2.0-rc.1", &have(&["0.2.0-rc.2"])), None);
-    assert_eq!(decide(Some("latest"), "0.2.0-rc.1", None, &have(&["0.2.0-rc.2"])), Decision::Proceed);
+    assert_eq!(decide(Some("latest"), "0.2.0-rc.1", &have(&["0.2.0-rc.2"])), Decision::Proceed);
 }
 
 /// The channel resolves, and then the ordinary rules apply: the same version is
 /// already running, so nothing is handed over.
 #[test]
 fn a_channel_naming_the_running_version_proceeds() {
-    assert_eq!(decide(Some("latest"), "0.2.0", None, &have(&["0.1.0", "0.2.0"])), Decision::Proceed);
+    assert_eq!(decide(Some("latest"), "0.2.0", &have(&["0.1.0", "0.2.0"])), Decision::Proceed);
 }
 
 /// And when it names another one, that one runs.
 #[test]
 fn a_channel_naming_another_version_hands_over() {
     let installed = have(&["0.1.0", "0.3.0"]);
-    match decide(Some("latest"), "0.1.0", None, &installed) {
+    match decide(Some("latest"), "0.1.0", &installed) {
         Decision::Handover(target) => assert_eq!(target.version, "0.3.0"),
         other => panic!("expected a handover, got {other:?}"),
     }
@@ -106,7 +106,7 @@ fn the_two_channels_differ_only_over_candidates() {
 /// the command. A channel must not have turned every pin into a suggestion.
 #[test]
 fn an_exact_pin_is_still_exact() {
-    match decide(Some("0.9.0"), "0.2.0", None, &have(&["0.1.0", "0.2.0"])) {
+    match decide(Some("0.9.0"), "0.2.0", &have(&["0.1.0", "0.2.0"])) {
         Decision::Missing { wanted, available } => {
             assert_eq!(wanted, "0.9.0");
             assert_eq!(available, ["0.1.0", "0.2.0"]);

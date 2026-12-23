@@ -12,6 +12,51 @@ it will behave differently now.
 
 ## Unreleased
 
+### Breaking
+
+- **A command that names a project is run by the version that project pins**
+  (see Fixed). `khora build app`, run beside `app`, used your default
+  toolchain or the pin of the directory you were in; a script that relied on
+  that gets `app`'s version. Three things it accepted are refused: a pinned
+  version that is not installed (`khora toolchain install <version>`), a
+  project with no `[toolchain]` (add the table the message prints), and one
+  command given projects that pin different versions, such as `khora check a
+  b` (run it once for each). A file in no project is run by your default, and
+  no longer by the pin of the directory you are in. A lockfile that such a
+  command moved to a newer format is refused by an older pinned version;
+  restore `khora.lock` from version control.
+
+- **Setting `KHORA_TOOLCHAIN` by hand does not turn a project's pin off** (see
+  Fixed). With any value it made `khora` run every project itself, pinned or
+  not. To run another version, change the pin.
+
+### Fixed
+
+- **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
+  up from the working directory and never from the project named, by every
+  command that takes a path or `--path`. So a project pinned to 0.4.0 was
+  built by a release candidate that was the default, its `khora.lock` was
+  rewritten in a format 0.4.0 refuses, and a pin to a version that was not
+  installed was not noticed. In a directory with a pin of its own, that one
+  was used instead. This holds with an older `khora` on the `PATH` too, when
+  your default is a version with this fix: 0.4.0 hands the command to the
+  default, which hands it on to the version `app` pins. Where 0.4.0 keeps the
+  command, or hands it to another version without the fix, `app`'s pin is
+  still ignored; run the installer again to replace it.
+
+- **A `khora` started by a task ignored pins.** The variable that says a command
+  was handed to another toolchain, `KHORA_TOOLCHAIN`, was left set for what
+  `khora task`, `khora run`, `khora test` and `khora bench` start. So `khora
+  build ../other`, or `cd ../other && khora build .`, in a task was run by
+  whichever `khora` was on the `PATH`, whatever `other` pins. It is removed
+  from their environment. A task in a project pinned to an older version still
+  has it, and a `khora` with this fix on the `PATH` obeys the pin there too.
+
+- `khora --offline toolchain list` is answered by the `khora` you typed, as it
+  is without `--offline`, and so are `khora new` and `khora update --pre`.
+  With the option in front they were handed to the pinned version, and
+  refused where it was not installed.
+
 ## 0.5.0-rc.3 — 2026-12-22
 
 **rc.3 fixes two security problems, both present in 0.4.0 and in rc.2.** A
