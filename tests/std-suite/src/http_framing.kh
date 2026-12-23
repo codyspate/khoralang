@@ -41,16 +41,16 @@ fn says(text: String) -> String {
 }
 
 test "request_length says where a request ends or refuses it" {
-  let line = "POST /a HTTP/1.1\r\n";
+  let line = "POST /a HTTP/1.1\r\nHost: x\r\n";
   let te = "Transfer-Encoding: chunked\r\n";
   let cases: List<Case> = [
-    { text: "GET / HTTP/1.1\r\n\r\n", says: "0" },
+    { text: "GET / HTTP/1.1\r\nHost: x\r\n\r\n", says: "0" },
     { text: "${line}Content-Length: 5\r\n\r\nhello", says: "5" },
     { text: "${line}content-length:5\r\n\r\n", says: "5" },
     { text: "${line}CONTENT-LENGTH: \t 12 \t\r\n\r\n", says: "12" },
     { text: "${line}Content-length:\t7\r\n\r\n", says: "7" },
     { text: "${line}Content-Length: 007\r\n\r\n", says: "7" },
-    { text: "${line}Host: x\r\nContent-Length: 3\r\nAccept: */*\r\n\r\n", says: "3" },
+    { text: "${line}Content-Length: 3\r\nAccept: */*\r\n\r\n", says: "3" },
     // Other headers, whatever they are close to.
     { text: "${line}Content-Length-X: 9\r\n\r\n", says: "0" },
     { text: "${line}X-Content-Length: 9\r\n\r\n", says: "0" },
@@ -71,7 +71,7 @@ test "request_length says where a request ends or refuses it" {
     { text: "${line}Content-Length: \t\r\n\r\n", says: "refused 400" },
     // The largest `Int` is a length, though no buffer holds it; the next
     // number is not, and neither is one that comes back round to 0.
-    { text: "${line}Content-Length: 9223372036854775807\r\n\r\n", says: "${9223372036854775807 - 57}" },
+    { text: "${line}Content-Length: 9223372036854775807\r\n\r\n", says: "${9223372036854775807 - 66}" },
     { text: "${line}Content-Length: 9223372036854775808\r\n\r\n", says: "refused 400" },
     { text: "${line}Content-Length: 18446744073709551616\r\n\r\n", says: "refused 400" },
     { text: "${line}Content-Length: 99999999999999999999999\r\n\r\n", says: "refused 400" },
@@ -117,12 +117,21 @@ test "request_length says where a request ends or refuses it" {
     // No headers at all, and not even a request line.
     { text: "\r\n\r\n", says: "0" },
     { text: "Content-Length: 5\r\n\r\n", says: "0" },
-    { text: "GET /é HTTP/1.1\r\nX-Note: é\r\nContent-Length: 1\r\n\r\n", says: "1" },
+    { text: "GET /é HTTP/1.1\r\nHost: x\r\nX-Note: é\r\nContent-Length: 1\r\n\r\n", says: "1" },
+    // HTTP/1.1 names one host. Older versions may name none, and nobody two.
+    { text: "GET / HTTP/1.1\r\n\r\n", says: "refused 400" },
+    { text: "GET / HTTP/1.1\r\nX-Host: x\r\n\r\n", says: "refused 400" },
+    { text: "GET / HTTP/1.1\r\nHost: x\r\nHost: x\r\n\r\n", says: "refused 400" },
+    { text: "GET / HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nhOST:y\r\n\r\n", says: "refused 400" },
+    { text: "GET / HTTP/1.0\r\nHost: x\r\nHost: y\r\n\r\n", says: "refused 400" },
+    { text: "GET / HTTP/1.1\r\nhost:x\r\n\r\n", says: "0" },
+    { text: "GET / HTTP/1.1\r\nHost:\r\n\r\n", says: "0" },
+    { text: "GET / HTTP/1.0\r\n\r\n", says: "0" },
     // Still arriving: no blank line yet.
     { text: "", says: "arriving" },
     { text: "\r", says: "arriving" },
-    { text: "GET / HTTP/1.1\r\nContent-Length: 5\r\n", says: "arriving" },
-    { text: "GET / HTTP/1.1\r\nContent-Length: 5\r\n\r", says: "arriving" },
+    { text: "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n", says: "arriving" },
+    { text: "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r", says: "arriving" },
   ];
   for case in cases {
     let got = says(case.text);

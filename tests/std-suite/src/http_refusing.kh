@@ -67,8 +67,8 @@ fn read_all(connection: Connection) -> String {
 
 fn read(pieces: List<String>) -> String { read_all(Connection::over(scripted(wire(pieces, 0)))) }
 
-const ADMIN: String = "GET /admin HTTP/1.1\r\n\r\n";
-const POST: String = "POST /a HTTP/1.1\r\n";
+const ADMIN: String = "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n";
+const POST: String = "POST /a HTTP/1.1\r\nHost: x\r\n";
 
 /// A request with `/admin` after it, and the one status it should come to.
 type Case = { text: String, status: Int };
@@ -97,7 +97,7 @@ test "nothing after a refused request is read as one" {
     { text: "${POST}${te}\r\n0\r\n\r!", status: 400 },
     { text: "${POST}${te}\r\n0\r\n", status: 400 },
     { text: "${POST}${te}\r\n1869f\r\n", status: 413 },
-    { text: "TRACE / HTTP/1.1\r\n\r\n", status: 400 },
+    { text: "TRACE / HTTP/1.1\r\nHost: x\r\n\r\n", status: 400 },
   ];
   for case in cases {
     let got = read(["${case.text}${ADMIN}"]);
@@ -112,7 +112,7 @@ test "nothing after a refused request is read as one" {
 /// a chunked request, with extensions and trailers, and a counted one after
 /// it, cut at every pair of offsets a few apart.
 test "a chunked body reads the same however the stream is cut" {
-  let stream = "${POST}transfer-encoding:\tChunked \r\n\r\n5\r\nhello\r\n000C ;a=\"b\"\r\n, chunk\r\n0:)\r\n00;x\r\nContent-Length: 99\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz";
+  let stream = "${POST}transfer-encoding:\tChunked \r\n\r\n5\r\nhello\r\n000C ;a=\"b\"\r\n, chunk\r\n0:)\r\n00;x\r\nContent-Length: 99\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nxyz";
   let want = "[/a hello, chunk\r\n0:)][/b xyz]";
   let n = String::byte_length(stream);
   let mut first = 0;
@@ -131,7 +131,7 @@ test "a chunked body reads the same however the stream is cut" {
 /// carries and not by its framing: here a chunk per byte, six bytes on the
 /// wire for one in the body.
 test "a chunked body may be as large as a counted one and no larger" {
-  let head = "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+  let head = "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
   let limit = String::byte_length(head) + 100;
   let of = fn (size: Int) => read_all(Connection::holding(
       scripted(wire(["${head}${String::repeat("1\r\nz\r\n", size)}0\r\n\r\n${ADMIN}"], 0)), limit));
@@ -155,7 +155,7 @@ test "a request cut short is refused, and a connection that ends is not" {
   assert_that(read([ADMIN]) == "[/admin ]", "one, whole: ${read([ADMIN])}");
   let cut: List<String> = [
     "GET /a HTT",
-    "GET /a HTTP/1.1\r\n",
+    "GET /a HTTP/1.1\r\nHost: x\r\n",
     "${POST}Content-Length: 5\r\n\r\nhell",
     "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
     "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
@@ -171,7 +171,7 @@ test "a request cut short is refused, and a connection that ends is not" {
 test "a request that takes too long to arrive is refused" {
   let slow = fn (pieces: List<String>, head: Int, body: Int) =>
   read_all(Connection::over(scripted(wire(pieces, 40))) |> Connection::reading_within(head, body));
-  let head = ["G", "E", "T", " ", "/", "a", " ", "HTTP/1.1\r\n\r\n"];
+  let head = ["G", "E", "T", " ", "/", "a", " ", "HTTP/1.1\r\nHost: x\r\n\r\n"];
   assert_that(slow(head, 100, 0) == "[408]", "a slow head: ${slow(head, 100, 0)}");
   assert_that(slow(head, 5000, 1) == "[/a ]", "a slow head with time: ${slow(head, 5000, 1)}");
   assert_that(slow(head, 0, 0) == "[/a ]", "a slow head with no limit: ${slow(head, 0, 0)}");
@@ -191,7 +191,7 @@ test "a deadline is set only while a request is arriving" {
   let _ = read_all(Connection::over(scripted(whole)));
   assert_that(List::is_empty(whole.deadlines), "${List::length(whole.deadlines)} set for requests that arrived whole");
 
-  let pieces = wire(["POST /a HTT", "P/1.1\r\nContent-Length: 2\r\n\r\n", "a", "b"], 0);
+  let pieces = wire(["POST /a HTT", "P/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", "a", "b"], 0);
   let got = read_all(Connection::over(scripted(pieces)));
   assert_that(got == "[/a ab]", got);
   // Newest first: the body's cleared, the body's, the head's cleared, the

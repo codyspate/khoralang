@@ -170,6 +170,20 @@ headers.
 and returns a new response rather than changing the one it was given.
 `streamed` builds one whose body is written while it is being produced.
 
+**A response whose headers are not one line each is not sent.** Text from
+a request may end up in a header, a redirect's `Location` above all, and a
+line break in it would start another header, or the body: whoever wrote
+the text would be writing the response. So a carriage return, a line feed
+or a NUL in a header's value or in the content type, or a header name that
+is not a token (letters, digits and ``!#$%&'*+-.^_`|~``, at least one),
+turns the whole response into `500 Internal Server Error` with nothing of
+the original in it, and one line on standard error says which header and
+why. The connection goes on. Nothing is stripped, because a header missing
+a piece is a different header.
+
+To refuse such text with a status of your own, check it before it goes
+in a header.
+
 #### headers
 
 ```khora
@@ -498,6 +512,7 @@ pub type Connection = {
   mut second: Int,
   mut date: String,
   mut request: String,
+  server: Int,
 };
 ```
 
@@ -646,6 +661,15 @@ scripted connection) that only a streamed answer needs. Holding it costs a
 reference, not a copy, and nothing past the answer: the text is let go
 when the answer is sent, whatever it was.
 
+#### server
+
+```khora
+server: Int
+```
+
+The stopping server this connection belongs to, as `Router` numbers
+them, or 0 when it belongs to none: see `Router::enrolled`.
+
 ### Incoming
 
 ```khora
@@ -728,6 +752,7 @@ pub unstable type Router<'er> = {
   pub body_within: Int,
   pub contained: Bool,
   pub connections: Int,
+  pub stop_within: Int,
 };
 ```
 
@@ -788,6 +813,15 @@ pub connections: Int
 
 The most connections `listen`, `listen_quietly` and `listen_tls` serve
 at once. `Router::serving_at_most` sets it; 256 unless it does.
+
+#### stop_within
+
+```khora
+pub stop_within: Int
+```
+
+Milliseconds the requests already begun may take to finish once the
+program is asked to stop. `Router::stopping_within` sets it.
 
 ### Url
 
@@ -863,6 +897,7 @@ same reason: HTTP header names are case-insensitive and a map is not.
 derive(Eq)
 pub type CallError =
   | BadUrl(String)
+  | BadHeader(String)
   | Unreachable(String)
   | Insecure(String)
   | Closed(String)
@@ -884,7 +919,20 @@ matches one has any use for the cases of the other.
 | BadUrl(String)
 ```
 
-The URL could not be read.
+The URL could not be read, or has a line break or a NUL in it.
+
+#### BadHeader
+
+```khora
+| BadHeader(String)
+```
+
+A header of the call is not one line, so nothing was dialed: a carriage
+return, a line feed or a NUL in its value, or a name that is not a
+header name. Says which header and which of the two; never the value.
+
+**What it prevents: a caller's text writing headers of its own**, or a
+second request, into what this program sends another service.
 
 #### Unreachable
 
@@ -1197,7 +1245,9 @@ when `status` is one that has no body: a 1xx, 204 or 304.
 **Stopping.** The producer stops at its next `write` when the client
 has gone (that write raises `StreamError::Closed`), and wherever it is
 waiting when the fiber serving the connection is canceled, which is
-what stopping the server does. Either way what it registered with
+what stopping the server does: at once when the program stops it, and
+after the time [`Router::stopping_within`](#stopping_within) gives when a signal does.
+Either way what it registered with
 `Region::defer` or `acquire` runs. Nothing bounds how long it runs
 but those and a `timeout` it writes itself. A producer that raises
 `StreamError::Abandoned`, or traps in a router that contains traps,
@@ -1233,6 +1283,10 @@ The same response with one more header on it.
 A new response rather than a mutated one: a half-built response cannot be
 shared and then changed underneath its other holder.
 
+**A line break or a NUL in `value`, or a `name` that is not a header
+name, makes the response a 500 when it is sent**, for any header and for
+a cookie or a redirect as much as another: see [`Response`](#response).
+
 #### rendered
 
 ```khora
@@ -1242,7 +1296,8 @@ pub fn rendered(self) -> String
 The response, as bytes on the wire.
 
 A streamed response is its head alone: its body exists only while a
-connection is writing it.
+connection is writing it. One with a header that cannot be sent is the
+500 a connection would send in its place: see [`Response`](#response).
 
 #### rendered_keeping
 
@@ -1646,6 +1701,60 @@ integer literal below 1 is a compile error, and a value computed at run
 time that comes out below 1 stops the program here, at status 134, with
 a message naming the value.
 
+#### stopping_within
+
+```khora
+pub fn stopping_within<'er>(router: Router<'er>, millis: Int) -> Router<'er>
+```
+
+The same router, giving the requests it has begun `millis` milliseconds
+to finish when the program is asked to stop.
+
+```khora
+Router::new()
+  |> Router::stopping_within(25000)
+  |> Router::post("/reports", SharedFn::of(build_report))
+```
+
+Eight seconds when this is not called ([`default_stop_grace`](#default_stop_grace)). On a
+`SIGTERM` or a `SIGINT`, every router the program is running:
+
+1. stops accepting. A connection the operating system had already
+   accepted and was holding is served like the others; a later one is
+   refused.
+2. closes the connections with no request on them. A request has begun
+   when its first byte has been read.
+3. lets each request that has begun finish, and writes its whole answer
+   with `Connection: close`.
+
+Then the program is canceled, as it is at once when it has no router:
+finalizers run and it exits 130. That happens as soon as the last answer
+is written, when the time runs out, or on a second signal, whichever is
+first; a third ends the process where it is. Requests still unfinished
+then are cut off with no answer.
+
+**Zero or less means no waiting**: the signal cancels the program, and
+every request with it, at once.
+
+**The rest of the program is not told until then.** A fiber beside the
+router runs on while requests finish, because one of them may be waiting
+for it, a connection pool's for one.
+
+**A streamed response is a request like any other**, and its producer is
+not told that the server is stopping. It ends whole if it finishes in
+time, and is cut off without its last chunk if it does not, so an
+HTTP/1.1 client can tell. Stopping producers first would cut short the
+ones about to finish, an export or a model's answer, and nothing here
+can tell those from a feed that never ends. What it costs: a server with
+an endless stream open takes the whole of `millis` to stop.
+
+**Give whatever stops the program longer than this**, or it is killed
+before its finalizers run. With more than one router, they all have the
+longest time any of them asked for, and one that asked for none goes on
+serving until the others are done. Only a signal does any of this: a
+router stopped by the program itself, by `Fiber::cancel` or a `timeout`,
+stops at once. Windows has no such signal.
+
 #### uncontained
 
 ```khora
@@ -1773,6 +1882,10 @@ pub fn listen<'er>(router: Router<'er>, address: String, port: Int) ->() raises 
 ```
 
 Serves until the process stops, on a fiber per connection.
+
+**A `SIGTERM` or a `SIGINT` lets the requests already begun finish**, for
+up to eight seconds unless [`Router::stopping_within`](#stopping_within) says otherwise, and
+then cancels the program.
 
 **This writes one line to standard output** — `listening on
 <address>:<port>`, with the port the server got, so port `0` announces
@@ -1956,7 +2069,11 @@ pub fn main() -> Int raises HttpError + SocketError + ChildFailed {
 }
 ```
 
-It does not return. A connection is served on a fiber of its own.
+It does not return. A connection is served on a fiber of its own. On a
+`SIGTERM` or a `SIGINT` the requests already begun are finished first,
+as [`Router::stopping_within`](#stopping_within) says, and `server` stops listening while
+they are; its number stays the caller's to close. Do not close it
+before this has been left.
 
 **It accepts any number of connections over its life.** It is a loop
 rather than a call to itself, because Khora does not promise tail calls:
@@ -2066,6 +2183,9 @@ The same call with one more header on it.
 A new call rather than a changed one, like `Response::with_header` and
 for the same reason: a half-built request cannot be shared and then
 altered underneath whoever else is holding it.
+
+A line break or a NUL in `value`, or a `name` that is not a header name,
+makes the call `CallError::BadHeader` when it is sent.
 
 ### Answer
 
@@ -2318,6 +2438,21 @@ cost a few megabytes rather than whatever the clients choose. A server
 whose answers are slow or streamed holds a connection for as long as each
 takes, and is the one that wants a larger number.
 
+### default_stop_grace
+
+```khora
+pub fn default_stop_grace() -> Int
+```
+
+How long the requests a `Router` has begun may take to finish once the
+program is asked to stop, in milliseconds, when `Router::stopping_within`
+does not say: eight seconds.
+
+Shorter than the ten seconds `docker stop` gives a container before it
+kills it, so that the finalizers after it have time to run: two seconds
+there, and more under Kubernetes, which gives thirty in all, and systemd,
+which gives ninety.
+
 ### over_socket
 
 ```khora
@@ -2368,6 +2503,8 @@ differently:
 - with `400`, a header line that is not a name, a colon and a value: a
   space before the colon, a line folded under the one above it, no colon,
   or a byte in the name that no header name has;
+- with `400`, an HTTP/1.1 request with no `Host`, and any request with
+  more than one;
 - with `400`, a carriage return or a line feed without the other, or a
   NUL, anywhere in the head. This is answered as soon as it arrives, so
   lines ended with a bare `\n` are refused rather than waited on.
@@ -2457,4 +2594,8 @@ fragment never leaves the browser; no userinfo, because credentials in a
 URL are deprecated and accepting them would mean deciding how to encode
 them; and no normalization of the path, because a server may have signed
 exactly the bytes it was given.
+
+**A URL with a line break or a NUL in it is `None`**, because the path goes
+on the request line and the host in a header as they are: a break in
+either would let whoever wrote the URL write the rest of the request.
 

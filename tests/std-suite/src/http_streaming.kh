@@ -230,7 +230,7 @@ fn streaming_router(ran: Shared<Int>) -> Router<{}> {
 /// not run: nothing it would have written is wanted.
 test "HEAD on a streamed route sends the headers and runs no producer" {
   let ran = Shared::of(0);
-  let w = wire(["HEAD /stream HTTP/1.1\r\n\r\n"], -1);
+  let w = wire(["HEAD /stream HTTP/1.1\r\nHost: x\r\n\r\n"], -1);
   Router::answer_on(streaming_router(ran), scripted(w));
   let all = sent(w);
   assert_that(Shared::get(ran) == 0, "the producer ran ${Int::to_string(Shared::get(ran))} time(s)");
@@ -243,7 +243,7 @@ test "HEAD on a streamed route sends the headers and runs no producer" {
 /// on the same connection.
 test "a connection carries another request after a streamed body ends" {
   let ran = Shared::of(0);
-  let w = wire(["GET /stream HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  let w = wire(["GET /stream HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n"], -1);
   Router::answer_on(streaming_router(ran), scripted(w));
   let all = sent(w);
   assert_that(String::contains(all, "3\r\nabc\r\n0\r\n\r\nHTTP/1.1 200 OK"), "the second answer follows the end chunk: ${all}");
@@ -255,7 +255,7 @@ test "a connection carries another request after a streamed body ends" {
 /// not read again, so the pipelined request after it is not answered.
 test "a producer that traps ends its body unfinished and its connection" {
   let ran = Shared::of(0);
-  let w = wire(["GET /trap HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  let w = wire(["GET /trap HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n"], -1);
   Router::answer_on(streaming_router(ran), scripted(w));
   let all = sent(w);
   assert_that(String::ends_with(all, "6\r\nbefore\r\n"), "cut off after the first chunk: ${all}");
@@ -265,7 +265,7 @@ test "a producer that traps ends its body unfinished and its connection" {
 /// The same for `Abandoned`, through the router.
 test "a router closes the connection after an abandoned body" {
   let ran = Shared::of(0);
-  let w = wire(["GET /give-up HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  let w = wire(["GET /give-up HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n"], -1);
   Router::answer_on(streaming_router(ran), scripted(w));
   let all = sent(w);
   assert_that(String::ends_with(all, "6\r\nbefore\r\n"), "cut off: ${all}");
@@ -386,7 +386,7 @@ fn bodiless_router(ran: Shared<Int>) -> Router<{}> {
 /// is, and without `Transfer-Encoding`, which RFC 9112 forbids on a 204.
 test "a streamed 204 or 304 is sent without a body and keeps the connection usable" {
   let ran = Shared::of(0);
-  let w = wire(["GET /204 HTTP/1.1\r\n\r\nGET /304 HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n"], -1);
+  let w = wire(["GET /204 HTTP/1.1\r\nHost: x\r\n\r\nGET /304 HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\n\r\n"], -1);
   Router::answer_on(bodiless_router(ran), scripted(w));
   let all = sent(w);
   assert_that(Shared::get(ran) == 0, "the producer ran ${Int::to_string(Shared::get(ran))} time(s)");

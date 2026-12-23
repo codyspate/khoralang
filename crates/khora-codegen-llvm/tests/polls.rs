@@ -835,11 +835,14 @@ pub fn main() -> () raises ChildFailed {
         .iter()
         .position(|l| l.contains("@\"kh$std$net$socket$accept_on\"("))
         .unwrap_or_else(|| panic!("`Router::accepting` does not accept:\n{body}"));
+    // The first one after the accept: what is registered before it is the
+    // fiber's own end, `leaving`, and there is no socket to close yet.
     let register = lines
         .iter()
+        .skip(accept + 1)
         .position(|l| l.contains("@khora_region_defer("))
-        .unwrap_or_else(|| panic!("`Router::accepting` registers no close:\n{body}"));
-    assert!(accept < register, "the close is registered before the accept:\n{body}");
+        .map(|after| accept + 1 + after)
+        .unwrap_or_else(|| panic!("`Router::accepting` registers no close after the accept:\n{body}"));
     for line in &lines[accept + 1..register] {
         assert!(
             !line.contains("@khora_poll") && !line.contains("@khora_canceled") && !line.contains("@khora_entry_canceled"),

@@ -216,6 +216,8 @@ mod span;
 mod spawn;
 mod stack;
 #[cfg(not(target_family = "wasm"))]
+mod stopping;
+#[cfg(not(target_family = "wasm"))]
 mod benching;
 #[cfg(not(target_family = "wasm"))]
 mod blocking;
@@ -255,6 +257,8 @@ pub use nursery::*;
 pub use print::*;
 #[cfg(not(target_family = "wasm"))]
 pub use random::*;
+#[cfg(not(target_family = "wasm"))]
+pub use stopping::*;
 #[cfg(not(target_family = "wasm"))]
 pub use region::*;
 pub use share::*;

@@ -56,8 +56,8 @@ impl Secured {
     /// The socket underneath, which is what a deadline is set on.
     fn socket(&self) -> Socket {
         match self {
-            Secured::Serving(stream) => stream.sock.0,
-            Secured::Calling(stream) => stream.sock.0,
+            Secured::Serving(stream) => stream.sock.socket,
+            Secured::Calling(stream) => stream.sock.socket,
         }
     }
 }
@@ -92,7 +92,56 @@ impl Talking for StreamOwned<ClientConnection, Wire> {
 /// transport it expects, a TLS connection stops costing a worker while it
 /// waits, and the handshake gets both for free, since `complete_io` goes
 /// through the same two functions.
-struct Wire(Socket);
+struct Wire {
+    socket: Socket,
+    records: Records,
+    /// Whether a write failed, perhaps with part of a record sent. rustls
+    /// still holds all of that record and would send it again from its start.
+    cut: bool,
+}
+
+/// Where the bytes read from a TLS peer stand among its records: each is five
+/// bytes of header, the last two its length, and then that many more.
+///
+/// **What this prevents: a request dropped because rustls was holding the
+/// start of it.** One read of the socket can end anywhere, so the end of the
+/// handshake, or of one request, can bring the first bytes of the next one's
+/// record with it. rustls keeps them and does not say so. The connection then
+/// waits for a request it believes has not begun, and a program asked to stop
+/// would close it ([`crate::stopping`]).
+#[derive(Default)]
+struct Records {
+    header: [u8; 5],
+    /// Bytes of `header` that have arrived.
+    seen: usize,
+    /// Bytes still to come of the record whose header was last complete.
+    left: usize,
+}
+
+impl Records {
+    fn arrived(&mut self, mut bytes: &[u8]) {
+        while let Some((first, rest)) = bytes.split_first() {
+            if self.left > 0 {
+                let taken = self.left.min(bytes.len());
+                self.left -= taken;
+                bytes = &bytes[taken..];
+                continue;
+            }
+            self.header[self.seen] = *first;
+            self.seen += 1;
+            bytes = rest;
+            if self.seen == self.header.len() {
+                self.seen = 0;
+                self.left = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+            }
+        }
+    }
+
+    /// Whether part of a record has arrived and the rest has not.
+    fn within_one(&self) -> bool {
+        self.seen > 0 || self.left > 0
+    }
+}
 
 /// The raw handle, as this platform's socket type.
 ///
@@ -105,12 +154,18 @@ fn as_socket(handle: i64) -> Socket {
 
 impl Read for Wire {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        if self.records.within_one() {
+            crate::current::current(|fiber| fiber.set_idle(false));
+        }
         // SAFETY: `into` is a live slice of exactly the length passed.
         let read = unsafe {
-            crate::net::khora_net_recv(self.0, into.as_mut_ptr(), into.len() as isize)
+            crate::net::khora_net_recv(self.socket, into.as_mut_ptr(), into.len() as isize)
         };
         match read {
-            0.. => Ok(read as usize),
+            0.. => {
+                self.records.arrived(&into[..read as usize]);
+                Ok(read as usize)
+            }
             // **Not `last_os_error`.** `errno` is thread-local and a fiber is
             // not, so by the time this reads it the fiber may be on another
             // worker — `docs/design/ffi.md` §2. rustls needs to know that the
@@ -124,12 +179,22 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, from: &[u8]) -> std::io::Result<usize> {
+        // **After one failure, no more tries.** rustls's `write` keeps the
+        // error to itself and comes back with the next piece, or with the
+        // same record from its start. A canceled fiber would then wait for
+        // room a second time, with the wake that said so already spent.
+        if self.cut {
+            return Err(std::io::Error::other("the socket write failed before"));
+        }
         // SAFETY: `from` is a live slice of exactly the length passed.
         let sent =
-            unsafe { crate::net::khora_net_send(self.0, from.as_ptr(), from.len() as isize) };
+            unsafe { crate::net::khora_net_send(self.socket, from.as_ptr(), from.len() as isize) };
         match sent {
             0.. => Ok(sent as usize),
-            _ => Err(std::io::Error::other("the socket write failed")),
+            _ => {
+                self.cut = true;
+                Err(std::io::Error::other("the socket write failed"))
+            }
         }
     }
 
@@ -143,14 +208,14 @@ impl Drop for Wire {
     fn drop(&mut self) {
         // The runtime remembers this socket's receive deadline, and handles
         // are reused.
-        crate::net::khora_net_forget(self.0);
+        crate::net::khora_net_forget(self.socket);
         // **Closed by number and counted, not by dropping a `TcpStream`.**
         // A socket something else had closed already fails here, and that is
         // the symptom of two owners closing one socket: counted, a test can
         // assert there were none. Dropped as a `TcpStream`, a debug runtime
         // aborted the process on it ("IO Safety violation") and a release one
         // said nothing.
-        crate::net::close_counted(self.0);
+        crate::net::close_counted(self.socket);
     }
 }
 
@@ -163,9 +228,9 @@ impl Wire {
     }
 }
 
-/// Takes ownership of a raw handle handed over by `std::net::tls`.
-fn adopt(handle: i64) -> Wire {
-    Wire(as_socket(handle))
+/// Takes ownership of a socket.
+fn adopt(socket: Socket) -> Wire {
+    Wire { socket, records: Records::default(), cut: false }
 }
 
 /// A server's certificate chain and key, ready to accept connections.
@@ -258,7 +323,7 @@ pub unsafe extern "C" fn khora_tls_server_close(server: *mut u8) {
 pub unsafe extern "C" fn khora_tls_accept(server: *mut u8, socket: i64) -> *mut u8 {
     // Owned from the first line: every return below that does not hand it
     // on drops it, and dropping it closes the socket.
-    let mut stream = adopt(socket);
+    let mut stream = adopt(as_socket(socket));
     if server.is_null() {
         return std::ptr::null_mut();
     }
@@ -464,10 +529,10 @@ pub unsafe extern "C" fn khora_tls_connect(
     };
     // `Wire` owns the handle from here and closes it on every path out,
     // the failed handshake included.
-    let mut stream = Wire(socket);
-    crate::net::khora_net_set_deadline(stream.0, at);
+    let mut stream = adopt(socket);
+    crate::net::khora_net_set_deadline(stream.socket, at);
     if connection.complete_io(&mut stream).is_err() {
-        say(crate::net::khora_net_expired(stream.0) != 0);
+        say(crate::net::khora_net_expired(stream.socket) != 0);
         return std::ptr::null_mut();
     }
     // A session finished for a fiber canceled meanwhile goes the way a bare
@@ -476,7 +541,7 @@ pub unsafe extern "C" fn khora_tls_connect(
     if crate::current::current(|f| f.gives_up_waiting()) {
         return std::ptr::null_mut();
     }
-    crate::net::khora_net_set_deadline(stream.0, -1);
+    crate::net::khora_net_set_deadline(stream.socket, -1);
     Box::into_raw(Box::new(Secured::Calling(StreamOwned::new(connection, stream)))).cast()
 }
 
@@ -551,12 +616,12 @@ pub unsafe extern "C" fn khora_tls_connect_over(
         return std::ptr::null_mut();
     };
 
-    let mut stream = adopt(socket);
-    let (was_by, was_expired, was_ran_out) = crate::net::deadline_of(stream.0);
-    crate::net::khora_net_set_deadline(stream.0, at);
+    let mut stream = adopt(as_socket(socket));
+    let (was_by, was_expired, was_ran_out) = crate::net::deadline_of(stream.socket);
+    crate::net::khora_net_set_deadline(stream.socket, at);
     let shook = connection.complete_io(&mut stream);
-    let ran_out = crate::net::khora_net_expired(stream.0) != 0;
-    crate::net::put_deadline(stream.0, was_by, was_expired, was_ran_out);
+    let ran_out = crate::net::khora_net_expired(stream.socket) != 0;
+    crate::net::put_deadline(stream.socket, was_by, was_expired, was_ran_out);
     if shook.is_err() || crate::current::current(|f| f.gives_up_waiting()) {
         if !why.is_null() {
             let cause = match &shook {
@@ -720,7 +785,15 @@ pub unsafe extern "C" fn khora_tls_read(
     // SAFETY: per the contract above.
     let secured = unsafe { &mut *connection.cast::<Secured>() };
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, len) };
-    match crate::net::as_one_read(secured.socket(), || secured.stream().read(buffer)) {
+    let read = crate::net::as_one_read(secured.socket(), || secured.stream().read(buffer));
+    if let Secured::Serving(stream) = secured {
+        // For a server deciding whether an answer is the connection's last:
+        // more of what the client sent may be here than fitted in `buffer`.
+        let more = stream.sock.records.within_one()
+            || stream.conn.process_new_packets().is_ok_and(|state| state.plaintext_bytes_to_read() > 0);
+        crate::current::current(|fiber| fiber.set_holding(more));
+    }
+    match read {
         Ok(read) => read as i64,
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
         Err(_) => -1,
@@ -760,15 +833,15 @@ pub unsafe extern "C" fn khora_tls_read_now(
     // SAFETY: per the contract above.
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, len) };
     match secured {
-        Secured::Serving(stream) => read_now(&mut stream.conn, stream.sock.0, buffer),
-        Secured::Calling(stream) => read_now(&mut stream.conn, stream.sock.0, buffer),
+        Secured::Serving(stream) => read_now(&mut stream.conn, &mut stream.sock, buffer),
+        Secured::Calling(stream) => read_now(&mut stream.conn, &mut stream.sock, buffer),
     }
 }
 
 /// [`khora_tls_read_now`], for either side.
 fn read_now<S: rustls::SideData>(
     conn: &mut rustls::ConnectionCommon<S>,
-    socket: Socket,
+    wire: &mut Wire,
     into: &mut [u8],
 ) -> i64 {
     loop {
@@ -781,7 +854,7 @@ fn read_now<S: rustls::SideData>(
         // Nothing decrypted is waiting: take in what the socket holds, and
         // stop when that is nothing. Each turn consumes bytes the socket
         // already had, so the loop ends when they do.
-        match conn.read_tls(&mut Arrived(socket)) {
+        match conn.read_tls(&mut Arrived(wire)) {
             Ok(0) => return 0,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return -1,
@@ -795,16 +868,19 @@ fn read_now<S: rustls::SideData>(
 
 /// A socket read that never waits, as `rustls` reads a transport: what has
 /// arrived, or `WouldBlock`.
-struct Arrived(Socket);
+struct Arrived<'a>(&'a mut Wire);
 
-impl Read for Arrived {
+impl Read for Arrived<'_> {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
         // SAFETY: `into` is a live slice of exactly the length passed.
         let read = unsafe {
-            crate::net::khora_net_recv_now(self.0, into.as_mut_ptr(), into.len() as isize)
+            crate::net::khora_net_recv_now(self.0.socket, into.as_mut_ptr(), into.len() as isize)
         };
         match read {
-            0.. => Ok(read as usize),
+            0.. => {
+                self.0.records.arrived(&into[..read as usize]);
+                Ok(read as usize)
+            }
             -1 => Err(std::io::ErrorKind::WouldBlock.into()),
             _ => Err(std::io::Error::other("the socket read failed")),
         }
@@ -844,7 +920,22 @@ pub unsafe extern "C" fn khora_tls_write(
     }
 }
 
+/// How long [`khora_tls_close`] waits for room to say goodbye in.
+const GOODBYE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Sends `close_notify`, then closes the socket.
+///
+/// **What this prevents: a client that does not read holding the server.**
+/// This runs in cleanup, where a cancellation does not end a wait, so sending
+/// to a full socket waited for as long as the client kept it full: a program
+/// asked to stop never did. So the wait is [`GOODBYE`], or none for a fiber
+/// already canceled, and after a write that failed nothing is sent at all.
+/// The socket's own deadline still holds where it is sooner: a caller that has
+/// given up on its peer sets one already past, and is not made to wait.
+///
+/// **And what has arrived is read before the close**, as `std::net::socket`'s
+/// `shut` does: closing over unread bytes resets the connection, and the
+/// client loses whatever part of the answer had not reached it yet.
 ///
 /// # Safety
 ///
@@ -861,9 +952,16 @@ pub unsafe extern "C" fn khora_tls_close(connection: *mut u8) {
     // Politeness that is also protocol: without it a peer cannot tell a closed
     // connection from a truncated one, which is the whole of the truncation
     // attack TLS 1.3 closes.
+    let socket = secured.socket();
+    let canceled = crate::current::current(|fiber| fiber.is_canceled());
+    let wait = if canceled { std::time::Duration::ZERO } else { GOODBYE };
+    let latest = std::time::Instant::now() + wait;
+    let until = crate::net::deadline_of(socket).0.map_or(latest, |own| own.min(latest));
+    crate::net::put_deadline(socket, Some(until), false, false);
     let stream = secured.stream();
     stream.say_goodbye();
     let _ = stream.flush();
+    crate::net::finish_sending(socket);
     // Dropping the `Wire` inside closes the socket.
 }
 
@@ -923,6 +1021,8 @@ mod tests {
         Silent,
         /// Handshake, then say nothing until the client hangs up.
         Quiet,
+        /// Handshake, then leave the socket open and never read it again.
+        Deaf,
         /// Handshake, then send one record a byte every 20 ms until the
         /// client hangs up. It would take twenty seconds to arrive.
         Dribble,
@@ -989,6 +1089,11 @@ mod tests {
                     let _ = stream.write_all(b"still open");
                     let mut rest = Vec::new();
                     let _ = stream.read_to_end(&mut rest);
+                }
+                Then::Deaf => {
+                    let mut conn = ServerConnection::new(config).expect("a session");
+                    conn.complete_io(&mut stream).expect("the server's handshake");
+                    std::mem::forget(stream);
                 }
                 Then::Silent => {
                     let mut header = [0u8; 5];
@@ -1067,6 +1172,26 @@ mod tests {
         got
     }
 
+    /// Cut at every byte, over records of nothing, of one byte and of more
+    /// than a header's length can say in one byte.
+    #[test]
+    fn records_are_told_apart_wherever_a_read_ends() {
+        let mut stream = Vec::new();
+        let mut ends = vec![0];
+        for length in [0usize, 1, 300, 5] {
+            stream.extend_from_slice(&[23, 3, 3, (length >> 8) as u8, length as u8]);
+            stream.extend(std::iter::repeat_n(255, length));
+            ends.push(stream.len());
+        }
+        for cut in 0..=stream.len() {
+            let mut records = Records::default();
+            records.arrived(&stream[..cut]);
+            assert_eq!(records.within_one(), !ends.contains(&cut), "after {cut} bytes");
+            records.arrived(&stream[cut..]);
+            assert!(!records.within_one(), "cut at {cut}");
+        }
+    }
+
     /// **The handshake runs on the socket the caller made, after a
     /// plaintext exchange on it, and the session carries the conversation
     /// on.** Then a read that never waits: -1 while nothing has arrived
@@ -1119,6 +1244,55 @@ mod tests {
         // SAFETY: a live session, not used again.
         unsafe { khora_tls_close(session) };
         server.join().expect("the server");
+    }
+
+    /// **A peer that does not read cannot hold the close**, though the
+    /// socket has no room for the goodbye: it is given [`GOODBYE`], no time at
+    /// all by a fiber already canceled, and no more than the socket's own
+    /// deadline leaves, which a database driver puts in the past before it
+    /// closes a connection to a server that has stopped reading.
+    #[test]
+    fn a_close_does_not_wait_for_ever_for_room_to_say_goodbye() {
+        let cases = [(true, false, GOODBYE / 2), (false, true, GOODBYE / 2), (false, false, GOODBYE * 6)];
+        for (canceled, late, within) in cases {
+            let (address, server, _) = serve(Then::Deaf);
+            let client = Client::trusting(CA);
+            let socket = asked(address);
+            let (session, _) = upgrade(&client, socket, "localhost", -1);
+            assert!(!session.is_null());
+            server.join().expect("the server");
+            // Under the session, which so knows of no write that failed.
+            // In smaller and smaller pieces, because a socket that refused a
+            // large one has room again once the peer's system has taken some.
+            let much = vec![0u8; 64 << 20];
+            for piece in [much.len(), 4096, 64, 1] {
+                loop {
+                    crate::net::khora_net_set_deadline(socket, crate::time::khora_monotonic_millis() + 300);
+                    // SAFETY: `much` is live and at least `piece` long.
+                    let sent = unsafe { crate::net::khora_net_send(socket, much.as_ptr(), piece as isize) };
+                    if sent < 0 {
+                        break;
+                    }
+                }
+            }
+            crate::net::khora_net_set_deadline(socket, if late { crate::time::khora_monotonic_millis() } else { -1 });
+
+            let session = session as usize;
+            let (done, closed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let fiber = crate::current::Fiber::spawned();
+                if canceled {
+                    fiber.cancel();
+                }
+                // As in the cleanup a close is run from.
+                fiber.shield();
+                let _entered = crate::current::enter(fiber);
+                // SAFETY: a live session, not used again.
+                unsafe { khora_tls_close(session as *mut u8) };
+                let _ = done.send(());
+            });
+            assert!(closed.recv_timeout(within).is_ok(), "still closing after {within:?}, canceled: {canceled}, past its deadline: {late}");
+        }
     }
 
     /// **A quiet healthy session reads as nothing yet, not as something to

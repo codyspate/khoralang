@@ -66,6 +66,28 @@ it will behave differently now.
   after arms that take everything it could (`match n { _ => 0, k if k > 3 => 1
   }`), and repeated in a `catch` that also has a `_`. Delete it, or move it up.
 
+- **On `SIGTERM` or `SIGINT`, a program running a `Router` finishes the
+  requests it has begun before it stops**, for up to eight seconds; it stopped
+  at once (see Fixed). Whatever stops it has to allow longer than that.
+  `docker stop` allows ten seconds unless told otherwise, which leaves two for
+  finalizers: use `--stop-timeout` if yours need more. While a request is
+  being finished, a second signal cancels the program and a third kills it,
+  where the second did; and fibers beside the router are canceled after the
+  last answer and not at the signal. `Router::stopping_within(router, 0)` is
+  the old behavior. A server with an endless stream open takes the whole eight
+  seconds.
+
+- A response with a header that is not one line is sent as a `500`, and a call
+  with one is `CallError::BadHeader`, a new case for an exhaustive `match`
+  (see Fixed). A header name that is not a token is treated the same: `X One`,
+  `X-One:` and the empty name were sent.
+
+- An HTTP/1.1 request with no `Host` is refused with `400`, and so is any
+  request with two (see Fixed). A health check written by hand is the likely
+  one to need the line.
+
+- `std::net::http::Router` has one more public field, `stop_within`.
+
 ### Fixed
 
 - **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
@@ -118,6 +140,45 @@ it will behave differently now.
 
 - A misspelled case in a pattern is one error. The arms after it were also
   called unreachable.
+
+- **`SIGTERM` dropped every request a server was answering.** The signal
+  canceled the handlers with everything else, so a deploy gave the clients of
+  a busy service an empty reply, some of them for work that had been done.
+  Now a `Router` stops accepting, closes the connections with no request on
+  them, lets each request that has begun finish, tells its client
+  `Connection: close`, and only then is the program canceled, with status 130
+  and every finalizer run as before. Connections the operating system was
+  holding at the signal are served too. This is so for `listen`,
+  `listen_quietly`, `listen_tls`, `serve_forever` and `serve_secured`, with
+  nothing to call. `Router::stopping_within` sets the limit, and
+  `default_stop_grace()` is the eight seconds. A stream that is cut off when
+  the time runs out ends without its last chunk.
+
+- **A header could hold a line break, and so write other headers.**
+  `Response::with_header("Location", next)`, with `next` taken from a request,
+  let whoever wrote the link set cookies for whoever followed it, or replace
+  the body. A carriage return, line feed or NUL in any response header's value
+  or in the content type now makes the response a `500` with none of the
+  original in it, and a line on standard error names the header. Nothing is
+  stripped. **A service that puts text from a request in a header should be
+  rebuilt.** The same held for the headers and the URL of an outgoing `Call`:
+  those are refused with `CallError::BadHeader` and `CallError::BadUrl` before
+  anything is dialed.
+
+- A request with two `Host` headers was answered, by whichever came last, and
+  an HTTP/1.1 request with none was answered too. Both are `400`, and the
+  connection is closed.
+
+- **A TLS client that did not read could keep a server from stopping.** Once
+  the sockets between them were full, the server waited for room to write to
+  it even after a signal, a `timeout` or `Fiber::cancel` had canceled the
+  connection, so the program ran on until it was killed. The write now ends
+  with the cancellation, and closing a TLS connection waits at most ten
+  seconds to send its goodbye.
+
+- A TLS connection closed while something its client had sent was still unread
+  was reset, and the client could lose the end of the last answer. What has
+  arrived is now read first, as it already was on a plain connection.
 
 ### Changed
 

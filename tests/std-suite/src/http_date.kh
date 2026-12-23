@@ -68,7 +68,7 @@ fn only_date(answer: String) -> String {
   }
 }
 
-const GET: String = "GET / HTTP/1.1\r\n\r\n";
+const GET: String = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
 /// Reads one request off `connection` and answers it with `response`,
 /// returning what went on the wire.

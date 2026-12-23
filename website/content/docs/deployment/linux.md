@@ -107,6 +107,8 @@ Group=myservice
 Restart=on-failure
 # A clean stop after SIGTERM exits 130; without this, systemd records it as a failure.
 SuccessExitStatus=130
+# Longer than the router's eight seconds for requests in flight, with room for finalizers.
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
@@ -168,12 +170,25 @@ file to rotate unless you make one.
 ## Shutdown
 
 **A `SIGTERM` from `systemctl stop` becomes a cancellation at the root of the
-program.** Nursery cancellation runs, `scoped` finalizers run, in-flight
-requests unwind, and the process exits 130. `systemd` counts only 0 and a
-death by `SIGTERM` as a clean stop unless told otherwise, which is what
-`SuccessExitStatus=130` in the unit above does. `TimeoutStopSec` stays the deadline: the runtime has no grace
-period of its own, so the number in your unit file is the only one. A second
-`SIGTERM` — or `TimeoutStopSec` expiring into `SIGKILL` — ends it at once.
+program.** Nursery cancellation runs, `scoped` finalizers run, and the process
+exits 130. `systemd` counts only 0 and a death by `SIGTERM` as a clean stop
+unless told otherwise, which is what `SuccessExitStatus=130` in the unit above
+does.
+
+**An HTTP server finishes its requests first.** It stops accepting, closes the
+connections with no request on them, and gives the requests it has begun up to
+eight seconds, or what `Router::stopping_within` says; the cancellation follows
+the last answer. [Stopping a
+service](/docs/cookbook/http-service/#stopping-a-service) has the order.
+
+**`TimeoutStopSec` has to be longer than that limit**, with time to spare for
+the finalizers: when it runs out, `systemd` sends `SIGKILL` and nothing more
+runs. Its usual default, 90 seconds, is long enough for the router's. Nothing
+in the runtime limits how long finalizers take, so for those the number in the
+unit file is the only one.
+
+A second `SIGTERM` during the wait for requests cancels the program at once.
+One sent when it is already canceled ends the process where it is.
 
 One shape still ends the process without a clean stop, and a service that must
 survive it should be written so that being killed at an arbitrary instant

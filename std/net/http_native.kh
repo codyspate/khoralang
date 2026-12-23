@@ -1,6 +1,6 @@
 module std::net::http;
 
-import std::core::{Array, Channel, ChildFailed, Eq, List, Map, Nursery, Option, Raised, Region, Result, Scope, SharedFn, Show, Split, acquire, attempt, bounded_nursery, contain_with, scoped};
+import std::core::{Array, Channel, ChildFailed, Eq, List, Map, Nursery, Option, Ptr, Raised, Region, Result, Scope, SharedFn, Show, Split, acquire, attempt, bounded_nursery, contain_with, scoped};
 import std::permissions::{may_dial};
 import std::permissions::grants::{network};
 import std::net::socket::{SocketError, accept_on, connect_by, invalid_handle, listen_on, local_port, receive, set_deadline, set_receive_timeout, shut, start, timed_out, transmit};
@@ -211,6 +211,20 @@ pub type Header = {
 /// `json` and `text` build the two common ones. `with_header` adds to either,
 /// and returns a new response rather than changing the one it was given.
 /// `streamed` builds one whose body is written while it is being produced.
+///
+/// **A response whose headers are not one line each is not sent.** Text from
+/// a request may end up in a header, a redirect's `Location` above all, and a
+/// line break in it would start another header, or the body: whoever wrote
+/// the text would be writing the response. So a carriage return, a line feed
+/// or a NUL in a header's value or in the content type, or a header name that
+/// is not a token (letters, digits and ``!#$%&'*+-.^_`|~``, at least one),
+/// turns the whole response into `500 Internal Server Error` with nothing of
+/// the original in it, and one line on standard error says which header and
+/// why. The connection goes on. Nothing is stripped, because a header missing
+/// a piece is a different header.
+///
+/// To refuse such text with a status of your own, check it before it goes
+/// in a header.
 pub type Response = {
   pub status: Int,
   pub body: String,
@@ -345,7 +359,9 @@ impl Response {
   /// **Stopping.** The producer stops at its next `write` when the client
   /// has gone (that write raises `StreamError::Closed`), and wherever it is
   /// waiting when the fiber serving the connection is canceled, which is
-  /// what stopping the server does. Either way what it registered with
+  /// what stopping the server does: at once when the program stops it, and
+  /// after the time [`Router::stopping_within`] gives when a signal does.
+  /// Either way what it registered with
   /// `Region::defer` or `acquire` runs. Nothing bounds how long it runs
   /// but those and a `timeout` it writes itself. A producer that raises
   /// `StreamError::Abandoned`, or traps in a router that contains traps,
@@ -381,6 +397,10 @@ impl Response {
   ///
   /// A new response rather than a mutated one: a half-built response cannot be
   /// shared and then changed underneath its other holder.
+  ///
+  /// **A line break or a NUL in `value`, or a `name` that is not a header
+  /// name, makes the response a 500 when it is sent**, for any header and for
+  /// a cookie or a redirect as much as another: see [`Response`].
   pub fn with_header(self, name: String, value: String) -> Response {
     {
       status: self.status,
@@ -394,7 +414,8 @@ impl Response {
   /// The response, as bytes on the wire.
   ///
   /// A streamed response is its head alone: its body exists only while a
-  /// connection is writing it.
+  /// connection is writing it. One with a header that cannot be sent is the
+  /// 500 a connection would send in its place: see [`Response`].
   pub fn rendered(self) -> String { Response::rendered_keeping(self, keep: false) }
 
   /// The same, saying whether the connection is staying open.
@@ -411,7 +432,8 @@ impl Response {
   /// answer begins without the connection closing to tell it. A streamed
   /// body's chunks say the same.
   pub fn rendered_keeping(self, keep: Bool) -> String {
-    Response::head_keeping(self, keep) + self.body
+    let sent = Response::sendable(self);
+    Response::head_dated(sent, keep, "") + sent.body
   }
 
   /// Everything up to the blank line, and nothing after it.
@@ -422,7 +444,26 @@ impl Response {
   /// the body first would compute it as zero. RFC 9110 is explicit that the
   /// two answers carry the same headers and differ only in the body.
   pub fn head_keeping(self, keep: Bool) -> String {
-    Response::head_dated(self, keep, "")
+    Response::head_dated(Response::sendable(self), keep, "")
+  }
+
+  /// This response, or the 500 sent in its place when a header of it is not
+  /// one line, having said why on standard error.
+  ///
+  /// **Every way to the wire goes through here first**, since the functions
+  /// that write a head below take the headers as they are. What it costs: a
+  /// look at each byte of the content type and of the caller's own headers.
+  fn sendable(self) -> Response {
+    let why =
+      if one_line(self.content_type) { unsendable(self.headers) }
+      else { Option::Some(broken_value("Content-Type")) };
+    match why {
+      Option::None => self,
+      Option::Some(why) => {
+        complain("khora: a response was not sent, and 500 was: ${why}");
+        Response::text(500, "Internal Server Error")
+      },
+    }
   }
 
   /// `head_keeping`, with a `Date` line when `date` is not empty. What a
@@ -667,6 +708,80 @@ impl Sse {
     "${head}${body}\n"
   }
 }
+
+/// Whether `text` can be a header's value: no carriage return, line feed or
+/// NUL in it.
+fn one_line(text: String) -> Bool {
+  let length = String::byte_length(text);
+  let mut i = 0;
+  while i < length && in_a_line(U8::to_int(String::byte(text, i))) { i = i + 1 };
+  i == length
+}
+
+fn in_a_line(c: Int) -> Bool { c > 13 || (c != 13 && c != 10 && c != 0) }
+
+/// Whether `text` can be a header's name: a token, which is one or more of
+/// the bytes [`in_a_name`] has.
+fn is_a_name(text: String) -> Bool {
+  let length = String::byte_length(text);
+  let mut i = 0;
+  while i < length && in_a_name(U8::to_int(String::byte(text, i))) { i = i + 1 };
+  length > 0 && i == length
+}
+
+/// Why the first of `headers` that cannot be sent cannot be, or `None` when
+/// all of them can. For a response and for a call: both write a header as its
+/// name, a colon and its value, so either could be made to write two.
+fn unsendable(headers: List<Header>) -> Option<String> {
+  let mut rest = headers;
+  let mut why = Option::None;
+  let mut walking = true;
+  while walking {
+    match rest {
+      List::Nil => walking = false,
+      List::Cons(h, more) => {
+        if !is_a_name(h.name) {
+          why = Option::Some("`${shown_name(h.name)}` is not a header name");
+          walking = false
+        } else if !one_line(h.value) {
+          why = Option::Some(broken_value(h.name));
+          walking = false
+        } else {
+          rest = more
+        }
+      },
+    }
+  };
+  why
+}
+
+/// The value is not in the message: it is what a stranger may have written,
+/// and it may be a secret.
+fn broken_value(name: String) -> String {
+  "the value of the header `${name}` has a line break or a NUL in it"
+}
+
+/// `name` with a `?` for each byte no header name has, so that a line break
+/// in it does not become one in the log it is reported in.
+fn shown_name(name: String) -> String {
+  let length = String::byte_length(name);
+  let out: Array<U8> = Array::new(length, 63);
+  let mut i = 0;
+  while i < length {
+    let byte = String::byte(name, i);
+    if in_a_name(U8::to_int(byte)) { Array::set(out, i, byte) } else {};
+    i = i + 1
+  };
+  String::from_bytes(out)
+}
+
+/// One line on standard error. `std::log::eprint`, declared again because
+/// this module is compiled where that one is not.
+fn complain(text: String) -> () {
+  String::with_data(text, fn (from, n) => khora_eprint(from, n))
+}
+
+extern fn khora_eprint(from: Ptr, len: Int) -> ();
 
 /// `text` without its carriage returns and line feeds.
 fn on_one_line(text: String) -> String {
@@ -1098,6 +1213,16 @@ pub fn default_body_deadline() -> Int { 60000 }
 /// takes, and is the one that wants a larger number.
 pub fn default_connections() -> Int { 256 }
 
+/// How long the requests a `Router` has begun may take to finish once the
+/// program is asked to stop, in milliseconds, when `Router::stopping_within`
+/// does not say: eight seconds.
+///
+/// Shorter than the ten seconds `docker stop` gives a container before it
+/// kills it, so that the finalizers after it have time to run: two seconds
+/// there, and more under Kubernetes, which gives thirty in all, and systemd,
+/// which gives ninety.
+pub fn default_stop_grace() -> Int { 8000 }
+
 /// Stops the program with a message naming `most`, a connection limit below
 /// 1, as a `bounded_nursery` limit below 1 does.
 extern fn khora_connection_limit_fail(most: Int) -> Never;
@@ -1230,6 +1355,8 @@ pub type RequestLength =
 /// - with `400`, a header line that is not a name, a colon and a value: a
 ///   space before the colon, a line folded under the one above it, no colon,
 ///   or a byte in the name that no header name has;
+/// - with `400`, an HTTP/1.1 request with no `Host`, and any request with
+///   more than one;
 /// - with `400`, a carriage return or a line feed without the other, or a
 ///   NUL, anywhere in the head. This is answered as soon as it arrives, so
 ///   lines ended with a bare `\n` are refused rather than waited on.
@@ -1315,6 +1442,7 @@ fn framing(bytes: Array<U8>, after: Int) -> RequestLength {
   let mut length = 0;
   let mut codings = 0;
   let mut chunked = false;
+  let mut hosts = 0;
   let mut why = "";
   while at < last {
     let colon = name_end(bytes, at);
@@ -1329,11 +1457,19 @@ fn framing(bytes: Array<U8>, after: Int) -> RequestLength {
       codings = codings + 1;
       let start = past_blanks(bytes, colon + 1, end);
       chunked = named(bytes, start, before_blanks(bytes, start, end), "chunked")
+    } else if named(bytes, at, colon, "host") {
+      hosts = hosts + 1
     };
     at = if String::byte_length(why) == 0 { end + 2 } else { last };
   }
   if String::byte_length(why) > 0 {
     RequestLength::Refused(400, why)
+  } else if hosts > 1 {
+    // Two readers that each believe a different one send one request to two
+    // sites.
+    RequestLength::Refused(400, "more than one Host")
+  } else if hosts == 0 && speaks_1_1(bytes, first) {
+    RequestLength::Refused(400, "no Host")
   } else if lengths > 1 {
     RequestLength::Refused(400, "more than one Content-Length")
   } else if codings == 0 {
@@ -1343,13 +1479,18 @@ fn framing(bytes: Array<U8>, after: Int) -> RequestLength {
     RequestLength::Counted(if length > room { 9223372036854775807 } else { after + length })
   } else if lengths > 0 {
     RequestLength::Refused(400, "both Transfer-Encoding and Content-Length")
-  } else if first < 9 || !named(bytes, first - 9, first, " http/1.1") {
+  } else if !speaks_1_1(bytes, first) {
     RequestLength::Refused(400, "Transfer-Encoding on a request that is not HTTP/1.1")
   } else if codings > 1 || !chunked {
     RequestLength::Refused(501, "a Transfer-Encoding other than chunked")
   } else {
     RequestLength::Chunked(after)
   }
+}
+
+/// Whether the request line `bytes[.. end]` ends in ` HTTP/1.1`.
+fn speaks_1_1(bytes: Array<U8>, end: Int) -> Bool {
+  end >= 9 && named(bytes, end - 9, end, " http/1.1")
 }
 
 /// Where the line holding `at` ends: the carriage return at or after it.
@@ -1534,6 +1675,9 @@ pub type Connection = {
   /// reference, not a copy, and nothing past the answer: the text is let go
   /// when the answer is sent, whatever it was.
   mut request: String,
+  /// The stopping server this connection belongs to, as `Router` numbers
+  /// them, or 0 when it belongs to none: see `Router::enrolled`.
+  server: Int,
 };
 
 /// Before any second a clock gives, so the first answer formats its date.
@@ -1635,6 +1779,38 @@ fn unclear_chunk() -> Cut { Cut::Unclear(400, "the chunked body is malformed") }
 
 fn smaller(a: Int, b: Int) -> Int { if a < b { a } else { b } }
 
+// What a router asks of the runtime so that a signal lets it finish: see
+// `Router::enrolled`. Not a signal API and not offered as one: what they say
+// is that a server is there, which connections are its own, and when one of
+// its waits is not worth ending late for.
+extern fn khora_server_open(listener: Int, grace: Int) -> Int;
+extern fn khora_server_fiber(server: Int) -> ();
+extern fn khora_server_fiber_done(server: Int) -> ();
+extern fn khora_server_full_stop(server: Int) -> Int;
+extern fn khora_server_close(server: Int) -> ();
+extern fn khora_server_idle(on: Int) -> ();
+extern fn khora_server_stopping() -> Int;
+
+/// Marks what this fiber waits for next as only worth having while `server`
+/// goes on, or no longer so. Nothing for a connection of no server.
+///
+/// Calls no function value, so it cannot stop: it is used between taking a
+/// socket and registering its close.
+fn idling(server: Int, on: Bool) -> () {
+  if server > 0 { khora_server_idle(if on { 1 } else { 0 }) } else {}
+}
+
+/// The end of a server's accept loop, built here for the reason [`closing`]
+/// is.
+fn withdrawing(server: Int) -> () -> () {
+  fn () => if server > 0 { khora_server_close(server) } else {}
+}
+
+/// The end of one of its fibers.
+fn leaving(server: Int) -> () -> () {
+  fn () => if server > 0 { khora_server_fiber_done(server) } else {}
+}
+
 /// What reading a connection produced.
 pub type Incoming =
   /// A whole request, and whether the client asked to keep the connection open.
@@ -1682,7 +1858,19 @@ impl Connection {
     {
       transport: transport, buffer: buffer, scratch: Array::new(chunk(), 0), taken: 0, arrived: 0,
       head_within: default_head_deadline(), body_within: default_body_deadline(), by: -1, spare: 0, over: false,
-      clock: clock, second: smallest_second(), date: "", request: "",
+      clock: clock, second: smallest_second(), date: "", request: "", server: 0,
+    }
+  }
+
+  /// `holding`, for a connection of the server `server`: when that is asked
+  /// to stop, a wait here for a request that has not begun ends, and the
+  /// last answer says the connection is closing.
+  fn served(transport: Transport, most: Int, server: Int) -> Connection {
+    let plain = Connection::holding(transport, most);
+    {
+      transport: plain.transport, buffer: plain.buffer, scratch: plain.scratch, taken: 0, arrived: 0,
+      head_within: plain.head_within, body_within: plain.body_within, by: -1, spare: 0, over: false,
+      clock: plain.clock, second: plain.second, date: plain.date, request: plain.request, server: server,
     }
   }
 
@@ -1783,7 +1971,9 @@ impl Connection {
     } else {
       self.taken = 0;
       self.arrived = 0;
+      idling(self.server, on: true);
       let read = self.transport.receive(self.scratch);
+      idling(self.server, on: false);
       if read > 0 { self.arrived = read } else {};
       read > 0
     }
@@ -2089,6 +2279,12 @@ impl Connection {
   /// the arm never runs for a plain answer. The streamed half is a function
   /// of its own so that this one stays small.
   fn answer(self, response: Response, keep: Bool, headless: Bool, contained: Bool) -> Int {
+    let response = Response::sendable(response);
+    // **The last answer of a stopping server says so**, or the client sends
+    // its next request to a connection about to close. Not while another
+    // request has been read already: that one has begun, and is answered. The
+    // runtime counts what a TLS session has read and not handed over.
+    if self.server > 0 && self.taken >= self.arrived && khora_server_stopping() != 0 { self.over = true } else {};
     let keep = keep && !self.over;
     match response.stream {
       Option::None => {
@@ -2334,6 +2530,9 @@ pub unstable type Router<'er> = {
   /// The most connections `listen`, `listen_quietly` and `listen_tls` serve
   /// at once. `Router::serving_at_most` sets it; 256 unless it does.
   pub connections: Int,
+  /// Milliseconds the requests already begun may take to finish once the
+  /// program is asked to stop. `Router::stopping_within` sets it.
+  pub stop_within: Int,
 };
 
 /// `<address>:<port>` as a reader and a `listen` grant write it: an IPv6
@@ -2367,6 +2566,7 @@ impl Router {
       body_within: default_body_deadline(),
       contained: true,
       connections: default_connections(),
+      stop_within: default_stop_grace(),
     }
   }
 
@@ -2394,6 +2594,7 @@ impl Router {
       body_within: router.body_within,
       contained: router.contained,
       connections: router.connections,
+      stop_within: router.stop_within,
     }
   }
 
@@ -2427,6 +2628,7 @@ impl Router {
       body_within: body,
       contained: router.contained,
       connections: router.connections,
+      stop_within: router.stop_within,
     }
   }
 
@@ -2471,6 +2673,66 @@ impl Router {
       body_within: router.body_within,
       contained: router.contained,
       connections: most,
+      stop_within: router.stop_within,
+    }
+  }
+
+  /// The same router, giving the requests it has begun `millis` milliseconds
+  /// to finish when the program is asked to stop.
+  ///
+  /// ```khora
+  /// Router::new()
+  ///   |> Router::stopping_within(25000)
+  ///   |> Router::post("/reports", SharedFn::of(build_report))
+  /// ```
+  ///
+  /// Eight seconds when this is not called ([`default_stop_grace`]). On a
+  /// `SIGTERM` or a `SIGINT`, every router the program is running:
+  ///
+  /// 1. stops accepting. A connection the operating system had already
+  ///    accepted and was holding is served like the others; a later one is
+  ///    refused.
+  /// 2. closes the connections with no request on them. A request has begun
+  ///    when its first byte has been read.
+  /// 3. lets each request that has begun finish, and writes its whole answer
+  ///    with `Connection: close`.
+  ///
+  /// Then the program is canceled, as it is at once when it has no router:
+  /// finalizers run and it exits 130. That happens as soon as the last answer
+  /// is written, when the time runs out, or on a second signal, whichever is
+  /// first; a third ends the process where it is. Requests still unfinished
+  /// then are cut off with no answer.
+  ///
+  /// **Zero or less means no waiting**: the signal cancels the program, and
+  /// every request with it, at once.
+  ///
+  /// **The rest of the program is not told until then.** A fiber beside the
+  /// router runs on while requests finish, because one of them may be waiting
+  /// for it, a connection pool's for one.
+  ///
+  /// **A streamed response is a request like any other**, and its producer is
+  /// not told that the server is stopping. It ends whole if it finishes in
+  /// time, and is cut off without its last chunk if it does not, so an
+  /// HTTP/1.1 client can tell. Stopping producers first would cut short the
+  /// ones about to finish, an export or a model's answer, and nothing here
+  /// can tell those from a feed that never ends. What it costs: a server with
+  /// an endless stream open takes the whole of `millis` to stop.
+  ///
+  /// **Give whatever stops the program longer than this**, or it is killed
+  /// before its finalizers run. With more than one router, they all have the
+  /// longest time any of them asked for, and one that asked for none goes on
+  /// serving until the others are done. Only a signal does any of this: a
+  /// router stopped by the program itself, by `Fiber::cancel` or a `timeout`,
+  /// stops at once. Windows has no such signal.
+  pub fn stopping_within<'er>(router: Router<'er>, millis: Int) -> Router<'er> {
+    {
+      routes: router.routes,
+      limit: router.limit,
+      head_within: router.head_within,
+      body_within: router.body_within,
+      contained: router.contained,
+      connections: router.connections,
+      stop_within: millis,
     }
   }
 
@@ -2490,6 +2752,7 @@ impl Router {
       body_within: router.body_within,
       contained: false,
       connections: router.connections,
+      stop_within: router.stop_within,
     }
   }
 
@@ -2523,6 +2786,7 @@ impl Router {
       body_within: router.body_within,
       contained: router.contained,
       connections: router.connections,
+      stop_within: router.stop_within,
     }
   }
 
@@ -2710,6 +2974,10 @@ impl Router {
   }
 
   /// Serves until the process stops, on a fiber per connection.
+  ///
+  /// **A `SIGTERM` or a `SIGINT` lets the requests already begun finish**, for
+  /// up to eight seconds unless [`Router::stopping_within`] says otherwise, and
+  /// then cancels the program.
   ///
   /// **This writes one line to standard output** — `listening on
   /// <address>:<port>`, with the port the server got, so port `0` announces
@@ -2976,15 +3244,23 @@ impl Router {
     // As in `serve_forever`: `acceptors()` waiting, and room for every one
     // of them to say it has taken a connection.
     let taken: Channel<Int> = Channel::bounded(Router::acceptors());
+    let closes = Region::open();
+    let enrolled = Router::enrolled(router, server);
+    Region::defer(closes, withdrawing(enrolled));
     let mut started = 1;
     while started < Router::acceptors() {
-      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken));
+      Router::one_more(enrolled);
+      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled));
       started = started + 1
     };
-    loop {
-      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken));
+    let mut accepting = true;
+    while accepting {
+      Router::one_more(enrolled);
+      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled));
       let _ = Channel::receive(taken);
-    }
+      accepting = !Router::full_stop(enrolled)
+    };
+    Router::until_canceled(taken)
   }
 
   /// One connection over TLS, from the accept to the close, on the fiber
@@ -3001,8 +3277,12 @@ impl Router {
   /// `secured` answering and the second registration can. A failed
   /// handshake is the ordinary case on a public port -- a scanner, a
   /// browser sent to `http://` -- and ends this fiber quietly.
-  fn accepting_secured<'er>(router: Router<'er>, server: Int, settings: TlsServer, taken: Channel<Int>) -> () {
+  fn accepting_secured<'er>(
+    router: Router<'er>, server: Int, settings: TlsServer, taken: Channel<Int>, enrolled: Int,
+  ) -> () {
     let closes = Region::open();
+    Region::defer(closes, leaving(enrolled));
+    idling(enrolled, on: true);
     let connection = accept_on(server);
     let hand: Hand = { raw: true };
     Region::defer(closes, closing_raw(hand, connection));
@@ -3014,13 +3294,15 @@ impl Router {
       // at a time exactly as one can.
       set_receive_timeout(connection, 10000);
       set_deadline(connection, deadline_after(router.head_within));
+      // Still idling: a client that has sent nothing of a handshake has sent
+      // nothing of a request, and the first byte of one ends that.
       hand.raw = false;
       match secured(settings, connection) {
         Option::None => (),
         Option::Some(held) => {
           Region::defer(closes, closing_tls(held));
           tls_set_deadline(held, -1);
-          Router::answering(router, over_tls(held))
+          Router::answering(router, over_tls(held), enrolled)
         },
       }
     }
@@ -3046,7 +3328,11 @@ impl Router {
   /// }
   /// ```
   ///
-  /// It does not return. A connection is served on a fiber of its own.
+  /// It does not return. A connection is served on a fiber of its own. On a
+  /// `SIGTERM` or a `SIGINT` the requests already begun are finished first,
+  /// as [`Router::stopping_within`] says, and `server` stops listening while
+  /// they are; its number stays the caller's to close. Do not close it
+  /// before this has been left.
   ///
   /// **It accepts any number of connections over its life.** It is a loop
   /// rather than a call to itself, because Khora does not promise tail calls:
@@ -3074,14 +3360,56 @@ impl Router {
     // fail: one that did would never be replaced, and the server would run
     // one acceptor short for the rest of its life.
     let taken: Channel<Int> = Channel::bounded(Router::acceptors());
+    let closes = Region::open();
+    let enrolled = Router::enrolled(router, server);
+    Region::defer(closes, withdrawing(enrolled));
     let mut started = 1;
     while started < Router::acceptors() {
-      nursery.spawn(fn () => Router::accepting(router, server, taken));
+      Router::one_more(enrolled);
+      nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled));
       started = started + 1
     };
-    loop {
-      Router::serve_once(router, server, taken)!
-    }
+    let mut accepting = true;
+    while accepting {
+      accepting = Router::serve_once(router, server, taken, enrolled)!
+    };
+    Router::until_canceled(taken)
+  }
+
+  /// Tells the runtime that `server` has requests to finish when the program
+  /// is asked to stop, and answers the number it goes by, or 0 when
+  /// `stopping_within` asked for no time.
+  ///
+  /// **What this prevents: a signal cutting off every request in a
+  /// handler.** A signal cancels the program, and nothing that has been
+  /// canceled can finish. With a server registered the runtime waits first:
+  /// it closes the listener, ends the waits marked with `idling`, and counts
+  /// the fibers `one_more` and `leaving` say are still at work. Registered by
+  /// the accept loop, so every way of running a router gets it, and
+  /// withdrawn by a region, so a server the program stops itself is not
+  /// waited for.
+  fn enrolled<'er>(router: Router<'er>, server: Int) -> Int {
+    khora_server_open(server, router.stop_within)
+  }
+
+  /// Counts a fiber about to be started.
+  fn one_more(enrolled: Int) -> () {
+    if enrolled > 0 { khora_server_fiber(enrolled) } else {}
+  }
+
+  /// Whether the server has been asked to stop and has taken every
+  /// connection it is going to.
+  fn full_stop(enrolled: Int) -> Bool {
+    enrolled > 0 && khora_server_full_stop(enrolled) != 0
+  }
+
+  /// Waits for the cancellation that follows the last answer.
+  ///
+  /// Returning instead would let `main` carry on past a call that promises
+  /// not to return. The acceptors that found nothing say so on `taken`, a
+  /// few at the most, and then nobody does.
+  fn until_canceled(taken: Channel<Int>) -> () {
+    loop { let _ = Channel::receive(taken); }
   }
 
   /// Starts one acceptor, and waits for an acceptor to take a connection.
@@ -3113,14 +3441,19 @@ impl Router {
   /// it has — so the ceiling is the runtime's to raise and not this module's.
   /// Until it does, the honest position is a bounded number of connections
   /// rather than an event loop that happens not to be written yet.
-  fn serve_once<'er>(router: Router<'er>, server: Int, taken: Channel<Int>) -> ()
+  ///
+  /// Answers whether to go on: false once the server has been asked to stop
+  /// and has taken every connection it is going to.
+  fn serve_once<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> Bool
     with { nursery: Nursery }
     raises 'er + HttpError
   {
-    nursery.spawn(fn () => Router::accepting(router, server, taken));
+    Router::one_more(enrolled);
+    nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled));
     // An acceptor stopped before it took a connection says nothing, and the
     // cancel that stopped it is the one this receive gives up on.
     let _ = Channel::receive(taken);
+    !Router::full_stop(enrolled)
   }
 
   /// How many fibers wait in `accept` at once, in `serve_forever` and
@@ -3168,8 +3501,12 @@ impl Router {
   /// What it costs: the accept moves from the loop to the child, and the
   /// child says on `taken` that it has taken a connection, which is a
   /// channel hand-off per connection.
-  fn accepting<'er>(router: Router<'er>, server: Int, taken: Channel<Int>) -> () {
+  fn accepting<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> () {
     let closes = Region::open();
+    // Registered first and so run last, once the connection is closed: the
+    // program may end the moment the last of these has run.
+    Region::defer(closes, leaving(enrolled));
+    idling(enrolled, on: true);
     let connection = accept_on(server);
     let hand: Hand = { raw: true };
     Region::defer(closes, closing_raw(hand, connection));
@@ -3177,7 +3514,7 @@ impl Router {
     if connection == invalid_handle() {
     } else {
       set_receive_timeout(connection, 10000);
-      Router::answering(router, over_socket(connection))
+      Router::answering(router, over_socket(connection), enrolled)
     }
   }
 
@@ -3199,14 +3536,14 @@ impl Router {
   /// connection can be canceled -- by its nursery ending, or by the server
   /// shutting down -- and cancellation unwinds without running the line below
   /// the block. The region runs on every exit.
-  fn answering<'er>(router: Router<'er>, transport: Transport) -> () {
+  fn answering<'er>(router: Router<'er>, transport: Transport, enrolled: Int) -> () {
     // The ten-second limit on each read was set by the caller before anything
     // wrapped the socket, and is what lets go of a client that opens a
     // connection, or keeps one, and says nothing: long enough that no real
     // client notices and short enough that a half-open connection is not a
     // leak. A client that is saying something, slowly, renews it with every
     // byte, and is `head_within`'s and `body_within`'s to end.
-    Router::answer_on_holding(router, transport, router.limit) catch {
+    Router::answer_each(router, Connection::served(transport, router.limit, enrolled)) catch {
       _ => {
         let failed = Response::text(500, "handler failed");
         let now = with { clock: Clock::real() } { clock.unix_seconds() };
@@ -3245,8 +3582,15 @@ impl Router {
   pub fn answer_on_holding<'er>(router: Router<'er>, transport: Transport, most: Int) -> ()
     raises 'er
   {
-    let connection = Connection::holding(transport, most)
-      |> Connection::reading_within(router.head_within, router.body_within);
+    Router::answer_each(router, Connection::holding(transport, most))!
+  }
+
+  /// Answers every request on `connection`, held to the router's limits on
+  /// how long one may take to arrive.
+  fn answer_each<'er>(router: Router<'er>, connection: Connection) -> ()
+    raises 'er
+  {
+    let connection = Connection::reading_within(connection, router.head_within, router.body_within);
     let mut going = true;
     while going {
       match Connection::next(connection) {
@@ -3461,8 +3805,15 @@ pub type Answer = {
 /// matches one has any use for the cases of the other.
 derive(Eq)
 pub type CallError =
-  /// The URL could not be read.
+  /// The URL could not be read, or has a line break or a NUL in it.
   | BadUrl(String)
+  /// A header of the call is not one line, so nothing was dialed: a carriage
+  /// return, a line feed or a NUL in its value, or a name that is not a
+  /// header name. Says which header and which of the two; never the value.
+  ///
+  /// **What it prevents: a caller's text writing headers of its own**, or a
+  /// second request, into what this program sends another service.
+  | BadHeader(String)
   /// No connection: the name did not resolve, or nothing answered.
   | Unreachable(String)
   /// The TLS handshake did not complete.
@@ -3517,6 +3868,7 @@ impl Show for CallError {
   fn show(self) -> String {
     match self {
       CallError::BadUrl(url) => "CallError::BadUrl(${url})",
+      CallError::BadHeader(why) => "CallError::BadHeader(${why})",
       CallError::Unreachable(at) => "CallError::Unreachable(${at})",
       CallError::Insecure(why) => "CallError::Insecure(${why})",
       CallError::Closed(why) => "CallError::Closed(${why})",
@@ -3591,6 +3943,9 @@ impl Call {
   /// A new call rather than a changed one, like `Response::with_header` and
   /// for the same reason: a half-built request cannot be shared and then
   /// altered underneath whoever else is holding it.
+  ///
+  /// A line break or a NUL in `value`, or a `name` that is not a header name,
+  /// makes the call `CallError::BadHeader` when it is sent.
   pub fn with_header(self, name: String, value: String) -> Call {
     {
       method: self.method,
@@ -3746,6 +4101,14 @@ fn deadline_after(millis: Int) -> Int {
 /// kept**, which is why every request carries `Connection: close` — see the
 /// note on `render` for what that costs and what it buys.
 fn perform(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> {
+  match unsendable(call.headers) {
+    Option::Some(why) => Result::Err(CallError::BadHeader(why)),
+    Option::None => dialing(call, limit, millis),
+  }
+}
+
+/// `perform`, for a call whose headers can be sent.
+fn dialing(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> {
   // From the moment the call is made, so the budget is what the caller sees.
   let deadline = deadline_after(millis);
   // The limit a `TimedOut` names: the deadline, or with none, the limit on
@@ -4320,9 +4683,14 @@ fn dechunked(body: String) -> String {
 /// URL are deprecated and accepting them would mean deciding how to encode
 /// them; and no normalization of the path, because a server may have signed
 /// exactly the bytes it was given.
+///
+/// **A URL with a line break or a NUL in it is `None`**, because the path goes
+/// on the request line and the host in a header as they are: a break in
+/// either would let whoever wrote the URL write the rest of the request.
 pub fn parse_url(text: String) -> Option<Url> {
   match String::split_once(text, "://") {
     Option::None => Option::None,
+    Option::Some(_) if !one_line(text) => Option::None,
     Option::Some(split) => {
       let scheme = lowered(split.head);
       if scheme == "http" || scheme == "https" {

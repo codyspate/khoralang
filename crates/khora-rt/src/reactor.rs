@@ -377,6 +377,12 @@ impl Reactor {
         }
     }
 
+    /// Every fiber waiting on a socket.
+    #[cfg(unix)]
+    pub(crate) fn waiting(&self) -> Vec<usize> {
+        self.watching.lock().expect("the reactor").by_fiber.keys().copied().collect()
+    }
+
     /// Re-describes `socket` to the kernel from what the list still holds.
     ///
     /// Nothing on a platform with no scalable backend, where the whole set is
@@ -738,7 +744,9 @@ fn block_until_watched(watch: &[Watch], deadline: Option<std::time::Instant>) ->
         //
         // The same call `crate::channel` makes for a parked receive, for the
         // same reason and deliberately the same predicate.
-        if crate::current::current(|fiber| fiber.gives_up_waiting()) {
+        // And a wait nobody needs once the program is stopping, which costs
+        // this backend up to one slice to notice.
+        if crate::current::current(|fiber| fiber.gives_up_waiting()) || crate::stopping::idle_is_over() {
             return false;
         }
         // A long wait rather than an indefinite one, so a socket closed from

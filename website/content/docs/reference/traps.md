@@ -270,7 +270,10 @@ and a supervisor that cares should read the wait status rather than the shell.
 **A signaled Khora program produces both, in order**: the first `SIGTERM` or
 `SIGINT` becomes a cancellation and the program *exits* 130, and a second one
 restores the default disposition and re-raises, so what a supervisor then sees
-is a genuine `WIFSIGNALED` — not an `exit` imitating one.
+is a genuine `WIFSIGNALED` — not an `exit` imitating one. A program serving
+HTTP [finishes its requests](/docs/cookbook/http-service/#stopping-a-service)
+between the first signal and the cancellation; there the second signal ends
+that wait, and the third is the one that kills.
 On Windows there are no signals in this sense at all: the numbers above are
 Khora's own, chosen to match what a Unix shell would have said.
 

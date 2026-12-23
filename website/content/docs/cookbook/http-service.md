@@ -307,15 +307,54 @@ limitations](/docs/limitations/#http-surface) lists what that covers.
 
 ## Stopping a service
 
-`Router::listen` serves until the process stops. **A `SIGTERM` or `SIGINT`
-stops it** — the signal becomes a cancellation at the root, a parked `accept`
-observes it in about ten milliseconds, and `scoped` finalizers run on the way
-out. For an ordinary deploy that is the whole answer and this section is
-optional reading. It needs nothing of `main`: a cancellation stops any
-function, whatever its `raises` row.
+`Router::listen` serves until the process stops. **On a `SIGTERM` or `SIGINT`
+the router finishes the requests it has begun, and then the program stops.** In
+order:
 
-A `/shutdown` route exists for the case the signal does not cover: a service
-that stops *itself* on a request. It runs `listen` on a fiber and lets go of
+1. It stops accepting. Connections the operating system had already accepted
+   are served; later ones are refused.
+2. Connections with no request on them are closed. A request has begun once
+   its first byte has been read.
+3. Each request that has begun is answered in full, with `Connection: close`.
+4. The program is canceled: `scoped` finalizers run and it exits 130.
+
+For an ordinary deploy that is the whole answer. It needs nothing of `main`,
+and it is the same for `listen_tls`, `serve_forever` and `serve_secured`.
+
+**Step 3 is given eight seconds**, and ends sooner if the last answer does.
+Requests still unfinished then are cut off with no answer. A second signal ends
+the wait at once. `Router::stopping_within` sets another limit, in
+milliseconds, and 0 means no waiting at all:
+
+```khora
+Router::new()
+  |> Router::post("/reports", SharedFn::of(build_report))
+  |> Router::stopping_within(25000)
+```
+
+Whatever stops the program has to wait longer than that, or it kills the
+process before the finalizers run. The default fits the ten seconds
+`docker stop` waits, and leaves two for the finalizers. If you raise one, raise
+the other: [containers](/docs/deployment/containers/) and
+[Linux](/docs/deployment/linux/#shutdown) have the settings.
+
+Two things to know about the wait:
+
+- **The rest of the program runs on during it.** A handler may be waiting for
+  a fiber beside the router, a connection pool's for one, so nothing outside
+  the router is canceled until the requests are done. A background worker hears
+  of the signal that much later.
+- **A streamed response counts as a request**, and its producer is not told.
+  A stream that finishes in time is whole. A feed that never ends uses up the
+  entire limit and is then cut off, without the last chunk, so the client can
+  tell. [When it stops](/docs/cookbook/streaming-responses/#when-it-stops) has
+  the detail.
+
+The rest of this section is for a service that stops *itself*. Only a signal
+gives requests time: canceling the listener's fiber, or a `timeout` around it,
+cuts them off at once.
+
+A `/shutdown` route is the usual form: a service that stops on a request. It runs `listen` on a fiber and lets go of
 that fiber when a route says to.
 
 **Cancel the listener, or detach it — both work.** A canceled listener

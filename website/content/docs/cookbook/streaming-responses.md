@@ -115,9 +115,19 @@ fn quiet_feed(events: BodyWriter) -> () raises StreamError {
 }
 ```
 
-**The server stops.** A `SIGTERM`, or a `timeout` around `listen`, cancels the
-connection's fiber, and the producer stops wherever it is waiting — in a
-`sleep`, in a write to a client that is not reading.
+**The server stops.** On a `SIGTERM` or `SIGINT` a producer runs on, like any
+request that has begun, for as long as `Router::stopping_within` allows: eight
+seconds unless it says otherwise. It is not told. A producer that finishes in
+that time sends a whole response, which is why an export or a model's answer
+survives a deploy. One still running then is canceled and stops wherever it is
+waiting — in a `sleep`, in a write to a client that is not reading — and the
+body ends without its last chunk, so an HTTP/1.1 client knows it was cut off.
+
+An endless feed therefore makes every stop take the whole of that time. If a
+service has only such feeds, give it a short one.
+
+A `timeout` around `listen`, or canceling the fiber it runs on, cancels the
+producer at once.
 
 Either way, what the producer registered with `Region::defer` or `acquire`
 runs on the way out, so a producer holding a database lease or a file gives it

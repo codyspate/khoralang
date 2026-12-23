@@ -176,6 +176,15 @@ pub(crate) struct Fiber {
     /// while a send wakes one. Tests only.
     #[cfg(test)]
     pub(crate) stop_wakes: Mutex<Vec<crate::channel::Wake>>,
+    /// Whether what this fiber waits for next is worth nothing once the
+    /// program has been asked to stop: a connection to accept, or a request
+    /// that has not begun. [`crate::stopping`]. Set by the running fiber
+    /// alone, and read by the signal's thread to find the waits to end.
+    idle: std::sync::atomic::AtomicBool,
+    /// Whether the TLS session this fiber serves holds bytes its client sent
+    /// that nobody has read out of it yet. [`crate::tls`] sets it after each
+    /// read, on the running fiber, which alone reads it.
+    holding: std::sync::atomic::AtomicBool,
     /// The span this fiber is inside, for `std::trace`. [`crate::span`].
     ///
     /// Here rather than in thread-local storage for the reason at the top of
@@ -309,6 +318,8 @@ impl Fiber {
             parked_on: Mutex::new(None),
             #[cfg(test)]
             stop_wakes: Mutex::new(Vec::new()),
+            idle: std::sync::atomic::AtomicBool::new(false),
+            holding: std::sync::atomic::AtomicBool::new(false),
             span: Mutex::new(SpanContext::default()),
             test: None,
         }
@@ -376,6 +387,8 @@ impl Fiber {
             parked_on: Mutex::new(None),
             #[cfg(test)]
             stop_wakes: Mutex::new(Vec::new()),
+            idle: std::sync::atomic::AtomicBool::new(false),
+            holding: std::sync::atomic::AtomicBool::new(false),
             span: Mutex::new(inherited),
             test,
         })
@@ -400,6 +413,28 @@ impl Fiber {
         if let Ok(mut held) = self.span.lock() {
             *held = context;
         }
+    }
+
+    /// Whether this fiber's next wait is only for a server that goes on. See
+    /// the field.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::Relaxed)
+    }
+
+    /// Relaxed, though another thread reads it: the reactor's lock, which
+    /// both take between this and the read, is what orders them
+    /// ([`crate::scheduler::wait_until_ready_by`]).
+    pub(crate) fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Relaxed);
+    }
+
+    /// See the field.
+    pub(crate) fn is_holding(&self) -> bool {
+        self.holding.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_holding(&self, holding: bool) {
+        self.holding.store(holding, Ordering::Relaxed);
     }
 
     pub(crate) fn id(&self) -> usize {

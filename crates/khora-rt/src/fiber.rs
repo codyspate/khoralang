@@ -1366,6 +1366,24 @@ pub(crate) fn rouse(fiber: &crate::current::Fiber) {
     }
 }
 
+/// Ends the waits a stopping server has no use for, all but the waking:
+/// [`Scheduler::take_idle_waits`], on the pool if there is one. A fiber
+/// that is a thread looks for itself between slices of its wait.
+#[cfg(unix)]
+pub(crate) fn take_idle_waits() -> Vec<usize> {
+    FIBERS.get().map(Scheduler::take_idle_waits).unwrap_or_default()
+}
+
+/// Wakes each of `fibers`, which are the pool's.
+#[cfg(unix)]
+pub(crate) fn wake_each(fibers: &[usize]) {
+    if let Some(pool) = FIBERS.get() {
+        for fiber in fibers {
+            pool.wake_fiber(*fiber);
+        }
+    }
+}
+
 /// Every pending deadline in the process -- `cancel_within`'s and
 /// `timeout`'s -- and the one thread that keeps them.
 ///

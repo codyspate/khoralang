@@ -34,16 +34,20 @@
 //! promise has to be written with rather than rounded off: your finalizers run
 //! *if the path from `main` down to your work carries a `raises` row*.
 //!
-//! **The grace period is your orchestrator's.** `systemd` has
+//! **The time to unwind in is your orchestrator's.** `systemd` has
 //! `TimeoutStopSec`, Kubernetes `terminationGracePeriodSeconds`, `docker stop`
-//! `--stop-timeout`, and all three end in `SIGKILL`. A second deadline inside
-//! the runtime would be a second number to keep in sync, and the one that
-//! actually fired would be the one nobody configured. There is a mechanical
-//! reason too: `khora_region_release` wraps its finalizers in
-//! [`crate::cancel::Shielded`], so a runtime deadline could not *interrupt* a
-//! slow rollback — it could only abort the process, which is what `SIGKILL`
-//! already is, arriving from something that knows the real number. What Khora
-//! contributes is that the time gets used.
+//! `--stop-timeout`, and all three end in `SIGKILL`. A deadline on the
+//! unwinding inside the runtime could not *interrupt* a slow rollback:
+//! `khora_region_release` wraps its finalizers in [`crate::cancel::Shielded`],
+//! so it could only abort the process, which is what `SIGKILL` already is,
+//! arriving from something that knows the real number.
+//!
+//! **An HTTP server's requests are the exception, and come before the
+//! unwinding**: [`crate::stopping`]. They do need a number here, because a
+//! client can hold a request open for as long as it likes, and the finalizers
+//! have to run before the `SIGKILL` rather than be what it lands on. So that
+//! number is eight seconds unless `Router::stopping_within` says otherwise, and
+//! the orchestrator's has to be larger.
 
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,7 +165,9 @@ pub(crate) fn install() {
 ///
 /// The first one asks and the second one insists, which is the distinction an
 /// operator is entitled to: having asked once and waited, sending another is
-/// how they say the deadline is theirs.
+/// how they say the deadline is theirs. While a server is finishing its
+/// requests there is one more step: the second ends the wait and starts the
+/// unwinding, and the third insists.
 ///
 /// **A first signal that nobody can hear is the second signal.** When the root
 /// reaches no cancellation point the cancellation below would travel nowhere,
@@ -173,7 +179,6 @@ pub(crate) fn install() {
 /// answering `kill`.
 #[cfg(unix)]
 fn watch(set: libc::sigset_t, id: usize) {
-    let mut seen = 0_u32;
     loop {
         let mut signo: i32 = 0;
         // SAFETY: a filled set this frame owns and a writable `int`.
@@ -203,22 +208,48 @@ fn watch(set: libc::sigset_t, id: usize) {
             );
             return;
         }
-        seen += 1;
-        if seen == 1 && ROOT_CAN_RAISE.load(Ordering::SeqCst) {
-            // Exactly what canceling a nursery does, and in that order: the
-            // children first, so a parent blocked joining one is not left
-            // waiting on a child nobody told to stop; then the flag and the
-            // wake; then the pool, for a fiber asleep on a deadline or a
-            // socket that the flag alone would not reach.
-            crate::nursery::cancel_open_crews(id, crate::current::Stop::Cancel);
-            if let Some(main) = MAIN.get() {
-                main.cancel();
+        match crate::stopping::signaled() {
+            crate::stopping::Signaled::Unwind => unwind(signo, id),
+            crate::stopping::Signaled::Die => die_the_way_the_platform_says(signo),
+            crate::stopping::Signaled::Finish(until) => {
+                // On a thread of its own, so that this one is back in
+                // `sigwait` for the signal that cuts the wait short.
+                let waiting = move || {
+                    if crate::stopping::wait_for_servers(until) {
+                        unwind(signo, id);
+                    }
+                };
+                let named = std::thread::Builder::new().name("khora-stopping".to_string());
+                if crate::stack::spawn_thread(named, waiting).is_err() {
+                    // Nothing can wait, so nothing is waited for: a deadline
+                    // that has passed is how that is said.
+                    if crate::stopping::wait_for_servers(Some(std::time::Instant::now())) {
+                        unwind(signo, id);
+                    }
+                }
             }
-            crate::fiber::cancel_by_id(id);
-        } else {
-            die_the_way_the_platform_says(signo);
         }
     }
+}
+
+/// Cancels the program's own computation, or ends the process as `signo`
+/// would have when the entry point reaches no cancellation point.
+///
+/// Exactly what canceling a nursery does, and in that order: the children
+/// first, so a parent blocked joining one is not left waiting on a child
+/// nobody told to stop; then the flag and the wake; then the pool, for a
+/// fiber asleep on a deadline or a socket that the flag alone would not
+/// reach.
+#[cfg(unix)]
+fn unwind(signo: i32, id: usize) {
+    if !ROOT_CAN_RAISE.load(Ordering::SeqCst) {
+        die_the_way_the_platform_says(signo);
+    }
+    crate::nursery::cancel_open_crews(id, crate::current::Stop::Cancel);
+    if let Some(main) = MAIN.get() {
+        main.cancel();
+    }
+    crate::fiber::cancel_by_id(id);
 }
 
 /// Restores the default disposition and re-raises, so the process dies the way

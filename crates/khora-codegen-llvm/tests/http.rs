@@ -401,13 +401,13 @@ fn the_server_reads_what_a_client_actually_sends() {
     assert!(body.contains("|h:x-note=kept|"), "`X-Note` round-trips: {body}");
 
     // --- `+` is a space too, and an absent parameter is absent
-    let answer = ask(b"GET /echo/sam?name=a+b HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /echo/sam?name=a+b HTTP/1.1\r\nHost: x\r\n\r\n");
     let body = body_of(&answer);
     assert!(body.contains("|q:name=a b|"), "`+` decoded: {body}");
     assert!(body.contains("|q:flag=<none>|"), "an absent parameter is absent: {body}");
 
     // --- a response may carry headers of its own
-    let answer = ask(b"GET /tagged HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /tagged HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(answer.contains("X-Trace: abc123\r\n"), "the handler's header: {answer}");
     assert_eq!(body_of(&answer), "tagged");
 
@@ -418,7 +418,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     // own reading of the time: a server on the same machine that says another
     // day is not using its clock.
     assert_date_is_now(&answer);
-    assert_date_is_now(&ask(b"GET /nowhere HTTP/1.1\r\n\r\n"));
+    assert_date_is_now(&ask(b"GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n"));
 
     // --- a body larger than one `recv`, which is 4096 bytes
     //
@@ -457,7 +457,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     // not written yet.
     let huge = "y".repeat(20000);
     let request = format!(
-        "POST /size HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
         huge.len(),
         huge
     );
@@ -483,14 +483,14 @@ fn the_server_reads_what_a_client_actually_sends() {
     // short, and answered about them. That was the short-read heuristic
     // showing through rather than a decision — a request claiming four
     // gigabytes is too large, and 413 is what that is called.
-    let answer = ask(b"POST /size HTTP/1.1\r\nContent-Length: 4000000000\r\n\r\nnine byte");
+    let answer = ask(b"POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000000\r\n\r\nnine byte");
     assert!(
         answer.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
         "a promise past the buffer is refused, not waited for: {answer}"
     );
 
     // --- a route nobody mounted
-    let answer = ask(b"GET /nowhere HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(answer.starts_with("HTTP/1.1 404 Not Found\r\n"), "{answer}");
     assert!(body_of(&answer).contains("/nowhere"), "the message names the path: {answer}");
 
@@ -500,7 +500,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     // which was true of the code and wrong about HTTP. A route is a method and
     // a path together, and when the path is there and the method is not, the
     // honest answer says so and names what would have worked.
-    let answer = ask(b"POST /tagged HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    let answer = ask(b"POST /tagged HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
     assert!(
         answer.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
         "a route is a method and a path together: {answer}"
@@ -524,7 +524,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     // served one caller at a time and said so in a comment.
     let mut silent = connect().expect("could not reach the server");
 
-    let answer = ask(b"GET /tagged HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /tagged HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(
         body_of(&answer),
         "tagged",
@@ -532,7 +532,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     );
 
     // The parked fiber was waiting, not lost.
-    silent.write_all(b"GET /tagged HTTP/1.1\r\n\r\n").expect("the request, at last");
+    silent.write_all(b"GET /tagged HTTP/1.1\r\nHost: x\r\n\r\n").expect("the request, at last");
     silent.flush().expect("flush");
     let late = read_message(&mut silent);
     assert_eq!(body_of(&late), "tagged", "the connection that waited was answered too: {late}");
@@ -560,7 +560,7 @@ fn the_server_reads_what_a_client_actually_sends() {
     assert_eq!(body_of(&late), "9", "the whole body arrived: {late}");
 
     // --- and it is still serving after all of that
-    let answer = ask(b"GET /tagged HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /tagged HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(body_of(&answer), "tagged", "the server survived every one of those");
 
     // --- the deadline that makes reading-until-complete safe
@@ -590,7 +590,7 @@ fn the_server_reads_what_a_client_actually_sends() {
         "the deadline should have let it go: {waited:?}"
     );
 
-    let answer = ask(b"GET /tagged HTTP/1.1\r\n\r\n");
+    let answer = ask(b"GET /tagged HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(body_of(&answer), "tagged", "the server outlived the silent client");
 
     // --- the three verbs that had no way to be mounted

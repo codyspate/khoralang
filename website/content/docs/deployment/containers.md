@@ -239,13 +239,32 @@ health route is one route however the orchestrator asks for it.
 
 Shutdown works, with edges worth stating plainly. **The `SIGTERM` a runtime
 sends before its grace period becomes a cancellation at the root of the
-program**: nursery cancellation runs, `scoped` finalizers run, in-flight
-requests unwind, and the process exits 130. The grace period stays the
-orchestrator's — `--stop-timeout`, or Kubernetes'
-`terminationGracePeriodSeconds` — because a second deadline inside the runtime
-would be the one number nobody configured. A second `SIGTERM` restores the
-default disposition and re-raises, so an operator who means it is not waiting
-on a slow finalizer.
+program**: nursery cancellation runs, `scoped` finalizers run, and the process
+exits 130. A second `SIGTERM` after that restores the default disposition and
+re-raises, so an operator who means it is not waiting on a slow finalizer.
+
+**An HTTP server finishes its requests before the cancellation.** It refuses
+new connections, closes the ones with no request on them, and gives the
+requests it has begun up to eight seconds, or what `Router::stopping_within`
+says. A second `SIGTERM` ends that wait. [Stopping a
+service](/docs/cookbook/http-service/#stopping-a-service) has the order.
+
+**The runtime's grace period has to be longer than the router's**, with room
+for the finalizers, or `SIGKILL` arrives first:
+
+| | waits before `SIGKILL` | left for finalizers after the router's eight | to raise it |
+| --- | --- | --- | --- |
+| `docker stop` | 10 s | 2 s | `docker run --stop-timeout 30`, or `docker stop -t 30` |
+| Compose | 10 s | 2 s | `stop_grace_period: 30s` |
+| Kubernetes | 30 s | 22 s | `terminationGracePeriodSeconds` |
+
+So the defaults work together. Raise the runtime's number when your finalizers
+need longer than what is left, or when you raise `stopping_within`.
+
+Kubernetes takes a pod out of its Services at about the time it sends the
+`SIGTERM`, not before it, so for a moment new connections may still be sent to
+a server that refuses them. A `preStop` hook that sleeps a few seconds closes
+that gap; its time counts against `terminationGracePeriodSeconds`.
 
 One shape is **not** covered, and a drain at the layer above is still the
 answer for it: a `main` that reaches no cancellation point at all -- no

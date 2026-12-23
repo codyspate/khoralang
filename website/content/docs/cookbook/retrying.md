@@ -37,6 +37,7 @@ fn worth_retrying(failure: Raised<CallError>) -> Bool {
   match Raised::only(failure) {
     CallError::Denied(_host) => false,
     CallError::BadUrl(_url) => false,
+    CallError::BadHeader(_why) => false,
     CallError::Unreachable(_at) => true,
     CallError::Insecure(_why) => false,
     CallError::Closed(_why) => true,

@@ -441,12 +441,19 @@ cancellation it already knows how to observe, so nursery cancellation runs,
 scoped finalizers run, a `std::db` transaction sends its `ROLLBACK`, and the
 process exits **130**. `Ctrl-C` is `SIGINT` and behaves the same way.
 
+**A program serving HTTP finishes its requests first.** A `Router` stops
+accepting and has up to eight seconds, or what `Router::stopping_within` says, to
+answer the requests it has begun; the cancellation comes after the last answer.
+A second signal during that wait brings the cancellation at once, and the
+paragraph below is then about the third. [Stopping a
+service](/docs/cookbook/http-service/#stopping-a-service) has the order.
+
 **The second signal is forceful.** The runtime restores the default
 disposition and re-raises, so the process dies the way the platform says —
 a real `WIFSIGNALED`, not an `exit(143)` that prints the same number. The
-operator holds the deadline: there is no grace period in the language, because
-a runtime timer that disagreed with `TimeoutStopSec` or
-`terminationGracePeriodSeconds` would be the one number nobody configured.
+operator holds the deadline for the unwinding: nothing in the runtime limits
+how long finalizers take, so `TimeoutStopSec` or
+`terminationGracePeriodSeconds` is what does.
 
 Measured, on a program with a scoped finalizer in a fallible loop:
 

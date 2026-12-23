@@ -849,6 +849,21 @@ impl Scheduler {
         wake(&self.shared, fiber, state.wait());
     }
 
+    /// Takes off the reactor every wait that is only for a server that goes
+    /// on, and answers whose they were, for the caller to wake:
+    /// [`crate::stopping`]. The caller has already said the program is
+    /// stopping, so a fiber this misses sees that for itself
+    /// ([`wait_until_ready_by`]).
+    #[cfg(unix)]
+    pub(crate) fn take_idle_waits(&self) -> Vec<usize> {
+        let mut waiting = self.shared.reactor.waiting();
+        waiting.retain(|fiber| state_of(&self.shared, *fiber).is_some_and(|state| state.is_idle()));
+        for fiber in &waiting {
+            self.shared.reactor.forget(*fiber);
+        }
+        waiting
+    }
+
     /// How many sockets fibers are waiting on.
     pub(crate) fn watching(&self) -> usize {
         self.shared.reactor.len()
@@ -1312,6 +1327,14 @@ pub(crate) fn wait_until_ready_by(
     // insertion for every read that would block — one apiece, measured. The
     // reactor already holds this wait; it can hold when to give up on it.
     shared.reactor.register(Watch { socket, interest, fiber, deadline });
+    // **After registering, so that a signal cannot fall between.** The
+    // signal's thread says the program is stopping and then looks through
+    // the reactor for waits to end. Either it finds this one, or this one
+    // took the reactor's lock later and reads what it said.
+    if crate::stopping::idle_is_over() {
+        shared.reactor.forget(fiber);
+        return Waited::Ready;
+    }
     let parked = park_current_for(Why::Socket, 0);
     // Woken by something else — a cancellation, or another registration — so
     // this one must come off, or a later readiness wakes a fiber that has

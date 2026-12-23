@@ -54,6 +54,7 @@ import std::net::http::{{Answer, Call, CallError, HttpClient, Method, Url, parse
 fn said(why: CallError) -> String {{
   match why {{
     CallError::BadUrl(m) => "bad url: " + m,
+    CallError::BadHeader(m) => "bad header: " + m,
     CallError::Unreachable(m) => "unreachable: " + m,
     CallError::Insecure(m) => "insecure: " + m,
     CallError::Closed(m) => "closed: " + m,

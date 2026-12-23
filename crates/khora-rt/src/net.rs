@@ -122,7 +122,8 @@ fn would_block() -> bool {
 enum Woke {
     /// Worth trying the operation again.
     Ready,
-    /// The calling fiber was asked to stop.
+    /// The calling fiber was asked to stop, or was waiting for something a
+    /// stopping server has no use for ([`crate::stopping::idle_is_over`]).
     Stopped,
     /// The deadline passed with nothing to report.
     TimedOut,
@@ -138,7 +139,7 @@ enum Woke {
 /// have become ready in the same instant. A caller that reports a deadline
 /// tries the operation once more first, so that an answer that is there wins.
 fn wait(socket: Socket, interest: Interest, deadline: Option<std::time::Instant>) -> Woke {
-    let stopped = || crate::current::current(|f| f.gives_up_waiting());
+    let stopped = || crate::current::current(|f| f.gives_up_waiting()) || crate::stopping::idle_is_over();
     match crate::scheduler::wait_until_ready_by(socket, interest, deadline) {
         // **A wake is not readiness when it came from a cancellation.**
         // `cancel_fiber` flags and then wakes, which is how a parked fiber gets
@@ -778,15 +779,15 @@ fn winsock_started() -> bool {
 }
 
 #[cfg(not(windows))]
-fn raw_close(socket: Socket) {
-    // SAFETY: `socket` was opened by `raw_socket` and nothing else holds it.
+pub(crate) fn raw_close(socket: Socket) {
+    // SAFETY: the caller owns `socket` and nothing else holds it.
     unsafe { libc::close(socket) };
 }
 
 #[cfg(windows)]
-fn raw_close(socket: Socket) {
+pub(crate) fn raw_close(socket: Socket) {
     use windows_sys::Win32::Networking::WinSock::closesocket;
-    // SAFETY: `socket` was opened by `raw_socket` and nothing else holds it.
+    // SAFETY: the caller owns `socket` and nothing else holds it.
     unsafe { closesocket(socket) };
 }
 
@@ -1266,7 +1267,7 @@ pub unsafe extern "C" fn khora_net_recv(socket: Socket, into: *mut u8, length: i
         // SAFETY: the caller guarantees `length` writable bytes at `into`.
         let read = unsafe { raw_recv(socket, into, length) };
         if read >= 0 || !would_block() {
-            return read;
+            return begun(read);
         }
         let woke = wait(socket, Interest::Readable, deadline);
         if woke == Woke::Ready {
@@ -1277,7 +1278,7 @@ pub unsafe extern "C" fn khora_net_recv(socket: Socket, into: *mut u8, length: i
         // SAFETY: as above.
         let read = unsafe { raw_recv(socket, into, length) };
         if read >= 0 || !would_block() {
-            return read;
+            return begun(read);
         }
         if woke == Woke::TimedOut {
             note_if_expired(socket);
@@ -1297,6 +1298,20 @@ pub unsafe extern "C" fn khora_net_recv(socket: Socket, into: *mut u8, length: i
         // problem.
         return -1;
     }
+}
+
+/// `read`, having noted that a request has begun if it is any bytes.
+///
+/// **What this prevents: a request dropped because the handshake before it was
+/// not over.** A client sends its first request with the end of its handshake,
+/// and a program asked to stop just before that would otherwise still count
+/// the connection as one with nothing to say. What it costs is that a client
+/// which starts a handshake and stalls is waited for, as long as any request.
+fn begun(read: isize) -> isize {
+    if read > 0 {
+        crate::current::current(|fiber| fiber.set_idle(false));
+    }
+    read
 }
 
 /// `send`, until every byte has gone or the send has failed.
@@ -1374,9 +1389,18 @@ pub unsafe extern "C" fn khora_net_accept(
     length: *mut u8,
 ) -> isize {
     loop {
-        // SAFETY: the caller guarantees the pair are null or a valid buffer
-        // and its length.
-        let accepted = unsafe { raw_accept(socket, address, length) };
+        // **Once the program is stopping, the queue is somebody else's.** The
+        // connections that were waiting have been taken off the listener and
+        // the listener closed, so asking the system would answer an error.
+        // Only for a server that registered: see `crate::stopping`.
+        let stopping = crate::stopping::idle_is_over();
+        let accepted = if stopping {
+            crate::stopping::next_queued(socket)
+        } else {
+            // SAFETY: the caller guarantees the pair are null or a valid
+            // buffer and its length.
+            unsafe { raw_accept(socket, address, length) }
+        };
         if accepted >= 0 {
             ACCEPTED
                 .lock()
@@ -1385,7 +1409,14 @@ pub unsafe extern "C" fn khora_net_accept(
                 .insert(accepted as usize);
             return accepted;
         }
+        if stopping {
+            return -1;
+        }
         if !would_block() {
+            // The listener may have been closed under this call.
+            if crate::stopping::idle_is_over() {
+                continue;
+            }
             return accepted;
         }
         // No deadline on `accept`: a listener waiting for the next connection
@@ -1399,8 +1430,108 @@ pub unsafe extern "C" fn khora_net_accept(
         // here gives back; `std::net` reads the sign.
         match wait(socket, Interest::Readable, None) {
             Woke::Ready => {}
+            // A canceled fiber takes nothing; one that is only stopping may
+            // still have a connection that was waiting.
+            Woke::Stopped if !crate::current::current(|f| f.gives_up_waiting()) => {}
             Woke::Stopped | Woke::TimedOut => return -1,
         }
+    }
+}
+
+/// Says nothing more will be sent on `socket`, and drops what has already
+/// arrived without waiting for more: `std::net::socket::shut` up to its close.
+///
+/// At most what a few reads hold, so that a client still sending cannot keep
+/// its connection from closing.
+pub(crate) fn finish_sending(socket: Socket) {
+    #[cfg(not(windows))]
+    // SAFETY: two integers and no memory. A socket already disconnected
+    // answers an error, and there is nothing to do about it.
+    unsafe {
+        libc::shutdown(socket, libc::SHUT_WR)
+    };
+    #[cfg(windows)]
+    // SAFETY: as above.
+    unsafe {
+        windows_sys::Win32::Networking::WinSock::shutdown(
+            socket,
+            windows_sys::Win32::Networking::WinSock::SD_SEND,
+        )
+    };
+    let mut dropped = [0u8; 4096];
+    for _ in 0..8 {
+        // SAFETY: as many writable bytes as are asked for.
+        if unsafe { khora_net_recv_now(socket, dropped.as_mut_ptr(), dropped.len() as isize) } <= 0 {
+            break;
+        }
+    }
+}
+
+/// Every connection waiting at `listener`, which must be non-blocking.
+///
+/// **At most as many as the queue can hold**, so that clients arriving as
+/// fast as they are taken cannot keep a stopping server accepting. One that
+/// finds no descriptor left ends it as an empty queue does, and the rest are
+/// reset when the listener closes.
+#[cfg(unix)]
+pub(crate) fn take_queue(listener: Socket) -> Vec<Socket> {
+    take_each(|| {
+        // SAFETY: a null address and length, which `accept` takes to mean
+        // that nobody is asking who connected.
+        let accepted = unsafe { raw_accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if accepted < 0 {
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            Ok(accepted as Socket)
+        }
+    })
+}
+
+/// What `accept` hands over until it has nothing, for [`take_queue`].
+///
+/// **One client that has already gone does not end it.** macOS answers
+/// `ECONNABORTED` for a connection reset while it waited, and the ones behind
+/// it in the queue are still to be served.
+#[cfg(unix)]
+fn take_each(mut accept: impl FnMut() -> Result<Socket, i32>) -> Vec<Socket> {
+    /// `std::net::socket::listen_on`'s backlog, and the one more Linux allows.
+    const MOST: usize = 512;
+    let mut taken = Vec::new();
+    for _ in 0..MOST {
+        match accept() {
+            Ok(socket) => taken.push(socket),
+            Err(libc::ECONNABORTED | libc::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+    taken
+}
+
+/// Stops `listener` listening, and leaves its number open for its owner to
+/// close.
+///
+/// **A socket that listens to nothing is put in its place**, rather than the
+/// listener closed: the scope that bound it closes that number later, and by
+/// then it could be somebody else's connection. `dup2` closes the listener
+/// and fills the number in one step. Not `shutdown`, which stops the
+/// listening of every process that shares the socket: under a supervisor that
+/// binds the port and hands it to each instance in turn, that would refuse the
+/// next instance's clients.
+#[cfg(unix)]
+pub(crate) fn stop_listening(listener: Socket) {
+    // SAFETY: `socket` takes three integers and touches no memory.
+    let nothing = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    // SAFETY: two descriptors and no memory. `listener` is open: the server
+    // that registered it keeps it so until it has been forgotten, and the
+    // caller holds the lock that forgetting takes.
+    if nothing < 0 || unsafe { libc::dup2(nothing, listener) } < 0 {
+        // No descriptor to spare. Refusing a sibling's clients is the lesser
+        // harm beside taking connections nothing will answer.
+        // SAFETY: as above.
+        unsafe { libc::shutdown(listener, libc::SHUT_RDWR) };
+    }
+    if nothing >= 0 {
+        raw_close(nothing);
     }
 }
 
@@ -1502,6 +1633,15 @@ mod tests {
     use super::*;
     use crate::reactor::{a_connected_pair, socket_of};
     use std::io::Write;
+
+    /// A client that gave up while it waited is passed over, and the ones
+    /// behind it are taken; an empty queue ends it.
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_is_taken_past_a_client_that_has_gone() {
+        let mut answers = [Ok(3), Err(libc::ECONNABORTED), Err(libc::EINTR), Ok(4), Err(libc::EAGAIN), Ok(5)].into_iter();
+        assert_eq!(take_each(|| answers.next().expect("asked after the queue was empty")), [3, 4]);
+    }
 
     /// **A close of a socket that is not open is counted, and a good close
     /// is not.** The count is what makes a socket closed twice visible to a

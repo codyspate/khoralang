@@ -184,6 +184,10 @@ refused = [
     ('a bare LF in an extension', 400, post(TE) + b'5;a\nhello\r\n0\r\n\r\n' + ADMIN),
     ('a folded trailer', 400, post(TE) + b'0\r\nX: a\r\n b\r\n\r\n' + ADMIN),
     ('a trailer that is a request', 400, post(TE) + b'0\r\n' + ADMIN),
+    ('no Host', 400, b'GET /note HTTP/1.1\r\nAccept: */*\r\n\r\n' + ADMIN),
+    ('two Hosts', 400, post(b'Host: y', b'Content-Length: 0') + ADMIN),
+    ('two equal Hosts', 400, post(b'hOST: x', b'Content-Length: 0') + ADMIN),
+    ('two Hosts on HTTP/1.0', 400, post(b'Host: x', version=b'HTTP/1.0') + ADMIN),
 ]
 for name, status, raw in refused:
     s = connect()
@@ -199,7 +203,7 @@ for name, status, raw in refused:
 
 # A second request after each, so a length taken one byte wrong shows.
 def after(raw):
-    return raw + b'POST /note HTTP/1.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext'
+    return raw + b'POST /note HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext'
 read = [
     ('counted', b'pay ada 5', post(b'Content-Length: 9') + b'pay ada 5'),
     ('counted, with zeros and blanks', b'pay ada 5', post(b'Content-Length: \t 0009 \t') + b'pay ada 5'),
@@ -229,7 +233,7 @@ for name, body, raw in read:
 # dropping them starts that request somewhere inside itself.
 s = connect()
 first = post(b'Content-Length: 8000') + b'y' * 8000
-following = b''.join(b'POST /note HTTP/1.1\r\nX-Pad: %s\r\nContent-Length: 1\r\n\r\n%d' % (b'p' * 300, i) for i in range(9))
+following = b''.join(b'POST /note HTTP/1.1\r\nHost: x\r\nX-Pad: %s\r\nContent-Length: 1\r\n\r\n%d' % (b'p' * 300, i) for i in range(9))
 send(s, first[:7000])
 time.sleep(0.2)
 send(s, first[7000:] + following + after(b''))
@@ -250,7 +254,7 @@ if not secured:
     s.close()
 
 s = connect()
-send(s, b'GET /count HTTP/1.1\r\nConnection: close\r\n\r\n')
+send(s, b'GET /count HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
 got = rest(s)
 if not (got or b'').endswith(b'\r\n\r\n0'):
     wrong('/admin', f'ran: {(got or b"")[-6:]!r}')
@@ -287,7 +291,7 @@ def drip(name, opening, piece, least, most):
     s.close()
 
 drip('a slow request line', b'G', b'E', 0.5, 3)
-drip('slow headers', b'POST /note HTTP/1.1\r\nX-Note: ', b'a', 0.5, 3)
+drip('slow headers', b'POST /note HTTP/1.1\r\nHost: x\r\nX-Note: ', b'a', 0.5, 3)
 drip('a slow counted body', post(b'Content-Length: 5000'), b'a', 1.4, 4)
 drip('slow chunks', post(b'Transfer-Encoding: chunked'), b'1\r\na\r\n', 1.4, 4)
 drip('a slow chunk extension', post(b'Transfer-Encoding: chunked') + b'1;', b'a', 1.4, 4)
@@ -333,7 +337,7 @@ s.close()
 # pieces, so a limit was set; the answer comes after both limits have passed
 # and is larger than the sockets hold, so the server waits to write it.
 s = connect()
-s.sendall(b'GET /late HTTP/1.1\r\n')
+s.sendall(b'GET /late HTTP/1.1\r\nHost: x\r\n')
 time.sleep(0.2)
 s.sendall(b'Connection: close\r\n\r\n')
 time.sleep(3)
