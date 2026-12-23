@@ -44,7 +44,8 @@ pub(crate) fn render(guard: &str, exports: &[(String, Signature)]) -> String {
     let _ = writeln!(out, "/* Trap containment. Off by default: without the call below a trap");
     let _ = writeln!(out, "   ends the process, which is what a program wants and a library");
     let _ = writeln!(out, "   does not. See");
-    let _ = writeln!(out, "   https://khoralang.com/docs/reference/traps/#containment-for-exported-c-calls */");
+    let traps = khora_diagnostics::docs_url("reference/traps/#containment-for-exported-c-calls");
+    let _ = writeln!(out, "   {traps} */");
     let _ = writeln!(out, "void khora_set_trap_policy(int contain);");
     let _ = writeln!(out, "int khora_trapped(void);");
     let _ = writeln!(out, "void khora_clear_trap(void);");

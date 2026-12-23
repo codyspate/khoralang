@@ -140,6 +140,11 @@ fn the_header_guards_itself_and_is_usable_from_cpp() {
     assert!(header.contains("#ifndef KHORA_"), "{header}");
     assert!(header.contains("extern \"C\" {"), "{header}");
     assert!(header.contains("#include <stdint.h>"), "{header}");
+    // The pages for this compiler: the unversioned ones are the newest stable
+    // release's, which may contain traps differently.
+    let traps = khora_diagnostics::docs_url("reference/traps/#containment-for-exported-c-calls");
+    assert!(header.contains(&format!("{traps} */")), "{header}");
+    assert!(!header.contains("khoralang.com/docs/reference"), "{header}");
 }
 
 // --- what is refused, and where ------------------------------------------

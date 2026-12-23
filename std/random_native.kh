@@ -102,9 +102,9 @@ impl Random {
 // A caller who wants a seed they can write down draws one:
 //
 // ```khora
-// let seed = rng.int();
+// let seed = random.int();
 // print(Int::to_string(seed));
-// with { rng: Random::seeded(seed) } { .. }
+// with { random: Random::seeded(seed) } { .. }
 // ```
 //
 // which is how you split a source in two, and how you turn a production

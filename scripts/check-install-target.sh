@@ -132,6 +132,23 @@ case "$refused" in
         echo "FAIL  debian12: the refusal does not offer --target x86_64-unknown-linux-musl: $refused"
         failed=1 ;;
 esac
+# **The page it sends the reader to is the version's own.** An unversioned
+# `/docs/` link is the newest stable release's, so a candidate's installer
+# sent somebody already stuck to instructions for another compiler.
+# linked <version> <page's path>
+linked() {
+    said=$(PATH="$old:$PATH" sh "$script" --version "$1" --from "$work/empty" --to "$work/home" --no-modify-path 2>&1) || true
+    case "$said" in
+        *"https://khoralang.com/docs/$2/getting-started/installation/"*)
+            echo "ok    $1 links to /docs/$2/" ;;
+        *)
+            echo "FAIL  $1: wanted a link into /docs/$2/, got: $(printf '%s\n' "$said" | grep khoralang.com)"
+            failed=1 ;;
+    esac
+}
+linked 0.5.0-rc.3 v0.5
+linked v0.4.0     v0.4
+linked 1.2.0      v1
 # And taking the offer gets past the refusal: what stops it now is the archive
 # that is not in the empty directory, not the glibc.
 taken=$(PATH="$old:$PATH" sh "$script" --version 0.5.0 --from "$work/empty" --to "$work/home" --no-modify-path --target x86_64-unknown-linux-musl 2>&1) || true

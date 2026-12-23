@@ -443,3 +443,39 @@ pub fn main() -> () {{
     );
     assert_eq!(out, "7\n");
 }
+
+/// **A failure nobody matched on says which program and why.** `ProcessError`
+/// had no `Show`, so `Raised::describe` fell back to its type name: a program
+/// the manifest refused, one that was not on the `PATH` and one that exited 1
+/// were all logged as `ProcessError`, and the fix for each is different.
+#[test]
+fn a_process_error_says_which_program_and_why() {
+    let out = run(
+        "process_error_shown",
+        &format!(
+            "{HEAD}
+fn refused() -> () raises ProcessError {{ raise ProcessError::Denied(\"rm\") }}
+
+fn told<'ef, 'er>(body: () -> () with 'ef raises 'er) -> String with 'ef {{
+  match attempt(body) {{
+    Result::Err(error) => Raised::describe(error),
+    Result::Ok(_) => \"no failure\",
+  }}
+}}
+
+pub fn main() -> () {{
+  print(told(refused));
+  with {{ process: Process::real() }} {{
+    print(told(fn () => {{ let _ = process.run(\"khora-no-such-program-exists\", [])!; }}))
+  }};
+  print(\"${{ProcessError::Failed(\"git\", 128)}}\")
+}}
+"
+        ),
+    );
+    assert_eq!(
+        out,
+        "ProcessError::Denied(rm)\nProcessError::NotStarted(khora-no-such-program-exists)\n\
+         ProcessError::Failed(git, 128)\n"
+    );
+}

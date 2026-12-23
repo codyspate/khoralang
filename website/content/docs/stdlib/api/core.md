@@ -1207,8 +1207,8 @@ rather than two.
 
 `Effects = {}` is an ordinary iterator over something already in memory:
 `Range` and `List` below, and a `for` loop over either asks its enclosing
-function for nothing. `Effects = { fs: FsRead }` is a stream of the lines
-of a file, and a `for` loop over *that* requires `fs` of whoever wrote it,
+function for nothing. `Effects = { reads: FsRead }` is a stream of the lines
+of a file, and a `for` loop over *that* requires `reads` of whoever wrote it,
 because pulling the next line reads the disk.
 
 Rust needs `Iterator`, `Stream` and `AsyncIterator` for this, and Effect

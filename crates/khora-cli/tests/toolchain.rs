@@ -293,7 +293,15 @@ fn list_with_nothing_registered_says_what_to_do() {
     let w = world(None);
     let (ok, output) = khora(&w, &w.project, &["toolchain", "list"]);
     assert!(ok, "{output}");
-    assert!(output.contains("nothing installed here"), "{output}");
+    // **The version that is there comes first**, on the line it has once a
+    // second one is installed. This began "nothing installed here", which is
+    // what somebody who ran the installer a moment ago reads as its failure.
+    assert!(
+        output.starts_with(&format!("{RUNNING}  (running, default, on your path)\n")),
+        "{output}"
+    );
+    assert!(!output.contains("nothing installed"), "{output}");
+    assert!(output.contains("No other version is installed."), "{output}");
     // Both ways of getting one, because somebody with neither a release nor a
     // build of their own needs to be told which of the two they want.
     assert!(output.contains("khora toolchain install"), "{output}");

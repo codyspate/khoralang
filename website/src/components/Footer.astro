@@ -34,6 +34,13 @@ const source = 'https://github.com/codyspate/khoralang';
 const segment = Astro.url.pathname.split('/').filter(Boolean)[1];
 const tree = build.releases?.[segment] ? segment : current;
 const release = build.releases?.[tree] ?? build.release;
+
+// The sidebar holds every version one after another, and "Next" follows it: on
+// the last page of a tree it led to the first page of the version before.
+const { pagination } = Astro.locals.starlightRoute;
+for (const way of ['prev', 'next']) {
+  if (pagination[way] && !pagination[way].href.startsWith(`/docs/${tree}/`)) pagination[way] = undefined;
+}
 ---
 
 <Default><slot /></Default>
@@ -48,7 +55,7 @@ const release = build.releases?.[tree] ?? build.release;
   )}
   {build.builtAt && <span>on {build.builtAt}</span>}
   <span class="spacer"></span>
-  <a href="/docs/reference/compatibility/">Versioning</a>
+  <a href={`/docs/${tree}/reference/compatibility/`}>Versioning</a>
   <a href={`${source}/blob/main/SECURITY.md`}>Security</a>
   <a href={`${source}/blob/main/CONTRIBUTING.md`}>Contributing</a>
   <a href={`${source}/releases`}>Releases</a>

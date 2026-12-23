@@ -71,6 +71,9 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, m
 .button:hover { transform: translateY(-1px); }
 .button.primary { color: #041116; background: linear-gradient(100deg, var(--cyan), #2dd4bf); box-shadow: 0 12px 35px rgba(34, 211, 238, .14); }
 .button.secondary { border: 1px solid var(--line); background: rgba(255,255,255,.025); }
+.hero-note { max-width: 680px; margin: 1.25rem 0 0; color: #9aa6b6; font-size: .92rem; line-height: 1.6; }
+.hero-note + .hero-note { margin-top: .6rem; }
+.hero-note a { text-decoration: underline; text-underline-offset: .2em; }
 .hero-meta { display: flex; flex-wrap: wrap; gap: .7rem 1.1rem; margin-top: 2rem; color: #7f8b9b; font-size: .84rem; }
 .hero-meta span::before { content: "•"; color: var(--teal); margin-right: .5rem; }
 
@@ -176,6 +179,7 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, m
   .site-header nav { color: #526176; }
   .site-header nav a:hover { color: #111827; }
   .hero-lede { color: #526176; }
+  .hero-note { color: #5b687a; }
   .hero-meta { color: #6b7788; }
   .button.secondary { background: rgba(255, 255, 255, 0.62); }
 

@@ -691,7 +691,7 @@ fn run(handed: Handed) -> ExitCode {
 /// `Cli::try_parse`, spelled out for the name: clap knows which word was the
 /// command, and taking the first one is wrong for `khora --offline update`.
 fn parse_line() -> std::result::Result<(String, Cli), clap::Error> {
-    let mut command = Cli::command();
+    let mut command = with_own_docs(Cli::command());
     let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
     let name = matches.subcommand_name().unwrap_or_default().to_string();
     let cli = Cli::from_arg_matches_mut(&mut matches).map_err(|why| why.format(&mut command))?;
@@ -814,6 +814,44 @@ enum ToolchainCommand {
         #[arg(long)]
         pre: bool,
     },
+}
+
+/// What a compiler built without the backend says to a command that needs it.
+/// `so` is what follows from that for the command, comma and all.
+#[cfg(not(feature = "llvm"))]
+fn no_backend(so: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this `khora` was built without the LLVM backend{so}. \
+         Rebuild with `--features llvm`; see {}",
+        khora_diagnostics::docs_url("getting-started/installation/#build-the-compiler-from-source")
+    )
+}
+
+/// `command` with the documentation links in its help, and in that of every
+/// command under it, led to this version's pages.
+///
+/// The help is written as `///` comments, which take no arguments, so the
+/// links in them are written without a version and get it here. One written
+/// tomorrow gets it too.
+fn with_own_docs(mut command: clap::Command) -> clap::Command {
+    use khora_diagnostics::with_docs_urls;
+    if let Some(about) = command.get_about().map(|text| with_docs_urls(&text.to_string())) {
+        command = command.about(about);
+    }
+    if let Some(about) = command.get_long_about().map(|text| with_docs_urls(&text.to_string())) {
+        command = command.long_about(about);
+    }
+    command
+        .mut_args(|mut arg| {
+            if let Some(help) = arg.get_help().map(|text| with_docs_urls(&text.to_string())) {
+                arg = arg.help(help);
+            }
+            if let Some(help) = arg.get_long_help().map(|text| with_docs_urls(&text.to_string())) {
+                arg = arg.long_help(help);
+            }
+            arg
+        })
+        .mut_subcommands(with_own_docs)
 }
 
 /// Runs the command, and says what to exit with.
@@ -1650,16 +1688,6 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
     match command {
         ToolchainCommand::List => {
             let installed = khora_toolchain::installed()?;
-            if installed.is_empty() {
-                println!(
-                    "nothing installed here; this is Khora {} and it is the only one \
-                     that will run.\n\n    khora toolchain install <version>   \
-                     get a published release\n    \
-                     khora toolchain link <version> <path>   register one you built",
-                    khora_toolchain::RUNNING,
-                );
-                return Ok(true);
-            }
             let default = khora_toolchain::install::default_version();
             // **The one on the path is a toolchain too**, and it is not under
             // `toolchains/`: `install.sh` unpacks it into `~/.khora` directly,
@@ -1675,6 +1703,17 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                     Some(_) => "running",
                 };
                 println!("{}  ({chosen}, on your path)", khora_toolchain::RUNNING);
+            }
+            // After the line above and not instead of it: "nothing installed"
+            // as the first words, right after the installer succeeded, read
+            // as the install having failed.
+            if installed.is_empty() {
+                println!(
+                    "\nNo other version is installed.\n\n    \
+                     khora toolchain install <version>       get a published release\n    \
+                     khora toolchain link <version> <path>   register one you built"
+                );
+                return Ok(true);
             }
             for entry in installed {
                 let mut notes = Vec::new();
@@ -2516,10 +2555,7 @@ fn test_reported(
     _read_events: bool,
     _name: &str,
 ) -> Result<test_report::Suite> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(""))
 }
 
 /// Runs the benchmarks of everything `path` names, fanning out for the reason
@@ -2831,18 +2867,12 @@ fn dependency_files(root: &Path) -> Vec<PathBuf> {
 
 #[cfg(not(feature = "llvm"))]
 fn test_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<bool> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(""))
 }
 
 #[cfg(not(feature = "llvm"))]
 fn bench_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<bool> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(""))
 }
 
 /// Compiles a single file to a native executable.
@@ -3595,10 +3625,7 @@ fn run_program(
     _cwd: Option<&Path>,
     _args: &[String],
 ) -> Result<ExitCode> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend, so there is nothing to run. \
-         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(", so there is nothing to run"))
 }
 
 /// Every source under `path`, parsed, in one compilation.
@@ -3948,19 +3975,13 @@ fn build(
     _release: bool,
     _no_cache: bool,
 ) -> Result<bool> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend. \
-         Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(""))
 }
 
 /// `khora cache`, in a build that has never produced an artifact to cache.
 #[cfg(not(feature = "llvm"))]
 fn cache_command(_clear: bool) -> Result<()> {
-    anyhow::bail!(
-        "this `khora` was built without the LLVM backend, so it has never built anything \
-         to cache. Rebuild with `--features llvm`; see https://khoralang.com/docs/getting-started/installation/#build-the-compiler-from-source"
-    )
+    Err(no_backend(", so it has never built anything to cache"))
 }
 
 /// `khora cache`: what is in it, or nothing in it.

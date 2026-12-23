@@ -9,11 +9,16 @@ the service's own router.
 
 ```toml
 [dependencies]
-prometheus = { git = "https://github.com/codyspate/khoralang", rev = "main", subdir = "packages/prometheus" }
+prometheus = { git = "https://github.com/codyspate/khoralang", subdir = "packages/prometheus", version = "0.1" }
 ```
 
-The package is not yet in a tagged release: pin a commit of `main` until it
-is, and build it with a toolchain from the same commit.
+`khora install prometheus` writes that line. `0.1` is for Khora 0.5 and is
+tagged when 0.5.0 is released; with a release candidate, install the package
+by the candidate's own tag:
+
+```bash
+khora install prometheus --rev v0.5.0-rc.3
+```
 
 **[`packages/prometheus/README.md`](https://github.com/codyspate/khoralang/blob/main/packages/prometheus/README.md)
 is the reference.** This page is the overview and a worked example.

@@ -53,6 +53,7 @@ text has `run`.
 ### ProcessError
 
 ```khora
+derive(Show, Eq)
 pub type ProcessError =
   | NotStarted(command: String)
   | NotText(command: String)

@@ -381,6 +381,8 @@ mod sh {
         let (ok, said) = machine.install("3.0.0", &[]);
         assert!(!ok, "{said}");
         assert!(said.contains("GLIBC_9.99 not found"), "{said}");
+        // The page for the version that would not start, not for the newest stable.
+        assert!(said.contains("https://khoralang.com/docs/v3/getting-started/installation/"), "{said}");
         assert_eq!(snapshot(&machine.home()), before, "{said}");
     }
 

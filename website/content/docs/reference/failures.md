@@ -452,8 +452,11 @@ let results = items
 The result has the shape:
 
 ```khora
-List<Result<Output, ProcessError>>
+List<Result<Output, Raised<ProcessError>>>
 ```
+
+`attempt` gives the failure as a [`Raised`](#failures-as-values), and
+`Raised::only` takes the `ProcessError` out of it.
 
 ## When you want every reason, not the first
 

@@ -60,9 +60,10 @@ The executable is `build/<package>`. Run it:
 
 Nothing else is copied to the target host. The binary carries the Khora runtime
 and does not need `std/`, the compiler, or a language VM beside it. What it does
-need is the system C library it was linked against — a default build on a
-glibc distribution is dynamically linked against glibc, and one on Alpine is
-static — and `ca-certificates`, if the service opens outbound TLS
+need is the system libraries it was linked against — a default build on a
+glibc distribution is dynamically linked against glibc and gcc's `libgcc_s.so.1`,
+which a minimal image may lack (Debian has it in `libgcc-s1`), and one on
+Alpine is static — and `ca-certificates`, if the service opens outbound TLS
 connections, because a `TlsClient` verifies against the machine's own trust
 store. To need no C library at all, build a static executable with
 `--target x86_64-unknown-linux-musl` (or `aarch64-unknown-linux-musl`); see
@@ -121,11 +122,18 @@ sudo systemctl enable --now myservice
 journalctl -u myservice -f
 ```
 
-`WorkingDirectory` is worth setting deliberately. A relative path a program
-opens is relative to where the process was started, not to where its
-`khora.toml` was, and an `[permissions.fs]` grant written as `./data/**` is
-resolved against the manifest — so a service started from `/` and a service
-started from its own directory disagree about which files exist.
+`WorkingDirectory` is worth setting deliberately, because it decides what a
+relative path names **and what a relative grant covers**. Both are resolved
+against the directory the process was started in, and neither against the
+one that held `khora.toml`. Under the unit above, an `[permissions.fs]` grant
+of `./data/**` is `/var/lib/myservice/data`; the same binary started from
+`/srv/other` may read `/srv/other/data` and is refused its own files.
+
+To grant one place wherever the service is started, write the grant as an
+absolute path, `/var/lib/myservice/data/**`, and open the files by absolute
+path too. An absolute grant does not cover `data/x.txt`, and `./data/**` does
+not cover `/var/lib/myservice/data/x.txt`, even when that is the same file.
+[Capabilities](/docs/reference/capabilities/) has the rules.
 
 **The port is part of the manifest under `default = "deny"`.** A service that
 reads its port from the environment can only bind the ones `[permissions]

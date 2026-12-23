@@ -123,6 +123,18 @@ branch-per-release question can be answered with evidence rather than taste.
   once it exists.
 - `/docs/` redirects to the newest stable version, or to `next` before there is
   one.
+- **The version being written answers under its own number.** `/docs/v0.5/…`
+  redirects into `next` until 0.5.0 has its own tree. What belongs to one
+  version of Khora links that way: `install.sh`, a package's README, and what
+  the compiler prints, which `khora_diagnostics::docs_url` builds from the
+  compiler's own version. The redirect is a page and not an HTTP answer, so it
+  drops a `#heading`; the reader lands at the top of the right page. An
+  unversioned link there sent a reader on a release candidate to the pages of
+  the stable release before it. A README's links move with the package's `0.x`
+  line, by hand.
+- **A page leads only into its own tree**, the footer, the text indexes and the
+  "Next" link included; the version menu and the banner are how a reader leaves
+  it. `website/scripts/llms.test.mjs` checks every page of `next`.
 - **Every unversioned `/docs/…` path keeps working**, redirecting into the
   current version. Those are the links already in other people's bookmarks,
   issues and answers, written before there was a segment to write; the map is

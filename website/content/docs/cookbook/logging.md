@@ -20,9 +20,9 @@ fn charge(amount: Int) -> Int with { log: Log } {
   amount
 }
 
-pub fn main() -> Int {
+pub fn main() {
   with { clock: Clock::real(), log: Log::json(Severity::Info) } {
-    charge(1200)
+    let _ = charge(1200);
   }
 }
 ```
@@ -34,6 +34,14 @@ pub fn main() -> Int {
 
 `Log::json` stamps each line from the `clock` it is given, so it is built
 where a clock is in scope: here, after `clock` in the same row.
+
+`main` drops the amount `charge` returns. An `Int` that `main` returns is the
+program's exit status, and 1200 would end it with status 176, which a shell
+reads as a failure.
+
+An HTTP service that logs in its handlers logs only the requests that reach
+one. The router's own answers, a `404` or a refused request, [reach
+none](/docs/cookbook/http-service/#answers-no-handler-sees).
 
 ## Why it is a capability
 

@@ -82,10 +82,23 @@
 # case: with the closing bracket missing it is still a valid comparison
 # expression, and no amount of wrapping makes a parser say otherwise. A
 # fragment's uses of a name it never declares are not checked either, since the
-# checker has nothing to check them against. That includes a capability used
-# through its conventional binding without a `with { .. }` that names it:
-# `nursery.spawn(42)` reads `nursery` as the prose's own local, so the wrong
-# argument is never seen. Naming the capability in a signature makes it checked.
+# checker has nothing to check them against. A handful of names mean one thing
+# on every page and are not among those: see "The names every page shares".
+#
+# # The names every page shares
+#
+# **`client.send(Request::get(url))` was on the HTTP page, and does not
+# compile.** Nothing in the block says what `client` is, so the checker read it
+# as the prose's own local and never saw the argument. But `client` is the
+# label the Capabilities page gives `HttpClient`, and every page uses it for
+# that. So a statement fragment that calls an operation on one of those labels
+# without binding it is checked in a function whose `with` clause has it, and
+# one that reads `port`, `url`, `path` or `request` in a function that takes
+# it. `supplied` below is the list.
+#
+# What it costs: a page that uses one of those names for something else fails
+# here and has to bind it or pick another name. A reader copying two fragments
+# would have met the same collision.
 #
 # A list whose chunks are code -- declarations, then statements -- is checked
 # as one program: the declarations at module level, the statements in order in
@@ -482,6 +495,30 @@ parses() {
     shape=listed
 }
 
+# The capability labels of the table in `reference/capabilities.md`, and the
+# values, that a statement fragment may use without saying what they are. A
+# label is `with` and a value is `take`, which is where each goes in the
+# signature of the function the fragment is checked in.
+supplied='
+with client HttpClient
+with clock Clock
+with db Db
+with env Env
+with log Log
+with nonces SecureRandom
+with nursery Nursery
+with process Process
+with random Random
+with reads FsRead
+with scope Scope
+with tracer Tracer
+with writes FsWrite
+take path String
+take port Int
+take request Request
+take url String
+'
+
 # A fragment that parsed as statements or as declarations, type-checked with
 # `std` imported. Leaves each error that is a fact about the example in
 # `$work/facts`, and succeeds when there is none.
@@ -583,6 +620,50 @@ typechecked() {
             for (name in receiver) if (!(name in called)) own[name] = 1
             for (name in own) printf "%s ", name
         }' "$work/body")
+    # Which of `supplied` this block uses and does not bind, as the parameter
+    # list and the `with` clause of the function its statements go in. A label
+    # counts where an operation is called on it, a value wherever it is read.
+    # Bound is `let port`, `fn port`, `for port`, `port:`, a name in a pattern
+    # left of a `=>`, and `nursery(..)`, whose body has a `nursery` of its own.
+    # Where this takes a use for a binding, the name is left out and the block
+    # is checked without it, which hides an error and never invents one.
+    signature=$(printf '%s\n' "$supplied" | awk '
+        FNR == NR { if (NF == 3) { how[$2] = $1; type[$2] = $3; order[++n] = $2 }; next }
+        {
+            line = $0
+            sub(/\/\/.*$/, "", line)
+            arm = index(line, "=>")
+            before = ""
+            offset = 0
+            while (match(line, /[A-Za-z_][A-Za-z0-9_]*/)) {
+                word = substr(line, RSTART, RLENGTH)
+                lead = substr(line, 1, RSTART - 1)
+                rest = substr(line, RSTART + RLENGTH)
+                if (lead ~ /[^ \t]/) before = ""
+                if (word in type) {
+                    qualified = lead ~ /[.:]$/
+                    if (before ~ /^(let|mut|fn|for)$/ || rest ~ /^:[^:]/ || rest ~ /^\(/ && !qualified) bound[word] = 1
+                    else if (offset + RSTART < arm && rest !~ /^\./ && !qualified) bound[word] = 1
+                    else if (how[word] == "with" && rest ~ /^\.[a-z]/ && !qualified) used[word] = 1
+                    else if (how[word] == "take" && !qualified) used[word] = 1
+                }
+                before = word
+                offset += RSTART + RLENGTH - 1
+                line = rest
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                name = order[i]
+                if (!(name in used) || (name in bound)) continue
+                part = name ": " type[name]
+                if (how[name] == "with") row = row (row == "" ? "" : ", ") part
+                else taken = taken (taken == "" ? "" : ", ") part
+            }
+            # In parentheses: a bare comparison in the arguments of `printf`
+            # is a syntax error to the BSD awk that macOS has.
+            printf "(%s) -> ()%s", taken, (row == "" ? "" : " with { " row " }")
+        }' - "$work/body")
     {
         printf 'module doc;\n\n'
         # The block's own declarations win over `std`'s, as they would in the
@@ -603,11 +684,11 @@ typechecked() {
         # the tail of `fn example() -> ()` would otherwise be asked to be `()`.
         # A `listed` block's declarations come first, at module level.
         case "$1" in
-        inner) printf 'fn example() -> () {\n  let _ = {\n%s\n  };\n}\n' "$2" ;;
+        inner) printf 'fn example%s {\n  let _ = {\n%s\n  };\n}\n' "$signature" "$2" ;;
         listed)
             printf '%s\n' "$decls"
             if [ -n "$stmts" ]; then
-                printf 'fn example() -> () {\n  let _ = {\n%s\n  };\n}\n' "$stmts"
+                printf 'fn example%s {\n  let _ = {\n%s\n  };\n}\n' "$signature" "$stmts"
             fi
             ;;
         *) printf '%s\n' "$2" ;;
@@ -617,7 +698,7 @@ typechecked() {
     # Where the statements start: an error from there on is about a statement,
     # and what the function it was cut from would have said is excused for it
     # and for nothing above it.
-    statements=$(awk '/^fn example\(\) -> \(\) \{$/ { print NR; exit }' "$candidate")
+    statements=$(awk '/^fn example\(.*\) -> \(\).* \{$/ { print NR; exit }' "$candidate")
     known="$names"
     [ -z "$packages" ] || known="$project/names"
     awk -v statements="${statements:-0}" -v declared=" $declared" -v packages=" $packages " \

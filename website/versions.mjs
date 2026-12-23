@@ -116,6 +116,15 @@ export const current = versions.find((each) => each.stable)?.id ?? 'next';
 /// The newest stable version, or `null` before there is one.
 export const stable = versions.find((each) => each.stable) ?? null;
 
+/// The tree id a release's pages have, or will have: `0.5.0-rc.3` is `v0.5`.
+///
+/// The granularity rule at the top of this file, as `scripts/cut-docs.sh`
+/// applies it to a tag and `install.sh` to the version it installs.
+export function treeIdFor(release) {
+  const [major, minor] = release.split('.');
+  return major === '0' ? `v0.${minor}` : `v${major}`;
+}
+
 /// Section order shared by the rendered sidebar and the text indexes.
 ///
 /// A second list would let an agent read a different sequence from the one a

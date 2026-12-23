@@ -1015,6 +1015,7 @@ version = "0.5.0"
 dependencies = [
  "inkwell",
  "khora-db",
+ "khora-diagnostics",
  "khora-hir",
  "khora-manifest",
  "khora-perceus",

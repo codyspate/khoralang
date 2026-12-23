@@ -20,10 +20,10 @@ import std::random::{Random};
 import std::resilience::{Schedule, retry_while};
 
 fn fetch(url: String) -> Answer
-  with { http: HttpClient }
+  with { client: HttpClient }
   raises CallError
 {
-  match http.send(Call::get(url)) {
+  match client.send(Call::get(url)) {
     Result::Ok(answer) => answer,
     Result::Err(why) => raise why,
   }
@@ -48,14 +48,14 @@ fn worth_retrying(failure: Raised<CallError>) -> Bool {
 }
 
 pub fn quote(url: String) -> Answer
-  with { http: HttpClient, clock: Clock, random: Random }
+  with { client: HttpClient, clock: Clock, random: Random }
   raises CallError
 {
   retry_while(policy(), worth_retrying, fn () => fetch(url)!)!
 }
 
 pub fn main() {
-  with { clock: Clock::real(), random: Random::real(), http: HttpClient::real() } {
+  with { clock: Clock::real(), random: Random::real(), client: HttpClient::real() } {
     match attempt(fn () => quote("https://api.example.com/quote")!) {
       Result::Ok(answer) => print(Int::to_string(answer.status)),
       Result::Err(why) => print("the quote service never answered: ${why.show()}"),
@@ -124,7 +124,7 @@ Context attached inside the body -- `Raised::context(failure, "fetching the quot
 
 ```khora
 fn poll_forever() -> Int
-  with { clock: Clock, random: Random, http: HttpClient }
+  with { clock: Clock, random: Random, client: HttpClient }
 {
   repeat(Schedule::Spaced(30000), fn () => fetch("https://api.example.com/health")!)
 }
@@ -149,7 +149,7 @@ test "it gives up after five attempts" {
     send: fn _call => Result::Err(CallError::Unreachable("api.example.com:443")),
   };
   let answer = attempt(fn () => quote("https://api.example.com/quote")!)
-    with { clock: instant, random: Random::seeded(1), http: flaky };
+    with { clock: instant, random: Random::seeded(1), client: flaky };
   assert(Result::is_err(answer));
 }
 ```

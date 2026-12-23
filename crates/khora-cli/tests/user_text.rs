@@ -12,6 +12,9 @@
 //! generated file's text is written. Comments are not read: a comment is for
 //! the maintainer, and is where these citations belong.
 //!
+//! A link to the documentation site is held to the version doing the printing,
+//! and to a page and a heading that exist.
+//!
 //! What it costs: a literal that names a repository path on purpose -- a test
 //! fixture inside a `#[cfg(test)]` module, or a tool whose job is to read the
 //! repository -- has to be skipped by name below, with its reason.
@@ -303,12 +306,11 @@ fn subcommands(help: &str) -> Vec<String> {
     out
 }
 
-/// `khora <path..> --help`, for every subcommand at every depth.
-#[test]
-fn no_help_page_names_a_repository_path() {
+/// `khora <path..> --help`, for every subcommand at every depth, as
+/// `(the command, its help)`.
+fn help_pages() -> Vec<(String, String)> {
     let mut pending: Vec<Vec<String>> = vec![Vec::new()];
-    let mut read = 0;
-    let mut found = Vec::new();
+    let mut pages = Vec::new();
     while let Some(path) = pending.pop() {
         let out = Command::new(env!("CARGO_BIN_EXE_khora"))
             .args(&path)
@@ -317,19 +319,136 @@ fn no_help_page_names_a_repository_path() {
             .output()
             .expect("running khora");
         let help = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.status.success(), "`khora {} --help` failed: {help}", path.join(" "));
-        read += 1;
-        for line in help.lines() {
-            if let Some(what) = cites(line) {
-                found.push(format!("khora {} --help: {what}: {}", path.join(" "), line.trim()));
-            }
-        }
+        let command = format!("khora {} --help", path.join(" "));
+        assert!(out.status.success(), "`{command}` failed: {help}");
         for sub in subcommands(&help) {
             let mut deeper = path.clone();
             deeper.push(sub);
             pending.push(deeper);
         }
+        pages.push((command, help));
     }
-    assert!(read > 20, "read only {read} help pages");
+    assert!(pages.len() > 20, "read only {} help pages", pages.len());
+    pages
+}
+
+#[test]
+fn no_help_page_names_a_repository_path() {
+    let mut found = Vec::new();
+    for (command, help) in help_pages() {
+        for line in help.lines() {
+            if let Some(what) = cites(line) {
+                found.push(format!("{command}: {what}: {}", line.trim()));
+            }
+        }
+    }
     assert!(found.is_empty(), "help text names a repository path:\n{}", found.join("\n"));
+}
+
+/// The start of every address on the documentation site.
+const SITE: &str = "https://khoralang.com/docs/";
+
+/// The documentation tree of the version this repository builds, worked out
+/// here and not by asking the code under test.
+fn own_tree() -> String {
+    let mut numbers = env!("CARGO_PKG_VERSION").split('.');
+    match (numbers.next().expect("a major"), numbers.next().expect("a minor")) {
+        ("0", minor) => format!("v0.{minor}"),
+        (major, _) => format!("v{major}"),
+    }
+}
+
+/// `heading` as the site's anchor for it: lowercased, spaces to hyphens, and
+/// other punctuation dropped.
+fn anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Why `page`, such as `reference/traps/#a-heading`, does not exist in the
+/// pages written for this version, or `None` when it does.
+fn missing(page: &str) -> Option<String> {
+    let (route, fragment) = page.split_once('#').unwrap_or((page, ""));
+    let pages = repository().join("website/content/docs");
+    let route = route.trim_end_matches('/');
+    let text = [pages.join(format!("{route}.md")), pages.join(route).join("index.md")]
+        .iter()
+        .find_map(|file| std::fs::read_to_string(file).ok());
+    let Some(text) = text else { return Some(format!("no page {route}")) };
+    let found = fragment.is_empty()
+        || text
+            .lines()
+            .filter(|line| line.starts_with('#'))
+            .any(|line| anchor(line.trim_start_matches('#')) == fragment);
+    (!found).then(|| format!("no heading #{fragment} on {route}"))
+}
+
+/// **A link the compiler prints leads to the pages for that compiler.** An
+/// unversioned `/docs/` link is the newest stable release's, so a candidate's
+/// `--help` explained its flags with the pages of the release before it.
+#[test]
+fn every_documentation_link_in_the_help_is_for_this_version() {
+    let own = format!("{SITE}{}/", own_tree());
+    let mut read = 0;
+    let mut wrong = Vec::new();
+    for (command, help) in help_pages() {
+        for word in help.split_whitespace().filter(|word| word.contains("khoralang.com/docs")) {
+            read += 1;
+            match word.strip_prefix(&own) {
+                None => wrong.push(format!("{command}: {word} is not under {own}")),
+                Some(page) => wrong.extend(missing(page).map(|why| format!("{command}: {word}: {why}"))),
+            }
+        }
+    }
+    assert!(read >= 9, "found only {read} links; has the help stopped wrapping them whole?");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same for a message or a generated file: a literal says which page, and
+/// `khora_diagnostics::docs_url` says where that page is for this version.
+#[test]
+fn no_string_literal_spells_out_a_documentation_link() {
+    let crates = repository().join("crates");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&crates).expect("crates/").flatten() {
+        let src = entry.path().join("src");
+        if src.is_dir() {
+            rust_files(&src, &mut files);
+        }
+    }
+    let mut wrong = Vec::new();
+    let mut spelled = 0;
+    let mut named = 0;
+    for file in &files {
+        let relative = file.strip_prefix(&crates).expect("under crates/").to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(file).expect("readable source");
+        // Where `docs_url` is, and its own tests, which name made-up pages.
+        let home = relative == "khora-diagnostics/src/lib.rs";
+        for (line, text) in literals(&source) {
+            if !text.contains("khoralang.com/docs") {
+                continue;
+            }
+            if home && text == SITE {
+                spelled += 1;
+            } else {
+                wrong.push(format!("crates/{relative}:{line}: {text:?} belongs in `docs_url`"));
+            }
+        }
+        for (at, call) in source.match_indices("docs_url(\"").filter(|_| !home) {
+            named += 1;
+            let page = source[at + call.len()..].split('"').next().expect("a closing quote");
+            wrong.extend(missing(page).map(|why| format!("crates/{relative}: {why}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(spelled, 1, "`docs_url` is the one place the address is written");
+    assert!(named >= 2, "found only {named} calls of `docs_url`");
 }

@@ -23,7 +23,7 @@ program with it, and then runs the produced binary directly rather than through
 (`.github/workflows/release.yml`).
 
 What a default build still expects from the host is the platform C library it
-was linked against, and the machine's certificate trust store if it opens a TLS
+was linked against, `libgcc_s.so.1` beside it on a glibc Linux, and the machine's certificate trust store if it opens a TLS
 client connection ([`std::net::tls`](/docs/stdlib/api/net/tls/) verifies
 against it). A [static executable](/docs/deployment/supported-targets/#static-executables-musl)
 needs no C library at all.

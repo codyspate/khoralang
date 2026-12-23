@@ -2656,9 +2656,21 @@ impl Router {
   /// a new connection is not completed: Linux drops it and the client tries
   /// again, other systems may refuse it.
   ///
-  /// What it costs: a fiber per connection, measured at about 33 KB each,
-  /// plus the request buffer `Router::holding` sizes. Up to four of the
-  /// `most` are fibers waiting to accept while the server is idle.
+  /// **Nothing says that the limit was reached.** The server logs nothing
+  /// while connections wait in the queue, a health check among them.
+  ///
+  /// What it costs: a fiber per open connection, plus the request buffer
+  /// `Router::holding` sizes. Each fiber is an operating system thread by
+  /// default, and the memory allocator keeps a heap for each thread.
+  ///
+  /// **On Linux that is about 0.65 MB for a connection, busy or idle**, where
+  /// the kernel backs those heaps with huge pages, as most distributions let
+  /// it: 200 open connections took a server from 9 MB to about 140 MB. With
+  /// huge pages off it was about 80 KB each. What handlers allocate comes on
+  /// top.
+  ///
+  /// Up to four of the `most` are fibers waiting to accept while the server
+  /// is idle.
   ///
   /// **`most` must be at least 1**, as `bounded_nursery`'s limit must: an
   /// integer literal below 1 is a compile error, and a value computed at run
@@ -3889,7 +3901,7 @@ impl Show for CallError {
 /// Making requests, as a capability.
 ///
 /// **An effect rather than a function**, for the reason `std::db`'s `Db` is
-/// one. A program that says `with { http: HttpClient }` can be handed a
+/// one. A program that says `with { client: HttpClient }` can be handed a
 /// recording double in a test, a client that only reaches one host, or one
 /// wrapped for tracing — and every caller above is unchanged, because a
 /// capability *is* an interception point. [The observability design note](https://github.com/codyspate/khoralang/blob/main/docs/design/observability.md) shows
@@ -4054,8 +4066,8 @@ impl HttpClient {
   /// import std::net::http::{Call, HttpClient};
   ///
   /// fn health(url: String) -> Bool {
-  ///   with { http: HttpClient::within(2000) } {
-  ///     match http.send(Call::get(url)) {
+  ///   with { client: HttpClient::within(2000) } {
+  ///     match client.send(Call::get(url)) {
   ///       Result::Ok(answer) => answer.ok(),
   ///       Result::Err(_) => false,
   ///     }

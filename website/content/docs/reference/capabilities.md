@@ -602,8 +602,8 @@ Router::listen(router, "0.0.0.0", port)! catch {
 }
 ```
 
-Left uncaught, the refusal ends the program with only the name of the error
-type.
+Left uncaught, the refusal ends the program with status 1 and says what was
+refused: `value: HttpError::Denied(0.0.0.0:8080)`.
 
 **A path grant is checked against where the path leads.** `std::fs` follows
 the symbolic links on a path and matches the result as well as the path as

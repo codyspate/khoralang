@@ -38,6 +38,8 @@ language rule, a supported feature, and unfinished work.
   an `Int` key is bucketed by a fixed function, so colliding numbers can be
   computed ahead of time. Text keys hash under a per-run secret, except on
   WebAssembly, where the secret is the same in every run.
+- [The HTTP server is a preview](#http-surface): `Router` may change in a
+  minor release, outside the compatibility promise.
 - [Database queries trail Go's](#performance-against-other-servers) on the
   TechEmpower query tests; JSON and fortunes do not.
 - [The permission table is not a sandbox](#the-permission-table-is-not-a-sandbox):
@@ -227,7 +229,7 @@ learned.
 
 Two important documentation-tooling gaps remain:
 
-- An API code block is only type-checked if it declares its own `module`. One of the roughly 1,200 blocks on the generated pages does, and it is type-checked on every CI run; the rest are parsed as fragments and none are executed.
+- An example in an API entry is type-checked and not executed. One that uses a name it never declares is checked for everything except what depends on that name.
 - Generated signatures name referenced types but do not yet cross-link those type names to their API pages.
 
 See the [Standard library](/docs/stdlib/) entry point for the generated reference.
@@ -235,6 +237,12 @@ See the [Standard library](/docs/stdlib/) entry point for the generated referenc
 ## HTTP surface
 
 Assume nothing beyond what this section lists.
+
+**`Router` is a [preview](/docs/reference/compatibility/#preview-items).** It is
+the only HTTP server in `std`, and its signatures and behavior may change in a
+minor release without counting as a breaking change. `Request`, `Response` and
+`HttpClient` are not previews. `khora check` warns at each use of `Router`
+until the manifest allows it.
 
 **The verbs are `GET`, `POST`, `PUT`, `PATCH` and `DELETE`, routed to
 handlers, plus `HEAD` and `OPTIONS`, which the router answers from what is
@@ -308,7 +316,11 @@ connections served at once and the most handlers running at once. A
 connection past it is not accepted until one ends: the operating system holds
 it in the listening socket's queue, up to 511 connections or the system's own
 lower cap, and past that queue Linux drops new connections and the client
-retries. [Serve HTTP requests](/docs/cookbook/http-service/) discusses
+retries. Nothing is logged when the limit is reached.
+
+**The answers the router gives by itself cannot be observed from the
+program.** A `404`, a `405` or a refused request reaches no handler, and there
+is no hook to log or count one. [Serve HTTP requests](/docs/cookbook/http-service/) discusses
 choosing the number.
 
 **An `HttpClient` call with no deadline can wait forever on a peer that
@@ -829,4 +841,4 @@ Khora has not reached 1.0. Source compatibility across arbitrary development rev
 
 If the documentation says something should work and the compiler disagrees, treat that as a bug in either the implementation or the docs.
 
-Every hand-written example on this site is compiled as a step of the project's build gate, and the generated API pages are checked against their declarations by `khora doc --check`. Two gaps remain. A hand-written fragment is *parsed* rather than type-checked unless it declares its own `module`, so an example can be syntactically valid and still mean the wrong thing — `List<String` with the bracket missing is a valid comparison. And the examples inside `///` doc comments, which become the generated API pages, follow the same rule: one of them declares a `module` and is type-checked in CI, and the rest are parsed. None are executed, so an example that compiles can still print something other than what it says it prints. Where an example and the compiler disagree, reconcile them against the implementation rather than assuming either side is right.
+Every example on this site, those inside the generated API pages included, is checked by the compiler as a step of the project's build gate, and the generated pages are checked against their declarations by `khora doc --check`. Two gaps remain. A fragment is type-checked with `std` in scope, but it may use names it never declares, such as a `load_user` the text describes, and a mistake that depends on such a name is not seen; a lone type, pattern or signature is only *parsed*. And none are executed, so an example that compiles can still print something other than what it says it prints. Where an example and the compiler disagree, reconcile them against the implementation rather than assuming either side is right.

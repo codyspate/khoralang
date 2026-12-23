@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { current, editUrlFor, stable, versions } from '../versions.mjs';
+import { current, editUrlFor, stable, treeIdFor, versions } from '../versions.mjs';
 import { writeLlmDocs } from './llms.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -410,7 +410,20 @@ async function validateDocLinks(files, knownRoutes, source, version, anchorsAreF
   }
 }
 
+/// A link to a text export, `/llms.txt` and its neighbors, as `version`'s own.
+///
+/// **The copy at the root is the newest stable release's.** A page of `next`
+/// that linked it handed an agent the index of another compiler, on the line
+/// written for agents. The source says `/llms.txt` for the reason it says
+/// `/docs/reference/traps/`: the page does not know which tree it will be in.
+function textExportUrl(url, version) {
+  const name = url.trim().match(/^\/(llms(?:-full(?:-guide)?)?\.txt)$/)?.[1];
+  return name ? `/docs/${version}/${name}` : null;
+}
+
 function rewriteDocUrl(url, fromFile, knownRoutes, source, version) {
+  const textExport = textExportUrl(url, version);
+  if (textExport) return textExport;
   const resolved = resolvedDocLink(url, fromFile, source, version);
   if (!resolved || resolved.error || !knownRoutes.has(resolved.route)) return url;
   return `${resolved.route}${resolved.suffix}`;
@@ -518,7 +531,20 @@ for (const tree of trees) {
 /// Generated rather than hand-written, from the routes that actually exist in
 /// the current version, so a page added tomorrow is redirectable without
 /// anybody remembering to add a line.
-async function writeUnversionedRedirects(tree) {
+///
+/// **And the version being written answers under its own number.** `install.sh`
+/// and a package's README belong to one version of Khora and link its pages,
+/// `/docs/v0.5/..`; until 0.5.0 is released there is no such tree, and the
+/// unversioned path they used instead led a reader on a candidate to v0.4.
+/// Those paths go to `next` until the tree is cut, and to the tree after.
+async function writeUnversionedRedirects(tree, next, release) {
+  const upcoming = {};
+  const id = release && treeIdFor(release);
+  if (id && !versions.some((each) => each.id === id)) {
+    for (const route of next.knownRoutes) {
+      upcoming[route.replace(`/docs/${next.version.id}/`, `/docs/${id}/`).replace(/\/$/, '')] = route;
+    }
+  }
   const map = {};
   for (const route of tree.knownRoutes) {
     const withoutVersion = `/docs/${route.slice(`/docs/${tree.version.id}/`.length)}`;
@@ -533,7 +559,8 @@ async function writeUnversionedRedirects(tree) {
   await writeFile(
     file,
     '// Written by scripts/sync-docs.mjs. Not edited by hand, not committed.\n'
-      + `export const unversioned = ${JSON.stringify(map, null, 2)};\n`,
+      + `export const unversioned = ${JSON.stringify(map, null, 2)};\n`
+      + `export const upcoming = ${JSON.stringify(upcoming, null, 2)};\n`,
     'utf8',
   );
   return Object.keys(map).length;
@@ -541,6 +568,8 @@ async function writeUnversionedRedirects(tree) {
 
 const redirected = await writeUnversionedRedirects(
   trees.find((tree) => tree.version.id === current) ?? trees[0],
+  trees.find((tree) => tree.version.id === 'next'),
+  await releaseOf(),
 );
 
 async function normalizeMarkdown(dir, tree) {

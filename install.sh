@@ -104,6 +104,7 @@ unset CDPATH
 MIN_GLIBC="2.39"
 HOME_DIR="${KHORA_HOME:-$HOME/.khora}"
 VERSION=""
+NUMBER=""
 PRERELEASE=0
 MODIFY_PATH=1
 PRINT_TARGET=0
@@ -128,6 +129,24 @@ done
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" > /dev/null 2>&1 || die "this needs \`$1\` and cannot find it"; }
+
+# The installation page for the version being installed.
+#
+# **Not `/docs/getting-started/..`, which is the newest stable release's
+# page.** Somebody whose candidate will not start was sent to instructions for
+# the release before it. `/docs/v0.5/` answers from the first 0.5.0 candidate
+# on: the site sends it to the unreleased pages until 0.5.0 has its own. The
+# version is not chosen yet where the C library is checked, so a plain `--pre`
+# is sent to those pages by name.
+docs_page() {
+    release=${NUMBER:-${VERSION#v}}
+    case "$release" in
+        0.*) tree="v$(printf '%s' "$release" | cut -d. -f1,2)/" ;;
+        [1-9]*) tree="v$(printf '%s' "$release" | cut -d. -f1)/" ;;
+        *) if [ "$PRERELEASE" -eq 1 ]; then tree=next/; else tree=""; fi ;;
+    esac
+    printf 'https://khoralang.com/docs/%sgetting-started/installation/' "$tree"
+}
 
 # --- which build ------------------------------------------------------------
 
@@ -326,7 +345,7 @@ check_glibc() {
     say "    - install on a newer distribution, or in a container built on one;"
     say "    - build the toolchain from source here, which links it against the"
     say "      glibc you have:"
-    say "      https://khoralang.com/docs/getting-started/installation/"
+    say "      $(docs_page)"
     say ""
     die "glibc $HAVE_GLIBC is older than the $MIN_GLIBC this release needs"
 }
@@ -701,7 +720,7 @@ if ! VERSION_LINE=$(cd "$WORK" && KHORA_TOOLCHAIN="$NUMBER" "$NEW/bin/khora" --v
     say "    - install on a newer distribution, or in a container built on one;"
     say "    - build the toolchain from source here, which links it against"
     say "      this machine's own libraries:"
-    say "      https://khoralang.com/docs/getting-started/installation/"
+    say "      $(docs_page)"
     say ""
     say "  Please report this, with the lines above:"
     say "    https://github.com/$REPO/issues"

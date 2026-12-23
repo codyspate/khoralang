@@ -166,3 +166,56 @@ pub fn render_hir_errors_as(
         .collect();
     render_all(path, source, &diagnostics)
 }
+
+/// Where the documentation site's pages start.
+const DOCS: &str = "https://khoralang.com/docs/";
+
+/// The address of `page`, such as `reference/traps/#a-heading`, in the
+/// documentation for this version of Khora.
+///
+/// **The one place a documentation link is built.** `/docs/reference/..`
+/// without a version is the newest stable release's page, so a candidate that
+/// printed one explained itself with the release before it. The site answers
+/// under this version's number from its first candidate on: until the release
+/// has pages of its own, that address leads to the unreleased ones.
+pub fn docs_url(page: &str) -> String {
+    format!("{DOCS}{}/{page}", docs_tree(env!("CARGO_PKG_VERSION")))
+}
+
+/// `text` with every unversioned documentation link in it led to this
+/// version's pages. For `--help`, whose text is written as doc comments and
+/// so cannot call [`docs_url`].
+pub fn with_docs_urls(text: &str) -> String {
+    text.replace(DOCS, &docs_url(""))
+}
+
+/// The site's name for the pages of `version`: one set per minor before 1.0,
+/// and one per major after.
+fn docs_tree(version: &str) -> String {
+    let mut numbers = version.split('.');
+    let major = numbers.next().unwrap_or_default();
+    match (major, numbers.next()) {
+        ("0", Some(minor)) => format!("v0.{minor}"),
+        _ => format!("v{major}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{docs_tree, docs_url, with_docs_urls};
+
+    #[test]
+    fn a_version_has_the_pages_of_its_minor_before_1_0_and_of_its_major_after() {
+        assert_eq!(docs_tree("0.5.0"), "v0.5");
+        assert_eq!(docs_tree("0.12.3-rc.1"), "v0.12");
+        assert_eq!(docs_tree("1.4.0"), "v1");
+        assert_eq!(docs_tree("12.0.1"), "v12");
+    }
+
+    #[test]
+    fn links_in_help_text_are_led_to_this_version() {
+        let said = with_docs_urls("See\nhttps://khoralang.com/docs/a/#b and https://khoralang.com/docs/c/");
+        assert_eq!(said, format!("See\n{} and {}", docs_url("a/#b"), docs_url("c/")));
+        assert_eq!(with_docs_urls("https://example.com/docs/a/"), "https://example.com/docs/a/");
+    }
+}

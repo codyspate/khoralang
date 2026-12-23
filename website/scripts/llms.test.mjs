@@ -68,6 +68,42 @@ test('versioned Markdown keeps internal links within its own tree', async () => 
   assert.match(markdown, /\]\(\/docs\/v0\.4\/reference\/compatibility\/\)/);
 });
 
+/// Every address in `text` that leads a reader into another version's pages.
+function strays(text, version) {
+  const inside = new RegExp(`^/docs/${version.replace('.', '\\.')}/`);
+  return [...text.matchAll(/(?:href="|\]\()(\/(?:docs\/|llms)[^")]*)/g)]
+    .map((match) => match[1])
+    .filter((url) => !inside.test(url));
+}
+
+test('a page of next leads only into next', async () => {
+  const source = path.join(site, 'content', 'docs');
+  for (const file of await pagesIn(source)) {
+    const page = path.relative(source, file).replace(/\.mdx?$/, '').replace(/(^|\/)index$/, '');
+    const markdown = await readFile(path.join(publicDir, 'docs', 'next', page, 'index.md'), 'utf8');
+    assert.deepEqual(strays(markdown, 'next'), [], `${page}: the Markdown`);
+    const html = await readFile(path.join(site, 'dist', 'docs', 'next', page, 'index.html'), 'utf8');
+    // The banner and the version menu name other versions on purpose.
+    const own = html.replace(/<div class="sl-banner[\s\S]*?<\/div>/, '')
+      .replace(/<nav class="sidebar[\s\S]*?<\/nav>/, '');
+    assert.deepEqual(strays(own, 'next'), [], `${page}: the HTML`);
+  }
+});
+
+test('a package README links to pages of the version it is for', async () => {
+  const packages = path.join(site, '..', 'packages');
+  let checked = 0;
+  for (const name of await readdir(packages)) {
+    const text = await readFile(path.join(packages, name, 'README.md'), 'utf8').catch(() => '');
+    for (const [url, route] of text.matchAll(/https:\/\/khoralang\.com(\/docs\/[^)\s#]*)/g)) {
+      assert.match(route, /^\/docs\/v\d/, `${name}: ${url} is whichever release is newest`);
+      assert.ok((await stat(path.join(site, 'dist', route, 'index.html'))).isFile(), `${name}: ${url}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked > 0, 'no README links to a page, so this checked nothing');
+});
+
 test('discoverability is visible on both the current release and next', async () => {
   for (const version of new Set([current, 'next'])) {
     const source = path.join(site, versions.find((entry) => entry.id === version).from);
@@ -79,7 +115,7 @@ test('discoverability is visible on both the current release and next', async ()
     assert.match(editor, /khora std search <query>[\s\S]*\/llms\.txt/);
     assert.match(editor, /khora mcp/);
     const html = await readFile(path.join(site, 'dist', 'docs', version, 'index.html'), 'utf8');
-    assert.match(html, /rel="alternate" type="text\/plain" href="\/llms\.txt" title="LLM-readable docs"/);
+    assert.ok(html.includes(`rel="alternate" type="text/plain" href="/docs/${version}/llms.txt" title="LLM-readable docs"`));
   }
 });
 

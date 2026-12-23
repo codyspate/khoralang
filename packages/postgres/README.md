@@ -117,10 +117,8 @@ it sat idle, or one left inside a transaction, is reconnected instead of
 lent. A pool reconnects the connections it loses, with backoff, and shrinks
 while it cannot: `open_with` takes the schedule, and `health` counts the
 connections that are live, reconnecting and down, and says why the last
-attempt failed. The package page has the numbers and the limits: for Khora
-0.5, [docs/v0.5/packages/postgres](https://khoralang.com/docs/v0.5/packages/postgres/),
-and until 0.5.0 is released,
-[docs/next/packages/postgres](https://khoralang.com/docs/next/packages/postgres/).
+attempt failed. The [package page](https://khoralang.com/docs/v0.5/packages/postgres/)
+has the numbers and the limits.
 
 **A `timeout` around the work returns at its deadline**, whether or not the
 server has answered. The statement is stopped with PostgreSQL's

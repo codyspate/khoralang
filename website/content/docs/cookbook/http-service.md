@@ -6,6 +6,16 @@ sidebar:
 
 Khora's shipped HTTP router works directly with `Request`, `Response`, `Router`, and shareable handler functions. A small service does not need an application framework before it can route requests.
 
+**`Router` is a [preview](/docs/reference/compatibility/#preview-items):** it is
+outside the compatibility promise and may change in a minor release. `khora check`
+warns at each use of it, so the example below compiles with warnings. A service
+that accepts that says so once, in `khora.toml`:
+
+```toml
+[lints]
+preview-api = "allow"
+```
+
 ## Complete example
 
 This service exposes `/health` and `/hello?name=...` and listens on port 8080:
@@ -141,6 +151,17 @@ fn preflight(req: Request) -> Response {
 }
 ```
 
+## Answers no handler sees
+
+Some requests are answered by the router itself: `404` for a path nothing
+mounts, `405` for a method the path does not have, the default `HEAD` and
+`OPTIONS`, and `400`, `408`, `413` and `501` for a request it refuses. **None
+of these reaches a handler except a `HEAD`, so a log line or a counter written
+in your handlers never includes them**, and the router writes none of its own.
+A client sending malformed requests, or a deploy that dropped a route, does
+not show in the service's log. Count these answers where they can be seen, in
+the access log of the proxy in front.
+
 ## State a handler shares between requests
 
 A handler is called on a different fiber per connection, so anything they hold
@@ -235,6 +256,12 @@ and the client retries; other systems may refuse them. A limit below 1 is a
 compile error when it is written as a number, and stops the program with
 status 134 when it is computed.
 
+**Reaching the limit is silent.** The server logs nothing and answers nothing
+while connections wait, and a health check waits in the same queue: one that
+times out while the process is up may mean a full server and not a broken
+one. Count the requests in progress in a `Shared` if you need to see it
+coming.
+
 That bound is not usually what limits throughput for handlers that answer at
 once: a server saturates its cores well before it runs out of connection
 slots, and past saturation, raising a bound lengthens the queue while lowering
@@ -248,8 +275,22 @@ none of them.
 The bound is what limits a service whose answers take a long time: slow
 handlers, long polls, and [streamed responses](/docs/cookbook/streaming-responses/),
 each of which holds its connection's fiber for as long as it runs. That is the
-case for raising it. Each connection costs a fiber and the request buffer
-below.
+case for raising it.
+
+**Each open connection costs memory, whether it is busy or idle: about
+0.65 MB on Linux.** On one x86-64 machine, 200 clients that each made one
+request and kept the connection open took a release build from 9 MB to about
+140 MB, and 600 took it to about 400 MB. Little of that is Khora data. A
+connection has a fiber, which is an operating system thread by default, and
+the memory allocator keeps a heap for each thread; the kernel backs those
+heaps with 2 MB huge pages, which most distributions allow. With huge pages
+off, the same connections cost about 80 KB each. What your handlers allocate
+and the request buffer below come on top.
+
+The memory is not given back when the connections close. An idle server still
+held it a minute later, and released most of it as it served new requests.
+Size a container from the peak you measure with as many connections open as
+the limit allows.
 
 So bound the thing that is actually scarce. If a handler waits on a database
 pool or a rate-limited API, put a smaller bound around *that* work rather than
@@ -475,7 +516,7 @@ port once after spawning works too and proves a little more — that the socket
 answers, not just that the fiber is alive:
 
 ```khora
-match client.send(Request::get("http://127.0.0.1:${port}/health")) {
+match client.send(Call::get("http://127.0.0.1:${port}/health")) {
   Result::Err(_) => {
     eprint("could not bind ${port}");
     Fiber::detach(server);

@@ -50,9 +50,9 @@ type Keys = {
 };
 
 /// A new secret: 32 bytes from the operating system, as URL-safe base64.
-fn new_secret() -> String with { random: SecureRandom } {
+fn new_secret() -> String with { nonces: SecureRandom } {
   let bytes: Array<U8> = Array::new(32, U8::of(0));
-  random.bytes(bytes);
+  nonces.bytes(bytes);
   Base64::encode_url_safe(bytes)
 }
 
@@ -143,7 +143,7 @@ pub fn main() -> Int raises HttpError + ChildFailed + EnvError {
   let arguments = with { env: Env::real() } { env.arguments() };
   if List::nth(arguments, 1) == Option::Some("new-secret") {
     // Asked for by hand, once, to configure both sides.
-    print(with { random: SecureRandom::real() } { new_secret() });
+    print(with { nonces: SecureRandom::real() } { new_secret() });
     0
   } else {
     match with { env: Env::real() } { keys()! } {
@@ -296,7 +296,7 @@ own handler:
 let fixed = handler for SecureRandom {
   bytes: fn buffer => (),
 };
-let secret = with { random: fixed } { new_secret() };
+let secret = with { nonces: fixed } { new_secret() };
 // 32 zero bytes: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 ```
 

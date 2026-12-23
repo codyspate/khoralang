@@ -1,7 +1,13 @@
 ---
 import DefaultHead from '@astrojs/starlight/components/Head.astro';
 import Analytics from './Analytics.astro';
+import { versions } from '../../versions.mjs';
+
+// The index of the tree this page is in. The one at the root is the newest
+// stable release's, so naming it on a `next` page sends an agent to v0.4.
+const segment = Astro.url.pathname.split('/').filter(Boolean)[1];
+const index = versions.some((each) => each.id === segment) ? `/docs/${segment}/llms.txt` : '/llms.txt';
 ---
 <DefaultHead />
-<link rel="alternate" type="text/plain" href="/llms.txt" title="LLM-readable docs" />
+<link rel="alternate" type="text/plain" href={index} title="LLM-readable docs" />
 <Analytics />

@@ -119,9 +119,9 @@ way to seed the real one: a test that wants fixed bytes writes a handler
 that fills the buffer with them.
 
 ```khora
-fn new_token() -> String with { random: SecureRandom } {
+fn new_token() -> String with { nonces: SecureRandom } {
   let bytes: Array<U8> = Array::new(32, U8::of(0));
-  random.bytes(bytes);
+  nonces.bytes(bytes);
   Base64::encode_url_safe(bytes)
 }
 ```

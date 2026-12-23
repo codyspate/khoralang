@@ -215,6 +215,19 @@ it will behave differently now.
 - **`postgres`: the TCP connect is held to `handshake`**, so an address that
   drops packets no longer holds a pool's slot and `close` for minutes.
 
+- `khora toolchain list` right after an install began "nothing installed
+  here". It lists the running version first and then says that no other is
+  installed.
+
+- `install.sh`, when a release cannot run on the machine, links the
+  installation page of the version being installed. For a release candidate
+  it linked the page of the stable release before it.
+
+- The documentation links in `khora <command> --help`, in error messages and
+  in the C header `khora build --lib` writes lead to the pages for the version
+  that printed them, `/docs/v0.5/..` for 0.5. They led to the newest stable
+  release's, which from a release candidate is the release before it.
+
 ### Changed
 
 - **A missing import names the module.** ``cannot find `print` in this scope;
@@ -257,6 +270,10 @@ it will behave differently now.
 
 - **`postgres`: `health(pool).why`** says why the last connection attempt
   failed, while the pool is still trying.
+
+- `std::process::ProcessError` has `Show` and `Eq`, as the other permission
+  errors do. `Raised::describe` gave only `ProcessError` for one, and gives
+  `ProcessError::Denied(git)`.
 
 ### Editor
 
@@ -676,9 +693,12 @@ program compiling and say what to write instead. In short:
 **Networking.** `listen_on` and `Router::listen`, `listen_quietly`,
 `listen_tls` and `bound` take the address to bind before the port.
 `listen_on` and `connect_to` raise `SocketError` rather than answering a
-negative handle. Under `default = "deny"`, listening needs a
-`[permissions] listen` grant, and a raw socket or TLS connect is held to
-`[permissions] network`. `Router::bound` needs a `scope`. Every
+negative handle. A raw socket or TLS connect, such as a `postgres`
+connection, is held to `[permissions] network` **whenever the manifest has
+that list**, with or without `default = "deny"`: a list that names only HTTP
+hosts, or a service's own port, refuses the database until it is added.
+Under `default = "deny"`, listening needs a `[permissions] listen` grant as
+well. `Router::bound` needs a `scope`. Every
 `HttpClient` call has a thirty-second deadline unless it sets its own, and
 `CallError` and `TlsError` have new cases a `match` without `_` must name.
 
@@ -1168,9 +1188,10 @@ another module's impl; a false guard running the next arm's body; and
 - A `catch` arm that binds the failure (`e => ..`) is a `Raised` over
   everything that can reach it whenever that is more than one type: two
   named types, a rigid `'er`, or a raise typed later in the function -- a
-  closure's `raise e` whose `e` is typed by a call after the `catch`. It
-  compiled and read the error at one type, ending in a segmentation fault
-  or `Illegal instruction`. `match` over such a binding with an error
+  closure's `raise e` whose `e` is typed by a call after the `catch`. 0.4.0
+  refused such an arm over two named types; it compiled the other two and
+  read the error at one type, ending in a segmentation fault or `Illegal
+  instruction`. `match` over such a binding with an error
   type's constructors is a type error; write `(raise e) catch { .. }`. A
   binding over exactly one type is that type.
 
@@ -1313,9 +1334,9 @@ another module's impl; a false guard running the next arm's body; and
   lockfile rather than reading it and dropping `version` and `reach`.
 
 - `Entry::show(e)`, a call naming a type and its trait method, calls the
-  impl for the `Entry` the file means; with two modules declaring an
-  `Entry` and its `Show`, it called whichever the compiler read first, so
-  one type printed the other's answer (see Fixed).
+  impl for the `Entry` the file means; written in a module that imports one
+  of two types named `Entry`, each with its `Show`, it called whichever the
+  compiler read first, so one type printed the other's answer (see Fixed).
 
 - A `match` or `catch` arm whose guard is false tries the next arm's
   pattern; it ran the next arm's body on a value that arm's pattern did not
@@ -1539,10 +1560,11 @@ another module's impl; a false guard running the next arm's body; and
 
 - `Entry::show(e)` -- a call that names a type and a trait method of it --
   calls the impl for the `Entry` the file means. With two modules that each
-  declare an `Entry` and `impl Show for Entry`, it called whichever module
-  the compiler happened to read first, which depends on where the project
-  sits on disk: `bbb`'s `Entry` printed `aaa`'s answer, while `e.show()` and
-  `"${e}"` were right. The same held for `Vector::iter(v)` and
+  declare an `Entry` and `impl Show for Entry`, a third module importing one
+  of them called whichever the compiler happened to read first, which depends
+  on the files' names and where the project sits on disk: `bbb`'s `Entry`
+  printed `aaa`'s answer, while `e.show()` and `"${e}"` were right, and so was
+  the call inside `aaa` or `bbb`. The same held for `Vector::iter(v)` and
   `Vector::show(v)` on `std`'s `Vector` beside a module with a `Vector` of its
   own, where the wrong body was invalid code.
 

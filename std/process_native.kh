@@ -1,6 +1,6 @@
 module std::process;
 
-import std::core::{Array, List, Option, Ptr, Split, String};
+import std::core::{Array, Eq, List, Option, Ptr, Show, Split, String};
 import std::permissions::{granted_name};
 import std::permissions::grants::{process as process_grants};
 import std::process::shell::{close_pipe, open_pipe, run};
@@ -72,6 +72,7 @@ import std::process::shell::{close_pipe, open_pipe, run};
 /// Note what is *not* here: a command that ran and exited non-zero. It ran.
 /// Its status is the answer, and a caller who wanted that to be a failure says
 /// so by calling [`checked_output`].
+derive(Show, Eq)
 pub type ProcessError =
   | NotStarted(command: String)
   | NotText(command: String)

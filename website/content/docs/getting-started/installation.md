@@ -13,7 +13,7 @@ version menu, describe 0.4.0 exactly. To test a 0.5.0 release candidate, use the
 the release page. If you have 0.4.0 installed, start with
 [Upgrading from 0.4.0](#upgrading-from-040).
 
-Reading this as an AI agent? [/llms.txt](/llms.txt) is the index and [/llms-full.txt](/llms-full.txt) is the whole documentation in one file.
+Reading this as an AI agent? [llms.txt](/llms.txt) is the index and [llms-full.txt](/llms-full.txt) is the whole documentation in one file.
 
 ## Install Khora
 

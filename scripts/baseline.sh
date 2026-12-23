@@ -305,6 +305,9 @@ step 'the hand-written examples compile'
 # longer compiles is the failure a reader meets before any other.
 bash scripts/check-docs.sh
 
+step 'a mistake planted in an example is found'
+bash scripts/plant-doc-cases.sh
+
 step 'the documentation site assembles and its links resolve'
 # **The gate did not build the site, and the site was broken for a week.**
 # Three links to `CONTRIBUTING.md` and friends on GitHub were rejected by the
