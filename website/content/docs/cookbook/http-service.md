@@ -375,8 +375,10 @@ Router::new()
 
 Whatever stops the program has to wait longer than that, or it kills the
 process before the finalizers run. The default fits the ten seconds
-`docker stop` waits, and leaves two for the finalizers. If you raise one, raise
-the other: [containers](/docs/deployment/containers/) and
+`docker stop` waits, and leaves two for the finalizers. A
+[PostgreSQL pool](/docs/packages/postgres/#deadlines) can use up both, so give a
+service that has one more. If you raise the router's limit, raise the other:
+[containers](/docs/deployment/containers/) and
 [Linux](/docs/deployment/linux/#shutdown) have the settings.
 
 Two things to know about the wait:

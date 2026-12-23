@@ -65,6 +65,9 @@ struct Heard {
     withheld: Option<String>,
     /// How many more connections are refused with a wrong-password error.
     refusals: usize,
+    /// Whether nothing is answered any more, a `CancelRequest` included, as
+    /// by a server whose machine has stopped. What is said is still heard.
+    frozen: bool,
 }
 
 struct Held {
@@ -111,13 +114,14 @@ impl Silent {
         Silent { port, state }
     }
 
-    /// Whether any connection has said `what`, waiting up to ten seconds.
+    /// Whether `what` has been said `times` times, on any connections,
+    /// waiting up to ten seconds.
     #[cfg(unix)]
-    fn hears(&self, what: &str) -> bool {
+    fn hears(&self, what: &str, times: usize) -> bool {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             let heard = self.state.lock().expect("the log");
-            if heard.said.values().flatten().any(|said| said == what) {
+            if heard.said.values().flatten().filter(|said| *said == what).count() >= times {
                 return true;
             }
             drop(heard);
@@ -167,6 +171,9 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
         let word = |at: usize| i32::from_be_bytes(rest[at..at + 4].try_into().expect("four bytes"));
         let (process, key) = (word(0), word(4));
         let mut heard = state.lock().expect("the log");
+        if heard.frozen {
+            return;
+        }
         if key == key_of(process) { heard.cancel(process) } else { heard.canceled.push(-process) }
         return;
     }
@@ -219,6 +226,9 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
         say(if sql.len() > 1000 { LARGE } else { &sql });
         {
             let mut heard = state.lock().expect("the log");
+            if heard.frozen {
+                continue;
+            }
             if heard.withheld.as_deref() == Some(sql.as_str()) {
                 heard.withheld = None;
                 continue;
@@ -708,7 +718,7 @@ fn sigterm_does_not_wait_for_the_server() {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("the program should run");
-        assert!(server.hears("hold"), "{backend}: the statement never arrived");
+        assert!(server.hears("hold", 1), "{backend}: the statement never arrived");
         // SAFETY: `child` has not been waited for, so its pid is still its own.
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
         let signaled = Instant::now();
@@ -733,6 +743,185 @@ fn sigterm_does_not_wait_for_the_server() {
             heard.iter().zip(1..).filter(|(said, _)| said.starts_with("BEGIN, hold")).map(|(_, n)| n).collect();
         assert_eq!(canceled, holding, "{backend}: heard {heard:?}");
         assert!(heard.contains(&"BEGIN, hold, gone".to_string()), "{backend}: heard {heard:?}");
+    }
+}
+
+/// A service: a router, and a pool of four that its handlers borrow from.
+///
+/// `/late` is inside before the signal and wants the database only after it.
+/// `/held` waits for a statement nobody answers, and `/limited` does the same
+/// under a `timeout` that ends within the router's grace.
+#[cfg(unix)]
+const SERVICE: &str = r#"module demo::main;
+import std::core::{ChildFailed, Fibers, List, Option, Result, Scope, SharedFn, acquire, print, scoped, timeout};
+import std::db::{Db, DbError, transaction};
+import std::net::http::{HttpError, Response, Router};
+import postgres::db::{Settings};
+import postgres::pool::{open, with_db};
+import std::clock::{Clock};
+import std::random::{Random};
+import std::crypto::{SecureRandom};
+
+fn pay(sql: String) -> Result<(), DbError> with { db: Db } {
+  transaction(fn () => match db.query(sql, []) {
+    Result::Err(why) => Result::Err(why),
+    Result::Ok(_) => Result::Ok(()),
+  })
+}
+
+fn told(answer: Result<Result<(), DbError>, DbError>) -> Response {
+  match answer {
+    Result::Ok(Result::Ok(_)) => Response::text(200, "paid"),
+    Result::Ok(Result::Err(why)) => Response::text(503, why.show()),
+    Result::Err(why) => Response::text(503, "no lease: ${why}"),
+  }
+}
+
+pub fn main() raises HttpError + ChildFailed {
+  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } {
+    let settings: Settings = { host: "127.0.0.1", port: PORT, user: "khora", database: "khora", secret: "correct-horse" };
+    scoped(fn () => {
+      acquire(0, fn _ => print("unwound"));
+      let pool = open(Fibers::open(), settings, 4);
+      Router::new()
+        |> Router::get("/late", SharedFn::of(fn _r => {
+          let _ = with_db(pool, fn () => db.query("select 11", []));
+          with { clock: Clock::real() } { clock.sleep(3000) };
+          told(with_db(pool, fn () => pay("select 12")))
+        }))
+        |> Router::get("/held", SharedFn::of(fn _r => told(with_db(pool, fn () => pay("hold")))))
+        |> Router::get("/limited", SharedFn::of(fn _r => match timeout(4000, fn () => with_db(pool, fn () => pay("hold"))) {
+          Option::Some(answer) => told(answer),
+          Option::None => Response::text(503, "not known"),
+        }))
+        |> Router::listen("127.0.0.1", 0)!
+    })!
+  }
+}
+"#;
+
+/// Everything the service at `port` sends for `path` before it closes.
+#[cfg(unix)]
+fn fetch(port: u16, path: &'static str) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the service");
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").expect("asking");
+        let mut got = Vec::new();
+        // A connection that is cut off may be reset; what came first counts.
+        let _ = stream.read_to_end(&mut got);
+        String::from_utf8_lossy(&got).into_owned()
+    })
+}
+
+/// **A `SIGTERM` to a service whose requests are waiting for the database
+/// ends in the router's grace and the pool's two seconds, and nothing it
+/// answers on the way is untrue.**
+///
+/// What this prevents: either half undoing the other. The router keeps the
+/// program alive so that a handler can finish, which needs a pool that still
+/// lends during that time; and a handler that never finishes is canceled at
+/// the end of it, which must not start waiting for the database again.
+///
+/// - A row is locked: `/late` borrows a connection after the signal and is
+///   answered once its `COMMIT` is. `/limited` runs out of time and says it
+///   does not know. `/held` is cut off with no answer, and the server is
+///   asked to stop both statements.
+/// - The database is frozen from the signal on: `/late` is told nothing,
+///   because nothing was applied and nobody can say so.
+///
+/// The limit on the whole is loose, twice the ten seconds; what it tells
+/// apart is a program that ends and one that waits for the database.
+#[cfg(unix)]
+#[test]
+fn sigterm_lets_a_service_finish_what_the_database_answers() {
+    let runs: Vec<_> = ["threads", "scheduler"]
+        .into_iter()
+        .flat_map(|backend| [(backend, false), (backend, true)])
+        .map(|(backend, frozen)| std::thread::spawn(move || stopped_service(backend, frozen)))
+        .collect();
+    let wrong: Vec<String> = runs.into_iter().filter_map(|run| run.join().err()).map(message).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(unix)]
+fn message(panic: Box<dyn std::any::Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(said) => *said,
+        Err(other) => other.downcast::<&str>().map_or_else(|_| "a panic".to_string(), |said| said.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn stopped_service(backend: &str, frozen: bool) {
+    use std::io::BufRead;
+    let what = format!("{backend}, {}", if frozen { "frozen" } else { "a row locked" });
+    let server = Silent::start(0);
+    let name = format!("pg_deadline_service_{backend}_{frozen}");
+    let exe = build(&name, &SERVICE.replace("PORT", &server.port.to_string()));
+    let mut child = std::process::Command::new(&exe)
+        .env("KHORA_FIBERS", backend)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the service should run");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let mut line = String::new();
+    let _ = stdout.read_line(&mut line);
+    let port = line.trim().strip_prefix("listening on 127.0.0.1:").and_then(|rest| rest.split(',').next());
+    let port: u16 = port.and_then(|port| port.parse().ok()).unwrap_or_else(|| panic!("{what}: no port in {line:?}"));
+
+    let (held, limited) = (fetch(port, "/held"), fetch(port, "/limited"));
+    assert!(server.hears("hold", 2), "{what}: the statements never arrived");
+    let late = fetch(port, "/late");
+    assert!(server.hears("select 11", 1), "{what}: the last request never arrived");
+    server.state.lock().expect("the log").frozen = frozen;
+    // Read before the signal, so that a pause of this thread between the two
+    // cannot make the eight seconds look shorter than they were.
+    let signaled = Instant::now();
+    // SAFETY: `child` has not been waited for, so its pid is still its own.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("waiting") {
+            break status;
+        }
+        if signaled.elapsed() > Duration::from_secs(40) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what}: still running 40 s after SIGTERM; heard {:?}", server.transcript(0));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let took = signaled.elapsed();
+    let [held, limited, late] = [held, limited, late].map(|asked| asked.join().expect("a client"));
+    let (heard, mut canceled) = server.transcript(if frozen { 0 } else { 2 });
+    let mut printed = String::new();
+    let _ = stdout.read_to_string(&mut printed);
+
+    assert_eq!(status.code(), Some(130), "{what}: heard {heard:?}");
+    assert_eq!(printed, "unwound\n", "{what}: the finalizer around the pool and the router");
+    let limits = Duration::from_millis(7900)..Duration::from_secs(20);
+    assert!(limits.contains(&took), "{what}: took {took:?}, where the router's eight seconds and the pool's two are due");
+    assert_eq!(held, "", "{what}: a request the database never answered was told something");
+    let closing = |answer: &str| answer.contains("\r\nConnection: close\r\n");
+    assert!(
+        limited.starts_with("HTTP/1.1 503") && limited.ends_with("\r\n\r\nnot known") && closing(&limited),
+        "{what}: a request that ran out of time was told {limited:?}"
+    );
+    let applied = heard.iter().any(|said| said.contains("BEGIN, select 12, COMMIT"));
+    if frozen {
+        assert_eq!(late, "", "{what}: told something nobody can know; heard {heard:?}");
+        assert!(!applied, "{what}: heard {heard:?}");
+    } else {
+        assert!(
+            late.starts_with("HTTP/1.1 200") && late.ends_with("\r\n\r\npaid") && closing(&late),
+            "{what}: a request that could be finished was told {late:?}; heard {heard:?}"
+        );
+        assert!(applied, "{what}: told it was paid, and heard {heard:?}");
+        let mut holding: Vec<i32> =
+            heard.iter().zip(1..).filter(|(said, _)| said.contains("BEGIN, hold")).map(|(_, n)| n).collect();
+        holding.sort_unstable();
+        canceled.sort_unstable();
+        canceled.dedup();
+        assert_eq!(canceled, holding, "{what}: both statements are stopped; heard {heard:?}");
     }
 }
 

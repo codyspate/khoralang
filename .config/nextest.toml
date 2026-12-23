@@ -71,6 +71,7 @@ max-threads = 4
 filter = '''
     test(/^http/) or test(/^tls/) or test(/^reference::/)
     or test(/^sockets::/) or test(/^postgres::/) or test(/^load::/)
+    or test(/^pg_deadline::/)
     or test(/^traps_in_a_server::/)
     or test(/^prometheus::/)
 '''

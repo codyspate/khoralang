@@ -258,8 +258,12 @@ for the finalizers, or `SIGKILL` arrives first:
 | Compose | 10 s | 2 s | `stop_grace_period: 30s` |
 | Kubernetes | 30 s | 22 s | `terminationGracePeriodSeconds` |
 
-So the defaults work together. Raise the runtime's number when your finalizers
-need longer than what is left, or when you raise `stopping_within`.
+So the defaults work together, unless something else needs those two seconds.
+**A PostgreSQL pool does** when the database has stopped answering while
+requests wait for it: [its cleanup](/docs/packages/postgres/#deadlines) takes up
+to two seconds after the router's eight. Raise the runtime's number for a
+service with a pool, when your finalizers need longer than what is left, or when
+you raise `stopping_within`.
 
 Kubernetes takes a pod out of its Services at about the time it sends the
 `SIGTERM`, not before it, so for a moment new connections may still be sent to

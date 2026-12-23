@@ -111,7 +111,8 @@ extern = ["postgres"]
 Put a [`timeout`](/docs/cookbook/timeouts-and-cancellation/) around the work,
 and it returns at the deadline whether or not the server has answered: with a
 row locked by somebody else, with the server frozen, or with the network
-dropping packets. A `SIGTERM` stops a waiting program the same way.
+dropping packets. A `SIGTERM` stops a waiting program the same way, once an HTTP
+server in it has [finished its requests](/docs/cookbook/http-service/#stopping-a-service).
 
 <!-- package: postgres -->
 ```khora
@@ -165,6 +166,16 @@ The caller does not wait for any of this. A `COMMIT` is never asked to stop.
 connection is closed, which ends the transaction too. A shutdown waits at most
 two seconds for statements to be stopped, however many there are: they are
 stopped at the same time.
+
+**Behind an HTTP server, the two waits add up.** On a `SIGTERM` a `Router` gives
+the requests it has begun eight seconds, and the pool goes on lending
+connections to them. One that is still waiting for the database after that is
+cut off with no answer, and its statement is stopped then. If the database has
+stopped answering, that takes the pool's two seconds as well, so the program can
+need ten in all, which is when `docker stop` kills it. For such a service, allow
+the container [longer](/docs/deployment/containers/#health-and-shutdown), or set
+`statement` a few seconds below the router's limit: the requests are then
+answered with an error instead of being cut off, and the program ends sooner.
 
 ### Waiting for a lock
 
