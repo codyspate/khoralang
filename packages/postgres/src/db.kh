@@ -40,7 +40,7 @@ module postgres::db;
 import std::core::{Channel, List, Option, Result};
 import std::crypto::{SecureRandom};
 import std::db::{Cell, Db, DbError, Row};
-import postgres::conn::{Answer, Connection, Failed, PgError, Tls, ask, ask_many, close, dial_tls, forsake, in_transaction, open_tls, run, run_moving, set_transaction_depth, settle, transaction_depth, usable};
+import postgres::conn::{Answer, Connection, Failed, PgError, Tls, ask, ask_many, close, dial_tls, forsake, in_transaction, mid_reply, open_tls, run_moving, run_undo, set_transaction_depth, settle, transaction_depth, usable};
 
 /// What a caller of `over` wants done.
 pub type Work =
@@ -206,7 +206,7 @@ fn answer(c: Connection, work: Work) -> Reply {
     Work::Execute(sql, values) => Reply::Counted(affected(c, sql, values)),
     Work::Begin => Reply::Finished(begin(c)),
     Work::Commit => Reply::Finished(commit_at_depth(c)),
-    Work::Rollback => Reply::Finished(statement(c, "ROLLBACK")),
+    Work::Rollback => Reply::Finished(rollback(c)),
     Work::Depth => Reply::Counted(Result::Ok(depth(c))),
     Work::Savepoint(level) => Reply::Finished(savepoint(c, level)),
     Work::Release(level) => Reply::Finished(release(c, level)),
@@ -255,13 +255,23 @@ fn begin(c: Connection) -> Result<(), DbError> {
 /// `collect` puts the depth back to 0, so the other fiber's `release` is
 /// refused and its `rollback_to` finds nothing left to undo, which is the
 /// truth.
+///
+/// **A `COMMIT` that is never sent is `RolledBack`, not `Disconnected`.**
+/// `std::db` tells the caller of a commit that lost its connection that the
+/// outcome is unknown, which is what makes that answer worth reading; said
+/// about a transaction whose connection was already gone, or that got a
+/// `ROLLBACK`, it would send somebody to check for writes that cannot be
+/// there.
 fn commit_at_depth(c: Connection) -> Result<(), DbError> {
-  if at(c) > 1 {
-    match statement(c, "ROLLBACK") {
-      Result::Ok(_) => Result::Err(DbError::RolledBack(
-          "the transaction was rolled back instead of committed, because a savepoint another fiber opened on this connection was still open",
-        )),
-      Result::Err(why) => Result::Err(why),
+  let level = at(c);
+  if !usable(c) {
+    Result::Err(DbError::RolledBack(DbError::Disconnected("the connection was lost before the commit was sent, so nothing was applied")))
+  } else if level > 1 {
+    match rollback(c) {
+      Result::Ok(_) => Result::Err(DbError::RolledBack(DbError::rejected(
+            "the transaction was rolled back instead of committed, because a savepoint another fiber opened on this connection was still open",
+          ))),
+      Result::Err(why) => Result::Err(DbError::RolledBack(why)),
     }
   } else {
     commit(c)
@@ -295,12 +305,29 @@ fn release(c: Connection, level: Int) -> Result<(), DbError> {
 /// `ROLLBACK`, a `COMMIT` turned into one above -- all undo its work. The
 /// exact `release` guard is what keeps a lower level's release from taking
 /// this one with it, which would keep the work.
+///
+/// **With a reply outstanding the depth is not known, and waiting for it is
+/// what cleanup must not do**, so the connection is given up instead, and the
+/// enclosing transaction with it. See `run_undo`.
 fn rollback_to(c: Connection, level: Int) -> Result<(), DbError> {
-  if at(c) <= level {
+  if !mid_reply(c) && transaction_depth(c) <= level {
     Result::Ok(())
   } else {
     let name = savepoint_name(level);
-    moving(c, "ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}", level)
+    undone(run_undo(c, "ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}", level))
+  }
+}
+
+/// `ROLLBACK`, which never waits behind a statement the server has not
+/// answered; see `run_undo`.
+fn rollback(c: Connection) -> Result<(), DbError> {
+  undone(run_undo(c, "ROLLBACK", 0 - 1))
+}
+
+fn undone(answer: Result<Answer, PgError>) -> Result<(), DbError> {
+  match answer {
+    Result::Ok(_) => Result::Ok(()),
+    Result::Err(why) => Result::Err(PgError::to_db(why)),
   }
 }
 
@@ -319,7 +346,7 @@ pub fn direct(c: Connection) -> Db {
     execute: fn (sql, values) => affected(c, sql, values),
     begin: fn () => begin(c),
     commit: fn () => commit_at_depth(c),
-    rollback: fn () => statement(c, "ROLLBACK"),
+    rollback: fn () => rollback(c),
     depth: fn () => depth(c),
     savepoint: fn level => savepoint(c, level),
     release: fn level => release(c, level),
@@ -333,8 +360,8 @@ pub fn direct(c: Connection) -> Db {
     // **The borrower reads its own batch.** A borrower stopped part-way
     // through the replies leaves the connection owed the rest, one per set
     // (`postgres::conn`'s `replying`). Its give-back sends it to its slot,
-    // which reads them all before lending it again, so the next statement is
-    // answered its own reply and not the tail of this batch.
+    // which closes it and opens another, so no later statement is answered
+    // with the tail of this batch.
     query_each: fn (sql, sets) => each(c, sql, sets),
   }
 }
@@ -370,8 +397,8 @@ pub fn over(requests: Channel<Request>) -> Db {
   }
 }
 
-/// Opens a connection for a pool, secured as `tls` says. The handshake is
-/// bounded by `within` ms; see `open_within`. The failure says whether a
+/// Opens a connection for a pool, secured as `tls` says. The connect and the
+/// handshake are bounded by `within` ms; see `open_within`. The failure says whether a
 /// retry could change it; see `Failed`.
 pub fn connect(settings: Settings, tls: Tls, within: Int) -> Result<Connection, Failed> with { nonces: SecureRandom } {
   dial_tls(settings.host, settings.port, settings.user, settings.database, settings.secret, tls, within)
@@ -438,7 +465,7 @@ fn ask_done(requests: Channel<Request>, work: Work) -> Result<(), DbError> {
 /// rather than ignored because "unreachable" is a claim about today's code and
 /// a silent wrong answer would be the worst way to find out it changed.
 fn confused() -> DbError {
-  DbError::Rejected("the serving fiber answered a different question")
+  DbError::rejected("the serving fiber answered a different question")
 }
 
 // --- doing the work ---------------------------------------------------------
@@ -466,13 +493,6 @@ fn affected(c: Connection, sql: String, values: List<Cell>) -> Result<Int, DbErr
   }
 }
 
-fn statement(c: Connection, sql: String) -> Result<(), DbError> {
-  match run(c, sql) {
-    Result::Ok(_) => Result::Ok(()),
-    Result::Err(why) => Result::Err(PgError::to_db(why)),
-  }
-}
-
 /// `COMMIT`, answered `Ok` only when the server says it committed.
 ///
 /// **What this prevents: `Ok` for a transaction that was rolled back.**
@@ -481,15 +501,15 @@ fn statement(c: Connection, sql: String) -> Result<(), DbError> {
 /// a body that ignored a failed statement and returned `Ok` was told its
 /// transaction committed when nothing had.
 fn commit(c: Connection) -> Result<(), DbError> {
-  match run(c, "COMMIT") {
+  match run_moving(c, "COMMIT", 0 - 1) {
     Result::Ok(answer) =>
       if answer.tag == "COMMIT" {
         Result::Ok(())
       } else {
-        Result::Err(DbError::RolledBack(
-            "the server ended the transaction with " + answer.tag
-            + " instead of committing it, because a statement in it failed",
-          ))
+        Result::Err(DbError::RolledBack(DbError::rejected(
+              "the server ended the transaction with " + answer.tag
+              + " instead of committing it, because a statement in it failed",
+            )))
       },
     Result::Err(why) => Result::Err(PgError::to_db(why)),
   }
@@ -547,7 +567,7 @@ fn savepoint_name(level: Int) -> String {
 /// the depth first; refused rather than sent, because a savepoint at the
 /// wrong level would be released or rolled back by the wrong `transaction`.
 fn out_of_turn(verb: String, level: Int, at: Int) -> DbError {
-  DbError::Rejected("${verb} for depth ${Int::to_string(level)} on a connection at depth ${Int::to_string(at)}")
+  DbError::rejected("${verb} for depth ${Int::to_string(level)} on a connection at depth ${Int::to_string(at)}")
 }
 
 /// How many rows a `CommandComplete` tag says were affected.

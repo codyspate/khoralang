@@ -3,9 +3,9 @@ module postgres::conn;
 import std::core::{Array, Fiber, Iterator, List, Map, Option, Pair, Raised, Region, Result, Split, Step, Vector, assert, assert_that, attempt, print, scoped, timeout};
 import std::db::{Cell, DbError, Row};
 import std::decimal::{Decimal};
-import std::net::socket::{SocketError, accept_on, accepted_open, connect_to, connected_to, invalid_handle, listen_on, nothing_yet, receive, receive_now, set_receive_timeout, shut, start, transmit_bytes};
-import std::net::tls::{Refusal, TlsConnection, TlsError, receive as tls_receive, receive_now as tls_receive_now, set_receive_timeout as tls_set_receive_timeout, shut as tls_shut, transmit_bytes as tls_transmit_bytes, trusting, upgrade_saying};
-import postgres::wire::{Message, Reader, Writer, framed, message_at, message_width, password, payload_width, prepare_and_run, query, run_prepared, run_prepared_each, sasl_initial, sasl_response, ssl_request, startup, terminate};
+import std::net::socket::{SocketError, accept_on, accepted_open, connect_by, connect_to, connected_to, invalid_handle, listen_on, nothing_yet, receive, receive_now, set_deadline, set_receive_timeout, shut, start, timed_out, transmit_bytes};
+import std::net::tls::{Refusal, TlsConnection, TlsError, receive as tls_receive, receive_now as tls_receive_now, set_deadline as tls_set_deadline, set_receive_timeout as tls_set_receive_timeout, shut as tls_shut, timed_out as tls_timed_out, transmit_bytes as tls_transmit_bytes, trusting, upgrade_saying};
+import postgres::wire::{Message, Reader, Writer, cancel_request as cancel_frame, framed, message_at, message_width, password, payload_width, prepare_and_run, query, run_prepared, run_prepared_each, sasl_initial, sasl_response, ssl_request, startup, terminate};
 import std::crypto::{Base64, SecureRandom};
 import postgres::scram::{Opening, ScramError, Session, begin, finish, verify};
 
@@ -70,8 +70,10 @@ extern fn khora_monotonic_millis() -> Int;
 pub type PgError =
   /// The socket never opened.
   | Unreachable(String)
-  /// The server said no. Carries its message, which is usually the useful one.
-  | Refused(String)
+  /// The server said no, with its message, which is usually the useful part,
+  /// and its SQLSTATE. `code` is `None` when it was this driver that said no
+  /// about the server: one that does not offer TLS, say.
+  | Refused(why: String, code: Option<String>)
   /// The connection went away mid-conversation.
   | Closed(String)
   /// Something the protocol allows and this driver has not built.
@@ -87,10 +89,15 @@ impl PgError {
     match self {
       PgError::Unreachable(why) => DbError::Disconnected(why),
       PgError::Closed(why) => DbError::Disconnected(why),
-      PgError::Refused(why) => DbError::Rejected(why),
-      PgError::Unsupported(why) => DbError::Rejected(why),
+      PgError::Refused(why, code) => DbError::Rejected(why, code),
+      PgError::Unsupported(why) => DbError::rejected(why),
     }
   }
+}
+
+/// A refusal of this driver's own, with no SQLSTATE.
+fn refused(why: String) -> PgError {
+  PgError::Refused(why, Option::None)
 }
 
 /// How a connection is secured: libpq's `sslmode`, in the two cases this
@@ -350,9 +357,31 @@ fn ipv6_loopback(h: String) -> Bool {
   }
 }
 
+/// Where a connection goes and how it is secured: what a second connection
+/// to the same server needs.
+type Server = { host: String, port: Int, tls: Tls };
+
+/// What the server calls the process serving a connection, and the key that
+/// lets a client ask it to stop: `BackendKeyData`.
+type Backend = { process: Int, key: Int };
+
+/// Everything needed to stop the statement a connection is waiting for,
+/// without the connection.
+///
+/// **Holds nothing of the `Connection`'s that can be written**, so the
+/// connection can be given away while somebody still holds this. See
+/// `send_cancel`.
+pub type CancelRequest = { server: Server, backend: Backend };
+
 /// An open connection.
 pub type Connection = {
   handle: Int,
+  /// Where this connection goes, for `cancel_request`.
+  server: Server,
+  /// The backend serving this connection, or `None` until the handshake has
+  /// named it. A pooler in front of the server may never name one, and a
+  /// statement there cannot be stopped from here.
+  mut backend: Option<Backend>,
   /// The TLS session over `handle`, when the connection is secured.
   ///
   /// **Every read and write goes through it once it is there, and `handle`
@@ -411,6 +440,31 @@ pub type Connection = {
   /// What it costs: one failed read ends the connection, including a read
   /// that timed out on a server that was only slow.
   mut broken: Bool,
+  /// Whether a request is being written.
+  ///
+  /// **What this prevents: a `ROLLBACK` written into the middle of another
+  /// frame.** A fiber stopped while a large request waits for room leaves
+  /// part of it on the wire, and says so nowhere else: `broken` is set by
+  /// code after the write, which does not run. Still set when somebody looks
+  /// means the write never finished, and the connection cannot be used
+  /// again. What it costs: a fiber stopped in the instant before its first
+  /// byte went also gives the connection up, because the two look the same.
+  mut sending: Bool,
+  /// Whether what was last sent is a statement, which `send_cancel` may stop,
+  /// rather than one of `postgres::db`'s transaction verbs.
+  ///
+  /// **What this prevents: a `CancelRequest` reaching a `COMMIT`.** A
+  /// `COMMIT` waiting for a synchronous standby is already written locally,
+  /// and canceling it makes the transaction visible without the standby
+  /// having it. The other verbs do not wait for anybody's lock, so stopping
+  /// them frees nothing that closing the connection does not.
+  mut stoppable: Bool,
+  /// How long, in milliseconds, each exchange may take; 0 for no limit. See
+  /// `set_statement_limit`.
+  mut limit: Int,
+  /// What the exchange in progress is held to, in milliseconds, or 0. The
+  /// socket's deadline is set when this is not 0, and only then.
+  mut bound: Int,
   /// How many replies, each ended by a `ReadyForQuery`, the requests written
   /// on this connection are still owed.
   ///
@@ -574,6 +628,45 @@ fn read_now(c: Connection) -> Int {
   }
 }
 
+/// Holds every later read and write to the clock reaching `at`; negative
+/// lifts it.
+fn put_deadline(c: Connection, at: Int) -> () {
+  let _ = match c.tls {
+    Option::None => set_deadline(c.handle, at),
+    Option::Some(session) => tls_set_deadline(session, at),
+  };
+}
+
+/// Whether running out of time is what ended the last read or write.
+fn ran_out(c: Connection) -> Bool {
+  match c.tls {
+    Option::None => timed_out(c.handle),
+    Option::Some(session) => tls_timed_out(session),
+  }
+}
+
+/// Gives the exchange about to happen `millis` to finish, or as long as it
+/// takes when `millis` is 0. With no limit in force and none wanted this
+/// touches nothing, so a connection without one pays nothing for it.
+fn hold_to(c: Connection, millis: Int) -> () {
+  if millis > 0 {
+    put_deadline(c, khora_monotonic_millis() + millis);
+    c.bound = millis
+  } else if c.bound > 0 {
+    put_deadline(c, 0 - 1);
+    c.bound = 0
+  }
+}
+
+/// `why`, unless running out of time is what happened, which says so.
+fn lost(c: Connection, why: String) -> PgError {
+  if c.bound > 0 && ran_out(c) {
+    PgError::Closed("the server did not answer within ${Int::to_string(c.bound)} ms, so the connection was given up")
+  } else {
+    PgError::Closed(why)
+  }
+}
+
 /// Closes the session if there is one, which closes the socket, and the
 /// socket otherwise: one close either way.
 fn hang_up_socket(c: Connection) -> () {
@@ -613,9 +706,11 @@ pub fn next_message(c: Connection) -> Result<Message, PgError> {
         let read = read_in(c);
         if read <= 0 {
           c.broken = true;
-          answer = Result::Err(PgError::Closed(
-              "the server closed the connection while a reply was expected",
-            ));
+          answer = Result::Err(lost(c, "the server closed the connection while a reply was expected"));
+          // Nothing more is owed on a connection that has ended. One that
+          // only ran out of time is still owed its reply, which is how
+          // `cancel_request` knows there is a statement to stop.
+          if !ran_out(c) { c.replying = 0 };
           going = false
         } else {
           // Before anything that can stop the fiber; see `arrived`.
@@ -654,12 +749,12 @@ fn ready(c: Connection, m: Message) -> () {
   if c.replying > 0 { c.replying = c.replying - 1 }
 }
 
-/// The text of an `ErrorResponse`, which is a list of tagged fields.
+/// An `ErrorResponse`, which is a list of tagged fields.
 ///
-/// `M` is the human-readable message and the only one worth leading with; the
-/// rest are severity, SQLSTATE, and where in the server's own source it came
-/// from, which nobody debugging their own SQL wants first.
-fn error_text(m: Message) -> String {
+/// `M` is the human-readable message and `C` the SQLSTATE, which is what a
+/// program decides by; the rest are severity, and where in the server's own
+/// source it came from, which nobody debugging their own SQL wants first.
+fn server_error(m: Message) -> PgError {
   let read = Reader::over(m);
   let mut message = "";
   let mut code = "";
@@ -673,7 +768,7 @@ fn error_text(m: Message) -> String {
       if field == 77 { message = value } else if field == 67 { code = value } else { () }
     }
   };
-  if code == "" { message } else { "${message} [${code}]" }
+  PgError::Refused(message, if code == "" { Option::None } else { Option::Some(code) })
 }
 
 // --- connecting ------------------------------------------------------------
@@ -688,7 +783,7 @@ fn error_text(m: Message) -> String {
 /// **There is no connect timeout.** A host that is unroutable rather than
 /// refusing takes the operating system's own connect timeout, which is
 /// minutes on Linux. The connect is a cancellation point, so a fiber that
-/// gives up can cancel it; `open_within` bounds what follows it.
+/// gives up can cancel it; `open_within` bounds it and what follows it.
 pub fn open(
   host: String,
   port: Int,
@@ -701,9 +796,10 @@ pub fn open(
   open_tls(host, port, user, database, secret, Tls::for_host(host), 0)
 }
 
-/// `open`, with the handshake bounded: a server that has not finished it
-/// within `millis` is given up on, and the answer is `Closed` saying so. Zero
-/// is no bound, which is `open`.
+/// `open`, with the connect and the handshake each bounded: a server that
+/// cannot be reached within `millis` is `Unreachable`, and one that has not
+/// finished the handshake within `millis` of the first attempt to reach it is
+/// `Closed`, each saying so. Zero is no bound, which is `open`.
 ///
 /// **What this prevents: a connect that never ends because the server never
 /// speaks.** A server stuck in its own startup, or a port something else is
@@ -713,10 +809,10 @@ pub fn open(
 ///
 /// The bound is on each read of the handshake, not on the whole of it, so a
 /// server that answers each message just inside it can take longer in all;
-/// the TLS handshake, when there is one, is bounded by `millis` as a whole.
-/// It does not bound the TCP connect before it, for the reason `open` gives.
-/// Once the handshake is over the bound is lifted, and statements wait for
-/// their replies as long as they take.
+/// the TCP connect and the TLS handshake, when there is one, share one bound
+/// of `millis`. Once the handshake is over the bound is lifted, and
+/// statements wait for their replies as long as they take unless
+/// `set_statement_limit` says otherwise.
 pub fn open_within(
   host: String,
   port: Int,
@@ -791,7 +887,9 @@ pub fn dial_tls(
   if !start() {
     Result::Err(passing(PgError::Unreachable("the socket layer would not start")))
   } else {
-    match dialed(host, port) {
+    let began = khora_monotonic_millis();
+    let by = if millis > 0 { began + millis } else { 0 - 1 };
+    match dialed(host, port, by) {
       // **Lasting**, so a pool does not retry it: the manifest will say the
       // same thing next time. `granted` is `host:port` as a grant spells it,
       // an IPv6 address in brackets.
@@ -801,10 +899,8 @@ pub fn dial_tls(
       Result::Err(SocketError::Unreachable(_)) => Result::Err(passing(PgError::Unreachable(
             "could not reach ${host}:${Int::to_string(port)}",
           ))),
-      // `connect_to` has no deadline, so this does not happen; it is the
-      // same failure to a caller, and a retry could change it.
       Result::Err(SocketError::TimedOut(_)) => Result::Err(passing(PgError::Unreachable(
-            "could not reach ${host}:${Int::to_string(port)}",
+            "could not reach ${host}:${Int::to_string(port)} within ${Int::to_string(millis)} ms",
           ))),
       Result::Ok(handle) => {
         // **Registered before anything that can stop the fiber**: neither
@@ -815,9 +911,8 @@ pub fn dial_tls(
         let held: Dialing = { socket: handle, session: Option::None, armed: true };
         let guard = Region::open();
         Region::defer(guard, opening(held));
-        let began = khora_monotonic_millis();
         if millis > 0 { let _ = set_receive_timeout(handle, millis); () };
-        let secured = secure(handle, host, port, tls, if millis > 0 { began + millis } else { 0 - 1 });
+        let secured = secure(handle, host, port, tls, by);
         match secured {
           // Closed by `guard`'s finalizer, which is still armed, when this
           // function returns: one close, on every way out.
@@ -827,7 +922,7 @@ pub fn dial_tls(
             }),
           Result::Ok(session) => {
             held.session = session;
-            let c = connection(handle, session);
+            let c = connection(handle, session, { host: host, port: port, tls: tls });
             let answer = greet(c, user, database, secret, millis, began);
             // Only a connection handed back is kept open.
             held.armed = is_err(answer);
@@ -842,13 +937,13 @@ pub fn dial_tls(
   }
 }
 
-/// `connect_to`, with its failure as a value.
+/// `connect_by`, with its failure as a value; a negative `by` is no deadline.
 ///
 /// Calls no function value, so it has no entry poll: what can stop here is
 /// the connect itself, and a fiber canceled there gets no socket, so there
 /// is nothing yet for `dial_tls` to register.
-fn dialed(host: String, port: Int) -> Result<Int, SocketError> {
-  Result::Ok(connect_to(host, port)!) catch { why => Result::Err(why) }
+fn dialed(host: String, port: Int, by: Int) -> Result<Int, SocketError> {
+  Result::Ok(connect_by(host, port, by)!) catch { why => Result::Err(why) }
 }
 
 /// What a connection being opened holds, for the close `open_tls` registers.
@@ -869,10 +964,11 @@ fn opening(held: Dialing) -> () -> () {
   }
 }
 
-/// A connection over `handle`, and `session` when it is secured.
-fn connection(handle: Int, session: Option<TlsConnection>) -> Connection {
+/// A connection to `server` over `handle`, and `session` when it is secured.
+fn connection(handle: Int, session: Option<TlsConnection>, server: Server) -> Connection {
   {
-    handle: handle, tls: session, pending: Array::new(0, 0), start: 0, scram: Option::None, broken: false,
+    handle: handle, server: server, backend: Option::None, tls: session, pending: Array::new(0, 0), start: 0,
+    scram: Option::None, broken: false, sending: false, stoppable: false, limit: 0, bound: 0,
     replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 0),
     prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
   }
@@ -931,7 +1027,7 @@ fn secure(handle: Int, host: String, port: Int, tls: Tls, deadline: Int) -> Resu
         if said == 83 {
           upgraded(handle, host, port, roots, deadline)
         } else if said == 78 {
-          Result::Err(lasting(PgError::Refused(
+          Result::Err(lasting(refused(
                 "the server at ${at} does not offer TLS. TLS with verification is the default for a host that is not loopback, and nothing past the request was sent. For a server reached only over a network you trust, connect without it: conn::open_tls(.., Tls::Off, ..) or pool::open_tls(.., Tls::Off, ..), which is Tls::sslmode(\"disable\", \"\")",
               )))
         } else if read <= 0 {
@@ -943,11 +1039,11 @@ fn secure(handle: Int, host: String, port: Int, tls: Tls, deadline: Int) -> Resu
           // connection at all (too many clients, say). Not read: it arrived
           // in the clear, before anything was verified, so its text is
           // whatever somebody on the path chose.
-          Result::Err(passing(PgError::Refused(
+          Result::Err(passing(refused(
                 "the server at ${at} answered the TLS request with an error message (not shown: it arrived before TLS, unauthenticated)",
               )))
         } else {
-          Result::Err(passing(PgError::Refused(
+          Result::Err(passing(refused(
                 "the server at ${at} answered the TLS request with byte ${Int::to_string(said)}, which is neither yes nor no",
               )))
         }
@@ -983,14 +1079,14 @@ fn upgraded(handle: Int, host: String, port: Int, roots: String, deadline: Int) 
 fn tls_refusal(why: Refusal, host: String, port: Int) -> Failed {
   let at = "${host}:${Int::to_string(port)}";
   match why {
-    Refusal::Untrusted => lasting(PgError::Refused(
+    Refusal::Untrusted => lasting(refused(
         "the TLS handshake with ${at} failed: its certificate is not signed by an authority this client trusts. Trust a private authority with Tls::Verify(pem), as sslrootcert does",
       )),
-    Refusal::WrongName => lasting(PgError::Refused(
+    Refusal::WrongName => lasting(refused(
         "the TLS handshake with ${at} failed: its certificate does not name ${host}. Connect by a name the certificate names; the host name is always checked",
       )),
     Refusal::RanOut => passing(PgError::Closed("the server at ${at} did not finish the TLS handshake in time")),
-    Refusal::Failed => passing(PgError::Refused(
+    Refusal::Failed => passing(refused(
         "the TLS handshake with ${at} failed: the server broke it off, or is not speaking TLS",
       )),
   }
@@ -1013,7 +1109,7 @@ fn unanswered(why: PgError, millis: Int, took: Int) -> PgError {
       PgError::Closed(said)
     },
     PgError::Unreachable(said) => PgError::Unreachable(said),
-    PgError::Refused(said) => PgError::Refused(said),
+    PgError::Refused(said, code) => PgError::Refused(said, code),
     PgError::Unsupported(said) => PgError::Unsupported(said),
   }
 }
@@ -1034,7 +1130,7 @@ fn handshake(c: Connection, secret: String) -> Result<Bool, PgError> with { nonc
           going = false
         } else if m.kind == 69 {
           // 'E' ErrorResponse. Usually the password or the database name.
-          outcome = Result::Err(PgError::Refused(error_text(m)));
+          outcome = Result::Err(server_error(m));
           going = false
         } else if m.kind == 82 {
           // 'R' Authentication.
@@ -1045,10 +1141,16 @@ fn handshake(c: Connection, secret: String) -> Result<Bool, PgError> with { nonc
               going = false
             },
           }
+        } else if m.kind == 75 {
+          // 'K' BackendKeyData: what stops a statement on this connection.
+          let read = Reader::over(m);
+          let process = Reader::i32(read);
+          let key = Reader::i32(read);
+          c.backend = Option::Some({ process: process, key: key })
         } else {
-          // 'S' ParameterStatus, 'K' BackendKeyData, 'N' NoticeResponse. None
-          // of them is needed to run a query, and a driver that refused what
-          // it did not recognize would break on the next server version.
+          // 'S' ParameterStatus, 'N' NoticeResponse. Neither is needed to run
+          // a query, and a driver that refused what it did not recognize
+          // would break on the next server version.
           ()
         }
       },
@@ -1119,12 +1221,12 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
     // AuthenticationSASLContinue: the server's nonce, salt and iteration
     // count. Answer it with the proof.
     match c.scram {
-      Option::None => Result::Err(PgError::Refused(
+      Option::None => Result::Err(refused(
           "the server sent a SASL challenge before this client began one")),
       Option::Some(session) => {
         let challenge = String::from_bytes(Reader::rest(read));
         match finish(session, challenge, secret) {
-          Result::Err(why) => Result::Err(PgError::Refused(match why {
+          Result::Err(why) => Result::Err(refused(match why {
                 ScramError::Malformed(m) => "the server's SASL challenge is malformed: ${m}",
                 ScramError::Rejected(m) => m,
               })),
@@ -1142,14 +1244,14 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
     // password. Checked rather than accepted — a client that skips this has
     // proved itself to a peer it never made prove anything back.
     match c.scram {
-      Option::None => Result::Err(PgError::Refused(
+      Option::None => Result::Err(refused(
           "the server sent a SASL conclusion before this client began one")),
       Option::Some(session) => {
         let shown = String::from_bytes(Reader::rest(read));
         c.scram = Option::None;
         match verify(session, shown) {
           Result::Ok(_) => Result::Ok(true),
-          Result::Err(why) => Result::Err(PgError::Refused(match why {
+          Result::Err(why) => Result::Err(refused(match why {
                 ScramError::Malformed(m) => "the server's SASL conclusion is malformed: ${m}",
                 ScramError::Rejected(m) => m,
               })),
@@ -1172,18 +1274,176 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
 /// closes every connection it reconnects, most of them because the server
 /// went away, so the one write this saves is the one most likely to land on a
 /// reset socket.
+///
+/// **Nor is one with a reply outstanding or a request half written, and
+/// neither waits.** Its server may have stopped reading, and a goodbye that
+/// waited for room would hold the caller for as long as the server is stopped:
+/// a TLS session's own goodbye is a write as well, so the socket is given a
+/// deadline already past before the session is closed.
 pub fn close(c: Connection) -> () {
-  if !c.broken { send(c, terminate()); () };
+  if usable(c) && !mid_reply(c) { send(c, terminate()); () } else { put_deadline(c, khora_monotonic_millis()) };
   hang_up_socket(c);
+}
+
+// --- stopping a statement ----------------------------------------------------
+
+/// Holds each later exchange on this connection to `millis`; 0 or less is no
+/// limit, which is how a connection starts.
+///
+/// **What this prevents: a statement that waits for ever for a server that
+/// has stopped answering.** PostgreSQL's `statement_timeout` is counted by the
+/// server, so it does not run on a server that is frozen or cut off; this is
+/// counted here. A statement that runs out answers `Closed` saying how long it
+/// waited.
+///
+/// **What it costs: the connection.** The reply is still on its way, so
+/// nothing can be sent behind it, and the caller does not learn whether the
+/// statement ran. The limit covers sending a statement and reading all of its
+/// rows, and a batch from `ask_many` is one exchange with one limit.
+pub fn set_statement_limit(c: Connection, millis: Int) -> () {
+  c.limit = if millis > 0 { millis } else { 0 }
+}
+
+/// How long a `ROLLBACK` may wait for its answer: one second, or the
+/// connection's own limit if that is less.
+///
+/// **What this bounds: how long a stopped fiber's cleanup holds it.** A
+/// rollback runs where a cancel cannot reach, so on a server that has stopped
+/// answering nothing else ends the wait. PostgreSQL rolls back without
+/// touching the rows, so a second is far more than a server that is answering
+/// needs, and what a slower one costs is a connection the pool opens again:
+/// the transaction ends either way, because closing its connection ends it.
+fn undo_limit(c: Connection) -> Int {
+  if c.limit > 0 && c.limit < 1000 { c.limit } else { 1000 }
+}
+
+/// What stops the statement this connection is waiting for, or `None` when
+/// there is nothing to stop: no reply is owed, what was sent is a transaction
+/// verb (see `stoppable`), or the server never said how.
+///
+/// **For a connection that is being given up.** The request names the
+/// connection and not the statement, so one that arrives late stops whatever
+/// the connection is running by then: once it is sent, nothing else may be
+/// sent on the connection.
+pub fn cancel_request(c: Connection) -> Option<CancelRequest> {
+  if c.stoppable && mid_reply(c) {
+    match c.backend {
+      Option::Some(backend) => Option::Some({ server: c.server, backend: backend }),
+      Option::None => Option::None,
+    }
+  } else {
+    Option::None
+  }
+}
+
+/// Asks the server to stop a statement, on a connection of its own, taking at
+/// most `millis`.
+///
+/// **What this prevents: a statement that goes on holding its locks after its
+/// client has gone.** A backend waiting for a lock does not read its socket,
+/// so closing the connection does not reach it until the wait is over.
+///
+/// **Secured as the connection it is for was.** The key is all it takes to
+/// stop that connection's statements, so over plain TCP it would be readable
+/// by anybody on the path of a connection that was encrypted.
+///
+/// **Answers nothing, because the server does not.** A request that could not
+/// be delivered in time is dropped, and so is one the server has no use for.
+/// A host name that resolves to several servers may reach another of them,
+/// which ignores it.
+pub fn send_cancel(request: CancelRequest, millis: Int) -> () {
+  let by = khora_monotonic_millis() + millis;
+  let at = request.server;
+  match dialed(at.host, at.port, by) {
+    Result::Err(_) => (),
+    Result::Ok(handle) => {
+      // Registered before anything that can stop the fiber; see `dial_tls`.
+      let held: Dialing = { socket: handle, session: Option::None, armed: true };
+      let guard = Region::open();
+      Region::defer(guard, opening(held));
+      let _ = set_deadline(handle, by);
+      match secure(handle, at.host, at.port, at.tls, by) {
+        Result::Err(_) => (),
+        Result::Ok(session) => {
+          held.session = session;
+          let frame = cancel_frame(request.backend.process, request.backend.key);
+          match session {
+            Option::None => { let _ = transmit_bytes(handle, frame); () },
+            Option::Some(secured) => {
+              let _ = tls_set_deadline(secured, by);
+              let _ = tls_transmit_bytes(secured, frame);
+              // **Until the server closes.** Closing first with anything of
+              // the server's unread resets the connection, and a reset can
+              // discard the request before the server has read it.
+              let rest: Array<U8> = Array::new(1, 0);
+              let _ = tls_receive(secured, rest);
+              ()
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Asks the server to stop what `c` is waiting for, and asks again until it
+/// has answered or `millis` have passed. For a connection that is about to be
+/// closed: every answer is discarded, and nothing may be sent on it after.
+///
+/// **What asking again prevents: a statement left waiting on the server for
+/// a lock, with nobody to tell.** A request stops what its backend is running
+/// when it arrives and is forgotten if that is nothing, so one that overtakes
+/// the statement it is for does nothing, and one for a pipelined batch stops
+/// one set of it. Each statement missed that way held a server connection for
+/// as long as somebody else held the lock, beside the one that replaced it.
+///
+/// What it costs: on a server that answers, one round trip more. On one that
+/// does not, all of `millis`, and a connection attempt each time it asks,
+/// which is after 50 ms and then twice as long each time.
+pub fn stop_statement(c: Connection, millis: Int) -> () {
+  match cancel_request(c) {
+    Option::None => (),
+    Option::Some(request) => {
+      // Whatever it answers: a request still on its way would stop the next
+      // statement sent here.
+      c.broken = true;
+      let by = khora_monotonic_millis() + millis;
+      let mut patience = 50;
+      let mut asking = true;
+      while asking {
+        send_cancel(request, by - khora_monotonic_millis());
+        let next = khora_monotonic_millis() + patience;
+        patience = patience * 2;
+        // A request that never finished going out has no reply to wait for;
+        // closing the connection ends it.
+        asking = !c.sending && !answered_by(c, if next < by { next } else { by }) && khora_monotonic_millis() < by
+      }
+    },
+  }
+}
+
+/// Reads and discards until every reply owed has come or the connection has
+/// ended, which is `true`, or the clock reaches `at`.
+fn answered_by(c: Connection, at: Int) -> Bool {
+  put_deadline(c, at);
+  let mut reading = true;
+  while reading && c.replying > 0 {
+    match next_message(c) {
+      Result::Ok(_) => (),
+      Result::Err(_) => reading = false,
+    }
+  };
+  c.replying == 0
 }
 
 // --- querying --------------------------------------------------------------
 
 /// Whether this connection can still carry a statement.
 ///
-/// False once an exchange has failed partway, for good: see `broken`.
+/// False once an exchange has failed partway, for good: see `broken` and
+/// `sending`.
 pub fn usable(c: Connection) -> Bool {
-  !c.broken
+  !c.broken && !c.sending
 }
 
 /// Marks the connection as not to be used again.
@@ -1328,22 +1588,23 @@ fn out_of_step() -> Result<Answer, PgError> {
 /// **A reply still arriving from an earlier exchange is read first**; see
 /// `replying` and `settle`.
 fn send_frames(c: Connection, frames: Array<U8>) -> Bool {
-  send_owed(c, frames, 0 - 1, 1)
+  send_owed(c, frames, 0 - 1, 1, true, c.limit)
 }
 
 /// `send_frames` for a pipelined batch whose frames end in `replies`
 /// `Sync`s, so `replies` replies are owed; see `replying`.
 fn send_batch(c: Connection, frames: Array<U8>, replies: Int) -> Bool {
-  send_owed(c, frames, 0 - 1, replies)
+  send_owed(c, frames, 0 - 1, replies, true, c.limit)
 }
 
-/// `send_frames` for a request that leaves the connection at depth `after`
-/// if the server accepts it; see `after`.
-fn send_moving(c: Connection, frames: Array<U8>, after: Int) -> Bool {
-  send_owed(c, frames, after, 1)
+/// `send_frames` for a transaction verb that leaves the connection at depth
+/// `after` if the server accepts it, held to `millis`; see `after` and
+/// `stoppable`.
+fn send_moving(c: Connection, frames: Array<U8>, after: Int, millis: Int) -> Bool {
+  send_owed(c, frames, after, 1, false, millis)
 }
 
-fn send_owed(c: Connection, frames: Array<U8>, after: Int, replies: Int) -> Bool {
+fn send_owed(c: Connection, frames: Array<U8>, after: Int, replies: Int, stoppable: Bool, millis: Int) -> Bool {
   if !settle(c) {
     false
   } else {
@@ -1351,14 +1612,23 @@ fn send_owed(c: Connection, frames: Array<U8>, after: Int, replies: Int) -> Bool
     // a lambda that polls when it is entered, so a fiber stopped there has
     // sent nothing, and a mark made first would have `settle` wait for a
     // reply to a request that never went. Nothing between the write's
-    // return and the mark can stop the fiber.
+    // return and the mark can stop the fiber. `sending` covers the write
+    // itself.
+    hold_to(c, millis);
+    c.stoppable = stoppable;
+    c.sending = true;
     let sent = send(c, frames) == Array::length(frames);
+    c.sending = false;
     if sent {
       c.replying = replies;
       c.after = after;
       c.refused = false
     } else {
-      c.broken = true
+      c.broken = true;
+      // **Out of time part-way is the same as stopped part-way**: the start
+      // of a pipelined batch may be running with the rest unsent, so there
+      // may be a statement to stop. See `cancel_request`.
+      if c.bound > 0 && ran_out(c) { c.sending = true }
     };
     sent
   }
@@ -1373,8 +1643,11 @@ fn send_owed(c: Connection, frames: Array<U8>, after: Int, replies: Int) -> Bool
 /// discarded replies end with is kept: a stopped `BEGIN` that arrives leaves
 /// the connection inside a transaction, and `in_transaction` says so. What
 /// it costs: nothing when no reply is outstanding; otherwise it waits for the
-/// server to finish those replies, however long it takes.
+/// server to finish those replies, for as long as the connection's statement
+/// limit allows, so nothing that must not wait may call it.
 pub fn settle(c: Connection) -> Bool {
+  if c.sending { c.broken = true };
+  if c.replying > 0 && !c.broken { hold_to(c, c.limit) };
   while c.replying > 0 && !c.broken {
     let _ = collect(c);
     ()
@@ -1382,24 +1655,54 @@ pub fn settle(c: Connection) -> Bool {
   !c.broken
 }
 
-/// Whether any reply is still arriving. See `settle`.
+/// Whether any reply is still arriving, or may be: a request whose writing
+/// was cut short may have gone whole. See `settle`.
 pub fn mid_reply(c: Connection) -> Bool {
-  c.replying > 0
+  c.replying > 0 || c.sending
 }
 
 /// Runs one statement and reads everything it produces.
 pub fn run(c: Connection, sql: String) -> Result<Answer, PgError> {
-  run_moving(c, sql, 0 - 1)
+  if c.broken {
+    out_of_step()
+  } else if !send_frames(c, query(sql)) {
+    Result::Err(lost(c, "the query could not be sent"))
+  } else {
+    collect(c)
+  }
 }
 
 /// `run` for a transaction verb that leaves the connection at depth `after`
-/// if the server accepts it. The depth is recorded by whoever reads the
-/// reply, a caller stopped while it waited included; see `after`.
+/// if the server accepts it, or -1 to leave that to the server's answer. The
+/// depth is recorded by whoever reads the reply, a caller stopped while it
+/// waited included; see `after`.
 pub fn run_moving(c: Connection, sql: String, after: Int) -> Result<Answer, PgError> {
+  verb(c, sql, after, c.limit)
+}
+
+/// `run_moving` for a verb that undoes work: a `ROLLBACK`, whole or to a
+/// savepoint. **Never waits longer than `undo_limit`, and never behind
+/// another reply.**
+///
+/// What this prevents: a stopped fiber held by its own cleanup. Its last
+/// statement is still running, and the server reads nothing until that ends,
+/// so a `ROLLBACK` sent behind it is answered when somebody else's lock is
+/// released, or never. Marked broken instead, the connection is closed by
+/// whoever owns it, and that ends the transaction on the server.
+pub fn run_undo(c: Connection, sql: String, after: Int) -> Result<Answer, PgError> {
+  if mid_reply(c) {
+    c.broken = true;
+    Result::Err(PgError::Closed("a statement on this connection was stopped before its answer came, so the connection was given up"))
+  } else {
+    verb(c, sql, after, undo_limit(c))
+  }
+}
+
+fn verb(c: Connection, sql: String, after: Int, millis: Int) -> Result<Answer, PgError> {
   if c.broken {
     out_of_step()
-  } else if !send_moving(c, query(sql), after) {
-    Result::Err(PgError::Closed("the query could not be sent"))
+  } else if !send_moving(c, query(sql), after, millis) {
+    Result::Err(lost(c, "the query could not be sent"))
   } else {
     collect(c)
   }
@@ -1454,7 +1757,7 @@ fn first(c: Connection, sql: String, values: List<Cell>) -> Result<Answer, PgErr
   c.named = c.named + 1;
   let name = "khora_${Int::to_string(c.named)}";
   if !send_frames(c, prepare_and_run(c.closing, name, sql, to_wire(values))) {
-    Result::Err(PgError::Closed("the query could not be sent"))
+    Result::Err(lost(c, "the query could not be sent"))
   } else {
     c.closing = List::Nil;
     let got = collect_as(c, List::Nil, List::Nil);
@@ -1475,7 +1778,7 @@ fn first(c: Connection, sql: String, values: List<Cell>) -> Result<Answer, PgErr
 fn again(c: Connection, sql: String, known: Prepared, values: List<Cell>) -> Result<Answer, PgError> {
   known.used = c.uses;
   if !send_frames(c, run_prepared(c.closing, known.name, to_wire(values))) {
-    Result::Err(PgError::Closed("the query could not be sent"))
+    Result::Err(lost(c, "the query could not be sent"))
   } else {
     c.closing = List::Nil;
     let got = collect_as(c, known.columns, known.names);
@@ -1564,7 +1867,7 @@ fn pipelined(
   if !send_batch(c, run_prepared_each(c.closing, known.name, List::map(sets, fn values => to_wire(values))), List::length(sets)) {
     // As the calls one at a time: the first is told its write failed, and
     // the connection is broken for every one after it.
-    Vector::push(answers, Result::Err(PgError::Closed("the query could not be sent")));
+    Vector::push(answers, Result::Err(lost(c, "the query could not be sent")));
     match sets { List::Nil => List::Nil, List::Cons(_values, more) => more }
   } else {
     c.closing = List::Nil;
@@ -1631,7 +1934,7 @@ fn settled(
 /// failed: only a refusal can mean the statement is gone from the server.
 fn refusal_of(why: PgError) -> Bool {
   match why {
-    PgError::Refused(_) => true,
+    PgError::Refused(_, _) => true,
     PgError::Closed(_) => false,
     PgError::Unreachable(_) => false,
     PgError::Unsupported(_) => false,
@@ -1742,7 +2045,7 @@ fn collect_as(c: Connection, known: List<Column>, known_names: List<String>) -> 
         } else if m.kind == 67 {
           tag = Reader::cstring(Reader::over(m))
         } else if m.kind == 69 {
-          failure = Option::Some(PgError::Refused(error_text(m)))
+          failure = Option::Some(server_error(m))
         } else {
           ()
         }
@@ -1911,14 +2214,15 @@ fn to_list<A>(v: Vector<A>) -> List<A> {
 // buffer and read `pending` and `start` afterwards. Those fields are private
 // to this module, and a test in a separate module is outside it.
 
+/// The server of a test connection that never dials it.
+fn nowhere() -> Server {
+  { host: "127.0.0.1", port: 0, tls: Tls::Off }
+}
+
 /// A connection whose buffer already holds `bytes`, so `next_message` answers
 /// from it without reading the socket.
 fn holding(bytes: Array<U8>) -> Connection {
-  {
-    handle: invalid_handle(), tls: Option::None, pending: bytes, start: 0, scram: Option::None, broken: false,
-    replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 0),
-    prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
-  }
+  { ..connection(invalid_handle(), Option::None, nowhere()), pending: bytes }
 }
 
 /// **An idle connection holds no buffer from its last reply.** Taking a
@@ -1982,11 +2286,7 @@ fn wire() -> Wire {
   // The inbox filled with a byte no message here uses, so a read that
   // carried stale inbox bytes past what arrived shows as garbage rather
   // than as zeros.
-  let c: Connection = {
-    handle: handle, tls: Option::None, pending: Array::new(0, 0), start: 0, scram: Option::None, broken: false,
-    replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 255),
-    prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
-  };
+  let c: Connection = { ..connection(handle, Option::None, nowhere()), inbox: Array::new(read_size(), 255) };
   { client: c, server: server, listener: listener }
 }
 
@@ -2075,11 +2375,7 @@ fn listening_from(from: Int) -> Listening {
 /// A [`Wire`] whose server end is whatever [`accepted_from`] answered, so
 /// [`wired`] can say what went wrong with it.
 fn wire_of(client: Int, server: Int, listener: Int) -> Wire {
-  let c: Connection = {
-    handle: client, tls: Option::None, pending: Array::new(0, 0), start: 0, scram: Option::None, broken: false,
-    replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 255),
-    prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
-  };
+  let c: Connection = { ..connection(client, Option::None, nowhere()), inbox: Array::new(read_size(), 255) };
   { client: c, server: server, listener: listener }
 }
 
@@ -2200,7 +2496,7 @@ test "a server that answers N is refused, and hears nothing after the request" {
   let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
   let said = match got {
     Result::Err(failed) => match failed.why {
-      PgError::Refused(why) => if failed.lasting { why } else { "NOT LASTING" },
+      PgError::Refused(why, _) => if failed.lasting { why } else { "NOT LASTING" },
       _ => "not a refusal",
     },
     Result::Ok(_) => "secured",
@@ -2238,7 +2534,7 @@ test "an error message before TLS is named and not shown" {
   transmit_bytes(w.server, Array::new(1, 69));
   let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
   let said = match got {
-    Result::Err(failed) => match failed.why { PgError::Refused(why) => why, _ => "not a refusal" },
+    Result::Err(failed) => match failed.why { PgError::Refused(why, _) => why, _ => "not a refusal" },
     Result::Ok(_) => "secured",
   };
   assert_that(String::contains(said, "answered the TLS request with an error message"), said);
@@ -2762,11 +3058,11 @@ test "a transaction verb's reply read by settle still moves the depth" {
   assert(wired(w));
   set_transaction_depth(w.client, 2);
   // Written, and its reply never read by its caller.
-  assert(send_moving(w.client, query("RELEASE SAVEPOINT khora_sp_1"), 1));
+  assert(send_moving(w.client, query("RELEASE SAVEPOINT khora_sp_1"), 1, 0));
   transmit_bytes(w.server, verb_reply("RELEASE", 84));
   assert(settle(w.client));
   assert_that(transaction_depth(w.client) == 1, "depth ${Int::to_string(transaction_depth(w.client))} after an unread RELEASE");
-  assert(send_moving(w.client, query("SAVEPOINT khora_sp_1"), 2));
+  assert(send_moving(w.client, query("SAVEPOINT khora_sp_1"), 2, 0));
   transmit_bytes(w.server, refused_inside());
   assert(settle(w.client));
   assert_that(transaction_depth(w.client) == 1, "a refused SAVEPOINT moved the depth to ${Int::to_string(transaction_depth(w.client))}");
@@ -2881,7 +3177,7 @@ fn counted_from(got: List<Result<Answer, PgError>>, from: Int) -> Bool {
 }
 
 fn is_refused(got: Result<Answer, PgError>) -> Bool {
-  match got { Result::Err(PgError::Refused(_)) => true, _ => false }
+  match got { Result::Err(PgError::Refused(_, _)) => true, _ => false }
 }
 
 fn is_closed(got: Result<Answer, PgError>) -> Bool {

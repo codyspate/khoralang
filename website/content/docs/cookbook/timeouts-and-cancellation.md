@@ -87,6 +87,20 @@ What is not interrupted is a single call into foreign (C) code or a
 file-system call already in progress, or a wait for a child process: the
 fiber finishes the call and stops at the next cancellation point after it.
 
+## A deadline around a database call
+
+`timeout` returns at its deadline even when the database does not answer,
+because a stopped fiber does not wait for the statement it was in. **Around a
+`transaction`, `None` means the outcome is not known**: the deadline may have
+passed while the `COMMIT` was on its way.
+
+**There is no limit on a statement unless you set one**, so a database call
+with neither a `timeout` around it nor a limit on its pool waits for as long as
+the server takes. A limit on each statement also gives an answer that says
+whether anything was applied, and PostgreSQL's `lock_timeout` gives up on a
+lock alone.
+[The postgres package](/docs/packages/postgres/#deadlines) has all three.
+
 ## Canceling a nursery cancels its children
 
 A fiber whose body is a `nursery` takes its children with it. Canceling the

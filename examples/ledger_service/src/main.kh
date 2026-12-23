@@ -196,7 +196,7 @@ fn ensure_schema() -> Result<Int, DbError>
 fn refused(why: DbError) -> Response {
   let fields = Map::new();
   match why {
-    DbError::Rejected(_) => {
+    DbError::Rejected(_, _) => {
       Map::insert(fields, "error", Json::Text("the request could not be satisfied"));
       Response::json(400, Json::Object(fields))
     },

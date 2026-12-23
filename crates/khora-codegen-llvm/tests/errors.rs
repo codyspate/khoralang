@@ -61,7 +61,7 @@ fn run(name: &str, body: &str) -> String {
 
     let main = format!(
         "module demo::main;
-import std::core::{{Eq, Show, print}};
+import std::core::{{Eq, Option, Show, print}};
 import std::net::http::{{CallError, HttpError, Response}};
 import std::env::{{EnvError}};
 import std::fs::{{IoError}};
@@ -161,16 +161,16 @@ fn a_timeout_at_the_default_deadline_says_so() {
 fn a_db_error_reads_as_a_sentence() {
     let out = run(
         "errors_db_show",
-        r#"  print(DbError::Rejected("duplicate key").show());
+        r#"  print(DbError::rejected("duplicate key").show());
   print(DbError::Disconnected("server closed the connection").show());
-  print(DbError::RolledBack("deadlock detected").show());"#,
+  print(DbError::RolledBack(DbError::Rejected("deadlock detected", Option::Some("40P01"))).show());"#,
     );
 
     assert_eq!(
         out,
         "rejected: duplicate key\n\
          disconnected: server closed the connection\n\
-         rolled back: deadlock detected\n"
+         rolled back: rejected: deadlock detected [40P01]\n"
     );
 }
 
@@ -190,8 +190,8 @@ fn two_errors_can_be_compared() {
   print(same(IoError::NotFound("a") == IoError::Denied("a")));
   print(same(EnvError::Denied("A") == EnvError::Denied("A")));
   print(same(HttpError::BindFailed("0.0.0.0:80") == HttpError::BindFailed("0.0.0.0:80")));
-  print(same(DbError::Rejected("x") == DbError::Rejected("x")));
-  print(same(DbError::Rejected("x") == DbError::RolledBack("x")));"#,
+  print(same(DbError::rejected("x") == DbError::rejected("x")));
+  print(same(DbError::Disconnected("x") == DbError::rejected("x")));"#,
     );
 
     assert_eq!(

@@ -380,7 +380,7 @@ fn load(id: Int) -> Row
   retry_while(Schedule::times(3), fn problem =>
     match Raised::only(problem) {
       DbError::Disconnected(_) => true,
-      DbError::Rejected(_) => false,
+      DbError::Rejected(_, _) => false,
       DbError::RolledBack(_) => false,
     }, fn () => fetch(id)!)!
 }

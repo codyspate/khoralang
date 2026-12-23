@@ -60,6 +60,10 @@ randomness for its jitter, and the secure source for each connection's SCRAM
 nonce. `close` takes the clock. A library cannot make them itself; see
 [Capabilities](/docs/reference/capabilities/#only-the-program-makes-a-real-capability).
 
+A server on this machine is reached over plain TCP. **Any other host gets TLS
+with its certificate checked, or no connection**: a server that does not offer
+TLS is refused. [TLS](#tls) has the settings.
+
 A `transaction` inside another one on the same lease is a savepoint on that
 connection (`SAVEPOINT khora_sp_1`, `khora_sp_2`, and so on, one per level),
 released when the inner body answers `Ok` and rolled back to when it does
@@ -77,6 +81,135 @@ turning back into a parameter threaded through every signature.
 A connection can also be used directly, without a pool, for a script or a
 migration. The README covers that shape.
 
+## Permissions
+
+A program whose manifest has a [`[permissions]`](/docs/reference/manifest/)
+table grants the database's address under `network`:
+
+```toml
+[permissions]
+network = ["db.example.com:5432"]
+```
+
+The entry is the host as `Settings` spells it, so `localhost` and `127.0.0.1`
+are two different entries. A connection it does not cover is refused before
+anything is looked up, and the reason, in `health` and in what `with_db`
+answers, names the entry to add.
+
+With `default = "deny"` the package has to be listed as well, because it
+declares two of the runtime's functions, a clock and a counter its tests use:
+
+```toml
+[permissions]
+default = "deny"
+network = ["db.example.com:5432"]
+extern = ["postgres"]
+```
+
+## Deadlines
+
+Put a [`timeout`](/docs/cookbook/timeouts-and-cancellation/) around the work,
+and it returns at the deadline whether or not the server has answered: with a
+row locked by somebody else, with the server frozen, or with the network
+dropping packets. A `SIGTERM` stops a waiting program the same way.
+
+<!-- package: postgres -->
+```khora
+import postgres::pool::{with_db};
+
+match timeout(2000, fn () => with_db(pool, fn () => transfer(10, 20, 2500))) {
+  Option::Some(answer) => answer,
+  Option::None => Result::Err(DbError::rejected("no answer in time")),
+}
+```
+
+**`None` around a transaction does not mean it was not applied.** The deadline
+may have passed while the `COMMIT` was being answered. When the caller has to
+know, set a limit on each statement instead, which answers with an error that
+says:
+
+<!-- package: postgres -->
+```khora
+import postgres::pool::{Reconnect, open_with};
+
+let pool = open_with(crew, settings, 8, {
+  ..Reconnect::default(),
+  statement: Option::Some(2000),
+});
+```
+
+| What ran out of time | What the caller is told |
+| --- | --- |
+| a statement in a `transaction` | `RolledBack`: nothing was applied |
+| the `BEGIN` | `Disconnected`: nothing was applied, because the body never ran |
+| the `COMMIT` | `Disconnected`, saying it is not known whether the transaction committed |
+| a statement outside a `transaction` | `Disconnected`: a write may have happened |
+
+`statement` is in milliseconds and covers one statement, from sending it to
+the last of its rows; a `query_each` batch counts as one. The program counts
+it, so it holds against a server that is frozen or cut off, which
+PostgreSQL's own `statement_timeout` does not. There is no limit unless you
+set one, because only you know how long your longest statement takes. Give a
+migration or a report a pool of its own, or a connection.
+
+**What happens to the statement.** The server is asked to stop it, on a second
+connection to the same address (PostgreSQL's `CancelRequest`), secured the
+same way as the first. That is what makes the server let go of its locks: a
+statement waiting for a lock does not notice that its client has gone. The
+pool asks until the server has answered, for at most two seconds, then closes
+the connection and opens another, so a statement cut short costs a reconnect.
+The caller does not wait for any of this. A `COMMIT` is never asked to stop.
+
+**What cleanup may take.** A transaction stopped between statements sends its
+`ROLLBACK` and waits at most one second for the answer; past that the
+connection is closed, which ends the transaction too. A shutdown waits at most
+two seconds for statements to be stopped, however many there are: they are
+stopped at the same time.
+
+### Waiting for a lock
+
+A `timeout` covers waiting for a connection, for locks and for the answers
+together. To give up on a lock alone, and keep the connection, ask the server:
+
+<!-- package: postgres -->
+```khora
+transaction(fn () => match db.execute("set local lock_timeout = '500ms'", []) {
+  Result::Err(why) => Result::Err(why),
+  Result::Ok(_) => transfer(10, 20, 2500),
+})
+```
+
+The statement that waits longer is refused with the code `55P03`, and the
+transaction is rolled back. `set local` lasts until the transaction ends.
+`set local statement_timeout` works the same way for a statement's whole
+time, with the code `57014`. Both are counted by the server, so neither helps
+when the server is what has stopped.
+
+## Errors
+
+A refusal from the server is `DbError::Rejected(why, code)`: its message, and
+its [SQLSTATE](https://www.postgresql.org/docs/current/errcodes-appendix.html)
+as `Option::Some("23505")`. `transaction` answers `DbError::RolledBack(cause)`,
+where `cause` is the error that ended it, and `code()` finds the code through
+any number of transactions:
+
+```khora
+import std::core::{Option};
+import std::db::{DbError};
+
+fn worth_retrying(why: DbError) -> Bool {
+  match why.code() {
+    // A serialization failure, a deadlock, a lock that timed out.
+    Option::Some(code) => code == "40001" || code == "40P01" || code == "55P03",
+    Option::None => false,
+  }
+}
+```
+
+A `Disconnected` has no code. From a statement outside a transaction, or from
+a `COMMIT`, it means the outcome is not known, so trying again may apply the
+work twice.
+
 ## Lost connections
 
 A pool reconnects a connection it loses, and never lends one that is down.
@@ -90,13 +223,16 @@ A pool reconnects a connection it loses, and never lends one that is down.
   connection is lent as it is, with its session. A message of any other kind
   counts as soon as its first byte is in, so a connection the server is in
   the middle of ending is not lent.
-- **A stopped caller costs nothing.** A fiber stopped by `cancel`, `abort` or
-  `cancel_within` anywhere in `with_db` — waiting for a connection, holding
-  one, in the middle of a statement or a batch, or inside a transaction's
-  `ROLLBACK` — gives its connection back, and the pool stays its full size.
-  A reply still arriving on it is read to the end before the connection is
-  lent again, so the next borrower never receives it. A fiber the body
-  spawns cannot use the body's `db`; it takes a lease of its own.
+- **A stopped caller never costs the pool a slot.** A fiber stopped by
+  `timeout`, `cancel`, `abort` or `cancel_within` anywhere in `with_db` —
+  waiting for a connection, holding one, in the middle of a statement or a
+  batch, or inside a transaction's `ROLLBACK` — gives its connection back,
+  and the pool returns to its full size. Stopped between statements, it gives
+  back a connection that is ready. Stopped while the server was still
+  answering, it costs a reconnect: the connection is closed, not lent, so the
+  next borrower never receives the rest of that answer. See
+  [Deadlines](#deadlines). A fiber the body spawns cannot use the body's
+  `db`; it takes a lease of its own.
 - **Reconnecting.** The old socket is closed first and nothing more is read
   from it. The new one is tried on a backoff: 50 ms, doubling to 5 s, each
   delay drawn at 50-100% of its value, for up to 30 s. `with_db` waits
@@ -125,19 +261,27 @@ let plan: Reconnect = {
   fast: Schedule::UpTo(Schedule::backoff(100, 2000), 10000),
   slow: Option::Some(60000),
   handshake: 5000,
+  statement: Option::None,
 };
 let pool = open_with(crew, settings, 8, plan);
-let now = health(pool);   // { live, reconnecting, down }
+let now = health(pool);   // { live, reconnecting, down, why }
 ```
 
 `Reconnect::default()` is what `open` uses. `Reconnect::never()` makes one
 attempt and never retries, and `slow: Option::None` keeps a connection that
 gave up out of the pool for good. `handshake` is how long, in milliseconds,
-an attempt waits for the server to finish the startup exchange before it
-counts as failed and the backoff goes on; the default is 10 s. A server that
-accepts connections and never answers is therefore a server that is down,
-not a pool that hangs. `health` is for a readiness check or a test: a pool
-with `live` and `reconnecting` both 0 is failing its callers.
+an attempt waits to reach the server, and then for the server to finish the
+startup exchange, before it counts as failed and the backoff goes on; the
+default is 10 s. A server that accepts connections and never answers is
+therefore a server that is down, not a pool that hangs. `statement` is the
+limit described under [Deadlines](#deadlines).
+
+`health` is for a readiness check, a log line or a test: a pool with `live`
+and `reconnecting` both 0 is failing its callers. While any connection is
+reconnecting or down, `why` is the reason the last attempt failed, such as
+`password authentication failed for user "app" [28P01]`, so a wrong password
+shows at once rather than when the backoff runs out. It never contains the
+password. It is `None` when every connection is live.
 
 `open` returns before any connection has opened, and a pool lends nothing
 until one does. A pool whose server is unreachable answers its first callers
@@ -149,14 +293,20 @@ until one does. A pool whose server is unreachable answers its first callers
   statement answers that statement `Disconnected`. The pool does not
   resend it, because it cannot know whether the server ran it. Retrying is
   the caller's decision, and the connection reconnects once the lease ends.
-- `close` ends a connection that is waiting to retry within about 25 ms, and
-  one in the middle of the startup exchange within the `handshake` bound. The
-  TCP connect before that exchange has no bound of its own: an address that
-  drops packets rather than refusing takes the operating system's connect
-  timeout, which is minutes on Linux, and `close` waits for it.
+- `close` ends a connection that is waiting to retry within about 25 ms, one
+  that is connecting within the `handshake` bound, and one whose statement is
+  being stopped within two seconds.
 - A connection whose peer vanished without closing (a cable pulled, a
   firewall dropping the flow) looks healthy until a statement times out on
   it. The check reads what has arrived and cannot see that.
+- A statement is stopped by connecting to the same host again. A host name
+  that resolves to several servers, or a pooler that keeps no track of
+  `CancelRequest`, may not pass the request on; the caller still returns on
+  time, and the statement runs until the server ends it. So does one on a
+  server that was frozen for the whole two seconds and then went on.
+- `db::serve`, which shares one connection between fibers, has no pool to
+  replace that connection. A fiber stopped inside a `transaction` there waits
+  for the statement that is running before its `ROLLBACK` is sent.
 - A lease hands the borrower the connection itself: the borrower's fiber
   writes the socket and reads the reply, with no fiber in between. What a
   lease costs on top of its statements is taking the connection, the check
@@ -326,9 +476,9 @@ fn users(ids: List<Int>) -> List<Result<List<Row>, DbError>> with { db: Db } {
   server dropped refuses every set that names it; the sets after the first
   refusal are then run again after a fresh parse, which is what separate
   calls would have done.
-- **A borrower canceled while its batch's replies are arriving** leaves the
-  rest on the connection, and the connection knows how many are still owed.
-  They are read to the end before it is lent again, so the next borrower
+- **A borrower canceled while its batch's replies are arriving** costs the
+  pool that connection. The connection knows how many replies are still owed,
+  and one that is owed any is closed rather than lent, so the next borrower
   never receives them.
 
 ## What it does not do yet

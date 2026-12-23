@@ -73,7 +73,7 @@ fn sources_granting(db: &KhoraDatabase, dir: &std::path::Path, main: &str, netwo
     out
 }
 
-fn build(name: &str, main: &str) -> PathBuf {
+pub(crate) fn build(name: &str, main: &str) -> PathBuf {
     build_granting(name, main, None)
 }
 
@@ -117,7 +117,7 @@ fn write_message(stream: &mut TcpStream, kind: u8, payload: &[u8]) {
     stream.write_all(&out).expect("the message");
 }
 
-fn cstring(text: &str) -> Vec<u8> {
+pub(crate) fn cstring(text: &str) -> Vec<u8> {
     let mut out = text.as_bytes().to_vec();
     out.push(0);
     out
@@ -251,7 +251,7 @@ fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRand
     Result::Err(why) => {{
       match why {{
         PgError::Unreachable(m) => print(\"unreachable: \" + m),
-        PgError::Refused(m) => print(\"refused: \" + m),
+        PgError::Refused(m, _) => print(\"refused: \" + m),
         PgError::Closed(m) => print(\"closed: \" + m),
         PgError::Unsupported(m) => print(\"unsupported: \" + m),
       }};
@@ -262,7 +262,7 @@ fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRand
         Result::Err(why) => {{
           match why {{
             PgError::Unreachable(m) => print(\"unreachable: \" + m),
-            PgError::Refused(m) => print(\"refused: \" + m),
+            PgError::Refused(m, _) => print(\"refused: \" + m),
             PgError::Closed(m) => print(\"closed: \" + m),
             PgError::Unsupported(m) => print(\"unsupported: \" + m),
           }};
@@ -452,7 +452,7 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
     Result::Err(why) => {
       match why {
         PgError::Unreachable(m) => print(\"unreachable: \" + m),
-        PgError::Refused(m) => print(\"refused: \" + m),
+        PgError::Refused(m, _) => print(\"refused: \" + m),
         PgError::Closed(m) => print(\"closed: \" + m),
         PgError::Unsupported(m) => print(\"unsupported: \" + m),
       };
@@ -462,7 +462,7 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
       match run(c, \"select 42::int4, 'ada'::text, true, null::text\") {
         Result::Err(why) => {
           match why {
-            PgError::Refused(m) => print(\"refused: \" + m),
+            PgError::Refused(m, _) => print(\"refused: \" + m),
             PgError::Unreachable(m) => print(\"unreachable: \" + m),
             PgError::Closed(m) => print(\"closed: \" + m),
             PgError::Unsupported(m) => print(\"unsupported: \" + m),
@@ -577,7 +577,7 @@ fn say(c: Connection, sql: String, values: List<Cell>) -> () {
   match ask(c, sql, values) {
     Result::Ok(answer) => print(first(answer)),
     Result::Err(why) => match why {
-      PgError::Refused(m) => print(\"refused: \" + m),
+      PgError::Refused(m, _) => print(\"refused: \" + m),
       PgError::Unreachable(m) => print(\"unreachable: \" + m),
       PgError::Closed(m) => print(\"closed: \" + m),
       PgError::Unsupported(m) => print(\"unsupported: \" + m),
@@ -672,9 +672,9 @@ fn one(c: Cell) -> List<Cell> { List::Cons(c, List::Nil) }
 fn show(answer: Result<List<Row>, DbError>) -> String {
   match answer {
     Result::Err(why) => match why {
-      DbError::Rejected(m) => \"rejected: \" + m,
+      DbError::Rejected(m, _) => \"rejected: \" + m,
       DbError::Disconnected(m) => \"disconnected: \" + m,
-      DbError::RolledBack(m) => \"rolled back: \" + m,
+      DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     },
     Result::Ok(rows) => match rows {
       List::Nil => \"no rows\",
@@ -1059,17 +1059,17 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 // --- a lease handed over at the moment its waiter is canceled --------------
 
 /// How one watched run ended.
-struct Watched {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
+pub(crate) struct Watched {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) code: Option<i32>,
     /// Whether the watchdog had to kill it. A pool that has lost a connection
     /// shows up as this: `close` waits for a serving fiber nobody will stop.
-    hung: bool,
+    pub(crate) hung: bool,
 }
 
 /// Runs `exe` on fiber backend `backend`, killing it after `patience`.
-fn run_watched(exe: &std::path::Path, backend: &str, patience: std::time::Duration) -> Watched {
+pub(crate) fn run_watched(exe: &std::path::Path, backend: &str, patience: std::time::Duration) -> Watched {
     use std::process::{Command, Stdio};
     let mut child = Command::new(exe)
         .env("KHORA_FIBERS", backend)
@@ -1575,7 +1575,7 @@ const STALL_MS: u64 = 1000;
 const DEADLINE_MS: u64 = 100;
 
 /// One frontend message, or `None` once the driver has hung up.
-fn next_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn next_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
     let mut kind = [0u8; 1];
     stream.read_exact(&mut kind).ok()?;
     let mut length = [0u8; 4];
@@ -1593,12 +1593,12 @@ fn next_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 /// per connection and afterwards sends only `Bind`, `Execute` and `Sync`, so
 /// the SQL is in the `Parse` of an earlier request, not this one.
 #[derive(Default)]
-struct Statements(std::collections::HashMap<String, String>);
+pub(crate) struct Statements(std::collections::HashMap<String, String>);
 
 impl Statements {
     /// The SQL of a `Parse` payload (name, SQL, parameter types), remembered
     /// under its name.
-    fn parse(&mut self, payload: &[u8]) -> String {
+    pub(crate) fn parse(&mut self, payload: &[u8]) -> String {
         let parts: Vec<&[u8]> = payload.split(|b| *b == 0).collect();
         let name = String::from_utf8_lossy(parts.first().copied().unwrap_or(&[])).into_owned();
         let sql = String::from_utf8_lossy(parts.get(1).copied().unwrap_or(&[])).into_owned();
@@ -1608,14 +1608,14 @@ impl Statements {
 
     /// The SQL of the statement a `Bind` payload (portal, statement, ...)
     /// names, if this connection parsed it.
-    fn bound(&self, payload: &[u8]) -> Option<String> {
+    pub(crate) fn bound(&self, payload: &[u8]) -> Option<String> {
         let name = payload.split(|b| *b == 0).nth(1)?;
         self.0.get(String::from_utf8_lossy(name).as_ref()).cloned()
     }
 }
 
 /// One backend message as bytes, so a reply can be cut wherever a test likes.
-fn framed(kind: u8, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn framed(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![kind];
     out.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
     out.extend_from_slice(payload);
@@ -1776,7 +1776,7 @@ fn run_the_cut_reply(name: &str, backend: &str) -> (Watched, Vec<String>) {
 fn cut_reply_program() -> String {
     format!(
         "module demo::main;
-import std::core::{{Fibers, List, Result, print}};
+import std::core::{{Fibers, List, Option, Result, print}};
 import std::db::{{Cell, Db, DbError, Row}};
 import postgres::db::{{Settings}};
 import postgres::pool::{{Health, Pool, Reconnect, close, health, open_with, with_db}};
@@ -1803,8 +1803,8 @@ fn ask(pool: Pool, n: Int) -> () {{
     Result::Err(_) => \"no connection\",
     Result::Ok(Result::Err(why)) => match why {{
       DbError::Disconnected(_) => \"disconnected\",
-      DbError::Rejected(m) => \"rejected: \" + m,
-      DbError::RolledBack(m) => \"rolled back: \" + m,
+      DbError::Rejected(m, _) => \"rejected: \" + m,
+      DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     }},
     Result::Ok(Result::Ok(rows)) => shown(rows),
   }};
@@ -1825,7 +1825,7 @@ fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRand
   // `open_within` bounds the handshake with a deadline of its own and clears
   // it when the handshake is over, which also clears one set before it.
   let usual = Reconnect::default();
-  let pool = open_with(crew, settings, 2, {{ fast: usual.fast, slow: usual.slow, handshake: 0 }});
+  let pool = open_with(crew, settings, 2, {{ fast: usual.fast, slow: usual.slow, handshake: 0, statement: Option::None }});
   // Both connections through the startup exchange before any deadline, so
   // the deadline cuts the stalled reply and never the handshake.
   while health(pool).live < 2 {{
@@ -2019,8 +2019,8 @@ fn said(r: Result<Result<List<Row>, DbError>, DbError>) -> String {
     Result::Err(_) => \"no connection\",
     Result::Ok(Result::Err(why)) => match why {
       DbError::Disconnected(m) => \"disconnected: \" + m,
-      DbError::Rejected(m) => \"rejected: \" + m,
-      DbError::RolledBack(m) => \"rolled back: \" + m,
+      DbError::Rejected(m, _) => \"rejected: \" + m,
+      DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     },
     Result::Ok(Result::Ok(rows)) => match rows {
       List::Cons(row, _) => match row.cells {
@@ -2113,21 +2113,39 @@ struct Recorded {
 /// transaction was over before the cancel, and the server heard `BEGIN`,
 /// `COMMIT`.
 ///
-/// The reply cannot wait for the rollback instead: the pool's serving fiber
-/// owns the socket and sends nothing more until `BEGIN` is answered.
+/// The program's next transaction comes on a second connection, which is
+/// answered at once.
 ///
 /// **Never panics once it has a connection.** A panic in this thread reached
 /// the test only as "the server: Any", which named neither the error nor what
 /// had been said before it. Every failure ends the conversation instead, and
 /// is reported in [`Recorded::ended`] beside the queries heard up to it.
-fn record_queries(listener: TcpListener, control: TcpListener) -> Recorded {
-    let (mut stream, _) = listener.accept().expect("a connection");
-    let mut heard = Vec::new();
-    let ended = match converse(&mut stream, Hold::UntilSpokenTo(control), "BEGIN", &mut heard) {
-        Ok(()) => "Terminate".to_string(),
-        Err(why) => why,
-    };
-    Recorded { heard, ended }
+fn record_queries(listener: TcpListener, control: TcpListener) -> [Recorded; 2] {
+    record_two(&listener, Hold::UntilSpokenTo(control), "BEGIN")
+}
+
+/// Connects and hangs up, once the program is over.
+///
+/// **What this prevents: a test that hangs where it should fail.** A server
+/// waiting to accept a second connection waits for ever when the program
+/// wrongly went on using its first. With nobody waiting it does nothing.
+fn knock(port: u16) {
+    let _ = TcpStream::connect(("127.0.0.1", port));
+}
+
+/// What two connections said, one after the other, the first of them held as
+/// `hold` says at `statement`.
+fn record_two(listener: &TcpListener, hold: Hold, statement: &str) -> [Recorded; 2] {
+    let mut hold = Some(hold);
+    [(), ()].map(|()| {
+        let (mut stream, _) = listener.accept().expect("a connection");
+        let mut heard = Vec::new();
+        let ended = match converse(&mut stream, hold.take(), statement, &mut heard) {
+            Ok(()) => "Terminate".to_string(),
+            Err(why) => why,
+        };
+        Recorded { heard, ended }
+    })
 }
 
 /// How [`converse`] holds its answer to the statement it was told to hold.
@@ -2145,14 +2163,8 @@ fn record_queries_stalling(
     listener: TcpListener,
     stall: std::time::Duration,
     statement: &str,
-) -> Recorded {
-    let (mut stream, _) = listener.accept().expect("a connection");
-    let mut heard = Vec::new();
-    let ended = match converse(&mut stream, Hold::For(stall), statement, &mut heard) {
-        Ok(()) => "Terminate".to_string(),
-        Err(why) => why,
-    };
-    Recorded { heard, ended }
+) -> [Recorded; 2] {
+    record_two(&listener, Hold::For(stall), statement)
 }
 
 /// Reads one frontend message, naming the step that failed.
@@ -2171,7 +2183,7 @@ fn next_message(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
 /// the step it happened at.
 fn converse(
     stream: &mut TcpStream,
-    hold: Hold,
+    mut hold: Option<Hold>,
     statement: &str,
     heard: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -2186,7 +2198,6 @@ fn converse(
     send(stream, b'R', &0i32.to_be_bytes()).map_err(step("writing AuthenticationOk"))?;
     send(stream, b'Z', b"I").map_err(step("writing the first ReadyForQuery"))?;
 
-    let mut hold = Some(hold);
     loop {
         let (kind, payload) = next_message(stream)?;
         match kind {
@@ -2226,16 +2237,21 @@ fn send(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> std::io::Result<()>
     stream.write_all(&out)
 }
 
-/// **A cancel while `BEGIN` waits for its reply is followed by a `ROLLBACK`
-/// on the wire, before the connection's next borrower speaks.**
+/// **A cancel while `BEGIN` waits for its reply gives the connection up, and
+/// the connection's next borrower speaks on another.**
+///
+/// The server may be inside the transaction by the time the cancel lands, so
+/// the connection cannot go back as it is, and a `ROLLBACK` sent behind an
+/// unanswered `BEGIN` waits for as long as the server takes. Closing the
+/// connection ends the transaction either way.
 ///
 /// No real server: the fake one holds its answer to the first `BEGIN` until
 /// the program has canceled the transaction's fiber, and the program then
-/// runs one more transaction on the same pooled connection. What the server
-/// heard, in order, is the assertion.
+/// runs one more transaction on the same pool of one. What the server heard,
+/// in order, is the assertion.
 #[test]
-fn a_cancel_while_begin_is_answered_puts_a_rollback_on_the_wire() {
-    // The fake answers one connection, and the port is in the program, so
+fn a_cancel_while_begin_is_answered_gives_the_connection_up() {
+    // The fake answers two connections, and the port is in the program, so
     // each backend gets a server and a build of its own.
     for backend in ["threads", "scheduler"] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -2247,25 +2263,26 @@ fn a_cancel_while_begin_is_answered_puts_a_rollback_on_the_wire() {
         // at once (a stress run) never compile to one path.
         let exe = build(&format!("pg_cancel_in_begin_{backend}_{port}"), &cancel_in_begin_program(port, told));
         let ran = run_watched(&exe, backend, std::time::Duration::from_secs(30));
-        let recorded = server.join().expect("the server thread does not panic once connected");
         assert!(!ran.hung, "{backend}: the program hung: {:?}", ran.stdout);
+        knock(port);
+        let [first, second] = server.join().expect("the server thread does not panic once connected");
         assert_eq!(
             ran.stdout, "the next transaction committed\n",
-            "{backend}: stderr {}; the server heard {:?} and ended with {}",
-            ran.stderr, recorded.heard, recorded.ended
+            "{backend}: stderr {}; the server heard {:?} and ended with {}, then {:?} and {}",
+            ran.stderr, first.heard, first.ended, second.heard, second.ended
         );
+        assert_eq!(first.heard, ["BEGIN"], "{backend}: nothing may be sent behind the unanswered BEGIN");
         assert_eq!(
-            (recorded.heard.as_slice(), recorded.ended.as_str()),
-            (["BEGIN", "ROLLBACK", "BEGIN", "COMMIT"].map(String::from).as_slice(), "Terminate"),
-            "{backend}: a transaction canceled while its BEGIN was answered must roll back \
-             before the connection is lent again, and the pool must close the connection cleanly"
+            (second.heard.as_slice(), second.ended.as_str()),
+            (["BEGIN", "COMMIT"].map(String::from).as_slice(), "Terminate"),
+            "{backend}: the next transaction, on a connection the pool closes cleanly"
         );
     }
 }
 
-/// The program for [`a_cancel_while_begin_is_answered_puts_a_rollback_on_the_wire`]:
+/// The program for [`a_cancel_while_begin_is_answered_gives_the_connection_up`]:
 /// cancel a transaction once the server says its `BEGIN` has arrived, then
-/// run another on the same pooled connection.
+/// run another on the same pool of one.
 fn cancel_in_begin_program(port: u16, told: u16) -> String {
     format!(
         "module demo::main;
@@ -2367,7 +2384,7 @@ fn insert(n: Int) -> Int with { db: Db } {
 }
 
 fn refused() -> Result<Int, DbError> with { db: Db } {
-  transaction(fn () => Result::Err(DbError::Rejected("the body failed")))
+  transaction(fn () => Result::Err(DbError::rejected("the body failed")))
 }
 
 fn fresh_table() -> () with { db: Db } {
@@ -2896,7 +2913,7 @@ fn reset(stream: &std::net::TcpStream) {
 }
 
 /// One `int4` row holding `n`, and the end of the exchange.
-fn number_reply(n: &str) -> Vec<u8> {
+pub(crate) fn number_reply(n: &str) -> Vec<u8> {
     let mut description = 1i16.to_be_bytes().to_vec();
     description.extend_from_slice(&cstring("n"));
     description.extend_from_slice(&0i32.to_be_bytes());
@@ -3031,8 +3048,7 @@ fn assert_ran(runs: &[(&str, Watched, Scripted)], expected: &str, what: &str) {
 /// A borrower stopped with a statement in flight leaves its reply arriving on
 /// the connection. That connection must not be lent to the next caller with
 /// the old reply unread, and the lease must still come back: the give-back
-/// sends it to its slot, which reads the rest of the reply and lends it
-/// again, or replaces it.
+/// sends it to its slot, which replaces it.
 ///
 /// A child cannot use its parent's lease -- a `Db` stays on the fiber it was
 /// installed on, and `a_fiber_cannot_use_its_parents_lease` pins that
@@ -3150,7 +3166,7 @@ fn main() -> Int {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 60), 2000), slow: Option::Some(100), handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 60), 2000), slow: Option::Some(100), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   print("start: " + until(pool, 1, 0, 0, 5000));
   let body = storm(pool, false);
@@ -3207,7 +3223,7 @@ fn an_idle_connection_closed_by_the_server_is_retried_on_the_fast_phase() {
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = {
-    fast: Schedule::UpTo(Schedule::backoff(50, 5000), 2000), slow: Option::Some(30000), handshake: 10000,
+    fast: Schedule::UpTo(Schedule::backoff(50, 5000), 2000), slow: Option::Some(30000), handshake: 10000, statement: Option::None,
   };
   let a = open_with(Fibers::open(), settings, 1, plan);
   let b = open_with(Fibers::open(), settings, 1, plan);
@@ -3487,7 +3503,7 @@ fn main() -> Int {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 20), 60), slow: Option::None, handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 20), 60), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   print("start: " + until(pool, 1, 0, 0, 5000));
   print("down: " + ask(pool, "down -1"));
@@ -3653,7 +3669,7 @@ fn a_server_that_never_answers_the_handshake_is_given_up_on() {
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = {
-    fast: Schedule::UpTo(Schedule::backoff(20, 40), 1000), slow: Option::Some(60000), handshake: 300,
+    fast: Schedule::UpTo(Schedule::backoff(20, 40), 1000), slow: Option::Some(60000), handshake: 300, statement: Option::None,
   };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   let began = now();
@@ -3764,7 +3780,7 @@ fn main() -> Int {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 500), slow: Option::None, handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 500), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   print(\"start: \" + until(pool, 1, 0, 0, 5000));
   print(\"down: \" + ask(pool, \"down -1\"));
@@ -3823,7 +3839,7 @@ fn reconnect_attempts_back_off_up_to_the_cap() {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(40, 320), 20000), slow: Option::None, handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(40, 320), 20000), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   print(\"start: \" + until(pool, 1, 0, 0, 5000));
   print(\"down: \" + ask(pool, \"down 2500\"));
@@ -3878,7 +3894,7 @@ fn close_during_a_reconnect_wait_returns_promptly() {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(3000, 3000), 60000), slow: Option::Some(30000), handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(3000, 3000), 60000), slow: Option::Some(30000), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
   print(\"start: \" + until(pool, 1, 0, 0, 5000));
   print(\"down: \" + ask(pool, \"down -1\"));
@@ -3932,7 +3948,7 @@ fn main() -> Int {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(5, 50), 10000), slow: Option::Some(200), handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(5, 50), 10000), slow: Option::Some(200), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 2, plan);
   print(\"start: \" + until(pool, 2, 0, 0, 5000));
   let mut trial = 0;
@@ -3983,7 +3999,7 @@ fn a_pool_shrunk_to_nothing_grows_back_when_the_server_returns() {
 
 fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
   let settings: Settings = SETTINGS;
-  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 300), slow: Option::Some(500), handshake: 10000 };
+  let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 300), slow: Option::Some(500), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 2, plan);
   print(\"start: \" + until(pool, 2, 0, 0, 5000));
   let began = now();
@@ -4075,13 +4091,15 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
             // The server waits 20 s for a message; do not wait for it too.
             panic!("{backend}: hung, which is what a lost lease does: {:?}", ran.stdout);
         }
-        let recorded = server.join().expect("the server thread does not panic once connected");
+        knock(port);
+        let [first, second] = server.join().expect("the server thread does not panic once connected");
         assert_eq!(ran.code, Some(0), "{backend}: stderr {}", ran.stderr);
-        assert_eq!(ran.stdout, "the next transaction committed\n", "{backend}: heard {:?}", recorded.heard);
+        assert_eq!(ran.stdout, "the next transaction committed\n", "{backend}: heard {:?}", first.heard);
+        assert_eq!(first.heard, ["BEGIN", "ROLLBACK"], "{backend}: the aborted transaction, and nothing after it");
         assert_eq!(
-            (recorded.heard.as_slice(), recorded.ended.as_str()),
-            (["BEGIN", "ROLLBACK", "BEGIN", "COMMIT"].map(String::from).as_slice(), "Terminate"),
-            "{backend}: the aborted transaction's rollback, then the next transaction on the same connection"
+            (second.heard.as_slice(), second.ended.as_str()),
+            (["BEGIN", "COMMIT"].map(String::from).as_slice(), "Terminate"),
+            "{backend}: the next transaction, on the connection that replaced it"
         );
     }
 }
@@ -4218,7 +4236,7 @@ fn nested_transactions_against_a_real_server() {
         let ran = run_watched(&exe, backend, std::time::Duration::from_secs(120));
         assert!(!ran.hung, "{backend}: the program hung: stdout {:?}", ran.stdout);
         assert_eq!(ran.code, Some(0), "{backend}: stderr {}", ran.stderr);
-        assert_eq!(ran.stdout, "inner Ok, outer Ok\n  inner Ok(1)\n  another connection sees []\n  outer Ok(1), rows [1,2,3], connection clean\ninner Err, outer Ok\n  inner Err(rolled back: rejected: inner body failed)\n  outer Ok(1), rows [1,3], connection clean\ninner Ok, outer Err\n  inner Ok(1)\n  outer Err(rolled back: rejected: outer body failed), rows [], connection clean\nthree levels, the middle fails\n  innermost Ok(1)\n  middle Err(rolled back: rejected: middle body failed)\n  outer Ok(1), rows [1,5], connection clean\na failure ignored in the body\n  outer Err(rolled back: the server ended the transaction with ROLLBACK instead of committing it, because a statement in it failed), rows [], connection clean\na failure ignored in the inner body\n  inner Err(rolled back: current transaction is aborted, commands ignored until end of transaction block [25P02])\n  outer Ok(1), rows [1,3], connection clean\na stray rollback_to\n  depth 1, stray rollback_to Ok\n  outer Ok(1), rows [1,2], connection clean\ntwo connections\n  rows [100,102,200,201,202]\n", "{backend}");
+        assert_eq!(ran.stdout, "inner Ok, outer Ok\n  inner Ok(1)\n  another connection sees []\n  outer Ok(1), rows [1,2,3], connection clean\ninner Err, outer Ok\n  inner Err(rolled back: rejected: inner body failed)\n  outer Ok(1), rows [1,3], connection clean\ninner Ok, outer Err\n  inner Ok(1)\n  outer Err(rolled back: rejected: outer body failed), rows [], connection clean\nthree levels, the middle fails\n  innermost Ok(1)\n  middle Err(rolled back: rejected: middle body failed)\n  outer Ok(1), rows [1,5], connection clean\na failure ignored in the body\n  outer Err(rolled back: rejected: the server ended the transaction with ROLLBACK instead of committing it, because a statement in it failed), rows [], connection clean\na failure ignored in the inner body\n  inner Err(rolled back: rejected: current transaction is aborted, commands ignored until end of transaction block [25P02])\n  outer Ok(1), rows [1,3], connection clean\na stray rollback_to\n  depth 1, stray rollback_to Ok\n  outer Ok(1), rows [1,2], connection clean\ntwo connections\n  rows [100,102,200,201,202]\n", "{backend}");
     }
 }
 
@@ -4285,7 +4303,7 @@ fn inner_ok(pool: Pool) -> Result<Int, DbError> with { db: Db } {
 fn inner_err() -> Result<Int, DbError> with { db: Db } {
   transaction(fn () => {
     let _ = put(1);
-    let inner: Result<Int, DbError> = transaction(fn () => { let _ = put(2); Result::Err(DbError::Rejected("inner body failed")) });
+    let inner: Result<Int, DbError> = transaction(fn () => { let _ = put(2); Result::Err(DbError::rejected("inner body failed")) });
     print("  inner " + told(inner));
     put(3)
   })
@@ -4296,7 +4314,7 @@ fn outer_err() -> Result<Int, DbError> with { db: Db } {
     let _ = put(1);
     print("  inner " + told(transaction(fn () => put(2))));
     let _ = put(3);
-    Result::Err(DbError::Rejected("outer body failed"))
+    Result::Err(DbError::rejected("outer body failed"))
   })
 }
 
@@ -4307,7 +4325,7 @@ fn three_levels() -> Result<Int, DbError> with { db: Db } {
       let _ = put(2);
       print("  innermost " + told(transaction(fn () => put(3))));
       let _ = put(4);
-      Result::Err(DbError::Rejected("middle body failed"))
+      Result::Err(DbError::rejected("middle body failed"))
     });
     print("  middle " + told(middle));
     put(5)
@@ -4367,7 +4385,7 @@ fn side(pool: Pool, base: Int, fails: Bool, ready: Channel<Int>, go: Channel<Int
     let _ = Channel::receive(go);
     let inner: Result<Int, DbError> = transaction(fn () => {
       let _ = put(base + 1);
-      if fails { Result::Err(DbError::Rejected("no")) } else { Result::Ok(1) }
+      if fails { Result::Err(DbError::rejected("no")) } else { Result::Ok(1) }
     });
     let _ = Channel::send(ready, match inner { Result::Ok(_) => base + 1, Result::Err(_) => 0 - base });
     put(base + 2)
@@ -4426,7 +4444,10 @@ fn nested() -> () with { clock: Clock, random: Random, nonces: SecureRandom } {
 /// level, or a connection handed back inside a transaction. A `ROLLBACK TO`
 /// for a savepoint that was never opened would abort the outer transaction. A
 /// handler told `broken` about a healthy connection has it closed and
-/// reconnected, so the backend's pid is watched across every trial.
+/// reconnected, so the backend's pid is watched across every trial. Only the
+/// trials that wait for the evidence are held to keeping it: there the fiber
+/// is stopped between statements. One stopped while a statement is being
+/// answered gives its connection up on purpose.
 #[test]
 fn a_cancel_storm_inside_a_nested_transaction_against_a_real_server() {
     if std::env::var_os("KHORA_POSTGRES").is_none() {
@@ -4524,7 +4545,7 @@ fn trial_run(pool: Pool, trial: Int) -> () {
 fn left_open() -> Int with { db: Db } {
   match db.execute("savepoint khora_nstorm_probe", List::Nil) {
     Result::Ok(_) => { let _ = db.rollback(); 1 },
-    Result::Err(DbError::Rejected(_)) => 0,
+    Result::Err(DbError::Rejected(_, _)) => 0,
     Result::Err(problem) => { print("left_open error: " + problem.show()); 0 - 1 },
   }
 }
@@ -4570,7 +4591,8 @@ fn storm() -> () with { clock: Clock, random: Random, nonces: SecureRandom } {
       Result::Err(problem) => { errors = errors + 1; print("lease error: " + problem.show()) },
     };
     let now = match with_db(pool, fn () => one_number(pid_sql)) { Result::Ok(p) => p, Result::Err(_) => 0 - 2 };
-    if now != pid { replaced = replaced + 1; pid = now };
+    if now != pid && trial % 4 != 0 { replaced = replaced + 1 };
+    pid = now;
     trial = trial + 1
   };
   close(pool);
@@ -4816,7 +4838,7 @@ fn fiber_c(c_ok: Shared<Bool>, b_open: Channel<Int>, c_open: Channel<Int>, b_don
     let _ = put(20);
     let _ = Channel::send(c_open, 1);
     let _ = Channel::receive(b_done);
-    Result::Err(DbError::Rejected("C fails"))
+    Result::Err(DbError::rejected("C fails"))
   });
   Shared::set(c_ok, ok(r));
 }
@@ -4919,7 +4941,7 @@ fn side(on: Db, n: Int, succeeds: Bool, wrote: Channel<Int>, hold: Channel<Int>,
       let _ = put(n);
       let _ = Channel::send(wrote, n);
       let _ = Channel::receive(hold);
-      if succeeds { Result::Ok(n) } else { Result::Err(DbError::Rejected("C fails")) }
+      if succeeds { Result::Ok(n) } else { Result::Err(DbError::rejected("C fails")) }
     });
     if !Shared::get(ran) { let _ = Channel::send(wrote, 0 - n); () };
     Shared::set(told, ok(r));
@@ -5004,7 +5026,7 @@ struct Frame {
     rows: Vec<i64>,
 }
 
-fn error_frame(code: &str, message: &str) -> Vec<u8> {
+pub(crate) fn error_frame(code: &str, message: &str) -> Vec<u8> {
     let mut fields = Vec::new();
     fields.push(b'S');
     fields.extend_from_slice(&cstring("ERROR"));
@@ -5317,7 +5339,7 @@ fn fiber_c(c_ok: Shared<Bool>, b_open: Channel<Int>, c_open: Channel<Int>, b_don
     let _ = put(20);
     let _ = Channel::send(c_open, 1);
     let _ = Channel::receive(b_done);
-    Result::Err(DbError::Rejected("C fails"))
+    Result::Err(DbError::rejected("C fails"))
   });
   Shared::set(c_ok, ok(r));
 }
@@ -5409,7 +5431,7 @@ fn side(on: Db, n: Int, succeeds: Bool, wrote: Channel<Int>, hold: Channel<Int>,
       let _ = put(n);
       let _ = Channel::send(wrote, n);
       let _ = Channel::receive(hold);
-      if succeeds { Result::Ok(n) } else { Result::Err(DbError::Rejected("C fails")) }
+      if succeeds { Result::Ok(n) } else { Result::Err(DbError::rejected("C fails")) }
     });
     if !Shared::get(ran) { let _ = Channel::send(wrote, 0 - n); () };
     Shared::set(told, ok(r));
@@ -5474,8 +5496,22 @@ fn main() -> () {
 /// still to come. Everything asked after is answered at once.
 ///
 /// Notes every `n` it answered in `heard`, in order.
+///
+/// Two connections, one after the other: the canceled borrower's, and the one
+/// the pool opens in its place, on which nothing is held.
 fn answer_a_held_batch(listener: TcpListener, control: TcpListener, batch: usize) -> Vec<String> {
-    let (mut stream, _) = listener.accept().expect("a connection");
+    let mut control = Some(control);
+    let mut heard = Vec::new();
+    for _ in 0..2 {
+        let (stream, _) = listener.accept().expect("a connection");
+        heard.extend(answer_numbers_holding(stream, control.take(), batch));
+    }
+    heard
+}
+
+/// One connection of [`answer_a_held_batch`], holding a batch when `control`
+/// is there to say so on.
+fn answer_numbers_holding(mut stream: TcpStream, mut control: Option<TcpListener>, batch: usize) -> Vec<String> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(20)));
     let mut heard = Vec::new();
@@ -5492,7 +5528,6 @@ fn answer_a_held_batch(listener: TcpListener, control: TcpListener, batch: usize
     if stream.write_all(&hello).is_err() {
         return heard;
     }
-    let mut control = Some(control);
     // Replies waiting to go out, and whether the one in progress parsed.
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let mut value = String::new();
@@ -5565,13 +5600,13 @@ fn answer_a_held_batch(listener: TcpListener, control: TcpListener, batch: usize
     }
 }
 
-/// The program for [`a_borrower_canceled_mid_batch_leaves_the_connection_usable`].
+/// The program for [`a_borrower_canceled_mid_batch_never_answers_the_next_one`].
 ///
 /// A pool of one. A fiber runs a batch of `BATCH` on its lease and is
 /// canceled once the server has sent the first three replies and holds the
 /// rest; the batch's replies are then let through. The next borrower asks
-/// 101, 102 and 103 one at a time on the same connection, then a batch of
-/// 201 to 203, and prints what it got.
+/// 101, 102 and 103 one at a time, then a batch of 201 to 203, and prints
+/// what it got.
 fn canceled_batch_program(port: u16, told: u16, batch: usize) -> String {
     format!(
         "module demo::main;
@@ -5651,27 +5686,22 @@ fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRand
     )
 }
 
-/// **A borrower canceled while its batch's replies are still arriving
-/// leaves the connection usable, and the next borrower gets its own
-/// answers.**
+/// **A borrower canceled while its batch's replies are still arriving costs
+/// the pool that connection, and the next borrower gets its own answers.**
 ///
 /// What this prevents: the rest of a canceled batch's replies read as the
 /// next borrower's answers. The borrower reads its own batch on its own
 /// fiber, so a cancel stops it part-way, with replies still arriving. The
-/// connection counts the replies it is owed -- one per set -- and whoever
-/// touches it next reads them all first: the give-back sends it to its slot,
-/// which settles it and lends it again. Counted as a flag, the first set's
-/// `ReadyForQuery` cleared it, the give-back put the connection straight back
-/// in `idle`, the next borrower's lease check found the rest of the batch
-/// waiting and discarded the connection, and this server, which accepts one
-/// connection, never saw the next borrower: the test fails either way the
-/// connection is left out of step.
+/// connection counts the replies it is owed -- one per set -- and one that is
+/// owed any is closed, not lent. Counted as a flag, the first set's
+/// `ReadyForQuery` cleared it, and the give-back put the connection straight
+/// back in `idle` with five replies still to come.
 ///
 /// The first statement of the batch prepares the statement; the other
 /// `BATCH - 1` go out in one write, and the server sends three replies,
 /// holds the rest until the cancel has been delivered, then sends them.
 #[test]
-fn a_borrower_canceled_mid_batch_leaves_the_connection_usable() {
+fn a_borrower_canceled_mid_batch_never_answers_the_next_one() {
     const BATCH: usize = 8;
     for backend in ["threads", "scheduler"] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -5684,6 +5714,7 @@ fn a_borrower_canceled_mid_batch_leaves_the_connection_usable() {
             &canceled_batch_program(port, told, BATCH),
         );
         let ran = run_watched(&exe, backend, std::time::Duration::from_secs(30));
+        knock(port);
         let heard = server.join().expect("the scripted server");
         assert!(!ran.hung, "{backend}: the program hung: {:?}", ran.stdout);
         assert_eq!(
@@ -5718,7 +5749,7 @@ fn shown(answer: Result<List<Row>, DbError>) -> String {
       _ => "a row of another shape",
     },
     Result::Ok(_) => "not one row",
-    Result::Err(DbError::Rejected(_)) => "rejected",
+    Result::Err(DbError::Rejected(_, _)) => "rejected",
     Result::Err(DbError::Disconnected(_)) => "disconnected",
     Result::Err(DbError::RolledBack(_)) => "rolled back",
   }
@@ -5817,7 +5848,7 @@ fn query_each_against_a_real_server() {
 // any PostgreSQL configured that way will do.
 
 /// The TLS server's port and its CA's PEM text, or `None` to skip.
-fn tls_server() -> Option<(u16, String)> {
+pub(crate) fn tls_server() -> Option<(u16, String)> {
     let named = std::env::var("KHORA_POSTGRES_TLS").ok();
     let (Some(_), Some(named)) = (std::env::var_os("KHORA_POSTGRES"), named) else {
         eprintln!(
@@ -5857,7 +5888,7 @@ fn shown(c: Cell) -> String {
 fn failed(why: PgError) -> String {
   match why {
     PgError::Unreachable(m) => "unreachable: " + m,
-    PgError::Refused(m) => "refused: " + m,
+    PgError::Refused(m, _) => "refused: " + m,
     PgError::Closed(m) => "closed: " + m,
     PgError::Unsupported(m) => "unsupported: " + m,
   }
@@ -6054,8 +6085,8 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
   let said = match with_db(pool, fn () => db.query("select 1", List::Nil)) {
     Result::Ok(_) => "answered",
     Result::Err(DbError::Disconnected(m)) => "disconnected: " + m,
-    Result::Err(DbError::Rejected(m)) => "rejected: " + m,
-    Result::Err(DbError::RolledBack(m)) => "rolled back: " + m,
+    Result::Err(DbError::Rejected(m, _)) => "rejected: " + m,
+    Result::Err(DbError::RolledBack(m)) => "rolled back: " + m.show(),
   };
   let took = khora_monotonic_millis() - began;
   print(said);

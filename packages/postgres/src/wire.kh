@@ -207,6 +207,20 @@ pub fn ssl_request() -> Array<U8> {
   Writer::finish(out)
 }
 
+/// `CancelRequest`: asks the server to stop what the backend `process` is
+/// running, with the `key` that backend gave its client when it started.
+/// Sixteen bytes, no type byte, on a connection of its own that carries
+/// nothing else: a length of 16, the code 80877102, and the two numbers. The
+/// server answers nothing and closes.
+pub fn cancel_request(process: Int, key: Int) -> Array<U8> {
+  let out = Writer::new();
+  Writer::i32(out, 16);
+  Writer::i32(out, 80877102);
+  Writer::i32(out, process);
+  Writer::i32(out, key);
+  Writer::finish(out)
+}
+
 /// A simple query: everything in one string, results in one round trip.
 pub fn query(sql: String) -> Array<U8> {
   let body = Writer::new();

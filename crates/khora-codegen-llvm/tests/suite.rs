@@ -102,6 +102,7 @@ mod newtypes;
 mod nursery_bound;
 mod packages;
 mod permissions;
+mod pg_deadline;
 mod phases;
 mod postgres;
 mod process_cancel;

@@ -68,7 +68,7 @@ fn recording(fails: Bool) -> Db {{
     commit: fn () => {{
       print("commit");
       Shared::set(depth, 0);
-      if fails {{ Result::Err(DbError::Rejected("no")) }} else {{ Result::Ok(()) }}
+      if fails {{ Result::Err(DbError::rejected("no")) }} else {{ Result::Ok(()) }}
     }},
     rollback: fn () => {{
       print("rollback");
@@ -167,7 +167,7 @@ fn a_body_that_fails_rolls_back_and_does_not_commit() {
     // Annotated because the body only ever fails, so nothing says what `A` is.
     let answer: Result<Int, DbError> = transaction(fn () => {
       db.execute("insert", List::Nil);
-      Result::Err(DbError::Rejected("the invariant did not hold"))
+      Result::Err(DbError::rejected("the invariant did not hold"))
     });
     match answer {
       Result::Ok(_) => print("committed, which is wrong"),
@@ -331,12 +331,12 @@ fn brittle() -> Db {
     },
     rollback: fn () => {
       print("rollback refused");
-      Result::Err(DbError::Rejected("the rollback failed too"))
+      Result::Err(DbError::rejected("the rollback failed too"))
     },
     broken: fn () => print("broken"),
     depth: fn () => 0,
-    savepoint: fn _level => Result::Err(DbError::Rejected("one level only")),
-    release: fn _level => Result::Err(DbError::Rejected("one level only")),
+    savepoint: fn _level => Result::Err(DbError::rejected("one level only")),
+    release: fn _level => Result::Err(DbError::rejected("one level only")),
     rollback_to: fn _level => Result::Ok(()),
   }
 }
@@ -363,7 +363,7 @@ fn worker() -> () raises Oops {{
   with {{ db: brittle() }} {{
     let answer: Result<Int, DbError> = transaction(fn () => {{
       mark()!;
-      Result::Err(DbError::Rejected("the body failed"))
+      Result::Err(DbError::rejected("the body failed"))
     }})!;
     match answer {{
       Result::Ok(_) => print("committed, which is wrong"),
@@ -491,7 +491,7 @@ fn worker() -> () raises Oops {{
   with {{ db: recording(false) }} {{
     let answer: Result<Int, DbError> = transaction(fn () => {{
       mark()!;
-      Result::Err(DbError::Rejected("no"))
+      Result::Err(DbError::rejected("no"))
     }})!;
     match answer {{
       Result::Ok(_) => print("committed, which is wrong"),
@@ -546,8 +546,8 @@ fn talkative() -> Db {{
     }},
     broken: fn () => print("broken"),
     depth: fn () => 0,
-    savepoint: fn _level => Result::Err(DbError::Rejected("one level only")),
-    release: fn _level => Result::Err(DbError::Rejected("one level only")),
+    savepoint: fn _level => Result::Err(DbError::rejected("one level only")),
+    release: fn _level => Result::Err(DbError::rejected("one level only")),
     rollback_to: fn _level => Result::Ok(()),
   }}
 }}
@@ -679,7 +679,7 @@ fn dying(where_it_dies: String) -> Db {
         Result::Err(DbError::Disconnected("the server went away"))
       } else if where_it_dies.eq("refuse-commit") {
         print("commit refused");
-        Result::Err(DbError::Rejected("a deferred constraint"))
+        Result::Err(DbError::rejected("a deferred constraint"))
       } else {
         print("commit");
         Result::Ok(())
@@ -694,8 +694,8 @@ fn dying(where_it_dies: String) -> Db {
       },
     broken: fn () => print("the handler was told the connection is broken"),
     depth: fn () => 0,
-    savepoint: fn _level => Result::Err(DbError::Rejected("one level only")),
-    release: fn _level => Result::Err(DbError::Rejected("one level only")),
+    savepoint: fn _level => Result::Err(DbError::rejected("one level only")),
+    release: fn _level => Result::Err(DbError::rejected("one level only")),
     rollback_to: fn _level => Result::Ok(()),
   }
 }
@@ -892,8 +892,8 @@ fn canceled_in(at: String) -> Db {
     },
     broken: fn () => print("broken"),
     depth: fn () => 0,
-    savepoint: fn _level => Result::Err(DbError::Rejected("one level only")),
-    release: fn _level => Result::Err(DbError::Rejected("one level only")),
+    savepoint: fn _level => Result::Err(DbError::rejected("one level only")),
+    release: fn _level => Result::Err(DbError::rejected("one level only")),
     rollback_to: fn _level => Result::Ok(()),
   }
 }
@@ -901,7 +901,7 @@ fn canceled_in(at: String) -> Db {
 fn worker(at: String, fails: Bool) -> () {
   with { db: canceled_in(at) } {
     let _answer: Result<Int, DbError> = transaction(fn () =>
-      if fails { Result::Err(DbError::Rejected("no")) } else { Result::Ok(1) });
+      if fails { Result::Err(DbError::rejected("no")) } else { Result::Ok(1) });
     ()
   }
 }
@@ -1011,7 +1011,7 @@ fn told(r: Result<Int, DbError>) -> String {
 fn inner(fails: Bool) -> Result<Int, DbError> with { db: Db } {
   transaction(fn () => {
     db.execute("inner", List::Nil);
-    if fails { Result::Err(DbError::Rejected("inner")) } else { Result::Ok(2) }
+    if fails { Result::Err(DbError::rejected("inner")) } else { Result::Ok(2) }
   })
 }
 
@@ -1019,7 +1019,7 @@ fn outer(inner_fails: Bool, outer_fails: Bool) -> Result<Int, DbError> with { db
   transaction(fn () => {
     db.execute("outer", List::Nil);
     print("inner said " + told(inner(inner_fails)));
-    if outer_fails { Result::Err(DbError::Rejected("outer")) } else { Result::Ok(1) }
+    if outer_fails { Result::Err(DbError::rejected("outer")) } else { Result::Ok(1) }
   })
 }
 "#;
@@ -1076,7 +1076,7 @@ fn the_middle_of_three_levels_undoes_itself_and_what_it_holds() {
     let answer = transaction(fn () => {
       let middle: Result<Int, DbError> = transaction(fn () => {
         print("innermost said " + told(inner(false)));
-        Result::Err(DbError::Rejected("middle"))
+        Result::Err(DbError::rejected("middle"))
       });
       print("middle said " + told(middle));
       Result::Ok(1)
@@ -1218,8 +1218,8 @@ fn flat() -> Db {
     begin: fn () => { print("begin"); Shared::set(depth, 1); Result::Ok(()) },
     commit: fn () => { print("commit"); Shared::set(depth, 0); Result::Ok(()) },
     rollback: fn () => { print("rollback"); Shared::set(depth, 0); Result::Ok(()) },
-    savepoint: fn _level => Result::Err(DbError::Rejected("this handler does not nest")),
-    release: fn _level => Result::Err(DbError::Rejected("this handler does not nest")),
+    savepoint: fn _level => Result::Err(DbError::rejected("this handler does not nest")),
+    release: fn _level => Result::Err(DbError::rejected("this handler does not nest")),
     rollback_to: fn _level => Result::Ok(()),
     broken: fn () => print("broken"),
   }
@@ -1264,13 +1264,13 @@ fn one(values: List<Cell>) -> Result<List<Row>, DbError> {
   match values {
     List::Cons(Cell::Number(2), _) => {
       print("ran 2");
-      Result::Err(DbError::Rejected("two is refused"))
+      Result::Err(DbError::rejected("two is refused"))
     },
     List::Cons(Cell::Number(n), _) => {
       print("ran " + Int::to_string(n));
       Result::Ok(List::Cons({ columns: List::Cons("n", List::Nil), cells: values }, List::Nil))
     },
-    _ => Result::Err(DbError::Rejected("not a number")),
+    _ => Result::Err(DbError::rejected("not a number")),
   }
 }
 
@@ -1284,8 +1284,8 @@ fn looping() -> Db {
     begin: fn () => Result::Ok(()),
     commit: fn () => Result::Ok(()),
     rollback: fn () => Result::Ok(()),
-    savepoint: fn _level => Result::Err(DbError::Rejected("one level only")),
-    release: fn _level => Result::Err(DbError::Rejected("one level only")),
+    savepoint: fn _level => Result::Err(DbError::rejected("one level only")),
+    release: fn _level => Result::Err(DbError::rejected("one level only")),
     rollback_to: fn _level => Result::Ok(()),
     broken: fn () => (),
   }

@@ -1,0 +1,843 @@
+#![cfg(feature = "llvm")]
+
+//! **A deadline holds when the database does not answer.**
+//!
+//! A `timeout`, a cancel and a `SIGTERM` all stop a fiber that is waiting for
+//! PostgreSQL, and all of them used to wait for PostgreSQL anyway: the
+//! transaction's cleanup sent a `ROLLBACK` behind a statement the server had
+//! not finished, and nothing can cut cleanup short. With a row locked by
+//! somebody else, `timeout(500, transaction(..))` returned when that lock was
+//! released, ten seconds later, and a shutdown waited as long.
+//!
+//! The server here is a fake, because the one thing these need is a server
+//! that hears a statement and never answers it, on every machine CI has. It
+//! writes down what each connection said, in order, which is the assertion:
+//! what was sent behind an unanswered statement, and which statements it was
+//! asked to stop. The last test asks a real server, whose lock table is the
+//! one witness that a `CancelRequest` did what it is for.
+
+use crate::postgres::{build, cstring, error_frame, framed, next_frame, number_reply, run_watched, tls_server, Statements};
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// `CancelRequest`'s code, where a startup message has its protocol version.
+const CANCEL: i32 = 80877102;
+
+/// What a statement of more than a thousand bytes is written down as.
+const LARGE: &str = "a large statement";
+
+/// A server that does not answer some of what it hears.
+///
+/// - `hold` is heard and not answered until a `CancelRequest` stops it, like
+///   a statement behind a lock.
+/// - `hold later` is answered the first time a connection says it, and after
+///   that it is `hold`: a batch's first set goes alone, to be prepared.
+/// - `overtaken` is `hold`, and the first request to stop it does nothing, as
+///   one does that arrives before its statement.
+/// - `hold next X` is answered, and the next statement that is exactly `X`,
+///   on any connection, is not.
+/// - `fail X` is refused with the SQLSTATE `X`.
+/// - `deaf` is answered, and nothing more is read on that connection for
+///   eight seconds, so a large request behind it stops part-way.
+/// - `canceled` is answered with how many `CancelRequest`s have arrived.
+/// - Anything else is answered at once.
+struct Silent {
+    port: u16,
+    state: Arc<Mutex<Heard>>,
+}
+
+#[derive(Default)]
+struct Heard {
+    /// What each connection said, by its number, counting from 1, ending in
+    /// `bye` for a `Terminate` and `gone` for a hang-up without one.
+    said: BTreeMap<i32, Vec<String>>,
+    /// The connections a `CancelRequest` with the right key named, in order.
+    /// One with a wrong key is noted as its number negated. One for a
+    /// connection already stopped, with nothing left to stop, is not noted:
+    /// a driver on a slow machine may ask again before the answer reaches it.
+    canceled: Vec<i32>,
+    /// By connection, the statements it is holding and where to answer them.
+    held: BTreeMap<i32, Held>,
+    withheld: Option<String>,
+    /// How many more connections are refused with a wrong-password error.
+    refusals: usize,
+}
+
+struct Held {
+    statements: usize,
+    /// How many requests to stop them are still to be ignored.
+    ignore: usize,
+    stream: TcpStream,
+}
+
+impl Heard {
+    /// What a `CancelRequest` for connection `number` does: one statement
+    /// ends, and the ones behind it do not.
+    fn cancel(&mut self, number: i32) {
+        let again = self.canceled.contains(&number);
+        match self.held.get_mut(&number) {
+            Some(held) if held.ignore > 0 => held.ignore -= 1,
+            Some(held) if held.statements > 0 => {
+                held.statements -= 1;
+                let mut reply = error_frame("57014", "canceling statement due to user request");
+                reply.extend(framed(b'Z', b"I"));
+                let _ = held.stream.write_all(&reply);
+            }
+            _ if again => return,
+            _ => {}
+        }
+        self.canceled.push(number);
+    }
+}
+
+impl Silent {
+    /// Refuses the first `refusals` connections as a wrong password is.
+    fn start(refusals: usize) -> Silent {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let state = Arc::new(Mutex::new(Heard { refusals, ..Heard::default() }));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let state = shared.clone();
+                std::thread::spawn(move || converse(stream, &state));
+            }
+        });
+        Silent { port, state }
+    }
+
+    /// Whether any connection has said `what`, waiting up to ten seconds.
+    #[cfg(unix)]
+    fn hears(&self, what: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            let heard = self.state.lock().expect("the log");
+            if heard.said.values().flatten().any(|said| said == what) {
+                return true;
+            }
+            drop(heard);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// What each connection said and which were canceled, once every
+    /// connection has ended and `canceled` requests have arrived, or after ten
+    /// seconds: the program is over, and its last bytes may still be on their
+    /// way through this server's threads.
+    fn transcript(&self, canceled: usize) -> Transcript {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let heard = self.state.lock().expect("the log");
+            let over = heard.said.values().all(|said| said.last().is_some_and(|last| last == "bye" || last == "gone"));
+            if (over && heard.canceled.len() >= canceled) || Instant::now() > until {
+                return (heard.said.values().map(|said| said.join(", ")).collect(), heard.canceled.clone());
+            }
+            drop(heard);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The key the server gives connection `number`.
+fn key_of(number: i32) -> i32 {
+    // Negative for some, as a real server's random key is.
+    if number % 2 == 0 { -1000 - number } else { 1000 + number }
+}
+
+/// A whole startup packet: its code, and what follows.
+fn startup(stream: &mut TcpStream) -> Option<(i32, Vec<u8>)> {
+    let mut head = [0u8; 8];
+    stream.read_exact(&mut head).ok()?;
+    let length = i32::from_be_bytes(head[..4].try_into().ok()?) as usize;
+    let mut rest = vec![0u8; length.checked_sub(8)?];
+    stream.read_exact(&mut rest).ok()?;
+    Some((i32::from_be_bytes(head[4..].try_into().ok()?), rest))
+}
+
+fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
+    let _ = stream.set_nodelay(true);
+    let Some((code, rest)) = startup(&mut stream) else { return };
+    if code == CANCEL {
+        let word = |at: usize| i32::from_be_bytes(rest[at..at + 4].try_into().expect("four bytes"));
+        let (process, key) = (word(0), word(4));
+        let mut heard = state.lock().expect("the log");
+        if key == key_of(process) { heard.cancel(process) } else { heard.canceled.push(-process) }
+        return;
+    }
+    let number = {
+        let mut heard = state.lock().expect("the log");
+        if heard.refusals > 0 {
+            heard.refusals -= 1;
+            drop(heard);
+            let _ = stream.write_all(&error_frame("28P01", "password authentication failed for user \"khora\""));
+            return;
+        }
+        let number = heard.said.len() as i32 + 1;
+        heard.said.insert(number, Vec::new());
+        number
+    };
+    let say = |what: &str| {
+        state.lock().expect("the log").said.get_mut(&number).expect("this connection").push(what.to_string());
+    };
+    let mut hello = framed(b'R', &0i32.to_be_bytes());
+    hello.extend(framed(b'K', &[number.to_be_bytes(), key_of(number).to_be_bytes()].concat()));
+    hello.extend(framed(b'Z', b"I"));
+    if stream.write_all(&hello).is_err() {
+        return say("gone");
+    }
+    let mut statements = Statements::default();
+    let mut open = false;
+    let mut later = false;
+    loop {
+        let mut sql = String::new();
+        loop {
+            let Some((kind, payload)) = next_frame(&mut stream) else { return say("gone") };
+            match kind {
+                b'X' => return say("bye"),
+                b'P' => sql = statements.parse(&payload),
+                b'B' => {
+                    if let Some(known) = statements.bound(&payload) {
+                        sql = known;
+                    }
+                }
+                b'Q' => {
+                    sql = String::from_utf8_lossy(payload.strip_suffix(&[0]).unwrap_or(&payload)).into_owned();
+                    break;
+                }
+                b'S' => break,
+                _ => {}
+            }
+        }
+        // By name when it is large: a failed assertion prints what was heard,
+        // and 16 MB on one line stopped a CI runner without a word.
+        say(if sql.len() > 1000 { LARGE } else { &sql });
+        {
+            let mut heard = state.lock().expect("the log");
+            if heard.withheld.as_deref() == Some(sql.as_str()) {
+                heard.withheld = None;
+                continue;
+            }
+            if let Some(next) = sql.strip_prefix("hold next ") {
+                heard.withheld = Some(next.to_string());
+            }
+        }
+        // Read on, so what is sent behind it is heard, and answer nothing.
+        if sql == "hold" || sql == "overtaken" || (sql == "hold later" && std::mem::replace(&mut later, true)) {
+            let mut heard = state.lock().expect("the log");
+            let held = heard.held.entry(number).or_insert_with(|| Held {
+                statements: 0,
+                ignore: usize::from(sql == "overtaken"),
+                stream: stream.try_clone().expect("a handle"),
+            });
+            held.statements += 1;
+            continue;
+        }
+        let reply = match sql.as_str() {
+            "BEGIN" | "COMMIT" | "ROLLBACK" => {
+                open = sql == "BEGIN";
+                framed(b'C', &cstring(&sql))
+            }
+            _ if sql.starts_with("fail ") => error_frame(&sql["fail ".len()..], "refused on purpose"),
+            _ => {
+                let canceled = state.lock().expect("the log").canceled.len().to_string();
+                let mut rows = number_reply(if sql == "canceled" { &canceled } else { sql.trim_start_matches("select ") });
+                rows.truncate(rows.len() - 6);
+                rows
+            }
+        };
+        let end = framed(b'Z', if open { b"T" } else { b"I" });
+        if stream.write_all(&[reply, end].concat()).is_err() {
+            return say("gone");
+        }
+        if sql == "deaf" {
+            std::thread::sleep(Duration::from_secs(8));
+        }
+    }
+}
+
+/// What every program here starts with.
+const PRELUDE: &str = r#"module demo::main;
+import std::core::{Fibers, List, Option, Result, print, timeout};
+import std::db::{Cell, Db, DbError, Row, transaction};
+import std::resilience::{Schedule};
+import postgres::conn::{Tls};
+import postgres::db::{Settings};
+import postgres::pool::{Health, Pool, Reconnect, close, health, open_tls, open_with, with_db};
+import std::clock::{Clock};
+import std::random::{Random};
+import std::crypto::{SecureRandom};
+
+fn ask(sql: String) -> Result<Int, DbError> with { db: Db } {
+  match db.query(sql, []) {
+    Result::Err(why) => Result::Err(why),
+    Result::Ok(List::Cons(row, _)) => match Row::cell(row, 0) {
+      Option::Some(Cell::Number(n)) => Result::Ok(n),
+      _ => Result::Ok(0 - 1),
+    },
+    Result::Ok(List::Nil) => Result::Ok(0 - 2),
+  }
+}
+
+fn told(answer: Result<Result<Int, DbError>, DbError>) -> String {
+  match answer {
+    Result::Ok(Result::Ok(n)) => "Ok ${n}",
+    Result::Ok(Result::Err(why)) => why.show(),
+    Result::Err(why) => "no lease: ${why}",
+  }
+}
+
+/// Runs `body` on a lease and says what it answered, or `None` when `limit`
+/// ran out, and whether that took less than `within` ms.
+fn timed(name: String, pool: Pool, limit: Int, within: Int, body: () -> Result<Int, DbError> with { db: Db }) -> ()
+  with { clock: Clock }
+{
+  let began = clock.monotonic_millis();
+  let answer = match timeout(limit, fn () => with_db(pool, body)) {
+    Option::None => "None",
+    Option::Some(answer) => told(answer),
+  };
+  let took = clock.monotonic_millis() - began;
+  print("${name}: ${answer}" + (if took < within { ", in time" } else { ", after ${took} ms" }));
+}
+
+fn main() -> Int {
+  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { go() }
+}
+"#;
+
+fn program(port: u16, body: &str) -> String {
+    format!(
+        "{PRELUDE}\n{}",
+        body.replace(
+            "SETTINGS",
+            &format!(
+                "{{ host: \"127.0.0.1\", port: {port}, user: \"khora\", database: \"khora\", secret: \"correct-horse\" }}"
+            )
+        )
+    )
+}
+
+/// What [`Silent::transcript`] answers.
+type Transcript = (Vec<String>, Vec<i32>);
+
+/// Runs `body` against a [`Silent`] server of its own on each backend, and
+/// answers what it printed and what the server heard; see
+/// [`Silent::transcript`] for `canceled`.
+fn run(name: &str, refusals: usize, canceled: usize, body: &str) -> Vec<(&'static str, String, Transcript)> {
+    ["threads", "scheduler"]
+        .into_iter()
+        .map(|backend| {
+            let server = Silent::start(refusals);
+            let exe = build(&format!("{name}_{backend}"), &program(server.port, body));
+            let ran = run_watched(&exe, backend, Duration::from_secs(60));
+            assert!(!ran.hung, "{backend}: hung: {:?}; heard {:?}", ran.stdout, server.transcript(0));
+            assert_eq!(ran.code, Some(0), "{backend}: {:?}; stderr {}", ran.stdout, ran.stderr);
+            (backend, ran.stdout, server.transcript(canceled))
+        })
+        .collect()
+}
+
+/// **A stopped borrower gets away, whatever it was waiting for**, and the
+/// server is asked to stop what may be stopped.
+///
+/// Four borrowers of a pool of one, each stopped by a `timeout`, each costing
+/// it the connection:
+///
+/// 1. in a transaction, waiting for a statement. Nothing follows the
+///    statement on the wire, and its connection is canceled.
+/// 2. waiting for a statement outside one: the same, and the pool, which used
+///    to read the rest of the reply before anybody else had the connection,
+///    has another.
+/// 3. between statements, with a server that has stopped answering, so the
+///    `ROLLBACK` is what gets no answer. It is given up on after a second.
+///    Nothing is canceled: a `ROLLBACK` holds nobody up.
+/// 4. waiting for a `COMMIT`. No `ROLLBACK` follows it, and it is not
+///    canceled: see `postgres::conn`'s `stoppable`.
+#[test]
+fn a_stopped_borrower_does_not_wait_for_the_server() {
+    let runs = run(
+        "pg_deadline_stopped",
+        0,
+        2,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  timed("in a transaction", pool, 1000, 3000, fn () => transaction(fn () => ask("hold")));
+  timed("a bare statement", pool, 1000, 3000, fn () => ask("hold"));
+  timed("rolling back", pool, 1000, 5000, fn () => {
+    let _ = ask("hold next ROLLBACK");
+    transaction(fn () => { while true { clock.sleep(5) }; Result::Ok(0) })
+  });
+  timed("committing", pool, 1000, 3000, fn () => {
+    let _ = ask("hold next COMMIT");
+    transaction(fn () => ask("select 7"))
+  });
+  timed("the next borrower", pool, 20000, 20000, fn () => ask("select 42"));
+  let h = health(pool);
+  print("${h.live} live");
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, canceled)) in runs {
+        assert_eq!(
+            said,
+            "in a transaction: None, in time\na bare statement: None, in time\nrolling back: None, in time\n\
+             committing: None, in time\nthe next borrower: Ok 42, in time\n1 live\n",
+            "{backend}: heard {heard:?}"
+        );
+        assert_eq!(
+            heard,
+            [
+                "BEGIN, hold, gone",
+                "hold, gone",
+                "hold next ROLLBACK, BEGIN, ROLLBACK, gone",
+                "hold next COMMIT, BEGIN, select 7, COMMIT, gone",
+                "select 42, bye",
+            ],
+            "{backend}: one connection each, and nothing sent behind an unanswered statement"
+        );
+        assert_eq!(canceled, [1, 2], "{backend}: the two statements, and neither transaction verb");
+    }
+}
+
+/// **An abandoned statement is stopped with nobody waiting for its
+/// connection.** Left until the next borrower, it would hold its locks for as
+/// long as a quiet pool stays quiet.
+///
+/// The pool has two connections and the other one is asked, on one lease, so
+/// nothing touches the abandoned one while the program waits.
+#[test]
+fn an_abandoned_statement_is_stopped_before_anybody_borrows() {
+    let runs = run(
+        "pg_deadline_quiet",
+        0,
+        1,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 2, Reconnect::default());
+  timed("a bare statement", pool, 1000, 3000, fn () => ask("hold"));
+  timed("canceled", pool, 20000, 20000, fn () => {
+    let until = clock.monotonic_millis() + 5000;
+    let mut seen = ask("canceled");
+    while clock.monotonic_millis() < until && (match seen { Result::Ok(n) => n == 0, Result::Err(_) => false }) {
+      clock.sleep(20);
+      seen = ask("canceled")
+    };
+    seen
+  });
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, _)) in runs {
+        assert_eq!(said, "a bare statement: None, in time\ncanceled: Ok 1, in time\n", "{backend}: heard {heard:?}");
+    }
+}
+
+/// **The server is asked again until the statement has stopped.**
+///
+/// A `CancelRequest` stops what its backend is running when it arrives. One
+/// that overtakes its statement finds nothing and is forgotten, and one for a
+/// pipelined batch stops one set. Asked once, a real server was left with
+/// statements waiting for a lock for as long as somebody held it: seven of
+/// them after ten seconds of short timeouts, beside a pool that said it was
+/// whole.
+///
+/// The batch is three sets: the first goes alone to be prepared and is
+/// answered, and the two behind it are held.
+#[test]
+fn the_server_is_asked_until_the_statement_has_stopped() {
+    let runs = run(
+        "pg_deadline_again",
+        0,
+        4,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  timed("overtaken", pool, 1000, 20000, fn () => ask("overtaken"));
+  timed("a batch", pool, 1000, 20000, fn () => { let _ = db.query_each("hold later", [[], [], []]); Result::Ok(0) });
+  timed("the next borrower", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, canceled)) in runs {
+        assert_eq!(
+            said, "overtaken: None, in time\na batch: None, in time\nthe next borrower: Ok 42, in time\n",
+            "{backend}: heard {heard:?}"
+        );
+        assert_eq!(heard, ["overtaken, gone", "hold later, hold later, hold later, gone", "select 42, bye"], "{backend}");
+        assert_eq!(canceled, [1, 1, 2, 2], "{backend}: twice for the one overtaken, and once for each set held");
+    }
+}
+
+/// **A borrower stopped half-way through sending gets away too**, and nothing
+/// is written into the middle of its request.
+///
+/// The server has stopped reading, so a 16 MB statement fills the socket and
+/// waits for room. No reply is owed yet, because the request never went, and
+/// a cleanup that looked only at replies sent its `ROLLBACK` into the middle
+/// of the frame and waited for room as well.
+///
+/// The limit is two seconds because the program builds and copies those 16 MB
+/// inside it: at 300 ms a loaded machine was stopped before the write began,
+/// between statements, where sending a `ROLLBACK` is right.
+///
+/// **Windows takes all 16 MB at once**, however little the server reads, so
+/// there the borrower is stopped waiting for the reply and the server hears
+/// the statement in the end. What it must not hear is anything behind it.
+#[test]
+fn a_borrower_stopped_while_sending_does_not_wait() {
+    let runs = run(
+        "pg_deadline_sending",
+        0,
+        2,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  let mut big = "0123456789abcdef";
+  let mut doublings = 0;
+  while doublings < 20 { big = big + big; doublings = doublings + 1 };
+  // Below the second a `ROLLBACK` would be given, on top of the limit.
+  timed("sending", pool, 2000, 2900, fn () => transaction(fn () => {
+    let _ = ask("deaf");
+    ask(big)
+  }));
+  timed("the next borrower", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  // The same with the pool's own limit, which stops the write and not the fiber.
+  let limited = open_with(Fibers::open(), SETTINGS, 1, { ..Reconnect::default(), statement: Option::Some(1000) });
+  timed("sending under a limit", limited, 20000, 20000, fn () => { let _ = ask("deaf"); ask(big) });
+  timed("the next borrower", limited, 20000, 20000, fn () => ask("select 42"));
+  close(limited);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, canceled)) in runs {
+        assert_eq!(
+            said,
+            "sending: None, in time\nthe next borrower: Ok 42, in time\n\
+             sending under a limit: disconnected: the server did not answer within 1000 ms, \
+             so the connection was given up, in time\nthe next borrower: Ok 42, in time\n",
+            "{backend}: heard {heard:?}"
+        );
+        let whole = format!(", {LARGE}, gone");
+        let heard: Vec<String> = heard
+            .into_iter()
+            .map(|said| if cfg!(windows) { said.replace(&whole, ", gone") } else { said })
+            .collect();
+        assert_eq!(heard, ["BEGIN, deaf, gone", "select 42, bye", "deaf, gone", "select 42, bye"], "{backend}");
+        assert_eq!(canceled, [1, 3], "{backend}: the request may have gone whole, so it is asked to stop");
+    }
+}
+
+/// **A statement limit says which of the three things happened**: a statement
+/// outside a transaction was not answered, a transaction was not applied, or
+/// a `COMMIT` may have been.
+///
+/// The last is the answer that must never be softened. A caller told "rolled
+/// back" about a `COMMIT` that landed applies it twice, and one told
+/// "unknown" about a transaction that never reached its `COMMIT` goes looking
+/// for writes that cannot be there.
+#[test]
+fn a_statement_limit_answers_what_is_known() {
+    let runs = run(
+        "pg_deadline_limit",
+        0,
+        3,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, { ..Reconnect::default(), statement: Option::Some(1000) });
+  timed("a bare statement", pool, 20000, 4000, fn () => ask("hold"));
+  timed("in a transaction", pool, 20000, 4000, fn () => transaction(fn () => ask("hold")));
+  timed("ignored by the body", pool, 20000, 4000, fn () => transaction(fn () => { let _ = ask("hold"); Result::Ok(1) }));
+  timed("committing", pool, 20000, 4000, fn () => {
+    let _ = ask("hold next COMMIT");
+    transaction(fn () => ask("select 7"))
+  });
+  timed("quick ones", pool, 20000, 20000, fn () => {
+    // Longer in all than the limit, which is each statement's own.
+    let mut n = 0;
+    while n < 25 { clock.sleep(50); let _ = ask("select 1"); n = n + 1 };
+    ask("select 42")
+  });
+  close(pool);
+  0
+}
+"#,
+    );
+    let gone = "the server did not answer within 1000 ms, so the connection was given up";
+    for (backend, said, (heard, canceled)) in runs {
+        assert_eq!(
+            said,
+            format!(
+                "a bare statement: disconnected: {gone}, in time\n\
+                 in a transaction: rolled back: disconnected: {gone}, in time\n\
+                 ignored by the body: rolled back: disconnected: the connection was lost before the commit was sent, \
+                 so nothing was applied, in time\n\
+                 committing: disconnected: the connection was lost during the commit, so it is not known \
+                 whether the transaction committed: {gone}, in time\n\
+                 quick ones: Ok 42, in time\n"
+            ),
+            "{backend}: heard {heard:?}"
+        );
+        assert_eq!(canceled, [1, 2, 3], "{backend}: every statement that ran out, and not the COMMIT; heard {heard:?}");
+        assert_eq!(heard.len(), 5, "{backend}: {heard:?}");
+        assert_eq!(heard[3], "hold next COMMIT, BEGIN, select 7, COMMIT, gone", "{backend}");
+    }
+}
+
+/// **`health` says why it is reconnecting while it still is**, without the
+/// password, and says nothing once the pool is whole.
+///
+/// A wrong password looked like a slow server for the thirty seconds the fast
+/// schedule takes: the reason was kept and only `with_db` gave it, at the end.
+#[test]
+fn health_says_why_while_the_pool_is_reconnecting() {
+    let runs = run(
+        "pg_deadline_health",
+        6,
+        0,
+        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let plan = { ..Reconnect::default(), fast: Schedule::UpTo(Schedule::backoff(100, 200), 30000) };
+  let pool = open_with(Fibers::open(), SETTINGS, 1, plan);
+  let mut waiting = true;
+  while waiting {
+    let h = health(pool);
+    match h.why {
+      Option::Some(why) => {
+        print("${h.reconnecting} reconnecting, ${h.down} down: ${why}");
+        waiting = false
+      },
+      Option::None => clock.sleep(5),
+    }
+  };
+  timed("once it is let in", pool, 20000, 20000, fn () => ask("select 42"));
+  let h = health(pool);
+  print("${h.live} live: ${h.why}");
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, _) in runs {
+        assert_eq!(
+            said,
+            "1 reconnecting, 0 down: password authentication failed for user \"khora\" [28P01]\n\
+             once it is let in: Ok 42, in time\n1 live: None\n",
+            "{backend}"
+        );
+    }
+}
+
+/// **A refusal carries the server's SQLSTATE, and a transaction hands it on**,
+/// so a caller can tell a deadlock from a violated constraint without
+/// searching the message for five characters.
+///
+/// The transactions here nest, because each level used to turn the error
+/// below it into text, and a caller two levels up had nothing else.
+#[test]
+fn a_refusal_carries_its_code_through_a_transaction() {
+    let runs = run(
+        "pg_deadline_code",
+        0,
+        0,
+        r#"fn code(name: String, pool: Pool, body: () -> Result<Int, DbError> with { db: Db }) -> () {
+  match with_db(pool, body) {
+    Result::Ok(Result::Err(why)) => print("${name}: ${why.code()}: ${why}"),
+    _ => print("${name}: not refused"),
+  }
+}
+
+fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  code("alone", pool, fn () => ask("fail 23505"));
+  code("in a transaction", pool, fn () => transaction(fn () => ask("fail 40001")));
+  code("two deep", pool, fn () => transaction(fn () => transaction(fn () => ask("fail 40P01"))));
+  code("the body's own", pool, fn () => transaction(fn () => Result::Err(DbError::rejected("overdrawn"))));
+  code("a lost connection", pool, fn () => { db.broken(); ask("select 1") });
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, _)) in runs {
+        assert_eq!(
+            said,
+            "alone: Some(23505): rejected: refused on purpose [23505]\n\
+             in a transaction: Some(40001): rolled back: rejected: refused on purpose [40001]\n\
+             two deep: Some(40P01): rolled back: rolled back: rejected: refused on purpose [40P01]\n\
+             the body's own: None: rolled back: rejected: overdrawn\n\
+             a lost connection: None: disconnected: an earlier reply on this connection was cut off, \
+             so it cannot be used again\n",
+            "{backend}: heard {heard:?}"
+        );
+    }
+}
+
+/// **A `SIGTERM` ends a program whose transaction the server is not
+/// answering, and the statement is still stopped.** The signal stops the
+/// borrower and the pool's own fibers together, so whichever is left has to
+/// send the request.
+#[cfg(unix)]
+#[test]
+fn sigterm_does_not_wait_for_the_server() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        let exe = build(
+            &format!("pg_deadline_sigterm_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let pool = open_with(Fibers::open(), SETTINGS, 2, Reconnect::default());
+  timed("not reached", pool, 60000, 1, fn () => transaction(fn () => ask("hold")));
+  close(pool);
+  0
+}
+"#,
+            ),
+        );
+        let mut child = std::process::Command::new(&exe)
+            .env("KHORA_FIBERS", backend)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the program should run");
+        assert!(server.hears("hold"), "{backend}: the statement never arrived");
+        // SAFETY: `child` has not been waited for, so its pid is still its own.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+        let signaled = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("waiting") {
+                break Some(status);
+            }
+            if signaled.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let took = signaled.elapsed();
+        let (heard, canceled) = server.transcript(1);
+        let status = status.unwrap_or_else(|| panic!("{backend}: still running 15 s after SIGTERM; heard {heard:?}"));
+        assert_eq!(status.code(), Some(130), "{backend}: heard {heard:?}");
+        assert!(took < Duration::from_secs(4), "{backend}: took {took:?}");
+        // Which of the pool's two connections was lent is not fixed.
+        let holding: Vec<i32> =
+            heard.iter().zip(1..).filter(|(said, _)| said.starts_with("BEGIN, hold")).map(|(_, n)| n).collect();
+        assert_eq!(canceled, holding, "{backend}: heard {heard:?}");
+        assert!(heard.contains(&"BEGIN, hold, gone".to_string()), "{backend}: heard {heard:?}");
+    }
+}
+
+/// Relays every connection to `upstream`, keeping the first bytes the client
+/// sent on each.
+fn openings(upstream: u16) -> (u16, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { break };
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)) else { return };
+                let mut first = [0u8; 8];
+                if client.read_exact(&mut first).is_err() || server.write_all(&first).is_err() {
+                    return;
+                }
+                log.lock().expect("the openings").push(first.to_vec());
+                let (mut up, mut down) = (server.try_clone().expect("a handle"), client.try_clone().expect("a handle"));
+                let back = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut server, &mut down);
+                    let _ = down.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut client, &mut up);
+                let _ = up.shutdown(std::net::Shutdown::Write);
+                let _ = back.join();
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// **A real server stops the statement, over plain TCP and over TLS.** One
+/// lease holds a row; another, stopped by a `timeout` while it waits for that
+/// row, returns at once, and the server's own list of waiters is empty while
+/// the first still holds the lock. Closing the connection is not enough for
+/// that: a backend waiting for a lock does not look at its socket.
+///
+/// Over TLS a relay keeps the first eight bytes of every connection: all of
+/// them are `SSLRequest`, so the key that stops a statement never crossed in
+/// the clear.
+#[test]
+fn a_real_server_stops_waiting_for_the_lock() {
+    if std::env::var_os("KHORA_POSTGRES").is_none() {
+        eprintln!("skipping: set KHORA_POSTGRES=1 with a server on 5433 to run this");
+        return;
+    }
+    let mut servers = vec![("plain", 5433, "Tls::Off".to_string())];
+    if let Some((port, pem)) = tls_server() {
+        servers.push(("tls", port, format!("Tls::Verify({pem:?})")));
+    }
+    for (kind, port, tls) in servers {
+        let (relay, seen) = openings(port);
+        let body = r#"const waiting = "select count(*)::int4 from pg_locks where not granted";
+
+fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+  let settings: Settings = { host: "localhost", port: PORT, user: "khora", database: "khora", secret: "khora" };
+  let pool = open_tls(Fibers::open(), settings, TLS_EXPR, 2, Reconnect::default());
+  let _ = with_db(pool, fn () => {
+    let _ = db.execute("drop table if exists KIND_deadline", []);
+    let _ = db.execute("create table KIND_deadline (id int primary key)", []);
+    db.execute("insert into KIND_deadline values (1)", [])
+  });
+  let _ = with_db(pool, fn () => transaction(fn () => {
+    let _ = ask("select id from KIND_deadline where id = 1 for update");
+    timed("behind the lock", pool, 1000, 3000, fn () => transaction(fn () =>
+      ask("select id from KIND_deadline where id = 1 for update")));
+    let until = clock.monotonic_millis() + 5000;
+    while clock.monotonic_millis() < until && !gone(ask(waiting)) { clock.sleep(20) };
+    print("still waiting: ${gone(ask(waiting)) == false}");
+    Result::Ok(0)
+  }));
+  timed("after it", pool, 20000, 20000, fn () => ask("select id from KIND_deadline where id = 1 for update"));
+  close(pool);
+  0
+}
+
+fn gone(waiters: Result<Int, DbError>) -> Bool {
+  match waiters { Result::Ok(n) => n == 0, Result::Err(_) => false }
+}
+"#
+        .replace("KIND", kind)
+        .replace("PORT", &relay.to_string())
+        .replace("TLS_EXPR", &tls);
+        for backend in ["threads", "scheduler"] {
+            let exe = build(&format!("pg_deadline_real_{kind}_{backend}"), &format!("{PRELUDE}\n{body}"));
+            let ran = run_watched(&exe, backend, Duration::from_secs(60));
+            assert!(!ran.hung, "{kind}, {backend}: hung: {:?}", ran.stdout);
+            assert_eq!(
+                ran.stdout, "behind the lock: None, in time\nstill waiting: false\nafter it: Ok 1, in time\n",
+                "{kind}, {backend}: stderr {}",
+                ran.stderr
+            );
+        }
+        let openings = seen.lock().expect("the openings").clone();
+        let codes: Vec<i32> =
+            openings.iter().map(|first| i32::from_be_bytes(first[4..].try_into().expect("four bytes"))).collect();
+        if kind == "tls" {
+            assert!(codes.iter().all(|code| *code == 80877103), "only SSLRequest opens a connection: {codes:?}");
+        } else {
+            // At least: a slow answer is asked for again.
+            assert!(codes.iter().filter(|code| **code == CANCEL).count() >= 2, "a cancel per backend: {codes:?}");
+        }
+    }
+}

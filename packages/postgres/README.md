@@ -116,9 +116,26 @@ A connection is checked before every lease: one the server has closed while
 it sat idle, or one left inside a transaction, is reconnected instead of
 lent. A pool reconnects the connections it loses, with backoff, and shrinks
 while it cannot: `open_with` takes the schedule, and `health` counts the
-connections that are live, reconnecting and down. The
-[package page](https://khoralang.com/docs/packages/postgres/) has the
-numbers and the limits.
+connections that are live, reconnecting and down, and says why the last
+attempt failed. The package page has the numbers and the limits: for Khora
+0.5, [docs/v0.5/packages/postgres](https://khoralang.com/docs/v0.5/packages/postgres/),
+and until 0.5.0 is released,
+[docs/next/packages/postgres](https://khoralang.com/docs/next/packages/postgres/).
+
+**A `timeout` around the work returns at its deadline**, whether or not the
+server has answered. The statement is stopped with PostgreSQL's
+`CancelRequest`, and its connection is closed and replaced. `None` around a
+`transaction` means the outcome is not known. To be told, set `statement` in
+the `Reconnect` that `open_with` takes: a limit in milliseconds on each
+statement, counted by the client. There is none by default.
+
+**A refusal carries its SQLSTATE**: `DbError::Rejected(why, code)`, and
+`DbError::RolledBack(cause)` keeps the error that ended the transaction.
+`why.code()` finds the code in either.
+
+**A program with a `[permissions]` table** grants the server under `network`
+(`network = ["db.example.com:5432"]`), and under `default = "deny"` lists the
+package too: `extern = ["postgres"]`.
 
 A `transaction` inside another on the same lease is a savepoint on that
 connection, named `khora_sp_<depth>`: released when the inner body answers
@@ -148,7 +165,8 @@ fn main() -> Int {
       match ask(c, "select name from people where id = $1", values) {
         Result::Ok(answer) => print(answer.tag),
         Result::Err(why) => match why {
-          PgError::Refused(m) => print("refused: " + m),
+          // The second field is the SQLSTATE, `None` from the driver itself.
+          PgError::Refused(m, _) => print("refused: " + m),
           PgError::Unreachable(m) => print("unreachable: " + m),
           PgError::Closed(m) => print("closed: " + m),
           PgError::Unsupported(m) => print("unsupported: " + m),

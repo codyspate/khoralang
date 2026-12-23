@@ -88,6 +88,26 @@ it will behave differently now.
 
 - `std::net::http::Router` has one more public field, `stop_within`.
 
+- **`DbError` keeps the database's code and a transaction's cause.**
+  `DbError::Rejected(why)` is `DbError::Rejected(why, code)`, where `code` is
+  the engine's own (`Option::Some("23505")` from PostgreSQL), and
+  `DbError::RolledBack` holds the `DbError` that ended the transaction instead
+  of its text. A `match` on either needs the new shape; to make a refusal of
+  your own, write `DbError::rejected("overdrawn")`. `why.code()` finds the code
+  through any number of transactions, so a deadlock can be told from a
+  violated constraint without searching the message. A refused statement's
+  text no longer ends in `[23505]`; `show` still prints it.
+
+- **`postgres`: `PgError::Refused` has a second field**, the SQLSTATE.
+
+- **`postgres`: `Reconnect` has a new field, `statement`.** A `Reconnect`
+  written out in full needs `statement: Option::None`; one that starts from
+  `..Reconnect::default()` does not change.
+
+- **`postgres`: a borrower stopped while the server is answering costs the pool
+  a reconnect.** The connection used to be read to the end of the answer and
+  lent again, for as long as that took.
+
 ### Fixed
 
 - **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
@@ -180,6 +200,21 @@ it will behave differently now.
   was reset, and the client could lose the end of the last answer. What has
   arrived is now read first, as it already was on a plain connection.
 
+- **`postgres`: a `timeout`, a cancel or a `SIGTERM` did not end while the
+  server was not answering.** `timeout(500, ..)` around a `transaction` waiting
+  for a locked row returned when the lock was released, and never when the
+  network had gone silent, because the cleanup sent a `ROLLBACK` behind the
+  unanswered statement and waited for it. The connection is now closed and the
+  server asked to stop the statement (`CancelRequest`, over TLS when the
+  connection is), so the lock is let go as well.
+
+- **`postgres`: a `COMMIT` that was never sent is `RolledBack`.** A transaction
+  whose connection was lost before its `COMMIT` answered `Disconnected`, which
+  says the outcome is unknown when nothing can have been applied.
+
+- **`postgres`: the TCP connect is held to `handshake`**, so an address that
+  drops packets no longer holds a pool's slot and `close` for minutes.
+
 ### Changed
 
 - **A missing import names the module.** ``cannot find `print` in this scope;
@@ -213,6 +248,15 @@ it will behave differently now.
   assertion 1 failed, at line 3``, then `at ./src/alpha_test.kh:3`. In
   `khora test --format json` the `test_failed` event of an assertion has a
   `location`, as a trap's has.
+
+### Added
+
+- **`postgres`: `Reconnect.statement`**, a limit in milliseconds on each
+  statement, counted by the program so that it holds against a frozen server.
+  There is none by default.
+
+- **`postgres`: `health(pool).why`** says why the last connection attempt
+  failed, while the pool is still trying.
 
 ### Editor
 

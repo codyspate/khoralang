@@ -72,18 +72,16 @@ import std::schema::{Raw};
 /// [The numbers design note](https://github.com/codyspate/khoralang/blob/main/docs/design/numbers.md) is the long version. Floats can be added when
 /// something that is genuinely a measurement needs one.
 ///
-/// **A `numeric` column arrives as [`Text`], not as [`Money`], and the
-/// PostgreSQL driver is not alone in that.** `numeric` is arbitrary-precision,
-/// so a driver that produced a `Money` would have to decide what to do with
-/// digits that will not parse — become a wrong number, or lose the value —
-/// and neither is a decision a driver may take on a caller's behalf. The
-/// server's own digits are kept instead, and turning them into a `Decimal` is
-/// the caller's step: [`Decimal::of_string`], whose `Option::None` arm means
-/// *this is not a number I can represent* and must not be answered with a
-/// zero.
+/// **A `numeric` column arrives as [`Money`], or as [`Text`] when its value
+/// does not fit a `Decimal`.** `numeric` is arbitrary-precision and a
+/// `Decimal` is not, so a driver keeps the server's own digits for a value it
+/// cannot represent, rather than hand over a wrong number or lose the value.
+/// The `postgres` package does this, and `NaN` and `Infinity` arrive as `Text`
+/// as well.
 ///
-/// What it costs is that [`Cell::money`] answers `None` for every money column
-/// a PostgreSQL server returns. Read those through [`Cell::text`].
+/// What it costs is that [`Cell::money`] answers `None` for such a value, as
+/// it does for a null. Code that must tell them apart asks [`Cell::text`] too,
+/// and must not answer either with a zero.
 pub type Cell =
   | Null
   | Text(String)
@@ -106,18 +104,56 @@ pub type Row = {
 /// What went wrong, as far as `std` is willing to say.
 ///
 /// **Deliberately coarse**, on the same reasoning `std::fs` gives for not
-/// knowing C's error numbers: a code that means "unique violation" is a
-/// different integer in every engine, and a `std` that pretended otherwise
-/// would be wrong for the second engine anybody wrote. A package that knows
-/// its engine can offer a richer type; this is what everything can agree on.
+/// knowing C's error numbers: a code that means "unique violation" is spelled
+/// differently in every engine, and a `std` that pretended otherwise would be
+/// wrong for the second engine anybody wrote. So the engine's own code is
+/// carried and not interpreted: [`DbError::code`] gives it back, and what it
+/// means is between the caller and the engine.
 derive(Eq)
 pub type DbError =
-  /// The statement was not accepted.
-  | Rejected(String)
+  /// The statement was not accepted. `code` is the engine's own name for the
+  /// reason -- a SQLSTATE from PostgreSQL, such as `23505` -- and `None` when
+  /// the refusal did not come from an engine: a driver's own, or a body's,
+  /// which [`DbError::rejected`] makes.
+  | Rejected(why: String, code: Option<String>)
   /// The connection is gone.
   | Disconnected(String)
-  /// The transaction was rolled back rather than committed.
-  | RolledBack(String);
+  /// The transaction was rolled back rather than committed, and nothing in it
+  /// was applied. `cause` is what ended it, as it was.
+  ///
+  /// **What keeping the cause prevents: searching an error's text to decide
+  /// whether to try again.** A deadlock and a violated constraint both end a
+  /// transaction, and only the first may go through next time.
+  | RolledBack(cause: DbError);
+
+impl DbError {
+  /// A refusal with no engine's code: what a transaction's body answers to
+  /// roll back for a reason of its own.
+  pub fn rejected(why: String) -> DbError {
+    DbError::Rejected(why, Option::None)
+  }
+
+  /// The engine's code for what went wrong, looking through `RolledBack` to
+  /// its cause, however deep the transactions were nested. `None` when no
+  /// engine gave one.
+  ///
+  /// ```khora
+  /// fn worth_retrying(why: DbError) -> Bool {
+  ///   match why.code() {
+  ///     // PostgreSQL: a serialization failure, or a deadlock it broke.
+  ///     Option::Some(code) => code == "40001" || code == "40P01",
+  ///     Option::None => false,
+  ///   }
+  /// }
+  /// ```
+  pub fn code(self) -> Option<String> {
+    match self {
+      DbError::Rejected(_, code) => code,
+      DbError::Disconnected(_) => Option::None,
+      DbError::RolledBack(cause) => DbError::code(cause),
+    }
+  }
+}
 
 /// Somewhere to run statements.
 ///
@@ -258,7 +294,7 @@ pub effect Db {
 ///
 /// **The body's failure is a `DbError`**, not a type variable. A body doing
 /// database work produces one already, and a caller with an error of its own
-/// renders it into `Rejected` before getting here — which keeps this function
+/// renders it with [`DbError::rejected`] before getting here — which keeps this function
 /// concrete, and keeps the rendering where the type is still known rather than
 /// behind a `Show` the transaction would have to carry.
 ///
@@ -477,7 +513,7 @@ pub fn transaction<A, 'ef, 'er>(
     // report than the reason it was needed, and the finalizer tells the
     // handler.
     Result::Ok(_) => match body()! {
-      Result::Err(problem) => Result::Err(DbError::RolledBack(Show::show(problem))),
+      Result::Err(problem) => Result::Err(DbError::RolledBack(problem)),
       Result::Ok(answer) => if level == 0 { committed(settled, answer) } else { released(settled, level, answer) },
     },
   }
@@ -507,8 +543,8 @@ fn committed<A>(settled: Settled, answer: A) -> Result<A, DbError> with { db: Db
       let unknown = "the connection was lost during the commit, so it is not known whether the transaction committed: ";
       Result::Err(DbError::Disconnected(unknown + why))
     },
-    Result::Err(DbError::Rejected(why)) => Result::Err(DbError::Rejected(why)),
-    Result::Err(DbError::RolledBack(why)) => Result::Err(DbError::RolledBack(why)),
+    Result::Err(DbError::Rejected(why, code)) => Result::Err(DbError::Rejected(why, code)),
+    Result::Err(DbError::RolledBack(cause)) => Result::Err(DbError::RolledBack(cause)),
     Result::Ok(_) => Result::Ok(answer),
   }
 }
@@ -542,8 +578,8 @@ fn released<A>(settled: Settled, level: Int, answer: A) -> Result<A, DbError> wi
       db.broken();
       Result::Err(DbError::Disconnected(why))
     },
-    Result::Err(DbError::Rejected(why)) => Result::Err(DbError::RolledBack(why)),
-    Result::Err(DbError::RolledBack(why)) => Result::Err(DbError::RolledBack(why)),
+    Result::Err(DbError::Rejected(why, code)) => Result::Err(DbError::RolledBack(DbError::Rejected(why, code))),
+    Result::Err(DbError::RolledBack(cause)) => Result::Err(DbError::RolledBack(cause)),
   }
 }
 
@@ -565,7 +601,7 @@ type Settled = { mut done: Bool };
 fn told_if_disconnected(problem: DbError) -> () with { db: Db } {
   match problem {
     DbError::Disconnected(_) => db.broken(),
-    DbError::Rejected(_) => (),
+    DbError::Rejected(_, _) => (),
     DbError::RolledBack(_) => (),
   }
 }
@@ -587,10 +623,9 @@ impl Cell {
 
   /// The decimal in this cell, or `None`.
   ///
-  /// **`None` for a PostgreSQL `numeric`**, which arrives as [`Cell::Text`] —
-  /// see the note on [`Cell`] for why, and read it with [`Cell::text`] and
-  /// [`Decimal::of_string`]. A money column that reads as `None` here is the
-  /// normal case, not a null.
+  /// **`None` for a `numeric` too wide for a `Decimal`**, which arrives as
+  /// [`Cell::Text`] with the server's own digits; see the note on [`Cell`].
+  /// So `None` is not always a null: [`Cell::is_null`] says which it was.
   pub fn money(self) -> Option<Decimal> {
     match self { Cell::Money(value) => Option::Some(value), _ => Option::None }
   }
@@ -731,7 +766,8 @@ impl Show for DbError {
   /// they want rather than a constructor.
   fn show(self) -> String {
     match self {
-      DbError::Rejected(why) => "rejected: ${why}",
+      DbError::Rejected(why, Option::Some(code)) => "rejected: ${why} [${code}]",
+      DbError::Rejected(why, Option::None) => "rejected: ${why}",
       DbError::Disconnected(why) => "disconnected: ${why}",
       DbError::RolledBack(why) => "rolled back: ${why}",
     }

@@ -86,18 +86,16 @@ read through a float is a number that has already lost, and
 [The numbers design note](https://github.com/codyspate/khoralang/blob/main/docs/design/numbers.md) is the long version. Floats can be added when
 something that is genuinely a measurement needs one.
 
-**A `numeric` column arrives as [`Text`](#cell), not as [`Money`](#cell), and the
-PostgreSQL driver is not alone in that.** `numeric` is arbitrary-precision,
-so a driver that produced a `Money` would have to decide what to do with
-digits that will not parse — become a wrong number, or lose the value —
-and neither is a decision a driver may take on a caller's behalf. The
-server's own digits are kept instead, and turning them into a `Decimal` is
-the caller's step: `Decimal::of_string`, whose `Option::None` arm means
-*this is not a number I can represent* and must not be answered with a
-zero.
+**A `numeric` column arrives as [`Money`](#cell), or as [`Text`](#cell) when its value
+does not fit a `Decimal`.** `numeric` is arbitrary-precision and a
+`Decimal` is not, so a driver keeps the server's own digits for a value it
+cannot represent, rather than hand over a wrong number or lose the value.
+The `postgres` package does this, and `NaN` and `Infinity` arrive as `Text`
+as well.
 
-What it costs is that [`Cell::money`](#money) answers `None` for every money column
-a PostgreSQL server returns. Read those through [`Cell::text`](#text).
+What it costs is that [`Cell::money`](#money) answers `None` for such a value, as
+it does for a null. Code that must tell them apart asks [`Cell::text`](#text) too,
+and must not answer either with a zero.
 
 ### Row
 
@@ -121,26 +119,30 @@ has them has no reason to drop them. A driver that genuinely does not
 ```khora
 derive(Eq)
 pub type DbError =
-  | Rejected(String)
+  | Rejected(why: String, code: Option<String>)
   | Disconnected(String)
-  | RolledBack(String);
+  | RolledBack(cause: DbError);
 ```
 
 What went wrong, as far as `std` is willing to say.
 
 **Deliberately coarse**, on the same reasoning `std::fs` gives for not
-knowing C's error numbers: a code that means "unique violation" is a
-different integer in every engine, and a `std` that pretended otherwise
-would be wrong for the second engine anybody wrote. A package that knows
-its engine can offer a richer type; this is what everything can agree on.
+knowing C's error numbers: a code that means "unique violation" is spelled
+differently in every engine, and a `std` that pretended otherwise would be
+wrong for the second engine anybody wrote. So the engine's own code is
+carried and not interpreted: [`DbError::code`](#code) gives it back, and what it
+means is between the caller and the engine.
 
 #### Rejected
 
 ```khora
-| Rejected(String)
+| Rejected(why: String, code: Option<String>)
 ```
 
-The statement was not accepted.
+The statement was not accepted. `code` is the engine's own name for the
+reason -- a SQLSTATE from PostgreSQL, such as `23505` -- and `None` when
+the refusal did not come from an engine: a driver's own, or a body's,
+which [`DbError::rejected`](#rejected-1) makes.
 
 #### Disconnected
 
@@ -153,10 +155,15 @@ The connection is gone.
 #### RolledBack
 
 ```khora
-| RolledBack(String)
+| RolledBack(cause: DbError)
 ```
 
-The transaction was rolled back rather than committed.
+The transaction was rolled back rather than committed, and nothing in it
+was applied. `cause` is what ended it, as it was.
+
+**What keeping the cause prevents: searching an error's text to decide
+whether to try again.** A deadlock and a violated constraint both end a
+transaction, and only the first may go through next time.
 
 ## Effects
 
@@ -368,6 +375,41 @@ with the reason, as a `query` on a lost connection would be.
 
 ## Methods
 
+### DbError
+
+```khora
+impl DbError
+```
+
+#### rejected
+
+```khora
+pub fn rejected(why: String) -> DbError
+```
+
+A refusal with no engine's code: what a transaction's body answers to
+roll back for a reason of its own.
+
+#### code
+
+```khora
+pub fn code(self) -> Option<String>
+```
+
+The engine's code for what went wrong, looking through `RolledBack` to
+its cause, however deep the transactions were nested. `None` when no
+engine gave one.
+
+```khora
+fn worth_retrying(why: DbError) -> Bool {
+  match why.code() {
+    // PostgreSQL: a serialization failure, or a deadlock it broke.
+    Option::Some(code) => code == "40001" || code == "40P01",
+    Option::None => false,
+  }
+}
+```
+
 ### Cell
 
 ```khora
@@ -402,10 +444,9 @@ pub fn money(self) -> Option<Decimal>
 
 The decimal in this cell, or `None`.
 
-**`None` for a PostgreSQL `numeric`**, which arrives as [`Cell::Text`](#cell) —
-see the note on [`Cell`](#cell) for why, and read it with [`Cell::text`](#text) and
-`Decimal::of_string`. A money column that reads as `None` here is the
-normal case, not a null.
+**`None` for a `numeric` too wide for a `Decimal`**, which arrives as
+[`Cell::Text`](#cell) with the server's own digits; see the note on [`Cell`](#cell).
+So `None` is not always a null: [`Cell::is_null`](#is_null) says which it was.
 
 #### flag
 
@@ -549,7 +590,7 @@ service.
 
 **The body's failure is a `DbError`**, not a type variable. A body doing
 database work produces one already, and a caller with an error of its own
-renders it into `Rejected` before getting here — which keeps this function
+renders it with [`DbError::rejected`](#rejected-1) before getting here — which keeps this function
 concrete, and keeps the rendering where the type is still known rather than
 behind a `Show` the transaction would have to carry.
 

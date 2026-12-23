@@ -12,7 +12,7 @@ module postgres::wire_test;
 
 import std::core::{Array, Iterator, Option, Step, assert, assert_that};
 import std::core::{List};
-import postgres::wire::{Message, Reader, Writer, bind, describe_portal, execute, extended, framed, message_at, message_width, parse, password, payload_width, query, startup, sync, terminate};
+import postgres::wire::{Message, Reader, Writer, bind, cancel_request, describe_portal, execute, extended, framed, message_at, message_width, parse, password, payload_width, query, startup, sync, terminate};
 
 /// The bytes as hex, so a failure says which byte rather than that two arrays
 /// differ.
@@ -53,6 +53,17 @@ test "the length excludes the type byte and includes itself" {
   let read = Reader::of(bytes);
   assert(Reader::u8(read) == 88);
   assert(Reader::i32(read) == 7);
+}
+
+/// **`CancelRequest`, byte for byte.** The server answers nothing to one it
+/// cannot read, so a wrong byte here shows only as a lock nobody lets go of.
+/// The key is negative because half of the keys a server hands out are.
+test "a cancel request is a length, a code, a process and a key" {
+  // 00000010  length: 16, itself included
+  // 04d2162e  the code, 1234 and 5678
+  // 00000102  process 258
+  // fffffffe  key -2
+  assert(hex(cancel_request(258, 0 - 2)) == "0000001004d2162e00000102fffffffe");
 }
 
 /// The startup message has no type byte, because the server does not yet know

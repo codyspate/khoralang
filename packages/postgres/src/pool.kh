@@ -72,12 +72,40 @@ module postgres::pool;
 //! because the leased handler is installed here.
 //!
 //! **The transaction is covered too**: `std::db::transaction` registers its
-//! rollback with a region of its own, so a fiber stopped mid-flight sends the
-//! `ROLLBACK` on its way out, and the lease then goes back holding a
-//! connection that is ready. A connection a stopped borrower left with a
-//! reply still arriving goes to its slot, which reads the rest and lends it
-//! again. One left inside a transaction, or broken part-way through a reply,
-//! is not lent again: its slot closes and reconnects it.
+//! rollback with a region of its own, so a fiber stopped between statements
+//! sends the `ROLLBACK` on its way out, and the lease then goes back holding
+//! a connection that is ready.
+//!
+//! # A borrower stopped while the server has not answered
+//!
+//! **Its connection is given up, and the borrower does not wait.** The
+//! server reads nothing until the statement it is running ends, and that
+//! statement may be waiting for a lock somebody holds for an hour, or the
+//! server may be frozen. Anything sent behind it waits as long: a `ROLLBACK`
+//! there held a `timeout(500, ..)` for ten seconds, and a shutdown for nine.
+//! So nothing is sent. The connection goes home to its slot, and the slot, on
+//! its own fiber, asks the server to stop the statement
+//! (`CancelRequest`), closes the connection, which ends any
+//! transaction on it, and opens another.
+//!
+//! - **The request is what frees the locks.** A backend waiting for a lock
+//!   does not notice that its client has closed, so without it the statement
+//!   would wait on, and then hold the row, with nobody to tell. The slot
+//!   asks until the server has answered (`postgres::conn::stop_statement`),
+//!   because one request can arrive before the statement it is for.
+//! - **A connection asked to stop is never lent again**, because a request
+//!   that arrives late stops whatever its connection is running by then,
+//!   which would be the next borrower's statement.
+//! - **A `COMMIT` is not asked to stop.** It is left to finish, and whether
+//!   it did is not known here.
+//! - **It is sent as cleanup**, by the slot or, when the slot has already
+//!   been stopped, by the borrower, so a shutdown sends it too. Either way it
+//!   takes at most `call_off_limit`.
+//!
+//! What it costs: a borrower stopped mid-statement costs the pool a
+//! reconnect, and the server two connections, where waiting for the reply
+//! would have cost neither had it come soon. One left inside a transaction,
+//! or broken part-way through a reply, is closed and reconnected the same way.
 //!
 //! # Checked before every lease, on the borrower's fiber
 //!
@@ -122,7 +150,7 @@ import std::crypto::{SecureRandom};
 import std::db::{Db, DbError};
 import std::random::{Random};
 import std::resilience::{Schedule};
-import postgres::conn::{Connection, Failed, PgError, Tls, forsake, in_transaction, mid_reply, settle, still_open, usable};
+import postgres::conn::{CancelRequest, Connection, Failed, PgError, Tls, cancel_request, forsake, in_transaction, mid_reply, send_cancel, set_statement_limit, still_open, stop_statement, usable};
 import postgres::db::{Settings, connect, direct, hang_up};
 
 /// A set of connections, each with a slot that opens and reopens it.
@@ -149,7 +177,8 @@ pub type Pool = {
   tally: Shared<Tally>,
 };
 
-/// How a pool reconnects a connection it has lost.
+/// How a pool keeps its connections: when it opens a lost one again, and how
+/// long it waits for a server that does not answer.
 ///
 /// Every field `pub`: this is configuration a caller writes and hands to
 /// `open_with`, and `default` and `never` are two starting points for it.
@@ -160,12 +189,27 @@ pub type Reconnect = {
   /// The slow phase: how often, in milliseconds, a slot that shrank out
   /// tries again, with 80-120% jitter. `None` makes the shrink permanent.
   pub slow: Option<Int>,
-  /// How long, in milliseconds, a connection attempt waits for the server to
-  /// finish its handshake before it counts as failed and the schedule goes
-  /// on. Without it, a server that accepts and never answers held the slot,
-  /// its waiting callers, and `close` for ever. The TCP connect before the
-  /// handshake is not covered: see "What it cannot cut short" on `close`.
+  /// How long, in milliseconds, a connection attempt waits, first for the
+  /// server to be reached and then for it to finish its handshake, before it
+  /// counts as failed and the schedule goes on. Without it, a server that
+  /// accepts and never answers held the slot, its waiting callers, and
+  /// `close` for ever, and one whose network drops packets did so for the
+  /// minutes the operating system's own connect takes.
   pub handshake: Int,
+  /// How long, in milliseconds, one statement may take, from sending it to
+  /// the last of its rows; `None` for as long as it takes. Below 1 is 1.
+  ///
+  /// **Counted here, so it holds when the server is frozen or cut off**,
+  /// which `statement_timeout` set on the server does not. A statement that
+  /// runs out answers `Disconnected` saying how long it waited, or
+  /// `RolledBack` from the `transaction` it was in, or, when the statement is
+  /// the `COMMIT`, the answer that says the outcome is unknown. Unlike a
+  /// `timeout` around the call, it gives the caller an answer that says which
+  /// of those it was.
+  ///
+  /// **What running out costs is the connection**, as for a borrower stopped
+  /// mid-statement; see the module doc.
+  pub statement: Option<Int>,
 };
 
 impl Reconnect {
@@ -196,16 +240,26 @@ impl Reconnect {
   /// what a healthy server needs even over a slow link. libpq's
   /// `connect_timeout` and pgx's `ConnectTimeout` default to no bound at all,
   /// which is the hang this field exists to rule out.
+  ///
+  /// **A statement has no limit unless the program sets one.** Only the
+  /// program knows how long its longest statement takes: a migration or a
+  /// report runs for minutes, a number short enough to help a web request
+  /// would end those, and running out outside a transaction leaves the
+  /// caller not knowing whether a write happened. PostgreSQL's
+  /// `statement_timeout`, pgx and pgJDBC start with none for the same
+  /// reason. What that costs is that a statement on a frozen server waits
+  /// until its caller is stopped, so a service should set one, or put a
+  /// `timeout` around its work.
   pub fn default() -> Reconnect {
     {
       fast: Schedule::UpTo(Schedule::backoff(50, 5000), 30000), slow: Option::Some(30000),
-      handshake: 10000,
+      handshake: 10000, statement: Option::None,
     }
   }
 
   /// One attempt, then shrink for good.
   pub fn never() -> Reconnect {
-    { fast: Schedule::once(), slow: Option::None, handshake: 10000 }
+    { fast: Schedule::once(), slow: Option::None, handshake: 10000, statement: Option::None }
   }
 }
 
@@ -256,6 +310,17 @@ pub type Health = {
   /// Shrunk out: the fast schedule gave up. Retrying on the slow interval,
   /// if there is one, and never lent until a retry succeeds.
   pub down: Int,
+  /// Why the last connection attempt failed, while any connection is
+  /// reconnecting or down; `None` once all are live, and until an attempt has
+  /// failed.
+  ///
+  /// **What this prevents: thirty seconds of `reconnecting: 8` with the
+  /// reason known and not said.** `with_db` waits through the fast schedule,
+  /// so until it gave up a wrong password looked the same as a slow server.
+  ///
+  /// The server's own words, or the driver's, with the SQLSTATE when there is
+  /// one. The driver never puts the password in it.
+  pub why: Option<String>,
 };
 
 /// The pool's shared bookkeeping, changed only under its lock.
@@ -263,8 +328,10 @@ type Tally = {
   live: Int,
   reconnecting: Int,
   down: Int,
-  /// Why the last connection attempt failed.
-  last: String,
+  /// Why the last connection attempt failed, forgotten once every slot is
+  /// live, so that `health` does not explain today's reconnect with an
+  /// outage that ended yesterday.
+  last: Option<String>,
   closing: Bool,
   /// Whether the down token is out, so there is never more than one.
   token: Bool,
@@ -360,7 +427,7 @@ pub fn open_tls(crew: Fibers, settings: Settings, tls: Tls, count: Int, plan: Re
   let idle: Handoff<Lendable> = Handoff::bounded(wanted + 1);
   let token_idle = Shared::of(false);
   let tally = Shared::of({
-      live: 0, reconnecting: wanted, down: 0, last: "no connection has been tried yet",
+      live: 0, reconnecting: wanted, down: 0, last: Option::None,
       closing: false, token: false, running: wanted,
     });
   let mut slots: List<Shared<Bool>> = List::Nil;
@@ -374,13 +441,15 @@ pub fn open_tls(crew: Fibers, settings: Settings, tls: Tls, count: Int, plan: Re
   { idle: idle, token_idle: token_idle, slots: slots, crew: crew, tally: tally }
 }
 
-/// How many slots are live, reconnecting, and shrunk out, right now.
+/// How many slots are live, reconnecting, and shrunk out, right now, and why
+/// the last attempt to connect failed if any slot is not live.
 ///
 /// For tests and health checks. A pool with none live or reconnecting answers
 /// every `with_db` with `Disconnected` at once.
 pub fn health(pool: Pool) -> Health {
   let t = Shared::get(pool.tally);
-  { live: t.live, reconnecting: t.reconnecting, down: t.down }
+  let whole = t.reconnecting + t.down == 0;
+  { live: t.live, reconnecting: t.reconnecting, down: t.down, why: if whole { Option::None } else { t.last } }
 }
 
 /// How many offers are waiting to be taken: connections nobody has borrowed,
@@ -589,7 +658,10 @@ fn answer_down<A>(pool: Pool) -> Tried<A> {
   } else if t.closing {
     Tried::Refused(DbError::Disconnected("the pool is closed"))
   } else {
-    Tried::Refused(DbError::Disconnected(t.last))
+    Tried::Refused(DbError::Disconnected(match t.last {
+          Option::Some(why) => why,
+          Option::None => "no connection has been tried yet",
+        }))
   }
 }
 
@@ -668,9 +740,8 @@ fn kind_of(got: Option<Lendable>) -> Offered {
 /// away: nothing has broken it, no reply is still arriving on it, and it is
 /// outside a transaction. A connection an `abort` left inside one would run
 /// the next borrower's statements in it; one left mid-reply would hand them
-/// the stopped caller's answer. Either goes to its slot instead, which reads
-/// what is still arriving and closes what cannot be lent, because the
-/// give-back must not wait.
+/// the stopped caller's answer. Either goes to its slot instead, which stops
+/// what is still running and closes it, because the give-back must not wait.
 fn lendable(got: Option<Lendable>) -> Bool {
   match got {
     Option::Some(Lendable::Ready(loan)) =>
@@ -699,9 +770,14 @@ fn the_offer(got: Option<Lendable>) -> Lendable {
   }
 }
 
-/// Sends a connection to its slot, which reads any reply still arriving on
-/// it and then lends it again or closes it. The token has no slot and is
-/// dropped.
+/// Sends a connection to its slot, which lends it again or closes it. The
+/// token has no slot and is dropped.
+///
+/// **A slot that has already stopped takes nothing, so this fiber stops the
+/// statement itself.** A shutdown stops the pool's fibers and its borrowers
+/// together, and in either order. The connection is released with the send;
+/// what it takes to stop its statement was read off it first. It costs a
+/// borrower in that shutdown up to `call_off_limit`.
 ///
 /// **The offer is passed whole, and only its home is looked up**, so the
 /// send's argument is this function's own parameter at its last use and
@@ -710,7 +786,35 @@ fn the_offer(got: Option<Lendable>) -> Lendable {
 fn send_home(offer: Lendable) -> () {
   match home_of(offer) {
     Option::None => (),
-    Option::Some(home) => { Handoff::send(home, offer); () },
+    Option::Some(home) => {
+      let running = running_on(offer);
+      if !Handoff::send(home, offer) { call_off(running) }
+    },
+  }
+}
+
+/// What stops the statement an offered connection is still waiting for.
+fn running_on(offer: Lendable) -> Option<CancelRequest> {
+  match offer {
+    Lendable::Ready(loan) => cancel_request(loan.c),
+    Lendable::Down => Option::None,
+  }
+}
+
+/// How long asking the server to stop a statement may take: two seconds.
+///
+/// It covers a TCP connect and, over TLS, four round trips, so it reaches a
+/// server 400 ms away. It is only ever spent whole on a server that does not
+/// answer, and then a shutdown waits for it, which is why it is not longer.
+fn call_off_limit() -> Int { 2000 }
+
+/// Asks the server to stop a statement, if there is one to stop. Once,
+/// because the connection that would say whether it worked is gone; the slot
+/// has it, and uses `stop_statement`.
+fn call_off(running: Option<CancelRequest>) -> () {
+  match running {
+    Option::Some(request) => send_cancel(request, call_off_limit()),
+    Option::None => (),
   }
 }
 
@@ -741,6 +845,8 @@ fn slot(
   // still lets `close` see it has finished.
   let done = Region::open();
   Region::defer(done, finisher(tally));
+  // Runs before `finisher`: a region's finalizers run last registered first.
+  Region::defer(done, leaver(home));
   let tries: Tries = { began: clock.monotonic_millis(), attempts: 0, phase: Phase::Reconnecting };
   let mut going = true;
   while going {
@@ -794,6 +900,21 @@ fn finisher(tally: Shared<Tally>) -> () -> () {
   fn () => finished(tally)
 }
 
+/// What a slot stopped by its crew does with a connection that came home and
+/// was not taken: built apart for the reason `finisher` is.
+///
+/// **What this prevents: a statement left running by a shutdown.** The
+/// borrower and this slot are stopped at the same moment, so the borrower's
+/// connection can arrive with nobody waiting for it. `home` is closed first,
+/// so that a connection arriving later is refused, and `send_home` on the
+/// borrower's side stops the statement instead.
+fn leaver(home: Handoff<Lendable>) -> () -> () {
+  fn () => {
+    Handoff::close(home);
+    part(Handoff::receive(home))
+  }
+}
+
 fn finished(tally: Shared<Tally>) -> () {
   Shared::update(tally, fn t => {
       live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,
@@ -810,34 +931,13 @@ fn spoiled() -> DbError {
 /// it again or closes it and says why: the pool is closing, or it broke,
 /// after or before any lease on it passed its check.
 ///
-/// **A connection that comes home with a reply still arriving is read to the
-/// end of it here**, and lent again if that leaves it healthy. Its borrower
-/// was stopped while it waited -- a transaction canceled in its `ROLLBACK`,
-/// say -- and a stopped borrower cannot wait for the rest; this fiber can,
-/// because nothing stops it but `close`. Closing it instead would cost a
-/// reconnect per stopped borrower. What it costs: while the server is still
-/// sending, the slot waits, and so does a `close` that waits for the slot.
-///
 /// **The connection is closed here, by the slot, and only here**, and never
 /// read again: whatever the server was still sending on it goes with it.
 fn lend(first: Lendable, home: Handoff<Lendable>, here: Shared<Bool>, idle: Handoff<Lendable>, tally: Shared<Tally>) -> Ended {
   Shared::set(here, true);
   Handoff::send(idle, first);
   let mut result: Option<Ended> = Option::None;
-  while is_none(result) {
-    let got = Handoff::receive(home);
-    match returned(got, tally) {
-      Option::None => {
-        Shared::set(here, true);
-        Handoff::send(idle, the_offer(got));
-        ()
-      },
-      Option::Some(why) => {
-        hang_up_offer(got);
-        result = Option::Some(why)
-      },
-    }
-  };
+  while is_none(result) { result = homecoming(home, here, idle, tally) };
   match result {
     Option::Some(why) => why,
     // Not reached: the loop leaves only with an answer.
@@ -845,33 +945,71 @@ fn lend(first: Lendable, home: Handoff<Lendable>, here: Shared<Bool>, idle: Hand
   }
 }
 
-/// What a connection that came home means, once any reply still arriving on
-/// it has been read: `None` to lend it again, or why its slot closes it.
-fn returned(got: Option<Lendable>, tally: Shared<Tally>) -> Option<Ended> {
-  match got {
+/// Waits for the connection to come home, and lends it again (`None`) or
+/// closes it and says why.
+///
+/// **Closing it is registered before anything here can be stopped**, as a
+/// lease's give-back is and for the same reason: a slot stopped with the
+/// connection in hand would drop it with its statement still running on the
+/// server. Lending it again empties the holder, and the close then finds
+/// nothing to do.
+fn homecoming(home: Handoff<Lendable>, here: Shared<Bool>, idle: Handoff<Lendable>, tally: Shared<Tally>) -> Option<Ended> {
+  let held = holding(Handoff::receive(home));
+  let ending = Region::open();
+  Region::defer(ending, parting(held));
+  let why = returned(held, tally);
+  if is_none(why) {
+    Shared::set(here, true);
+    Handoff::send(idle, the_offer(take_out(held)));
+    ()
+  };
+  why
+}
+
+/// What a connection that came home means: `None` to lend it again, or why
+/// its slot closes it.
+///
+/// **Never reads the rest of a reply that is still arriving.** The statement
+/// may be waiting for a lock, and the slot, every caller waiting for this
+/// connection and a `close` waiting for this slot would wait with it.
+fn returned(held: Held, tally: Shared<Tally>) -> Option<Ended> {
+  match held.got {
     Option::Some(Lendable::Ready(loan)) => {
-      let _ = settle(loan.c);
-      let fine = usable(loan.c) && !in_transaction(loan.c);
-      if fine && !closing(tally) {
-        Option::None
-      } else if fine {
+      let fine = usable(loan.c) && !mid_reply(loan.c) && !in_transaction(loan.c);
+      if closing(tally) {
         Option::Some(Ended::Closing)
+      } else if fine {
+        Option::None
       } else if loan.served {
         Option::Some(Ended::Served)
       } else {
         Option::Some(Ended::Spoiled)
       }
     },
-    // Not reached: only connections are sent home, and `home` is never
-    // closed.
+    // Not reached: only connections are sent home, and `home` is closed only
+    // by this slot's own end.
     Option::Some(Lendable::Down) => Option::Some(Ended::Closing),
     Option::None => Option::Some(Ended::Closing),
   }
 }
 
-fn hang_up_offer(got: Option<Lendable>) -> () {
+/// `part` on whatever `held` still holds, built in a function that calls no
+/// function value; see `returner`.
+fn parting(held: Held) -> () -> () {
+  fn () => part(take_out(held))
+}
+
+/// Ends a connection: stops the statement it is still waiting for, if any,
+/// and closes it.
+///
+/// **In that order**, so that the server is asked about a connection it still
+/// has. A server that has let a process go may give its number to another.
+fn part(got: Option<Lendable>) -> () {
   match got {
-    Option::Some(Lendable::Ready(loan)) => hang_up(loan.c),
+    Option::Some(Lendable::Ready(loan)) => {
+      stop_statement(loan.c, call_off_limit());
+      hang_up(loan.c)
+    },
     Option::Some(Lendable::Down) => (),
     Option::None => (),
   }
@@ -898,6 +1036,10 @@ fn reconnect(
     } else {
       match connect(settings, tls, plan.handshake) {
         Result::Ok(c) => {
+          match plan.statement {
+            Option::Some(millis) => set_statement_limit(c, if millis < 1 { 1 } else { millis }),
+            Option::None => (),
+          };
           if closing(tally) {
             // Opened just as the pool closed: nobody will lend it.
             hang_up(c)
@@ -1023,12 +1165,14 @@ fn closing(tally: Shared<Tally>) -> Bool {
 /// Keeps `why` as the reason a pool with nothing live gives its callers.
 fn remember(tally: Shared<Tally>, why: DbError) -> () {
   let text = match why {
-    DbError::Disconnected(m) => m,
-    DbError::Rejected(m) => m,
-    DbError::RolledBack(m) => m,
+    DbError::Disconnected(said) => said,
+    DbError::Rejected(said, Option::Some(code)) => "${said} [${code}]",
+    DbError::Rejected(said, Option::None) => said,
+    // Not reached: connecting runs no transaction.
+    DbError::RolledBack(cause) => cause.show(),
   };
   Shared::update(tally, fn t => {
-      live: t.live, reconnecting: t.reconnecting, down: t.down, last: text,
+      live: t.live, reconnecting: t.reconnecting, down: t.down, last: Option::Some(text),
       closing: t.closing, token: t.token, running: t.running,
     });
 }
@@ -1042,7 +1186,8 @@ fn moved(tally: Shared<Tally>, idle: Handoff<Lendable>, token_idle: Shared<Bool>
       let down = t.down + step(Phase::Down, from, to);
       let wanted = !t.closing && !t.token && live + reconnecting == 0;
       {
-        state: { live: live, reconnecting: reconnecting, down: down, last: t.last,
+        state: { live: live, reconnecting: reconnecting, down: down,
+          last: if reconnecting + down == 0 { Option::None } else { t.last },
           closing: t.closing, token: t.token || wanted, running: t.running },
         result: wanted,
       }
@@ -1084,10 +1229,11 @@ fn same(a: Phase, b: Phase) -> Bool {
 ///
 /// What it costs while a lease is out: a turn of the token every `slice`,
 /// slept on `clock`. What it cannot cut short: a connection attempt already
-/// under way. One in the startup exchange ends within the plan's `handshake`
-/// bound, when its read gives up; one still inside the operating system's TCP
-/// `connect` ends when that does, which for an address that drops packets is
-/// the system's connect timeout -- minutes on Linux.
+/// under way, which ends within the plan's `handshake` bound -- once for
+/// reaching the server and once for each answer it is slow to give -- and a
+/// statement being stopped, which ends within `call_off_limit`. A `handshake`
+/// of 0 leaves the first with no bound but the operating system's, which for
+/// an address that drops packets is minutes on Linux.
 pub fn close(pool: Pool) -> () with { clock: Clock } {
   let put = Shared::modify(pool.tally, fn t => {
       state: { live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,

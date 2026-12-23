@@ -16,7 +16,7 @@ fn named(tls: Result<Tls, PgError>) -> String {
     Result::Ok(Tls::Off) => "Off",
     Result::Ok(Tls::Verify(roots)) => "Verify(${roots})",
     Result::Err(PgError::Unsupported(why)) => "Unsupported: ${why}",
-    Result::Err(PgError::Refused(why)) => "Refused: ${why}",
+    Result::Err(PgError::Refused(why, _)) => "Refused: ${why}",
     Result::Err(PgError::Closed(why)) => "Closed: ${why}",
     Result::Err(PgError::Unreachable(why)) => "Unreachable: ${why}",
   }
