@@ -1699,11 +1699,12 @@ What it costs: a fiber per open connection, plus the request buffer
 `Router::holding` sizes. Each fiber is an operating system thread by
 default, and the memory allocator keeps a heap for each thread.
 
-**On Linux that is about 0.65 MB for a connection, busy or idle**, where
-the kernel backs those heaps with huge pages, as most distributions let
-it: 200 open connections took a server from 9 MB to about 140 MB. With
-huge pages off it was about 80 KB each. What handlers allocate comes on
-top.
+**Measured on x86-64 Linux, that is 0.65 to 0.8 MB for a connection,
+busy or idle**, where the kernel backs those heaps with huge pages, as
+most distributions let it: 200 open connections took a server from 9 MB
+to between 140 and 170 MB. With huge pages off (`MIMALLOC_ALLOW_THP=0` in
+the environment) it was 80 to 90 KB each. What handlers allocate comes
+on top.
 
 Up to four of the `most` are fibers waiting to accept while the server
 is idle.

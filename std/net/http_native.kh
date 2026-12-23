@@ -2663,11 +2663,12 @@ impl Router {
   /// `Router::holding` sizes. Each fiber is an operating system thread by
   /// default, and the memory allocator keeps a heap for each thread.
   ///
-  /// **On Linux that is about 0.65 MB for a connection, busy or idle**, where
-  /// the kernel backs those heaps with huge pages, as most distributions let
-  /// it: 200 open connections took a server from 9 MB to about 140 MB. With
-  /// huge pages off it was about 80 KB each. What handlers allocate comes on
-  /// top.
+  /// **Measured on x86-64 Linux, that is 0.65 to 0.8 MB for a connection,
+  /// busy or idle**, where the kernel backs those heaps with huge pages, as
+  /// most distributions let it: 200 open connections took a server from 9 MB
+  /// to between 140 and 170 MB. With huge pages off (`MIMALLOC_ALLOW_THP=0` in
+  /// the environment) it was 80 to 90 KB each. What handlers allocate comes
+  /// on top.
   ///
   /// Up to four of the `most` are fibers waiting to accept while the server
   /// is idle.
@@ -3056,8 +3057,9 @@ impl Router {
     // calls it. Until that landed this was the handler spelled out by hand,
     // because a lambda's requirement row was always empty.
     // Bounded, because the connections come from outside. A fiber is an
-    // operating-system thread today and costs about 33 KB, so an unbounded
-    // nursery here would meet its ceiling by exhausting memory; this one
+    // operating-system thread today, and a connection on one was measured at
+    // 0.65 to 0.8 MB on x86-64 Linux (`serving_at_most` says why), so an
+    // unbounded nursery here would meet its ceiling by exhausting memory; this one
     // meets it by accepting more slowly, and the backlog holds the rest.
     //
     // **The bound is a connection bound, not a concurrency bound**, and the
@@ -3079,8 +3081,9 @@ impl Router {
     // queue is a saturated server, so past about 16 connections this bound
     // is not what limits the rate for requests that are answered at once;
     // it is what limits a server whose answers are slow or streamed, which
-    // hold their connection's fiber for as long as they take. It costs about
-    // 33 KB per fiber, and 400 concurrent connections were measured at 13 MB.
+    // hold their connection's fiber for as long as they take. What it costs
+    // is memory: 0.65 to 0.8 MB for each open connection, as above, so 256 of
+    // them can hold about 200 MB.
     //
     // A handler that waits on something scarcer than the server — a
     // database pool, a rate-limited API — wants its own smaller bound

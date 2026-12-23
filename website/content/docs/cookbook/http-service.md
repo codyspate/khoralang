@@ -277,15 +277,16 @@ handlers, long polls, and [streamed responses](/docs/cookbook/streaming-response
 each of which holds its connection's fiber for as long as it runs. That is the
 case for raising it.
 
-**Each open connection costs memory, whether it is busy or idle: about
-0.65 MB on Linux.** On one x86-64 machine, 200 clients that each made one
-request and kept the connection open took a release build from 9 MB to about
-140 MB, and 600 took it to about 400 MB. Little of that is Khora data. A
+**Each open connection costs memory, whether it is busy or idle: 0.65 to
+0.8 MB, measured on x86-64 Linux.** There, 200 clients that each made one
+request and kept the connection open took a release build from 9 MB to between
+140 and 170 MB. Little of that is Khora data. A
 connection has a fiber, which is an operating system thread by default, and
 the memory allocator keeps a heap for each thread; the kernel backs those
 heaps with 2 MB huge pages, which most distributions allow. With huge pages
-off, the same connections cost about 80 KB each. What your handlers allocate
-and the request buffer below come on top.
+off, by `MIMALLOC_ALLOW_THP=0` in the environment, the same connections cost 80
+to 90 KB each, and programs that allocate a great deal took 16 to 20% more
+CPU. What your handlers allocate and the request buffer below come on top.
 
 The memory is not given back when the connections close. An idle server still
 held it a minute later, and released most of it as it served new requests.

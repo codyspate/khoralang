@@ -169,9 +169,20 @@ KHORA_FIBERS=scheduler ./build/myapp
 ```
 
 Threads are the default because they are faster at the connection counts a
-service actually runs at. The coroutine's advantage is *density*: a suspended
-fiber costs roughly 4 KB against a thread's 33 KB, which matters when tens of
-thousands are waiting rather than working.
+service actually runs at. The coroutine's advantage is *density*, which matters
+when tens of thousands are waiting rather than working. Resident memory for
+each one, measured on x86-64 Linux:
+
+| | thread | scheduler |
+| --- | --- | --- |
+| a fiber asleep, of 1,000 | about 150 KB | about 10 KB |
+| an open, idle HTTP connection | 0.65 to 0.8 MB | about 80 KB |
+
+Most of a thread's share is the memory allocator's heap for it, which the
+kernel backs with 2 MB huge pages. With those off (`MIMALLOC_ALLOW_THP=0` in the
+environment) a sleeping thread was about 30 KB and a connection on one 80 to
+90 KB. [Bounding a service](/docs/cookbook/http-service/#bound-the-resource-that-is-actually-constrained)
+has what that means for a server.
 
 **The two answer cancellation alike** — a fiber in `clock.sleep`, on a channel
 or on another fiber is woken on either — but they schedule differently, so a

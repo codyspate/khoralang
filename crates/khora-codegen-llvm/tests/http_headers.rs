@@ -51,10 +51,10 @@ const BROKEN: [(&str, &str); 8] = [
     ("/stream", "the value of the header `X-One` has a line break or a NUL in it"),
 ];
 
-/// **A response with a broken header is answered 500, whole, and none of it
-/// is sent**: not the header, not the text after the break, not the body.
-/// The connection carries the next request, and each reason is on standard
-/// error once. A redirect whose target is one line is still a redirect.
+/// **A response with a broken header is answered 500, whole, and none of it is
+/// sent**: not the header, not the text after the break and not the body. The
+/// connection carries the next request, and each reason is on standard error
+/// once. A redirect whose target is one line is still a redirect.
 #[test]
 fn a_response_header_that_is_not_one_line_is_a_500() {
     let exe = build("http_headers_response", SERVER);

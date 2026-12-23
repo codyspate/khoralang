@@ -450,7 +450,7 @@ virtual machine, and give that boundary only what the code may have.
 `SIGTERM` and `SIGINT` become a **cancellation at the root of the program**.
 There is no new API and nothing to spell: a program observes a signal as the
 cancellation it already knows how to observe, so nursery cancellation runs,
-scoped finalizers run, a `std::db` transaction sends its `ROLLBACK`, and the
+scoped finalizers run, an open `std::db` transaction is rolled back, and the
 process exits **130**. `Ctrl-C` is `SIGINT` and behaves the same way.
 
 **A program serving HTTP finishes its requests first.** A `Router` stops
