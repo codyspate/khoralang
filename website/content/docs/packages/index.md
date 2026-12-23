@@ -47,13 +47,13 @@ with a newer toolchain may use `std` that yours lacks:
 
 The 0.5 versions are tagged when Khora 0.5.0 is released. **Until then, with a
 release candidate, install a package by the candidate's own tag**, here for a
-`0.5.0-rc.3` toolchain:
+`0.5.0-rc.4` toolchain:
 
 ```bash
-khora install postgres --rev v0.5.0-rc.3
+khora install postgres --rev v0.5.0-rc.4
 ```
 
-which writes `rev = "v0.5.0-rc.3"` in place of `version`. Without `--rev` it
+which writes `rev = "v0.5.0-rc.4"` in place of `version`. Without `--rev` it
 takes the newest release, the one for Khora 0.4, which a candidate may be unable
 to compile. `khora.lock`
 records the commit each dependency resolved to, so a build stays reproducible

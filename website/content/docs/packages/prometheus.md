@@ -17,7 +17,7 @@ tagged when 0.5.0 is released; with a release candidate, install the package
 by the candidate's own tag:
 
 ```bash
-khora install prometheus --rev v0.5.0-rc.3
+khora install prometheus --rev v0.5.0-rc.4
 ```
 
 **[`packages/prometheus/README.md`](https://github.com/codyspate/khoralang/blob/main/packages/prometheus/README.md)

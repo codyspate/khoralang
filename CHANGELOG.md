@@ -12,23 +12,38 @@ it will behave differently now.
 
 ## Unreleased
 
+## 0.5.0-rc.4 — 2026-12-23
+
+**rc.4 fixes a security problem that is in rc.3, in rc.2 and in 0.4.0.** A
+header value holding a line break could add headers to a response, or replace
+its body. A service that puts text from a request in a header, such as a
+redirect's `Location`, should be rebuilt with this version. The entry is the
+first under Fixed.
+
+**Coming from rc.3**, run the installer again with `--pre`, move each project's
+`[toolchain] version` to `0.5.0-rc.4` and any `rev = "v0.5.0-rc.3"` to
+`v0.5.0-rc.4`. Then:
+
+- **Some programs stop compiling.** A `match` that misses a case is refused
+  wherever the case is, in a tuple above all: nothing checked those, and the
+  program stopped when it got to the missing case. The error names the cases to
+  add. Patterns that leave out a value or have the wrong type are refused too.
+- **A server finishes its requests when it is asked to stop**, for up to eight
+  seconds. Whatever stops it has to wait longer than that.
+- **`DbError` has changed.** `Rejected` has a second value, the database's own
+  code, and `RolledBack` holds the error that ended the transaction and not its
+  text. A `match` on either needs the new shape.
+
+**Coming from 0.4.0**, read the rc.3 and rc.2 sections as well. What rc.3's
+opening says about the installer and the `khora` on your `PATH` holds here, with
+this version's number.
+
+**With a release candidate, install the packages in this repository by its
+tag**, with the candidate's own version:
+
+    khora install postgres --rev v0.5.0-rc.4
+
 ### Breaking
-
-- **A command that names a project is run by the version that project pins**
-  (see Fixed). `khora build app`, run beside `app`, used your default
-  toolchain or the pin of the directory you were in; a script that relied on
-  that gets `app`'s version. Three things it accepted are refused: a pinned
-  version that is not installed (`khora toolchain install <version>`), a
-  project with no `[toolchain]` (add the table the message prints), and one
-  command given projects that pin different versions, such as `khora check a
-  b` (run it once for each). A file in no project is run by your default, and
-  no longer by the pin of the directory you are in. A lockfile that such a
-  command moved to a newer format is refused by an older pinned version;
-  restore `khora.lock` from version control.
-
-- **Setting `KHORA_TOOLCHAIN` by hand does not turn a project's pin off** (see
-  Fixed). With any value it made `khora` run every project itself, pinned or
-  not. To run another version, change the pin.
 
 - **A `match` on a tuple was accepted without covering every case.** Nothing
   checked one, so `match (a, b) { (true, true) => 1, (false, _) => 2 }` passed
@@ -70,7 +85,8 @@ it will behave differently now.
   requests it has begun before it stops**, for up to eight seconds; it stopped
   at once (see Fixed). Whatever stops it has to allow longer than that.
   `docker stop` allows ten seconds unless told otherwise, which leaves two for
-  finalizers: use `--stop-timeout` if yours need more. While a request is
+  finalizers: use `--stop-timeout` if yours need more, as those of a
+  `postgres` pool may when the database has stopped answering. While a request is
   being finished, a second signal cancels the program and a third kills it,
   where the second did; and fibers beside the router are canceled after the
   last answer and not at the signal. `Router::stopping_within(router, 0)` is
@@ -108,32 +124,77 @@ it will behave differently now.
   a reconnect.** The connection used to be read to the end of the answer and
   lent again, for as long as that took.
 
+- **A command that names a project is run by the version that project pins**
+  (see Fixed). `khora build app`, run beside `app`, used your default
+  toolchain or the pin of the directory you were in; a script that relied on
+  that gets `app`'s version. Three things it accepted are refused: a pinned
+  version that is not installed (`khora toolchain install <version>`), a
+  project with no `[toolchain]` (add the table the message prints), and one
+  command given projects that pin different versions, such as `khora check a
+  b` (run it once for each). A file in no project is run by your default, and
+  no longer by the pin of the directory you are in. A lockfile that such a
+  command moved to a newer format is refused by an older pinned version;
+  restore `khora.lock` from version control.
+
+- **Setting `KHORA_TOOLCHAIN` by hand does not turn a project's pin off** (see
+  Fixed). With any value it made `khora` run every project itself, pinned or
+  not. To run another version, change the pin.
+
 ### Fixed
 
-- **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
-  up from the working directory and never from the project named, by every
-  command that takes a path or `--path`. So a project pinned to 0.4.0 was
-  built by a release candidate that was the default, its `khora.lock` was
-  rewritten in a format 0.4.0 refuses, and a pin to a version that was not
-  installed was not noticed. In a directory with a pin of its own, that one
-  was used instead. This holds with an older `khora` on the `PATH` too, when
-  your default is a version with this fix: 0.4.0 hands the command to the
-  default, which hands it on to the version `app` pins. Where 0.4.0 keeps the
-  command, or hands it to another version without the fix, `app`'s pin is
-  still ignored; run the installer again to replace it.
+- **A header could hold a line break, and so write other headers.**
+  `Response::with_header("Location", next)`, with `next` taken from a request,
+  let whoever wrote the link set cookies for whoever followed it, or replace
+  the body. A carriage return, line feed or NUL in any response header's value
+  or in the content type now makes the response a `500` with none of the
+  original in it, and a line on standard error names the header. Nothing is
+  stripped. **A service that puts text from a request in a header should be
+  rebuilt.** The same held for the headers and the URL of an outgoing `Call`:
+  those are refused with `CallError::BadHeader` and `CallError::BadUrl` before
+  anything is dialed.
 
-- **A `khora` started by a task ignored pins.** The variable that says a command
-  was handed to another toolchain, `KHORA_TOOLCHAIN`, was left set for what
-  `khora task`, `khora run`, `khora test` and `khora bench` start. So `khora
-  build ../other`, or `cd ../other && khora build .`, in a task was run by
-  whichever `khora` was on the `PATH`, whatever `other` pins. It is removed
-  from their environment. A task in a project pinned to an older version still
-  has it, and a `khora` with this fix on the `PATH` obeys the pin there too.
+- **`SIGTERM` dropped every request a server was answering.** The signal
+  canceled the handlers with everything else, so a deploy gave the clients of
+  a busy service an empty reply, some of them for work that had been done.
+  Now a `Router` stops accepting, closes the connections with no request on
+  them, lets each request that has begun finish, tells its client
+  `Connection: close`, and only then is the program canceled, with status 130
+  and every finalizer run as before. Connections the operating system was
+  holding at the signal are served too. This is so for `listen`,
+  `listen_quietly`, `listen_tls`, `serve_forever` and `serve_secured`, with
+  nothing to call. `Router::stopping_within` sets the limit, and
+  `default_stop_grace()` is the eight seconds. A stream that is cut off when
+  the time runs out ends without its last chunk.
 
-- `khora --offline toolchain list` is answered by the `khora` you typed, as it
-  is without `--offline`, and so are `khora new` and `khora update --pre`.
-  With the option in front they were handed to the pinned version, and
-  refused where it was not installed.
+- **A TLS client that did not read could keep a server from stopping.** Once
+  the sockets between them were full, the server waited for room to write to
+  it even after a signal, a `timeout` or `Fiber::cancel` had canceled the
+  connection, so the program ran on until it was killed. The write now ends
+  with the cancellation, and closing a TLS connection waits at most ten
+  seconds to send its goodbye.
+
+- A TLS connection closed while something its client had sent was still unread
+  was reset, and the client could lose the end of the last answer. What has
+  arrived is now read first, as it already was on a plain connection.
+
+- A request with two `Host` headers was answered, by whichever came last, and
+  an HTTP/1.1 request with none was answered too. Both are `400`, and the
+  connection is closed.
+
+- **`postgres`: a `timeout`, a cancel or a `SIGTERM` did not end while the
+  server was not answering.** `timeout(500, ..)` around a `transaction` waiting
+  for a locked row returned when the lock was released, and never when the
+  network had gone silent, because the cleanup sent a `ROLLBACK` behind the
+  unanswered statement and waited for it. The connection is now closed and the
+  server asked to stop the statement (`CancelRequest`, over TLS when the
+  connection is), so the lock is let go as well.
+
+- **`postgres`: a `COMMIT` that was never sent is `RolledBack`.** A transaction
+  whose connection was lost before its `COMMIT` answered `Disconnected`, which
+  says the outcome is unknown when nothing can have been applied.
+
+- **`postgres`: the TCP connect is held to `handshake`**, so an address that
+  drops packets no longer holds a pool's slot and `close` for minutes.
 
 - The silent faults under Breaking: the uncovered tuple, the arms that all have
   guards, the dropped payload and the field named twice.
@@ -161,59 +222,30 @@ it will behave differently now.
 - A misspelled case in a pattern is one error. The arms after it were also
   called unreachable.
 
-- **`SIGTERM` dropped every request a server was answering.** The signal
-  canceled the handlers with everything else, so a deploy gave the clients of
-  a busy service an empty reply, some of them for work that had been done.
-  Now a `Router` stops accepting, closes the connections with no request on
-  them, lets each request that has begun finish, tells its client
-  `Connection: close`, and only then is the program canceled, with status 130
-  and every finalizer run as before. Connections the operating system was
-  holding at the signal are served too. This is so for `listen`,
-  `listen_quietly`, `listen_tls`, `serve_forever` and `serve_secured`, with
-  nothing to call. `Router::stopping_within` sets the limit, and
-  `default_stop_grace()` is the eight seconds. A stream that is cut off when
-  the time runs out ends without its last chunk.
+- **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
+  up from the working directory and never from the project named, by every
+  command that takes a path or `--path`. So a project pinned to 0.4.0 was
+  built by a release candidate that was the default, its `khora.lock` was
+  rewritten in a format 0.4.0 refuses, and a pin to a version that was not
+  installed was not noticed. In a directory with a pin of its own, that one
+  was used instead. This holds with an older `khora` on the `PATH` too, when
+  your default is a version with this fix: 0.4.0 hands the command to the
+  default, which hands it on to the version `app` pins. Where 0.4.0 keeps the
+  command, or hands it to another version without the fix, `app`'s pin is
+  still ignored; run the installer again to replace it.
 
-- **A header could hold a line break, and so write other headers.**
-  `Response::with_header("Location", next)`, with `next` taken from a request,
-  let whoever wrote the link set cookies for whoever followed it, or replace
-  the body. A carriage return, line feed or NUL in any response header's value
-  or in the content type now makes the response a `500` with none of the
-  original in it, and a line on standard error names the header. Nothing is
-  stripped. **A service that puts text from a request in a header should be
-  rebuilt.** The same held for the headers and the URL of an outgoing `Call`:
-  those are refused with `CallError::BadHeader` and `CallError::BadUrl` before
-  anything is dialed.
+- **A `khora` started by a task ignored pins.** The variable that says a command
+  was handed to another toolchain, `KHORA_TOOLCHAIN`, was left set for what
+  `khora task`, `khora run`, `khora test` and `khora bench` start. So `khora
+  build ../other`, or `cd ../other && khora build .`, in a task was run by
+  whichever `khora` was on the `PATH`, whatever `other` pins. It is removed
+  from their environment. A task in a project pinned to an older version still
+  has it, and a `khora` with this fix on the `PATH` obeys the pin there too.
 
-- A request with two `Host` headers was answered, by whichever came last, and
-  an HTTP/1.1 request with none was answered too. Both are `400`, and the
-  connection is closed.
-
-- **A TLS client that did not read could keep a server from stopping.** Once
-  the sockets between them were full, the server waited for room to write to
-  it even after a signal, a `timeout` or `Fiber::cancel` had canceled the
-  connection, so the program ran on until it was killed. The write now ends
-  with the cancellation, and closing a TLS connection waits at most ten
-  seconds to send its goodbye.
-
-- A TLS connection closed while something its client had sent was still unread
-  was reset, and the client could lose the end of the last answer. What has
-  arrived is now read first, as it already was on a plain connection.
-
-- **`postgres`: a `timeout`, a cancel or a `SIGTERM` did not end while the
-  server was not answering.** `timeout(500, ..)` around a `transaction` waiting
-  for a locked row returned when the lock was released, and never when the
-  network had gone silent, because the cleanup sent a `ROLLBACK` behind the
-  unanswered statement and waited for it. The connection is now closed and the
-  server asked to stop the statement (`CancelRequest`, over TLS when the
-  connection is), so the lock is let go as well.
-
-- **`postgres`: a `COMMIT` that was never sent is `RolledBack`.** A transaction
-  whose connection was lost before its `COMMIT` answered `Disconnected`, which
-  says the outcome is unknown when nothing can have been applied.
-
-- **`postgres`: the TCP connect is held to `handshake`**, so an address that
-  drops packets no longer holds a pool's slot and `close` for minutes.
+- `khora --offline toolchain list` is answered by the `khora` you typed, as it
+  is without `--offline`, and so are `khora new` and `khora update --pre`.
+  With the option in front they were handed to the pinned version, and
+  refused where it was not installed.
 
 - `khora toolchain list` right after an install began "nothing installed
   here". It lists the running version first and then says that no other is
@@ -282,7 +314,7 @@ it will behave differently now.
   offered for a `match` on a tuple as well.
 
 - The `serverInfo` of the language server and of `khora mcp` reports the
-  release candidate it is, `0.5.0-rc.3`; both said `0.5.0`.
+  release candidate it is, `0.5.0-rc.4`; both said `0.5.0`.
 
 ## 0.5.0-rc.3 — 2026-12-22
 
