@@ -94,6 +94,7 @@ impl<'ctx> Backend<'ctx> {
             let plan = khora_perceus::plan(&body, &types, defined, &self.unboxed.clone(), &stops, false);
             self.end_debug_scope();
             self.source = String::new();
+            self.source_path = String::new();
             self.file = file;
             crate::lower::emit_function(self, &name, &body, Some(&plan), &types, &mono);
             self.file = None;

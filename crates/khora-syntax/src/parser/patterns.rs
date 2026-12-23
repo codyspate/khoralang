@@ -29,11 +29,42 @@ pub(super) fn pattern(p: &mut Parser<'_>) {
             m.complete(p, LITERAL_PAT);
         }
         L_PAREN => tuple_pattern(p),
+        L_BRACK => list_pattern(p),
         IDENT => path_like_pattern(p),
         _ => p.err_recover("expected a pattern", |p| {
             p.at_any(&[FAT_ARROW, EQ, COMMA, R_PAREN, SEMICOLON])
         }),
     }
+}
+
+/// `[a, b]`, which is not a pattern, taken whole and answered once.
+///
+/// **What this prevents: six errors for one mistake.** `[a, b]` builds a list,
+/// so it is what anybody tries first to take one apart, and recovering at the
+/// `,` inside it reported each piece as a missing pattern, arrow or
+/// expression. None of them said that there is no such pattern.
+///
+/// Stops early at a `=>`, a `;` or a declaration, which a list left open
+/// would otherwise swallow along with the arm after it.
+fn list_pattern(p: &mut Parser<'_>) {
+    let m = p.start();
+    p.error(
+        "there are no list patterns; match a `List` by its cases: `List::Nil` is an empty one, \
+         and `List::Cons(a, rest)` takes the first element and the rest",
+    );
+    let mut open = 0usize;
+    while !p.at_any(&[FAT_ARROW, SEMICOLON, EOF]) && !p.at_decl_start() && p.tick() {
+        match p.current() {
+            L_BRACK => open += 1,
+            R_BRACK => open -= 1,
+            _ => {}
+        }
+        p.bump_any();
+        if open == 0 {
+            break;
+        }
+    }
+    m.complete(p, ERROR);
 }
 
 /// A bare identifier binds; a `::` path or a payload makes it a constructor.

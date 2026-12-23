@@ -97,6 +97,8 @@ impl<'a> Checker<'a> {
                         self.hint = hint;
                         let else_ty = self.infer(else_id);
                         if !self.require(&then_ty, &else_ty, "`if` branches disagree", range) {
+                            self.blame_lost_value(then_branch, &else_ty, &then_ty);
+                            self.blame_lost_value(else_id, &then_ty, &else_ty);
                             return Type::Unknown;
                         }
                         if matches!(then_ty, Type::Never) { else_ty } else { then_ty }
@@ -110,15 +112,22 @@ impl<'a> Checker<'a> {
                             "an `if` without `else` must produce `()`",
                             range,
                         );
-                        if !fits && self.body.element_ifs.contains(&id) {
-                            if let Some(said) = self.errors.last_mut() {
-                                said.message.push_str(
-                                    "; inside `[..]`, an element that is only sometimes \
-                                     there is written `if c => x`",
-                                );
-                            }
+                        if fits {
+                            return Type::Unit;
                         }
-                        Type::Unit
+                        let advice = if self.body.element_ifs.contains(&id) {
+                            "; inside `[..]`, an element that is only sometimes there is \
+                             written `if c => x`"
+                        } else {
+                            ". Add an `else` that gives a value too, or end the branch with \
+                             `;` to drop this one"
+                        };
+                        if let Some(said) = self.errors.last_mut() {
+                            said.message.push_str(advice);
+                        }
+                        // Not `()`: whatever wanted a value here would then
+                        // report the same missing `else` in other words.
+                        Type::Unknown
                     }
                 }
             }
@@ -1021,7 +1030,7 @@ impl<'a> Checker<'a> {
                     };
                     diverged |= matches!(ty, Type::Never);
                     self.bind_pattern(*pat, &ty);
-                    self.report_let_refutability(*pat, &ty);
+                    self.lets.push((*pat, ty.clone()));
                     if let Some(label) = installing {
                         self.binding.pop();
                         self.installed.push(label);
@@ -1257,7 +1266,8 @@ impl<'a> Checker<'a> {
 
         // Field types are declared against the record's own parameters, so the
         // literal decides them: `{ value: 1 }` for `Wrapper<A>` is `Wrapper<Int>`.
-        let (whole, mapping) = self.instantiate_adt(&record.type_name);
+        let (whole, mapping) =
+            self.instantiate_declared(record.home.as_ref(), &record.type_name);
         if self.refuse_hidden_construction(&record, range) {
             for (_, value) in fields {
                 self.infer(*value);
@@ -1709,7 +1719,7 @@ impl<'a> Checker<'a> {
             // Silent for a type that is not known yet: `Unknown` is
             // downstream of an error already reported.
             if !matches!(owner, Type::Unknown | Type::Var(_) | Type::Never) {
-                self.error(self.why_no_field(&owner, name), range);
+                self.error(self.why_no_field(base, &owner, name), range);
             }
             return Type::Unknown;
         };
@@ -1805,7 +1815,16 @@ impl<'a> Checker<'a> {
                 None => result = Some(arm_ty),
                 Some(expected) => {
                     let range = self.body.range(arm.body);
-                    if self.require(&expected, &arm_ty, "match arms disagree", range) {
+                    let agree = self.require(&expected, &arm_ty, "match arms disagree", range);
+                    if !agree {
+                        // One side gave `()`: this arm, or the ones before it.
+                        let _ = self.blame_lost_value(arm.body, &expected, &arm_ty)
+                            || arms
+                                .iter()
+                                .take_while(|earlier| earlier.body != arm.body)
+                                .any(|earlier| self.blame_lost_value(earlier.body, &arm_ty, &expected));
+                    }
+                    if agree {
                         if matches!(expected, Type::Never) {
                             result = Some(arm_ty);
                         }
@@ -1962,11 +1981,14 @@ impl<'a> Checker<'a> {
         // error type can arrive.
         let opaque = raised.iter().any(|(_, t)| crate::is_std_opaque(t));
         for (index, arm) in arms.iter().enumerate() {
-            let owner = match self.body.pat(arm.pat) {
+            let (home, owner) = match self.body.pat(arm.pat) {
                 Pat::Path(r)
                 | Pat::TupleStruct { resolution: r, .. }
-                | Pat::Record { resolution: r, .. } => variant_case(r).map(|(_, t, _)| t),
-                _ => None,
+                | Pat::Record { resolution: r, .. } => match variant_case(r) {
+                    Some((home, owner, _)) => (home, Some(owner)),
+                    None => (None, None),
+                },
+                _ => (None, None),
             };
             // **A binding catches everything a `_` does, and names it.** The
             // failure is one value; the only question a bare name raises is
@@ -2163,7 +2185,7 @@ impl<'a> Checker<'a> {
             let arm_ty = match shared.filter(|_| !opaque) {
                 Some(ty) => ty,
                 None => {
-                    let (ty, _) = self.instantiate_adt(&owner);
+                    let (ty, _) = self.instantiate_declared(home.as_ref(), &owner);
                     arm_types.push((owner.clone(), ty.clone()));
                     ty
                 }
@@ -2246,9 +2268,15 @@ impl<'a> Checker<'a> {
         //
         // Unless a `_` arm is there to take the rest, which is what makes
         // `catch { NotFound => .., _ => .. }` the ordinary shape it looks like.
-        for owner in caught.iter().filter(|_| !everything) {
+        // Then what is left is taken, and an arm that repeats another is still
+        // an arm that never runs: skipping these altogether accepted
+        // `E::A => 1, E::A => 2, _ => 3`.
+        for owner in &caught {
             let mine: Vec<khora_hir::body::MatchArm> = arms
                 .iter()
+                // An arm after a catch-all was never bound, and has been
+                // called unreachable already.
+                .filter(|a| self.caught.contains_key(&a.pat))
                 .filter(|a| {
                     matches!(self.body.pat(a.pat),
                         Pat::Path(r)
@@ -2258,7 +2286,15 @@ impl<'a> Checker<'a> {
                 })
                 .cloned()
                 .collect();
-            self.check_match_coverage(&Type::adt(owner), &mine, range);
+            // At the instantiation the arms were bound at: `Gx<Bool>`'s
+            // payload has two cases to name, and a bare `Gx`'s has none.
+            let at = mine.first().and_then(|a| self.caught.get(&a.pat)).cloned();
+            self.coverage.push(crate::check::Coverage {
+                scrutinee: at.unwrap_or_else(|| Type::adt(owner)),
+                arms: mine,
+                range,
+                rest_taken: everything,
+            });
         }
 
         // The bodies stand in for the operand's value, so the whole expression

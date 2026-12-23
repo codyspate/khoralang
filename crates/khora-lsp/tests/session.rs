@@ -106,6 +106,16 @@ fn initialize_answers_with_what_the_server_can_do() {
 
     let result = replies[0].pointer("/result").expect("a result");
     assert_eq!(result.pointer("/serverInfo/name").and_then(Value::as_str), Some("khora-lsp"));
+    // **The version it was published as.** A release candidate's server said
+    // `0.5.0`, the crate's own version, so a bug report from an editor named a
+    // release that was not out. The two only differ in a build given
+    // `KHORA_RELEASE`, which a test run is not, so the source is asked too.
+    assert_eq!(
+        result.pointer("/serverInfo/version").and_then(Value::as_str),
+        Some(khora_toolchain::RUNNING)
+    );
+    let source = include_str!("../src/lib.rs");
+    assert!(!source.contains("CARGO_PKG_VERSION"), "`khora_toolchain::RUNNING` is the version");
     assert!(result.pointer("/capabilities/hoverProvider").is_some(), "{result}");
     // Incremental sync: `TextDocumentSyncKind::INCREMENTAL` is 2.
     assert_eq!(result.pointer("/capabilities/textDocumentSync"), Some(&json!(2)));
@@ -7426,6 +7436,72 @@ pub fn name(c: Color) -> String {\n\
         Some("Add the 2 missing arms"),
         "{offered}"
     );
+}
+
+/// **An arm is written so that it matches what is missing.** The inner cases
+/// were written bare, `Option::Some(None)`, which binds a `None` and takes
+/// every `Some`; and nothing was offered on a tuple at all. What is written is
+/// put back into the file here and has to leave no arm missing.
+#[test]
+fn a_written_arm_qualifies_the_cases_inside_it() {
+    for (ty, arm, missing) in [
+        ("Maybe<Maybe<Int>>", "Maybe::None => 1, Maybe::Some(Maybe::Some(_)) => 2,", "Maybe::Some(Maybe::None)"),
+        ("(Color, Bool)", "(Color::Red, _) => 1,", "(Color::Green, _)"),
+        ("(Bool, Color)", "(true, _) => 1,", "(false, _)"),
+        ("Point", "Point { on: true } => 1,", "Point { on: false }"),
+    ] {
+        let with = |more: &str| {
+            format!(
+                "module main;\n\nimport std::core::{{todo}};\n\n\
+                 pub type Color = | Red | Green;\n\
+                 pub type Maybe<A> = | Some(v: A) | None;\n\
+                 pub type Point = {{ on: Bool, n: Int }};\n\
+                 pub fn name(p: {ty}) -> Int {{\n  match p {{\n    {arm}\n{more}  }}\n}}\n"
+            )
+        };
+        let text = with("");
+        let w = workspace(&[("src/main.kh", &text)]);
+        let file = w.root.join("src/main.kh");
+        let actions = actions_for(&w.root, &file, &text, "not exhaustive");
+        let title = format!("Add the missing `{missing}` arm");
+        let offered = actions
+            .iter()
+            .find(|a| a.get("title").and_then(Value::as_str) == Some(&title))
+            .unwrap_or_else(|| panic!("no {title:?} in {actions:?}"));
+        let written = edits_of(offered).join("");
+        let line = format!("{missing} => todo(),\n");
+        assert!(written.contains(&line), "{written:?}");
+
+        let db = khora_db::KhoraDatabase::new();
+        let fixed = khora_db::SourceFile::new(&db, "main.kh".into(), with(&line));
+        let left: Vec<String> = khora_types::diagnostics(&db, fixed)
+            .iter()
+            .map(|e| e.message.clone())
+            .filter(|e| e.contains("not exhaustive") || e.contains("unreachable"))
+            .collect();
+        assert!(left.is_empty(), "{line}{left:?}");
+    }
+}
+
+/// **A `for` has no arms to add one to.** Its pattern is checked as a `match`
+/// is, so the message is the same, and the action wrote
+/// `Step::Yield(..) => todo(),` into the loop's body.
+#[test]
+fn a_for_that_misses_a_case_is_not_offered_arms() {
+    let text = "module main;\n\n\
+import std::core::{Iterator, List, Option, Step};\n\n\
+pub fn go(found: List<Option<Int>>) -> () {\n  \
+for Option::Some(n) in found {\n    \
+()\n  \
+}\n\
+}\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let file = w.root.join("src/main.kh");
+    let actions = actions_for(&w.root, &file, text, "not exhaustive");
+    let offered = actions
+        .iter()
+        .any(|a| a.get("title").and_then(Value::as_str).is_some_and(|t| t.starts_with("Add the missing")));
+    assert!(!offered, "{actions:?}");
 }
 
 /// The body is `()` rather than an invented `todo`, so the error that remains

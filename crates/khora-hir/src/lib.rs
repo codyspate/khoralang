@@ -21,9 +21,11 @@
 
 pub mod body;
 mod capabilities;
+mod importing;
 pub mod derive;
 
 pub use capabilities::{bound_later, missing_capability, Site};
+pub use importing::{import_from, Position};
 
 use khora_db::{Db, SourceFile};
 use khora_syntax::ast::{self, AstNode};
@@ -699,10 +701,14 @@ pub struct FileScope {
     /// Only an alias makes the two differ, and only monomorphization cares:
     /// it has to find the body, which lives under the original name.
     pub origins: Vec<Origin>,
-    /// Constructors reachable unqualified, from a glob or a named import of
-    /// the type. Kept apart from `names` because a case and an item may share
-    /// a spelling without conflicting.
-    pub variants: Vec<Variant>,
+    /// The constructors of the types imported, from a glob or by name, each
+    /// with what this file calls its type. Kept apart from `names` because a
+    /// case and an item may share a spelling without conflicting.
+    ///
+    /// **The local name, because it is the one a path is written with.** Kept
+    /// under the declared one, the cases of `import paint::{Shade as Tone}`
+    /// could not be named at all: `Tone::Dark` found nothing.
+    pub variants: Vec<(String, Variant)>,
     pub errors: Vec<HirError>,
     /// Names an import asked for and did not get, because the module is not
     /// there or does not export them.
@@ -746,8 +752,10 @@ impl FileScope {
         self.poisoned.iter().any(|n| n == name)
     }
 
-    pub fn variants_of<'a>(&'a self, type_name: &'a str) -> impl Iterator<Item = &'a Variant> + 'a {
-        self.variants.iter().filter(move |v| v.type_name == type_name)
+    /// The cases of the type this file calls `local`. Each carries the name
+    /// its type is declared under, which an alias makes a different one.
+    pub fn variants_of<'a>(&'a self, local: &'a str) -> impl Iterator<Item = &'a Variant> + 'a {
+        self.variants.iter().filter(move |(owner, _)| owner == local).map(|(_, v)| v)
     }
 }
 
@@ -870,7 +878,8 @@ pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
                         kind: item.kind,
                     });
                 }
-                out.variants.extend(exported.variants.iter().cloned());
+                out.variants
+                    .extend(exported.variants.iter().map(|v| (v.type_name.clone(), v.clone())));
             }
             ImportKind::Named(names) => {
                 for wanted in names {
@@ -895,7 +904,7 @@ pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
                                 },
                             ));
                             out.origins.push(Origin {
-                                local,
+                                local: local.clone(),
                                 module: import.path.clone(),
                                 name: item.name.clone(),
                                 kind: item.kind,
@@ -907,8 +916,7 @@ pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
                             out.variants.extend(
                                 exported
                                     .variants_of(&wanted.name)
-                                    .cloned()
-                                    .collect::<Vec<_>>(),
+                                    .map(|v| (local.clone(), v.clone())),
                             );
                         }
                         Some(_) => {
@@ -980,7 +988,7 @@ pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
                         kind: item.kind,
                     });
                     out.variants
-                        .extend(exported.variants_of("Ordering").cloned().collect::<Vec<_>>());
+                        .extend(exported.variants_of("Ordering").map(|v| (v.type_name.clone(), v.clone())));
                 }
             }
         }
@@ -1122,7 +1130,9 @@ fn bring_companions_from(
                 kind: item.kind,
             });
             if item.kind == ItemKind::Type {
-                scope.variants.extend(declared.variants_of(name).cloned());
+                scope
+                    .variants
+                    .extend(declared.variants_of(name).map(|v| ((*name).to_string(), v.clone())));
             }
             continue;
         }
@@ -1137,7 +1147,7 @@ fn bring_companions_from(
                 scope.origins.push(origin.clone());
             }
             scope.variants.extend(
-                inherited.variants.iter().filter(|v| &v.type_name == name).cloned(),
+                inherited.variants.iter().filter(|(local, _)| local == name).cloned(),
             );
         }
     }

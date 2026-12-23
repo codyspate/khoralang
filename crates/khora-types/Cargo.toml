@@ -26,3 +26,5 @@ khora-types = { path = ".", features = ["work-counts"] }
 # The manifest's grant keys, which `CONSTRUCTORS` names: `tests/forging.rs`
 # holds the two to one spelling.
 khora-manifest.workspace = true
+# Generated `match`es with their answers, for `tests/match_oracle.rs`.
+khora-testgen.workspace = true

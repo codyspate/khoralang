@@ -884,9 +884,10 @@ impl<'ctx> Lower<'_, 'ctx> {
         // debug one — which was the objection to reporting one at all, on the
         // belief that a line has to come from debug information. It does not.
         let line = self.be.ctx.i32_type().const_int(u64::from(line_of(&self.be.source, range)), false);
+        let (file, file_len) = self.file_named();
         self.be
             .builder
-            .build_call(say, &[ordinal.into(), line.into()], "")
+            .build_call(say, &[ordinal.into(), line.into(), file.into(), file_len.into()], "")
             .expect("reporting which assertion failed");
         let which = self.be.ctx.i32_type().const_int(runtime::FAILED_WHICH, false);
         let none = self.be.ctx.i64_type().const_zero();
@@ -894,6 +895,19 @@ impl<'ctx> Lower<'_, 'ctx> {
 
         self.at(held_ok);
         Some(self.be.unit_value())
+    }
+
+    /// The path of the file being emitted, as a pointer and a length for the
+    /// runtime to print.
+    fn file_named(&mut self) -> (PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
+        let path = self.be.source_path.clone();
+        let text = self
+            .be
+            .builder
+            .build_global_string_ptr(&path, "assert.file")
+            .expect("naming a test's file")
+            .as_pointer_value();
+        (text, self.be.ctx.i64_type().const_int(path.len() as u64, false))
     }
 
     /// `assert_that(condition, message)` — an assertion that says what it saw.
@@ -971,11 +985,19 @@ impl<'ctx> Lower<'_, 'ctx> {
             .ctx
             .i32_type()
             .const_int(u64::from(line_of(&self.be.source, range)), false);
+        let (file, file_len) = self.file_named();
         self.be
             .builder
             .build_call(
                 say,
-                &[ordinal.into(), line.into(), bytes.into(), length.into()],
+                &[
+                    ordinal.into(),
+                    line.into(),
+                    bytes.into(),
+                    length.into(),
+                    file.into(),
+                    file_len.into(),
+                ],
                 "",
             )
             .expect("reporting which assertion failed");

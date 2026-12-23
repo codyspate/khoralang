@@ -103,6 +103,54 @@ fn main() -> Int { print(double(21)); 0 }
     assert_eq!(ran.code, Some(0));
 }
 
+/// **Two types of one name, one of them aliased.** `Tone::Dark` found nothing,
+/// and the wrong `Dark` would be a wrong tag and a payload that is not there.
+#[test]
+fn the_cases_of_an_aliased_type_are_built_and_matched() {
+    let ran = run(
+        "aliased_cases",
+        &[
+            (
+                "paint",
+                "module demo::paint;
+pub type Shade = | Dark | Light(n: Int);
+pub type Uid = pub Int;
+pub type Tin<A> = | Full(a: A) | Empty;
+pub fn dark() -> Shade { Shade::Dark }
+",
+            ),
+            (
+                "wall",
+                "module demo::wall;
+pub type Shade = | Pale | Dark(n: Int);
+",
+            ),
+            (
+                "main",
+                "module demo::main;
+import demo::paint::{Shade as Tone, Uid as Key, Tin as Can, dark};
+import demo::wall::{Shade};
+fn print(value: Int);
+fn tone(t: Tone) -> Int { match t { Tone::Dark => 1, Tone::Light(n) => n } }
+fn shade(s: Shade) -> Int { match s { Shade::Dark(n) => n, Shade::Pale => 2 } }
+fn key(k: Key) -> Int { match k { Key(n) => n } }
+fn can(c: Can<Tone>) -> Int { match c { Can::Full(t) => tone(t), Can::Empty => 0 } }
+fn main() -> Int {
+  print(tone(dark()));
+  print(tone(Tone::Light(20)));
+  print(shade(Shade::Dark(30)));
+  print(shade(Shade::Pale));
+  print(key(Key(40)));
+  print(can(Can::Full(Tone::Light(50))));
+  0
+}
+",
+            ),
+        ],
+    );
+    assert_eq!((ran.stdout.as_str(), ran.code), ("1\n20\n30\n2\n40\n50\n", Some(0)));
+}
+
 /// The case separate compilation cannot serve: the body has to be specialized
 /// at the *use* site, in a module that never declared it.
 #[test]

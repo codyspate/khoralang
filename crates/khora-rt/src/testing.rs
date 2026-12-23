@@ -231,6 +231,8 @@ pub(crate) struct TestRecord {
     /// What a failed assertion said, under a machine format, where it belongs
     /// in the test's event and not on stderr.
     failure: Mutex<String>,
+    /// Where the first failed assertion is, `./src/a_test.kh:47`.
+    failed_at: Mutex<Option<String>>,
     /// The trap the runner took, if it took one.
     trap: Mutex<Option<TrapSeen>>,
     /// When each trap a `contain` of the test's own took was taken: the
@@ -269,6 +271,7 @@ impl TestRecord {
             fiber: AtomicUsize::new(0),
             output,
             failure: Mutex::new(String::new()),
+            failed_at: Mutex::new(None),
             trap: Mutex::new(None),
             spent: Mutex::new(std::collections::VecDeque::new()),
             state: AtomicU8::new(WAITING),
@@ -389,7 +392,7 @@ pub(crate) fn captured(write: impl FnOnce(&mut Vec<u8>)) -> bool {
 /// Under a machine format, keeps a failed assertion's report for the test's
 /// event and answers `true`; otherwise `false`, and the caller writes it to
 /// stderr.
-fn kept_failure(report: &str) -> bool {
+fn kept_failure(report: &str, at: Option<&str>) -> bool {
     crate::current::current(|fiber| {
         let Some(test) = fiber.test().filter(|test| test.output.is_some()) else {
             return false;
@@ -399,6 +402,10 @@ fn kept_failure(report: &str) -> bool {
             failure.push('\n');
         }
         failure.push_str(report);
+        let mut failed_at = test.failed_at.lock().unwrap_or_else(|held| held.into_inner());
+        if failed_at.is_none() {
+            *failed_at = at.map(str::to_string);
+        }
         true
     })
 }
@@ -739,15 +746,54 @@ fn assertion_report(ordinal: u32, line: u32) -> String {
 /// today is in that case, and printing "line 0" would be worse than saying
 /// only what is known.
 ///
-/// Under `--format json` the same words go into the test's event instead.
+/// Under `--format json` the same words go into the test's event instead, and
+/// where into its `location`.
+///
+/// # Safety
+///
+/// `file` must point at `file_len` bytes live for the duration of the call.
+/// Generated code passes a constant of its own.
 #[unsafe(no_mangle)]
-pub extern "C" fn khora_assert_failed(ordinal: u32, line: u32) {
-    let report = assertion_report(ordinal, line);
-    if kept_failure(&report) {
+pub unsafe extern "C" fn khora_assert_failed(ordinal: u32, line: u32, file: *const u8, file_len: usize) {
+    // SAFETY: the caller's guarantee is the one asked for.
+    let file = unsafe { text_at(file, file_len) };
+    report_assertion(assertion_report(ordinal, line), &file, line);
+}
+
+/// `len` bytes at `text` as a string, `""` for none.
+///
+/// # Safety
+///
+/// `text` must be null, or point at `len` bytes live for the duration of the
+/// call.
+unsafe fn text_at(text: *const u8, len: usize) -> String {
+    if len == 0 || text.is_null() {
+        return String::new();
+    }
+    // SAFETY: not null, and the caller guarantees `len` live bytes there. They
+    // are copied before this returns.
+    let bytes = unsafe { std::slice::from_raw_parts(text, len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Puts a failed assertion where the format wants it.
+///
+/// **It names its test and its file.** Tests run at once and most files have
+/// an `assert` on line 3, so "assertion 1 failed, at line 3" printed twice
+/// said which test had failed to nobody, and the verdicts under it come in an
+/// order of their own.
+fn report_assertion(report: String, file: &str, line: u32) {
+    let at = (!file.is_empty() && line != 0).then(|| format!("{file}:{line}"));
+    if kept_failure(&report, at.as_deref()) {
         return;
     }
+    let test = crate::current::current(|fiber| {
+        fiber.test().map_or_else(String::new, |test| format!("test `{}`: ", test.name))
+    });
+    let place = at.map_or_else(String::new, |at| format!("\n  at {at}"));
+    // One write, so two tests failing at once cannot interleave their lines.
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "khora: {report}");
+    let _ = err.write_all(format!("khora: {test}{report}{place}\n").as_bytes());
 }
 
 /// The same, for an assertion that was given something to say.
@@ -761,8 +807,9 @@ pub extern "C" fn khora_assert_failed(ordinal: u32, line: u32) {
 /// `assert_that` takes the sentence with it:
 ///
 /// ```text
-/// khora: assertion 3 failed, at line 47
+/// khora: test `the port is read`: assertion 3 failed, at line 47
 ///   port was 8081
+///   at ./src/config_test.kh:47
 /// ```
 ///
 /// **A message rather than the two values.** An `assert_eq` rendering each side
@@ -776,26 +823,25 @@ pub extern "C" fn khora_assert_failed(ordinal: u32, line: u32) {
 /// # Safety
 ///
 /// `message` must point at `len` bytes of UTF-8 live for the duration of the
-/// call. Generated code passes a Khora string, which is exactly that.
+/// call, and `file` at `file_len`. Generated code passes a Khora string, which
+/// is exactly that, and a constant of its own.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn khora_assert_that_failed(
     ordinal: u32,
     line: u32,
     message: *const u8,
     len: usize,
+    file: *const u8,
+    file_len: usize,
 ) {
+    // SAFETY: the caller guarantees both, for this call.
+    let (said, file) = unsafe { (text_at(message, len), text_at(file, file_len)) };
     let mut report = assertion_report(ordinal, line);
-    if len > 0 && !message.is_null() {
-        // SAFETY: the caller guarantees `len` bytes at `message` for this call.
-        let bytes = unsafe { std::slice::from_raw_parts(message, len) };
+    if !said.is_empty() {
         report.push_str("\n  ");
-        report.push_str(&String::from_utf8_lossy(bytes));
+        report.push_str(&said);
     }
-    if kept_failure(&report) {
-        return;
-    }
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "khora: {report}");
+    report_assertion(report, &file, line);
 }
 
 /// How a test ended, as the report names it.
@@ -994,7 +1040,16 @@ fn test_finished_event(record: &TestRecord, ending: Ending, took: Duration) -> S
             Ending::Panicked => "the test's thread panicked in the runtime".to_string(),
         };
         json_string(&mut line, &message);
-        if let Some(at) = trap.and_then(|t| t.location) {
+        // A trap's place comes from its backtrace, an assertion's from the
+        // call the compiler made, so only the second is there in a release
+        // build.
+        let at = match ending {
+            Ending::Assertion => {
+                record.failed_at.lock().unwrap_or_else(|held| held.into_inner()).clone()
+            }
+            _ => trap.and_then(|t| t.location),
+        };
+        if let Some(at) = at {
             line.push_str(",\"location\":");
             json_string(&mut line, &at);
         }

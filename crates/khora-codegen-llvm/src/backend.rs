@@ -443,6 +443,10 @@ pub(crate) struct Backend<'ctx> {
     ///
     /// Empty when nothing is being emitted, and between bodies.
     pub(crate) source: String,
+    /// The path of that file, as the build was given it. For an `assert` to
+    /// name, in a release build too, which has no line tables to ask. A test's
+    /// executable therefore holds the paths of its test files.
+    pub(crate) source_path: String,
     pub rt: Runtime<'ctx>,
     /// Every type, variant and trait in the program, merged across files.
     ///
@@ -648,6 +652,7 @@ impl<'ctx> Backend<'ctx> {
             // known. `Backend::new` has a module name and not a path.
             debug: None,
             source: String::new(),
+            source_path: String::new(),
             rt,
             types,
             functions: HashMap::new(),

@@ -181,6 +181,47 @@ fn json_is_one_event_per_line_and_a_print_cannot_break_it() {
     }
 }
 
+/// **A failed `assert` names its test and its file.** Two files with an
+/// `assert` on line 7 printed one sentence twice, over verdicts in an order of
+/// their own, and `--format json` had the test and not the file.
+#[test]
+fn a_failed_assertion_names_its_test_and_its_file() {
+    let file = |module: &str, test: &str, assertion: &str| {
+        format!(
+            "module app::{module};\n\nimport std::core::{{assert, assert_that}};\n\n\
+             test \"{test}\" {{\n  assert(1 == 1);\n  {assertion};\n}}\n"
+        )
+    };
+    let w = world("module app::main;\n\npub fn main() -> Int { 0 }\n");
+    let src = w.project.join("src");
+    std::fs::write(src.join("alpha.kh"), file("alpha", "one", "assert(1 == 2)")).expect("alpha.kh");
+    std::fs::write(src.join("beta.kh"), file("beta", "two", "assert_that(1 == 2, \"not two\")"))
+        .expect("beta.kh");
+
+    for said in khora_test(&w, &[]) {
+        let all = said.all();
+        for whole in [
+            "khora: test `one`: assertion 2 failed, at line 7\n  at ./src/alpha.kh:7\n",
+            "khora: test `two`: assertion 2 failed, at line 7\n  not two\n  at ./src/beta.kh:7\n",
+        ] {
+            assert!(said.err.contains(whole), "no {whole:?} in:\n{all}");
+        }
+    }
+    for said in khora_test(&w, &["--format", "json"]) {
+        let all = said.all();
+        for (test, at) in [("one", "./src/alpha.kh:7"), ("two", "./src/beta.kh:7")] {
+            let event = said
+                .out
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|e| e["event"] == "test_failed" && e["name"] == test)
+                .unwrap_or_else(|| panic!("no failure of {test}:\n{all}"));
+            assert_eq!(event["location"], at, "{all}");
+            assert_eq!(event["kind"], "assertion", "{all}");
+        }
+    }
+}
+
 /// What a JUnit reader sees: the document's root, every `testcase` with its
 /// suite, and every `failure`, `error` and `system-out`, each with the test
 /// case it is inside (`""` for one directly in a suite).

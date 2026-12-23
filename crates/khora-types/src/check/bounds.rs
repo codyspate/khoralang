@@ -50,6 +50,27 @@ impl<'a> Checker<'a> {
         (Type::Adt { name: declared, home, args }, mapping)
     }
 
+    /// [`Self::instantiate_adt`] for a type found by its declaration rather
+    /// than by a name this file wrote.
+    ///
+    /// **A constructor knows its type's declared name, which an aliased
+    /// import never puts in scope.** Looked up by spelling, the `Shade` that
+    /// `Tone::Dark` belongs to under `import paint::{Shade as Tone}` had no
+    /// home and no parameters, and matched no value of the type.
+    pub(super) fn instantiate_declared(
+        &mut self,
+        home: Option<&khora_hir::ModulePath>,
+        name: &str,
+    ) -> (Type, HashMap<String, Type>) {
+        let Some(home) = home else { return self.instantiate_adt(name) };
+        let home = Some(home.clone());
+        let generics = self.types.params_of_public(name, &home);
+        let mapping: HashMap<String, Type> =
+            generics.iter().map(|g| (g.clone(), self.unifier.fresh())).collect();
+        let args = generics.iter().map(|g| mapping[g].clone()).collect();
+        (Type::Adt { name: name.to_string(), home, args }, mapping)
+    }
+
     /// Whether `owner` names a type at all, rather than a trait.
     ///
     /// Used only to choose wording. A *type* asked for a function it has not

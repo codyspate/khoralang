@@ -459,6 +459,7 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             projections: Vec::new(),
             literal_pats: Vec::new(),
             coverage: Vec::new(),
+            lets: Vec::new(),
             broken_pats: HashSet::new(),
             bare_names: Vec::new(),
             enclosing_lambdas: Vec::new(),
@@ -578,6 +579,11 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             };
             if let Some(better) = khora_hir::missing_capability(db, file, &label, site) {
                 reported[at].message = better;
+            } else if let Some(from) =
+                khora_hir::import_from(db, file, &label, khora_hir::Position::Value)
+            {
+                // A function's name, not a capability's: `fn () => print(x)`.
+                reported[at].message.push_str(&format!("; import it from {from}"));
             }
         }
         if checking == Checking::Exported {

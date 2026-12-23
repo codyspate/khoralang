@@ -131,11 +131,13 @@ pub(crate) fn unresolved_type_errors(db: &dyn Db, file: SourceFile) -> Vec<HirEr
             if homes.row(&name).is_some() {
                 continue;
             }
+            let from = khora_hir::import_from(db, file, &name, khora_hir::Position::Type);
+            let advice = match from {
+                Some(from) => format!("import it from {from}"),
+                None => "nothing declared or imported here goes by that name".to_string(),
+            };
             found.push(HirError {
-                message: format!(
-                    "cannot find type `{name}` in this scope; nothing declared or imported \
-                     here goes by that name"
-                ),
+                message: format!("cannot find type `{name}` in this scope; {advice}"),
                 range: path.text_range(),
             });
         }

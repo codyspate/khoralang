@@ -106,7 +106,14 @@ Result::Err(error)
 Message::Move(x, y)
 ```
 
-The patterns inside parentheses correspond to the constructor's payload positions.
+The patterns inside parentheses correspond to the constructor's payload
+positions, one for each: `Option::Some` alone, or with two patterns, is an
+error. Write `_` for a value that does not matter, `Option::Some(_)`. A case
+that holds nothing is written without parentheses, `Option::None`.
+
+A type imported under another name is matched by that name: after
+`import app::paint::{Shade as Tone};` its cases are `Tone::Dark` and
+`Tone::Light(n)`.
 
 ## Record pattern
 
@@ -150,6 +157,23 @@ Tuple patterns may nest other patterns:
 (Result::Ok(value), _)
 ```
 
+## Lists have no pattern of their own
+
+`[a, b]` builds a `List` and is not a pattern. A `List` is matched by its two
+cases: `List::Nil` is an empty list, and `List::Cons(first, rest)` is the first
+element and the list after it.
+
+```khora
+fn describe(names: List<String>) -> String {
+  match names {
+    List::Nil => "nobody",
+    List::Cons(only, List::Nil) => only,
+    List::Cons(first, List::Cons(second, List::Nil)) => "${first} and ${second}",
+    List::Cons(first, _) => "${first} and others",
+  }
+}
+```
+
 ## Patterns in `match`
 
 ```khora
@@ -162,6 +186,25 @@ match result {
 The compiler checks exhaustiveness and unreachable arms. Adding a variant to a
 type therefore turns every exhaustive match on it into a compile error, which
 is the list of places that need a decision about the new case.
+
+Both checks follow a pattern as deep as it goes, through payloads, records and
+tuples, so a `match` that names every combination needs no `_`:
+
+```khora
+fn both(pair: (Option<Int>, Bool)) -> Int {
+  match pair {
+    (Option::Some(n), true) => n,
+    (Option::Some(_), false) => 0,
+    (Option::None, _) => -1,
+  }
+}
+```
+
+The error for a missing case names it as an arm would, `Option::Some(Option::None)`,
+so it can be copied into the `match`.
+
+An arm with a guard covers nothing, since its guard may be false. It can still
+be unreachable, after arms that take everything it could.
 
 ## Match guards
 
@@ -190,7 +233,7 @@ let (left, right) = pair;
 let User { id, name } = user;
 ```
 
-A pattern used directly by `let` must be valid for the value's type without requiring a missing-case branch. Refutable alternatives belong in `match`.
+A pattern used directly by `let` must match every value of the type. A type's only case does, so `let Token::Token = t;` is allowed for `type Token = | Token;`. A pattern that can fail belongs in `match`.
 
 ## Patterns in `for`
 

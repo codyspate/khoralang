@@ -136,7 +136,9 @@ impl Server {
             "capabilities": { "tools": {} },
             "serverInfo": {
                 "name": "khora-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
+                // The release as published, `0.5.0-rc.3`; the crate's own
+                // version is `0.5.0` in every candidate.
+                "version": khora_toolchain::RUNNING,
             },
             // Not part of the specification, and worth sending anyway: the
             // first thing an agent with no training data needs is to be told

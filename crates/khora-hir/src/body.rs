@@ -619,6 +619,10 @@ pub struct Body {
     /// knows the program's capability labels, which it reads only when one of
     /// these exists.
     unresolved: Vec<(String, usize, crate::Site)>,
+    /// The names an `import` may bring in, each with the index of its error in
+    /// [`Body::errors`]. Kept for [`Body::unresolved`]'s reason, and read by
+    /// [`name_the_imports`].
+    importable: Vec<(String, usize, Meant)>,
     /// For a capability a lambda named and could not resolve (`evidence`),
     /// the name in reach it is probably a misspelling of.
     ///
@@ -920,6 +924,8 @@ pub fn bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
     // never asked for. Decided here, once the whole file is lowered, because
     // it reads other files, and only for the names that need it.
     for (_, body) in &mut out {
+        // First, so that a capability's message is the one that stands.
+        name_the_imports(db, file, body);
         for (label, at, site) in std::mem::take(&mut body.unresolved) {
             let said = crate::capabilities::missing_capability(db, file, &label, site);
             if let Some(message) = said {
@@ -929,6 +935,53 @@ pub fn bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
     }
     out
 }
+
+/// Says which module to import a name from, in the errors about names that
+/// were not found and that some module exports.
+fn name_the_imports(db: &dyn Db, file: SourceFile, body: &mut Body) {
+    for (name, at, meant) in std::mem::take(&mut body.importable) {
+        let position = match meant {
+            Meant::Name { .. } => crate::Position::Value,
+            Meant::Owner | Meant::Constructor => crate::Position::Type,
+        };
+        let Some(from) = crate::import_from(db, file, &name, position) else { continue };
+        let message = &mut body.errors[at].message;
+        *message = match meant {
+            // **"Did you mean" stays only for a local.** A name spelled
+            // exactly as a module exports it is not a misspelling of some
+            // other function in reach, but `print` beside a local `prints`
+            // may be either.
+            Meant::Name { near_local: Some(near) } => format!(
+                "cannot find `{name}` in this scope; import it from {from}, or did you mean \
+                 `{near}`?"
+            ),
+            Meant::Name { near_local: None } => {
+                format!("cannot find `{name}` in this scope; import it from {from}")
+            }
+            Meant::Owner => format!("{message}; import `{name}` from {from}"),
+            Meant::Constructor => {
+                let head = message.strip_suffix(ADD_AN_IMPORT).unwrap_or(message);
+                format!("{head}; import it from {from}")
+            }
+        };
+    }
+}
+
+/// Where a name that an `import` may bring in was written, which decides how
+/// the error about it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Meant {
+    /// By itself, `print`, with the local it is a letter or two from.
+    Name { near_local: Option<String> },
+    /// At the head of a path in an expression, `List::empty`.
+    Owner,
+    /// At the head of a constructor in a pattern, `Option::Some(v)`.
+    Constructor,
+}
+
+/// How a message about a type that is not in scope ends when nothing here
+/// knows which module has it.
+const ADD_AN_IMPORT: &str = " \u{2014} add it to an `import`";
 
 /// Every body in `file` that code generation compiles under a name of its
 /// own: its functions, methods, tests and benches, and each constant another
@@ -1049,6 +1102,7 @@ pub fn const_bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
             let ty = decl.ty().as_ref().map(TypeRef::of_syntax);
             let stmts = vec![Stmt::Let { pat, ty, init: Some(init) }];
             ctx.body.root = Some(ctx.add_expr(Expr::Block { stmts, tail }, range));
+            name_the_imports(db, file, &mut ctx.body);
             Some((name.clone(), ctx.body))
         })
         .collect()
@@ -1544,7 +1598,7 @@ impl<'a> Ctx<'a> {
         let items = self.map.items.iter().map(|item| item.name.as_str());
         let constants = self.constants.iter().map(|(name, _)| name.as_str());
         let imported = self.scope.names.iter().map(|(name, _)| name.as_str());
-        let variants = self.scope.variants.iter().map(|v| v.name.as_str());
+        let variants = self.scope.variants.iter().map(|(_, v)| v.name.as_str());
         crate::did_you_mean(
             wanted,
             locals.chain(items).chain(constants).chain(imported).chain(variants),

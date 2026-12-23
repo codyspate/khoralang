@@ -48,7 +48,7 @@ if first {
 }
 ```
 
-The condition must be `Bool`. When an `if` is used as a value, its branches must agree on a result type. An `if` without `else` must produce `()`.
+The condition must be `Bool`. When an `if` is used as a value, its branches must agree on a result type. An `if` without `else` must produce `()`: with nothing to give when the condition is false, it has no value to use.
 
 ## `match`
 

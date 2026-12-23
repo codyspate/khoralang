@@ -523,3 +523,55 @@ fn a_method_on_an_unimported_type_adds_no_error_of_its_own() {
     assert!(found.iter().all(|s| s.span.starts_with("Map")), "{found:#?}");
     assert_eq!(found.len(), 3, "the three mentions of `Map`: {found:#?}");
 }
+
+/// **`Router::listen(8080)`**, which was right before the address was added,
+/// said "expected `String`, found `Int`" about the port and a count about the
+/// router. Neither said what to write.
+#[test]
+fn a_server_given_only_a_port_is_told_the_address_comes_first() {
+    let found = said(
+        "module main;\n\
+         import std::core::{ChildFailed};\n\
+         import std::net::http::{HttpError, Router};\n\
+         pub fn main() -> Int raises HttpError + ChildFailed {\n  \
+         Router::new() |> Router::listen(8080)!;\n  0\n}\n",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(
+        found[0].message,
+        "`Router::listen` was not given `address: String`; it takes `router`, `address`, `port`, \
+         in that order"
+    );
+    assert_eq!(found[0].span, "Router::listen");
+}
+
+/// **A field of the error, read from the `Raised` that holds it.** With no
+/// import of `Raised` the advice was to add one, and with it "has no field
+/// `message`": a dead end, with `Raised::only` in neither.
+#[test]
+fn a_field_read_on_a_raised_is_told_how_to_reach_the_error() {
+    let program = |import: &str, raises: &str| {
+        format!(
+            "module main;\n\
+             import std::core::{{Result, attempt{import}}};\n\
+             type Problem = {{ message: String }};\n\
+             type Other = {{ code: Int }};\n\
+             fn load() -> Int raises {raises} {{ let p: Problem = {{ message: \"x\" }}; raise p }}\n\
+             pub fn main() -> Int {{\n  let said = match attempt(fn () => load()!) {{\n    \
+             Result::Ok(_) => \"\",\n    Result::Err(trouble) => trouble.message,\n  }};\n  0\n}}\n"
+        )
+    };
+    for (import, raises, says) in [
+        ("", "Problem", "write `Raised::only(trouble).message`, with `Raised` imported from `std::core`"),
+        (", Raised", "Problem", "write `Raised::only(trouble).message`"),
+        ("", "Problem + Other", "`(raise trouble) catch { .. }`"),
+    ] {
+        let found = said(&program(import, raises));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].message.ends_with(says), "{found:#?}");
+        assert_eq!(found[0].span, "trouble.message");
+    }
+    // And the advice compiles.
+    let fixed = program(", Raised", "Problem").replace("trouble.message", "Raised::only(trouble).message");
+    assert!(said(&fixed).is_empty(), "{:#?}", said(&fixed));
+}

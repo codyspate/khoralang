@@ -200,7 +200,10 @@ impl<'ctx> Lower<'_, 'ctx> {
                     None => false,
                 })
             }
-            Pat::Literal(_) | Pat::Path(_) => false,
+            // The one case of its type, holding nothing: there is no other
+            // value for it to turn away.
+            Pat::Path(_) => self.be.instantiated_variants(ty).len() == 1,
+            Pat::Literal(_) => false,
         }
     }
 
@@ -233,7 +236,14 @@ impl<'ctx> Lower<'_, 'ctx> {
                     self.bound_locals(field, found);
                 }
             }
-            _ => {}
+            // **Missing once, behind a `_`**: `let P { name } = p` left `name`
+            // pointing into the `P` it had just released.
+            Pat::Record { fields, .. } => {
+                for (_, field) in fields.clone() {
+                    self.bound_locals(field, found);
+                }
+            }
+            Pat::Wildcard | Pat::Literal(_) | Pat::Path(_) | Pat::Missing => {}
         }
     }
 

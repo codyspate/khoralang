@@ -56,6 +56,15 @@ fn initialize_says_what_this_is() {
     let replies = session(&[initialize()]);
     let result = replies[0].pointer("/result").expect("a result");
     assert_eq!(result.pointer("/serverInfo/name").and_then(Value::as_str), Some("khora-mcp"));
+    // The version it was published as: a release candidate's said `0.5.0`.
+    // The two differ only in a build given `KHORA_RELEASE`, which a test run
+    // is not, so the source is asked too.
+    assert_eq!(
+        result.pointer("/serverInfo/version").and_then(Value::as_str),
+        Some(khora_toolchain::RUNNING)
+    );
+    let source = include_str!("../src/lib.rs");
+    assert!(!source.contains("CARGO_PKG_VERSION"), "`khora_toolchain::RUNNING` is the version");
     assert!(result.get("protocolVersion").is_some(), "{result}");
     assert!(result.pointer("/capabilities/tools").is_some(), "{result}");
 }

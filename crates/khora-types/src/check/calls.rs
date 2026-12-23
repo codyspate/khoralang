@@ -307,7 +307,9 @@ impl<'a> Checker<'a> {
                         for arg in args {
                             self.infer(*arg);
                         }
-                        return self.instantiate_adt(&variant.type_name).0;
+                        return self
+                            .instantiate_declared(variant.home.as_ref(), &variant.type_name)
+                            .0;
                     }
                     if args.len() != variant.fields.len() {
                         self.error(
@@ -320,7 +322,8 @@ impl<'a> Checker<'a> {
                             range,
                         );
                     }
-                    let (result, mapping) = self.instantiate_adt(&variant.type_name);
+                    let (result, mapping) =
+                        self.instantiate_declared(variant.home.as_ref(), &variant.type_name);
                     // What the constructor is *for* reaches its arguments, by
                     // way of what it builds: `let b: Option<U8> = Option::Some(200)`
                     // needs the `200` to be a `U8`, and nothing in
@@ -540,6 +543,14 @@ impl<'a> Checker<'a> {
             return Type::Unknown;
         };
 
+        if args.len() < params.len() {
+            self.too_few_arguments(callee, args, &params, range);
+            if let Some(callee) = callee {
+                let label = self.callee_label(callee);
+                self.demand_rows(&requires, &raises, &label, Some(callee), range);
+            }
+            return *ret;
+        }
         if args.len() != params.len() {
             self.error(
                 format!("this call takes {} argument(s), but {} were given", params.len(), args.len()),
@@ -635,6 +646,113 @@ impl<'a> Checker<'a> {
         let label = callee.map(|c| self.callee_label(c)).unwrap_or_else(|| "this call".into());
         self.demand_rows(&requires, &raises, &label, callee, range);
         *ret
+    }
+
+    /// Reports a call with arguments missing, naming the ones that are where
+    /// the types of the others say which.
+    ///
+    /// **What this prevents: the right argument reported as wrong.**
+    /// `Router::listen(router, 8080)` leaves out the address, which comes
+    /// before the port. Matching what was written to the parameters in order
+    /// said "expected `String`, found `Int`" about the port, beside a count
+    /// that named nothing.
+    ///
+    /// Named only where there is one way to fit the arguments to the
+    /// parameters in order. Where there are several, or none, the count is all
+    /// that is known. Either way it is the one error: against parameters that
+    /// may be shifted, "expected this, found that" is a guess.
+    fn too_few_arguments(
+        &mut self,
+        callee: Option<ExprId>,
+        args: &[ExprId],
+        params: &[Type],
+        range: TextRange,
+    ) {
+        // A closure is typed from the parameter it lands on, so until that is
+        // known it is only "some function".
+        let given: Vec<Option<Type>> = args
+            .iter()
+            .map(|arg| match self.body.expr(*arg) {
+                Expr::Lambda { .. } => None,
+                _ => {
+                    let ty = self.infer(*arg);
+                    Some(self.unifier.zonk(&ty))
+                }
+            })
+            .collect();
+        let wanted: Vec<Type> = params.iter().map(|p| self.unifier.zonk(p)).collect();
+        let fits = |arg: usize, param: usize| match &given[arg] {
+            None => matches!(wanted[param], Type::Fn { .. } | Type::Var(_)),
+            Some(ty) => could_be(ty, &wanted[param]),
+        };
+        let placed = only_placement(args.len(), params.len(), &fits);
+
+        let names = callee.map(|c| self.names_of_callee(c)).unwrap_or_default();
+        let named: Option<Vec<String>> = names.iter().cloned().collect();
+        let message = match (&placed, callee, named) {
+            (Some(placed), Some(callee), Some(names)) if names.len() == params.len() => {
+                let missing: Vec<String> = (0..params.len())
+                    .filter(|i| !placed.contains(i))
+                    .map(|i| match &wanted[i] {
+                        // A type with holes, or as long as a function's, says
+                        // less than the name alone.
+                        ty if undetermined(ty) || matches!(ty, Type::Fn { .. }) => {
+                            format!("`{}`", names[i])
+                        }
+                        ty => format!("`{}: {ty}`", names[i]),
+                    })
+                    .collect();
+                let order: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+                format!(
+                    "`{}` was not given {}; it takes {}, in that order",
+                    self.callee_label(callee),
+                    missing.join(" or "),
+                    order.join(", ")
+                )
+            }
+            _ => format!(
+                "this call takes {} argument(s), but {} were given",
+                params.len(),
+                args.len()
+            ),
+        };
+        // At the callee when it is what the message is about: a piped call's
+        // own range starts at the value piped in.
+        let at = match (&placed, callee) {
+            (Some(_), Some(callee)) => self.body.range(callee),
+            _ => range,
+        };
+        self.error(message, at);
+
+        // **A function left out raises nothing.** With its row open, the call
+        // was also told to wear a `!` for errors nobody has written.
+        for (i, param) in wanted.iter().enumerate() {
+            if let (Type::Fn { requires, raises, .. }, Some(placed)) = (param, &placed) {
+                if !placed.contains(&i) {
+                    let _ = self.unifier.unify(requires, &Type::empty_row());
+                    let _ = self.unifier.unify(raises, &Type::empty_row());
+                }
+            }
+        }
+
+        // The arguments still decide the call's type parameters, and with
+        // them what it returns and raises. Quietly: see above.
+        for (i, arg) in args.iter().enumerate() {
+            let param = &params[placed.as_ref().map_or(i, |placed| placed[i])];
+            match &given[i] {
+                Some(ty) => {
+                    let _ = self.unifier.unify(param, ty);
+                }
+                // With no place for it, checked against nothing: its body can
+                // still hold a mistake of its own.
+                None if placed.is_none() => {
+                    self.infer(*arg);
+                }
+                None => {
+                    self.expect(*arg, param, "this argument");
+                }
+            }
+        }
     }
 
     /// The binding label `std` (or any callee) actually declares for an effect.
@@ -1314,8 +1432,8 @@ impl<'a> Checker<'a> {
             khora_hir::Resolution::Variant { module, type_name, name } => {
                 // A nullary constructor is a value; one with a payload is
                 // reached through a call, handled in `infer_call`.
-                match self.types.variant_of(Some(module), type_name, name) {
-                    Some(_) => self.instantiate_adt(type_name).0,
+                match self.types.variant_of(Some(module), type_name, name).map(|v| v.home.clone()) {
+                    Some(home) => self.instantiate_declared(home.as_ref(), type_name).0,
                     None => Type::Unknown,
                 }
             }
@@ -1389,4 +1507,38 @@ fn is_an_unimported_name(mismatch: &crate::unify::Mismatch) -> bool {
         }
         _ => false,
     }
+}
+
+/// The one way to give each of `args` arguments a parameter of its own, in
+/// order, with every pair fitting; `None` when there is no way or several.
+fn only_placement(
+    args: usize,
+    params: usize,
+    fits: &dyn Fn(usize, usize) -> bool,
+) -> Option<Vec<usize>> {
+    /// Extends `so_far` every way it can be, stopping at a second answer.
+    fn place(
+        so_far: &mut Vec<usize>,
+        (args, params): (usize, usize),
+        fits: &dyn Fn(usize, usize) -> bool,
+        found: &mut Vec<Vec<usize>>,
+    ) {
+        let arg = so_far.len();
+        if arg == args {
+            found.push(so_far.clone());
+            return;
+        }
+        let first = so_far.last().map_or(0, |last| last + 1);
+        // The arguments after this one need a parameter each.
+        for param in first..=params - (args - arg) {
+            if found.len() < 2 && fits(arg, param) {
+                so_far.push(param);
+                place(so_far, (args, params), fits, found);
+                so_far.pop();
+            }
+        }
+    }
+    let mut found = Vec::new();
+    place(&mut Vec::new(), (args, params), fits, &mut found);
+    if found.len() == 1 { found.pop() } else { None }
 }

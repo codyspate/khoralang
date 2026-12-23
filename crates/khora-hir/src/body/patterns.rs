@@ -119,7 +119,7 @@ impl<'a> Ctx<'a> {
                 .map
                 .variants_of(only)
                 .chain(self.scope.variants_of(only))
-                .find(|v| &v.name == only)
+                .find(|v| v.name == v.type_name)
             {
                 return crate::Resolution::Variant {
                     module: self.home_of_type(only),
@@ -134,7 +134,12 @@ impl<'a> Ctx<'a> {
         if segments.first().is_some_and(|first| self.scope.is_poisoned(first)) {
             return crate::Resolution::Unsupported("unresolved constructor");
         }
-        self.error(self.why_no_constructor(&segments), range);
+        let message = self.why_no_constructor(&segments);
+        if message.ends_with(ADD_AN_IMPORT) {
+            let at = self.body.errors.len();
+            self.body.importable.push((segments[0].clone(), at, Meant::Constructor));
+        }
+        self.error(message, range);
         crate::Resolution::Unsupported("unresolved constructor")
     }
 
@@ -166,8 +171,7 @@ impl<'a> Ctx<'a> {
             .collect();
         if cases.is_empty() {
             return format!(
-                "cannot find constructor `{path}`: `{type_name}` is not in scope here \
-                 — add it to an `import`"
+                "cannot find constructor `{path}`: `{type_name}` is not in scope here{ADD_AN_IMPORT}"
             );
         }
 
@@ -209,17 +213,23 @@ impl<'a> Ctx<'a> {
                 .map
                 .variants_of(only)
                 .chain(self.scope.variants_of(only))
-                .any(|v| &v.name == only);
+                .any(|v| v.name == v.type_name);
             let names_a_type = self
                 .map
                 .item(only)
                 .is_some_and(|i| matches!(i.kind, crate::ItemKind::Type))
                 || self.scope.origins.iter().any(|o| &o.local == only);
             if !is_case && names_a_type {
+                // A record's case is named as the type is *declared*, which
+                // an import `as` something else does not change.
+                let declared = match self.map.item(only) {
+                    Some(_) => only.clone(),
+                    None => self.scope.origin(only).map_or_else(|| only.clone(), |o| o.name.clone()),
+                };
                 return crate::Resolution::Variant {
                     module: self.home_of_type(only),
-                    type_name: only.clone(),
-                    name: only.clone(),
+                    type_name: declared.clone(),
+                    name: declared,
                 };
             }
         }

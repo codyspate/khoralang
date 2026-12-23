@@ -18,29 +18,19 @@
 
 use std::fmt;
 
-/// What kind of thing a constructor's payload field holds.
-///
-/// A *name* rather than a resolved [`ColumnType`], because a type may contain
-/// itself: resolving `Cons`'s tail eagerly would not terminate. The resolver
-/// passed to [`missing_patterns`] expands a name only when a pattern actually
-/// reaches that depth.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FieldType {
-    /// A named type whose constructors the resolver can supply.
-    Named(String),
-    /// No finite set of patterns covers it, so a wildcard is always needed.
-    Unbounded,
-    /// Not known — never reported on.
-    Opaque,
-}
+use crate::Type;
 
-/// What a pattern tests for. A variant carries the types of its payload so
-/// specialization knows both how many columns it expands into and what they
-/// hold.
+/// What a pattern tests for.
+///
+/// **It carries no types**, because a pattern does not know them: `Some(..)`
+/// is written the same way against an `Option<Int>` and an `Option<Bool>`.
+/// The types of a case's payload come from the column ([`Case`]), which does.
+/// Reading them off the pattern is what refused a complete `match` three
+/// constructors deep: below the first `Some`, `A` was only a parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ctor {
-    /// A variant of an ADT, with the types of its payload fields.
-    Variant { name: String, fields: Vec<FieldType> },
+    /// A variant of an ADT, with the number of its payload fields.
+    Variant { name: String, arity: usize, written: Written },
     Bool(bool),
     /// A literal of an effectively unbounded type. Such a column can never be
     /// complete, so a wildcard arm is always required.
@@ -48,10 +38,32 @@ pub enum Ctor {
     Tuple(usize),
 }
 
+/// How a case is spelled in a pattern, for a message only.
+///
+/// **A missing pattern is there to be copied into the `match`.** Named
+/// `Some(None)`, it was not one: `None` alone is a name that binds, and the
+/// editor's "add the missing arm" wrote exactly that.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Written {
+    /// `Color::Red`, or the type alone for a record or a newtype.
+    pub head: String,
+    /// The field names of a record, which is written with them; empty for a
+    /// case written by position.
+    pub labels: Vec<String>,
+}
+
+/// One case of a closed type, with the types its payload has at *this*
+/// instantiation: `Some` of an `Option<Option<Int>>` holds an `Option<Int>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Case {
+    pub ctor: Ctor,
+    pub fields: Vec<Type>,
+}
+
 impl Ctor {
     fn arity(&self) -> usize {
         match self {
-            Ctor::Variant { fields, .. } => fields.len(),
+            Ctor::Variant { arity, .. } => *arity,
             Ctor::Tuple(n) => *n,
             Ctor::Bool(_) | Ctor::Literal(_) => 0,
         }
@@ -79,7 +91,21 @@ impl fmt::Display for Pattern {
             Pattern::Wildcard => write!(f, "_"),
             Pattern::Constructor { ctor, fields } => {
                 match ctor {
-                    Ctor::Variant { name, .. } => write!(f, "{name}")?,
+                    // A field left out matches anything, so only the ones
+                    // that say something are written.
+                    Ctor::Variant { written: Written { head, labels }, .. } if !labels.is_empty() => {
+                        let said: Vec<String> = labels
+                            .iter()
+                            .zip(fields)
+                            .filter(|(_, p)| **p != Pattern::Wildcard)
+                            .map(|(label, p)| format!("{label}: {p}"))
+                            .collect();
+                        return match said.is_empty() {
+                            true => write!(f, "{head} {{}}"),
+                            false => write!(f, "{head} {{ {} }}", said.join(", ")),
+                        };
+                    }
+                    Ctor::Variant { written, .. } => write!(f, "{}", written.head)?,
                     Ctor::Bool(b) => return write!(f, "{b}"),
                     Ctor::Literal(l) => return write!(f, "{l}"),
                     Ctor::Tuple(_) => {}
@@ -98,8 +124,8 @@ impl fmt::Display for Pattern {
 /// set of patterns covers everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnType {
-    /// A closed set: an ADT's variants, or `Bool`.
-    Finite(Vec<Ctor>),
+    /// A closed set: an ADT's variants, `Bool`, or a tuple's one shape.
+    Finite(Vec<Case>),
     /// `Int`, `String` — no finite set of literals covers it, so a wildcard is
     /// always needed.
     Unbounded,
@@ -113,20 +139,26 @@ type Types = [ColumnType];
 /// Rows of patterns, all the same width.
 pub type Matrix = Vec<Vec<Pattern>>;
 
-/// Expands a type name to the constructors it admits.
+/// Expands a type to the constructors it admits.
+///
+/// **Given the whole type, arguments and declaring module included.** It took
+/// a name once, so an `Option` inside an `Option` was expanded with nothing
+/// known about what it held, and a type two modules both declare was expanded
+/// as whichever came first.
 ///
 /// Lazy by design: an ADT may contain itself, and this is only consulted as
 /// deep as the patterns actually go.
-pub type Resolver<'a> = &'a dyn Fn(&str) -> ColumnType;
+pub type Resolver<'a> = &'a dyn Fn(&Type) -> ColumnType;
 
-/// A resolver for callers with no named types to expand.
-pub fn no_types(_: &str) -> ColumnType {
+/// A resolver for callers with no declared types to expand.
+pub fn no_types(_: &Type) -> ColumnType {
     ColumnType::Unknown
 }
 
 /// Patterns not covered by `arms`, as witnesses to name in a diagnostic.
 ///
-/// Empty means the match is exhaustive.
+/// Empty means the match is exhaustive. Up to one more than [`MOST_NAMED`],
+/// which says that there are others.
 pub fn missing_patterns(
     arms: &[Pattern],
     scrutinee: &ColumnType,
@@ -134,29 +166,55 @@ pub fn missing_patterns(
 ) -> Vec<Pattern> {
     let matrix: Matrix = arms.iter().map(|p| vec![p.clone()]).collect();
     let types = vec![scrutinee.clone()];
-    match usefulness(&matrix, &[Pattern::Wildcard], &types, resolve) {
+    match usefulness(&matrix, &[Pattern::Wildcard], &types, resolve, MOST_NAMED + 1) {
         Usefulness::Useless => Vec::new(),
-        Usefulness::Useful(witnesses) => {
-            witnesses.into_iter().filter_map(|mut w| w.pop()).collect()
-        }
+        Usefulness::Useful(witnesses) => witnesses
+            .into_iter()
+            .filter_map(|mut w| w.pop())
+            .flat_map(|witness| match (&witness, scrutinee) {
+                // Nothing at all is covered. `_` is true and says nothing, so
+                // the cases are named, here at the top only: a payload no
+                // pattern looked into stays `_`, or one missing arm over a
+                // tuple of three large types would name every combination.
+                (Pattern::Wildcard, ColumnType::Finite(all)) => all.iter().map(whole).collect(),
+                _ => vec![witness],
+            })
+            .collect(),
+    }
+}
+
+/// The pattern that matches every value of one case.
+fn whole(case: &Case) -> Pattern {
+    Pattern::Constructor {
+        ctor: case.ctor.clone(),
+        fields: vec![Pattern::Wildcard; case.ctor.arity()],
     }
 }
 
 /// Indices of arms no value can reach, because earlier arms already cover them.
+///
+/// `guarded[i]` says whether arm `i` has a guard. Such an arm hides nothing
+/// after it, since its guard may be false, and can itself be hidden: leaving
+/// guarded arms out of both questions accepted `_ => 0, n if n > 3 => 1`,
+/// whose second arm never runs.
 pub fn unreachable_arms(
     arms: &[Pattern],
+    guarded: &[bool],
     scrutinee: &ColumnType,
     resolve: Resolver<'_>,
 ) -> Vec<usize> {
     let types = vec![scrutinee.clone()];
     let mut unreachable = Vec::new();
+    let mut earlier = Matrix::new();
     for (i, arm) in arms.iter().enumerate() {
-        let earlier: Matrix = arms[..i].iter().map(|p| vec![p.clone()]).collect();
         if matches!(
-            usefulness(&earlier, std::slice::from_ref(arm), &types, resolve),
+            usefulness(&earlier, std::slice::from_ref(arm), &types, resolve, 1),
             Usefulness::Useless
         ) {
             unreachable.push(i);
+        }
+        if !guarded.get(i).copied().unwrap_or(false) {
+            earlier.push(vec![arm.clone()]);
         }
     }
     unreachable
@@ -168,11 +226,22 @@ enum Usefulness {
     Useful(Vec<Vec<Pattern>>),
 }
 
+/// How many missing patterns a message names before it says there are more.
+///
+/// **They multiply.** Thirty arms over a tuple of six ten-case types can
+/// leave half a million, which was one error of 38 MB.
+pub const MOST_NAMED: usize = 100;
+
+/// Whether `q` matches anything `matrix` does not, and up to `most` of what.
+///
+/// Stopping at `most` never changes the answer, only how much of it is
+/// listed: a search is left early only with a witness in hand.
 fn usefulness(
     matrix: &Matrix,
     q: &[Pattern],
     types: &Types,
     resolve: Resolver<'_>,
+    most: usize,
 ) -> Usefulness {
     // No columns left: `q` is useful only if nothing has matched so far.
     if q.is_empty() {
@@ -192,7 +261,7 @@ fn usefulness(
             sub_q.extend_from_slice(&q[1..]);
             let sub_types = specialized_types(ctor, types, resolve);
 
-            match usefulness(&specialized, &sub_q, &sub_types, resolve) {
+            match usefulness(&specialized, &sub_q, &sub_types, resolve, most) {
                 Usefulness::Useless => Usefulness::Useless,
                 Usefulness::Useful(witnesses) => {
                     Usefulness::Useful(rebuild(witnesses, ctor))
@@ -207,17 +276,21 @@ fn usefulness(
                 // Every constructor is accounted for, so `q` is useful only if
                 // it is useful under one of them.
                 let all = match &column {
-                    ColumnType::Finite(ctors) => ctors.clone(),
-                    _ => present.clone(),
+                    ColumnType::Finite(cases) => cases.iter().map(|c| c.ctor.clone()).collect(),
+                    ColumnType::Unbounded | ColumnType::Unknown => present.clone(),
                 };
                 let mut witnesses = Vec::new();
                 for ctor in &all {
+                    let wanted = most.saturating_sub(witnesses.len());
+                    if wanted == 0 {
+                        break;
+                    }
                     let specialized = specialize(matrix, ctor);
                     let mut sub_q = vec![Pattern::Wildcard; ctor.arity()];
                     sub_q.extend_from_slice(&q[1..]);
                     let sub_types = specialized_types(ctor, types, resolve);
                     if let Usefulness::Useful(found) =
-                        usefulness(&specialized, &sub_q, &sub_types, resolve)
+                        usefulness(&specialized, &sub_q, &sub_types, resolve, wanted)
                     {
                         witnesses.extend(rebuild(found, ctor));
                     }
@@ -231,7 +304,7 @@ fn usefulness(
                 // Some constructor is missing, so a wildcard reaches values no
                 // row does. Recurse on the rows that also had a wildcard here.
                 let defaulted = default_matrix(matrix);
-                match usefulness(&defaulted, &q[1..], &types[1.min(types.len())..], resolve) {
+                match usefulness(&defaulted, &q[1..], &types[1.min(types.len())..], resolve, most) {
                     Usefulness::Useless => Usefulness::Useless,
                     Usefulness::Useful(witnesses) => {
                         let heads = missing_constructors(&column, &present);
@@ -242,7 +315,11 @@ fn usefulness(
                                 row.extend(w.iter().cloned());
                                 out.push(row);
                             }
+                            if out.len() >= most {
+                                break;
+                            }
                         }
+                        out.truncate(most);
                         Usefulness::Useful(out)
                     }
                 }
@@ -297,7 +374,7 @@ fn constructors_in_first_column(matrix: &Matrix) -> Vec<Ctor> {
 
 fn is_complete(column: &ColumnType, present: &[Ctor]) -> bool {
     match column {
-        ColumnType::Finite(all) => all.iter().all(|c| present.iter().any(|p| p.matches(c))),
+        ColumnType::Finite(all) => all.iter().all(|c| present.iter().any(|p| p.matches(&c.ctor))),
         // A tuple has exactly one constructor, so seeing it once is complete.
         ColumnType::Unknown => !present.is_empty() && present.iter().all(|c| matches!(c, Ctor::Tuple(_))),
         ColumnType::Unbounded => false,
@@ -306,44 +383,34 @@ fn is_complete(column: &ColumnType, present: &[Ctor]) -> bool {
 
 fn missing_constructors(column: &ColumnType, present: &[Ctor]) -> Vec<Pattern> {
     match column {
-        ColumnType::Finite(all) => {
-            let missing: Vec<Pattern> = all
-                .iter()
-                .filter(|c| !present.iter().any(|p| p.matches(c)))
-                .map(|c| Pattern::Constructor {
-                    ctor: c.clone(),
-                    fields: vec![Pattern::Wildcard; c.arity()],
-                })
-                .collect();
-            if missing.is_empty() {
-                vec![Pattern::Wildcard]
-            } else {
-                missing
-            }
-        }
+        // No pattern looked at this column, so all of it is missing.
+        _ if present.is_empty() => vec![Pattern::Wildcard],
+        ColumnType::Finite(all) => all
+            .iter()
+            .filter(|c| !present.iter().any(|p| p.matches(&c.ctor)))
+            .map(whole)
+            .collect(),
         // Nothing useful to name for an unbounded type: `_` is the witness.
-        _ => vec![Pattern::Wildcard],
+        ColumnType::Unbounded | ColumnType::Unknown => vec![Pattern::Wildcard],
     }
 }
 
 /// Column types after expanding `ctor`'s payload.
 ///
-/// Getting this right is what lets a fully spelled-out nested `match` be
-/// recognized as exhaustive: a sub-column typed `Unknown` can never be
-/// complete, so returning `Unknown` here made the checker demand a wildcard
-/// that the program did not need.
+/// The payload's types are the column's, never the pattern's: see [`Ctor`]. A
+/// sub-column typed `Unknown` can never be complete, so losing a type here
+/// demands a wildcard the program does not need.
 fn specialized_types(ctor: &Ctor, types: &Types, resolve: Resolver<'_>) -> Vec<ColumnType> {
-    let mut out: Vec<ColumnType> = match ctor {
-        Ctor::Variant { fields, .. } => fields
-            .iter()
-            .map(|f| match f {
-                FieldType::Named(name) => resolve(name),
-                FieldType::Unbounded => ColumnType::Unbounded,
-                FieldType::Opaque => ColumnType::Unknown,
-            })
-            .collect(),
-        _ => vec![ColumnType::Unknown; ctor.arity()],
+    let held = match types.first() {
+        Some(ColumnType::Finite(cases)) => cases.iter().find(|c| c.ctor.matches(ctor)),
+        Some(ColumnType::Unbounded | ColumnType::Unknown) | None => None,
     };
+    let mut out: Vec<ColumnType> = (0..ctor.arity())
+        .map(|i| match held.and_then(|case| case.fields.get(i)) {
+            Some(ty) => resolve(ty),
+            None => ColumnType::Unknown,
+        })
+        .collect();
     if types.len() > 1 {
         out.extend_from_slice(&types[1..]);
     }
@@ -369,15 +436,23 @@ mod tests {
     use super::*;
 
     fn variant(name: &str, arity: usize) -> Ctor {
-        Ctor::Variant { name: name.to_string(), fields: vec![FieldType::Opaque; arity] }
+        let written = Written { head: name.to_string(), labels: Vec::new() };
+        Ctor::Variant { name: name.to_string(), arity, written }
     }
 
-    /// A variant whose payload is itself of type `ty`.
-    fn variant_of(name: &str, ty: &str) -> Ctor {
-        Ctor::Variant {
-            name: name.to_string(),
-            fields: vec![FieldType::Named(ty.to_string())],
-        }
+    /// A case whose payload types are not known.
+    fn case(name: &str, arity: usize) -> Case {
+        Case { ctor: variant(name, arity), fields: vec![Type::Unknown; arity] }
+    }
+
+    /// A case holding one value of type `ty`.
+    fn case_of(name: &str, ty: &str) -> Case {
+        Case { ctor: variant(name, 1), fields: vec![Type::adt(ty)] }
+    }
+
+    fn bools() -> ColumnType {
+        let of = |b| Case { ctor: Ctor::Bool(b), fields: Vec::new() };
+        ColumnType::Finite(vec![of(true), of(false)])
     }
 
     fn pat(ctor: Ctor) -> Pattern {
@@ -386,7 +461,7 @@ mod tests {
     }
 
     fn three_variants() -> ColumnType {
-        ColumnType::Finite(vec![variant("A", 0), variant("B", 1), variant("C", 0)])
+        ColumnType::Finite(vec![case("A", 0), case("B", 1), case("C", 0)])
     }
 
     #[test]
@@ -420,7 +495,7 @@ mod tests {
 
     #[test]
     fn booleans_need_both_cases() {
-        let bools = ColumnType::Finite(vec![Ctor::Bool(true), Ctor::Bool(false)]);
+        let bools = bools();
         let only_true = vec![pat(Ctor::Bool(true))];
         assert_eq!(
             missing_patterns(&only_true, &bools, &no_types).iter().map(|p| p.to_string()).collect::<Vec<_>>(),
@@ -445,19 +520,19 @@ mod tests {
     #[test]
     fn an_arm_after_a_wildcard_is_unreachable() {
         let arms = vec![Pattern::Wildcard, pat(variant("A", 0))];
-        assert_eq!(unreachable_arms(&arms, &three_variants(), &no_types), vec![1]);
+        assert_eq!(unreachable_arms(&arms, &[], &three_variants(), &no_types), vec![1]);
     }
 
     #[test]
     fn a_repeated_variant_is_unreachable() {
         let arms = vec![pat(variant("A", 0)), pat(variant("B", 1)), pat(variant("A", 0))];
-        assert_eq!(unreachable_arms(&arms, &three_variants(), &no_types), vec![2]);
+        assert_eq!(unreachable_arms(&arms, &[], &three_variants(), &no_types), vec![2]);
     }
 
     #[test]
     fn distinct_arms_are_all_reachable() {
         let arms = vec![pat(variant("A", 0)), pat(variant("B", 1)), pat(variant("C", 0))];
-        assert!(unreachable_arms(&arms, &three_variants(), &no_types).is_empty());
+        assert!(unreachable_arms(&arms, &[], &three_variants(), &no_types).is_empty());
     }
 
     /// The bug this file was rewired to fix: a nested `match` that names every
@@ -465,15 +540,15 @@ mod tests {
     #[test]
     fn a_fully_covered_nested_match_is_exhaustive() {
         // Inner = | X | Y ;  Outer = | Wrap(Inner) | Empty
-        let inner = ColumnType::Finite(vec![variant("X", 0), variant("Y", 0)]);
-        let outer = ColumnType::Finite(vec![variant_of("Wrap", "Inner"), variant("Empty", 0)]);
-        let resolve = move |name: &str| {
-            if name == "Inner" { inner.clone() } else { ColumnType::Unknown }
+        let inner = ColumnType::Finite(vec![case("X", 0), case("Y", 0)]);
+        let outer = ColumnType::Finite(vec![case_of("Wrap", "Inner"), case("Empty", 0)]);
+        let resolve = move |ty: &Type| {
+            if *ty == Type::adt("Inner") { inner.clone() } else { ColumnType::Unknown }
         };
 
-        let nested = |case: &str| Pattern::Constructor {
-            ctor: variant_of("Wrap", "Inner"),
-            fields: vec![pat(variant(case, 0))],
+        let nested = |name: &str| Pattern::Constructor {
+            ctor: variant("Wrap", 1),
+            fields: vec![pat(variant(name, 0))],
         };
         let arms = vec![nested("X"), nested("Y"), pat(variant("Empty", 0))];
 
@@ -485,15 +560,15 @@ mod tests {
     /// exhaustive.
     #[test]
     fn an_incomplete_nested_match_is_still_reported() {
-        let inner = ColumnType::Finite(vec![variant("X", 0), variant("Y", 0)]);
-        let outer = ColumnType::Finite(vec![variant_of("Wrap", "Inner"), variant("Empty", 0)]);
-        let resolve = move |name: &str| {
-            if name == "Inner" { inner.clone() } else { ColumnType::Unknown }
+        let inner = ColumnType::Finite(vec![case("X", 0), case("Y", 0)]);
+        let outer = ColumnType::Finite(vec![case_of("Wrap", "Inner"), case("Empty", 0)]);
+        let resolve = move |ty: &Type| {
+            if *ty == Type::adt("Inner") { inner.clone() } else { ColumnType::Unknown }
         };
 
         let arms = vec![
             Pattern::Constructor {
-                ctor: variant_of("Wrap", "Inner"),
+                ctor: variant("Wrap", 1),
                 fields: vec![pat(variant("X", 0))],
             },
             pat(variant("Empty", 0)),
@@ -505,12 +580,12 @@ mod tests {
     /// A type containing itself must not send the resolver into a loop.
     #[test]
     fn a_recursive_type_terminates() {
-        let list = || ColumnType::Finite(vec![variant("Nil", 0), variant_of("Cons", "List")]);
-        let resolve = move |name: &str| {
-            if name == "List" { list() } else { ColumnType::Unknown }
+        let list = || ColumnType::Finite(vec![case("Nil", 0), case_of("Cons", "List")]);
+        let resolve = move |ty: &Type| {
+            if *ty == Type::adt("List") { list() } else { ColumnType::Unknown }
         };
 
-        let arms = vec![pat(variant("Nil", 0)), pat(variant_of("Cons", "List"))];
+        let arms = vec![pat(variant("Nil", 0)), pat(variant("Cons", 1))];
         assert!(missing_patterns(&arms, &list(), &resolve).is_empty());
 
         let only_nil = vec![pat(variant("Nil", 0))];

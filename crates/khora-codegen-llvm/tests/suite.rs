@@ -89,6 +89,7 @@ mod long_inputs;
 mod logging;
 mod main_overflow;
 mod numerics;
+mod match_arms;
 mod matching;
 mod modules;
 mod mutation;

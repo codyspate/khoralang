@@ -566,7 +566,10 @@ impl Server {
             },
             server_info: Some(ServerInfo {
                 name: "khora-lsp".to_string(),
-                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                // What the release was published as, `0.5.0-rc.3`. The crate's
+                // own version is `0.5.0` in every candidate, so a report from
+                // an editor named a release that was not out.
+                version: Some(khora_toolchain::RUNNING.to_string()),
             }),
         };
         to_value(result)

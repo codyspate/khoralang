@@ -300,8 +300,7 @@ pub(super) fn build(
             &stops,
             backend.poll_at_entry.contains(&symbol),
         );
-        backend.source = source_of(db, mono, &instance.symbol());
-        backend.file = mono.home(&instance.symbol());
+        read_source(db, &mut backend, mono, &instance.symbol());
         enter_debug_scope(db, &mut backend, mono, instance, body, &instance.symbol(), None);
         crate::lower::emit_function(
             &mut backend,
@@ -351,8 +350,7 @@ pub(super) fn build(
             &site.symbol,
             Some(body.range(site.expr)),
         );
-        backend.source = source_of(db, mono, &owner.symbol());
-        backend.file = mono.home(&owner.symbol());
+        read_source(db, &mut backend, mono, &owner.symbol());
         crate::lower::emit_closure(&mut backend, &site, body, Some(&plan), owner_types, mono);
         backend.end_debug_scope();
     }
@@ -589,13 +587,26 @@ fn is_std_acquire(instance: &khora_types::mono::Instance) -> bool {
     instance.function == "acquire" && home.len() == 2 && home[0] == "std" && home[1] == "core"
 }
 
-/// The text of the file a symbol's body came from.
+/// Makes the file `symbol`'s body came from the one being emitted: its text,
+/// its path and its identity.
 ///
 /// Empty when it cannot be found, which every reader of it treats as "no
 /// position" rather than as an error: a missing line is a less useful message,
 /// and a failed build over one would be a worse trade.
-fn source_of(db: &dyn Db, mono: &khora_types::mono::Instances, symbol: &str) -> String {
-    mono.home(symbol).map(|home| home.text(db).to_string()).unwrap_or_default()
+fn read_source(
+    db: &dyn Db,
+    backend: &mut Backend<'_>,
+    mono: &khora_types::mono::Instances,
+    symbol: &str,
+) {
+    backend.file = mono.home(symbol);
+    backend.source = backend.file.map(|home| home.text(db).to_string()).unwrap_or_default();
+    // Forward slashes on every host, as an `import` has: one spelling for a
+    // report read on a machine other than the one that ran the tests.
+    backend.source_path = backend
+        .file
+        .map(|home| home.path(db).to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
 }
 
 /// Opens the debug scope for one emitted function.

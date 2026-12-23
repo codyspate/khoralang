@@ -26,7 +26,7 @@ use khora_hir::HirError;
 use khora_syntax::ast::{self, AstNode};
 use text_size::TextRange;
 use unify::{Mismatch, Unifier};
-use usefulness::{ColumnType, Ctor, FieldType, Pattern};
+use usefulness::{Case, ColumnType, Ctor, Pattern};
 
 /// A fixed-width integer type: `U8`, `I32`, and the rest.
 ///
@@ -627,6 +627,20 @@ impl TypeHomes {
     /// not resolve, and that is an error somebody else reports.
     pub fn of(&self, local: &str) -> Option<(khora_hir::ModulePath, String)> {
         self.by_name.get(local).cloned()
+    }
+
+    /// What this file calls the type `name` declared in `home`: its alias
+    /// where it was imported under one, and `name` where it is not in scope.
+    ///
+    /// For a message that tells somebody what to write.
+    pub fn spelling(&self, home: Option<&khora_hir::ModulePath>, name: &str) -> String {
+        let is_it = |found: &(khora_hir::ModulePath, String)| Some(&found.0) == home && found.1 == name;
+        if self.by_name.get(name).is_some_and(is_it) {
+            return name.to_string();
+        }
+        // The least of several aliases, since a map has no order of its own.
+        let aliases = self.by_name.iter().filter(|(_, found)| is_it(found)).map(|(local, _)| local);
+        aliases.min().cloned().unwrap_or_else(|| name.to_string())
     }
 
     /// The capabilities a `row` names, or `None` for anything else.

@@ -30,6 +30,42 @@ it will behave differently now.
   Fixed). With any value it made `khora` run every project itself, pinned or
   not. To run another version, change the pin.
 
+- **A `match` on a tuple was accepted without covering every case.** Nothing
+  checked one, so `match (a, b) { (true, true) => 1, (false, _) => 2 }` passed
+  `khora check` and built. When the program reached the missing case,
+  `(true, false)`, it stopped there with an illegal instruction (exit 132 on
+  Linux) and no message from Khora, in a debug and a release build alike. Such a
+  `match` is refused, and the error names each missing case, up to a hundred;
+  add an arm for it, or a `_`. Every release up to 0.5.0-rc.3 has this fault.
+  An arm of one that can never run is reported too.
+
+- **A `match` whose only arms have guards was accepted over some types.** Over a
+  type parameter, a function, an `Array` or `()`, `match f { g if g(1) > 5 => 1 }`
+  passed `khora check`, and the program stopped the same way when the guard was
+  false. It is refused. Add an arm without a guard.
+
+- **A literal pattern has to be of the value's type.** `1` over a `String`
+  passed `khora check` and crashed the compiler in `khora build`. `true` or
+  `'a'` over an `Int` passed too, and built where the value was a constant.
+  All are refused by `khora check`.
+
+- **A pattern names every value its case holds.** For a case holding two,
+  `Pair::Two(a)` and a bare `Pair::Two` were accepted beside a `_` arm, and
+  ignored the rest.
+  Write `Pair::Two(a, _)`. One value too many is refused by `khora check`,
+  where only `khora build` refused it, with an error about something else.
+
+- A record pattern that names a field twice is refused. `Point { on: true, on:
+  false }` was counted as covering every `true`, and the program stopped on one.
+
+- A `let` that takes a tuple apart with a pattern that can fail, such as
+  `let (Option::Some(x), y) = pair;`, is refused by `khora check`. Only
+  `khora build` refused it.
+
+- An arm that can never run is reported in two places it was not: with a guard,
+  after arms that take everything it could (`match n { _ => 0, k if k > 3 => 1
+  }`), and repeated in a `catch` that also has a `_`. Delete it, or move it up.
+
 ### Fixed
 
 - **`khora build app` ignored the pin in `app/khora.toml`.** The pin was looked
@@ -56,6 +92,75 @@ it will behave differently now.
   is without `--offline`, and so are `khora new` and `khora update --pre`.
   With the option in front they were handed to the pinned version, and
   refused where it was not installed.
+
+- The silent faults under Breaking: the uncovered tuple, the arms that all have
+  guards, the dropped payload and the field named twice.
+
+- **A `let` that takes a `String`, or any other value on the heap, out of a
+  record by name could crash.** `let User { id, name } = user;` released `name`
+  twice, and a program that did so stopped with a segmentation fault. 0.5.0-rc.3
+  has this fault. A `match` on the same pattern was right, and so was a `let`
+  through a tuple or a case taken by position.
+
+- A `match` that names every case is accepted however deep the cases nest.
+  Three constructors deep, as in an `Option<Option<Option<Int>>>` or the
+  `Option<Result<Option<A>, E>>` that `timeout` around a database read
+  returns, it was refused with "pattern `Some(Some(_))` not covered". So were
+  a tuple inside a case, with every element named, and a `catch` over a
+  generic error that named every case of what it holds.
+
+- The cases of a type imported under another name can be used. After
+  `import app::paint::{Shade as Tone};`, `Tone::Dark` was "not in scope", in a
+  pattern and in an expression.
+
+- `let Token::Token = t;` builds, for a type with that one case. `khora check`
+  accepted it and `khora build` said it could fail.
+
+- A misspelled case in a pattern is one error. The arms after it were also
+  called unreachable.
+
+### Changed
+
+- **A missing import names the module.** ``cannot find `print` in this scope;
+  import it from `std::core` ``, and the same for a type, a path such as
+  `List::empty` and a constructor in a pattern, for anything `std`, a
+  dependency or another module of the package exports. Where several modules
+  export the name, all of them are listed.
+
+- A missing case is named as an arm is written, `Option::Some(Option::None)`
+  and `Point { on: false }`. It was `Some(None)` and `Point(false, _)`, neither
+  of which matches it.
+
+- `[a, b]` as a pattern is one error, saying that there are no list patterns
+  and showing `List::Cons(a, rest)`. It was up to six.
+
+- A `;` that drops the value a block was wanted for is named and underlined,
+  where the message was "its body has type `()`" under the whole block. An `if`
+  with no `else` where a value is wanted is one error that says to add the
+  `else`, not two.
+
+- A call with too few arguments names the ones missing when the types of the
+  others say which: `` `Router::listen` was not given `address: String`; it
+  takes `router`, `address`, `port`, in that order ``. It counted them and then
+  called the port a wrong `String`.
+
+- Reading a field of the error from the `Raised` that holds it says to write
+  `Raised::only(failure).field`, or to raise it into a `catch` where it may be
+  one of several errors. It said to import `Raised`, which did not help.
+
+- A failed `assert` names its test and its file: ``khora: test `alpha`:
+  assertion 1 failed, at line 3``, then `at ./src/alpha_test.kh:3`. In
+  `khora test --format json` the `test_failed` event of an assertion has a
+  `location`, as a trap's has.
+
+### Editor
+
+- "Add the missing arms" writes the inner cases with their types. It wrote
+  `Option::Some(None)`, whose `None` is a name that matches everything. It is
+  offered for a `match` on a tuple as well.
+
+- The `serverInfo` of the language server and of `khora mcp` reports the
+  release candidate it is, `0.5.0-rc.3`; both said `0.5.0`.
 
 ## 0.5.0-rc.3 — 2026-12-22
 

@@ -151,13 +151,16 @@ pub(crate) struct Checker<'a> {
     /// 0x100 => .. }` applied to a `U8` passed a check made on the spot, and
     /// the code generator, which compares at the value's width, would have
     /// read `0x100` as `0`.
-    pub(crate) literal_pats: Vec<(String, Type, TextRange)>,
+    pub(crate) literal_pats: Vec<(PatId, Type)>,
     /// Every `match` whose coverage is still to be checked.
     ///
     /// **Collected during inference and checked afterwards**, because whether
     /// a `match` is exhaustive is a question about the scrutinee's *settled*
     /// type and inference has not settled it yet. See [`Self::settle_coverage`].
-    pub(crate) coverage: Vec<(Type, Vec<khora_hir::body::MatchArm>, TextRange)>,
+    pub(crate) coverage: Vec<Coverage>,
+    /// Every `let` pattern with the type of its value, to be asked whether it
+    /// can fail. Collected and settled for [`Self::coverage`]'s reason.
+    pub(crate) lets: Vec<(PatId, Type)>,
     /// The patterns [`Checker::bind_pattern`] has already reported on.
     ///
     /// A pattern that does not fit its scrutinee binds `Unknown` and then
@@ -519,6 +522,7 @@ impl<'a> Checker<'a> {
                 other => format!("this function returns `{expected}`; {other}"),
             };
             self.error(message, range);
+            self.blame_lost_value(root, &expected, &actual);
         }
     }
 
@@ -530,8 +534,64 @@ impl<'a> Checker<'a> {
         self.hint = Some(self.unifier.zonk(expected));
         let actual = self.infer(id);
         let range = self.body.range(id);
-        self.require(expected, &actual, context, range);
+        if !self.require(expected, &actual, context, range) {
+            self.blame_lost_value(id, expected, &actual);
+        }
         actual
+    }
+
+    /// Points the mismatch just reported at what lost the value, when a value
+    /// was wanted from `id` and it gave `()`.
+    ///
+    /// **What this prevents: a block blamed for a semicolon.** `{ n * 2; }`
+    /// where an `Int` was wanted said "expected `Int`, found `()`" and
+    /// underlined the whole block, which names neither the `;` nor the value
+    /// the reader can see is there. The same for an `if` with no `else`.
+    ///
+    /// The `;` is only blamed after an expression that has the type wanted.
+    /// After any other, `print("done");` say, taking it away mends nothing.
+    ///
+    /// Whether it did, so that a caller with several places to look stops at
+    /// the first.
+    fn blame_lost_value(&mut self, id: ExprId, wanted: &Type, found: &Type) -> bool {
+        let (wanted, found) = (self.unifier.zonk(wanted), self.unifier.zonk(found));
+        if !matches!(found, Type::Unit) || matches!(wanted, Type::Unit) {
+            return false;
+        }
+        let Some((at, why)) = self.lost_value(id, &wanted) else { return false };
+        let range = self.body.range(at);
+        if let Some(said) = self.errors.last_mut() {
+            said.message.push_str(why);
+            said.range = range;
+        }
+        true
+    }
+
+    /// Where in `id` a value of type `wanted` was dropped, and what to say.
+    fn lost_value(&self, id: ExprId, wanted: &Type) -> Option<(ExprId, &'static str)> {
+        match self.body.expr(id) {
+            Expr::Block { tail: Some(tail), .. } => self.lost_value(*tail, wanted),
+            Expr::Block { stmts, tail: None } => {
+                let Some(Stmt::Expr(last)) = stmts.last() else { return None };
+                let ty = self.unifier.zonk(self.exprs.get(last)?);
+                could_be(&ty, wanted).then_some((
+                    *last,
+                    ". The `;` after this drops its value; remove the `;` to keep it",
+                ))
+            }
+            Expr::If { else_branch: None, .. } => Some((
+                id,
+                ". This `if` has no `else`, so it gives nothing when its condition is false; \
+                 add an `else`, and give a value in both",
+            )),
+            Expr::If { then_branch, else_branch: Some(other), .. } => {
+                self.lost_value(*then_branch, wanted).or_else(|| self.lost_value(*other, wanted))
+            }
+            Expr::Match { arms, .. } => {
+                arms.iter().find_map(|arm| self.lost_value(arm.body, wanted))
+            }
+            _ => None,
+        }
     }
 
     /// Reports a literal that cannot be the fixed-width integer being asked of
@@ -933,7 +993,15 @@ impl<'a> Checker<'a> {
     ///
     /// The two halves should agree, and until they do this at least says which
     /// of them went wrong.
-    fn why_no_field(&self, owner: &Type, name: &str) -> String {
+    ///
+    /// **A failure held as a `Raised` is not its error**, and that is said
+    /// first. The rest of this sent the reader of `trouble.message` to import
+    /// `Raised`, and then, with the import there, to "has no field `message`".
+    fn why_no_field(&self, base: ExprId, owner: &Type, name: &str) -> String {
+        let owner = &self.unifier.zonk(owner);
+        if let Some(row) = crate::raised_row(owner) {
+            return self.why_not_the_errors_field(base, owner, row, name);
+        }
         if let Some(type_name) = self.undeclared_adt(owner) {
             return format!(
                 "`{type_name}` is not in scope here, so nothing is known about its fields \
@@ -941,6 +1009,35 @@ impl<'a> Checker<'a> {
             );
         }
         format!("`{owner}` has no field `{name}`")
+    }
+
+    /// What to write for `failure.name`, where `failure` is a `Raised`.
+    fn why_not_the_errors_field(&self, base: ExprId, owner: &Type, row: &Type, name: &str) -> String {
+        let held = match self.body.expr(base) {
+            Expr::Local(local) => self.body.local(*local).name.clone(),
+            _ => "failure".to_string(),
+        };
+        let errors: Vec<&Type> = match row {
+            Type::Row { fields, .. } => fields.iter().map(|(_, ty)| ty).collect(),
+            _ => Vec::new(),
+        };
+        let written = crate::raised_written(row);
+        let import = match self.undeclared_adt(owner) {
+            Some(_) => ", with `Raised` imported from `std::core`",
+            None => "",
+        };
+        match errors.as_slice() {
+            // `Raised::only` answers for exactly one type.
+            [one] if !crate::is_std_opaque(one) => format!(
+                "a `Raised<{written}>` holds an error and has no field `{name}` of its own; write \
+                 `Raised::only({held}).{name}`{import}"
+            ),
+            _ => format!(
+                "a `Raised<{written}>` holds one of several errors and has no field `{name}` of its \
+                 own. `Raised::only` is for a failure of one type; here, raise it into a `catch` \
+                 with an arm for each, `(raise {held}) catch {{ .. }}`"
+            ),
+        }
     }
 
     /// The first name in `ty` that a signature mentions and this module never
@@ -1085,15 +1182,44 @@ impl<'a> Checker<'a> {
     /// settled to: a `Fixed` against its range, an `Int` -- or a variable
     /// nothing solved, which is defaulted to `Int` -- against `Int`'s.
     ///
-    /// Any other type is a mismatch `bind_pattern` has already reported;
-    /// a second message about the width would be noise on top of it.
+    /// **Every literal is held to the value's type too.** Nothing compared
+    /// them: `1` over a `String` passed `khora check` and panicked the code
+    /// generator, and `true` over an `Int` made a module LLVM refuses.
     pub(crate) fn settle_literal_patterns(&mut self) {
-        for (text, ty, range) in std::mem::take(&mut self.literal_pats) {
-            match self.unifier.zonk(&ty) {
-                Type::Fixed(kind) => self.check_literal_fits(&text, kind, range),
-                Type::Int | Type::Var(_) => self.check_int_literal(&text, range),
-                _ => {}
+        for (pat, ty) in std::mem::take(&mut self.literal_pats) {
+            let Pat::Literal(literal) = self.body.pat(pat).clone() else { continue };
+            let range = self.body.pat_range(pat);
+            let found = self.unifier.zonk(&ty);
+            let own = match (&literal, &found) {
+                (Literal::Int(text), Type::Fixed(kind)) => {
+                    self.check_literal_fits(text, *kind, range);
+                    continue;
+                }
+                (Literal::Int(text), Type::Int | Type::Var(_)) => {
+                    self.check_int_literal(text, range);
+                    continue;
+                }
+                // No type to disagree with: somebody else's error, or a value
+                // that never arrives.
+                (_, Type::Unknown | Type::Var(_) | Type::Never) => continue,
+                (Literal::Int(_), _) => Type::Int,
+                (Literal::Float(_), _) => Type::Float,
+                (Literal::Bool(_), _) => Type::Bool,
+                (Literal::Char(_), _) => Type::Char,
+                (Literal::Str(_), _) => Type::Str,
+            };
+            if own == found {
+                continue;
             }
+            let advice = match (&literal, &found) {
+                (Literal::Int(text), Type::Float) => format!(". Write `{text}.0`"),
+                _ => String::new(),
+            };
+            self.error(
+                format!("this pattern is a literal `{own}`, and the value here is a `{found}`{advice}"),
+                range,
+            );
+            self.broken_pats.insert(pat);
         }
     }
 
@@ -1127,10 +1253,31 @@ impl<'a> Checker<'a> {
     /// After `settle_projections`, for the same reason that one runs after the
     /// body: `?A` in `extract(Num::spec())` is settled by the call it sits in.
     pub(crate) fn settle_coverage(&mut self) {
-        for (scrutinee, arms, range) in std::mem::take(&mut self.coverage) {
-            let settled = self.unifier.zonk(&scrutinee);
-            self.report_match_coverage(&settled, &arms, range);
+        for mut asked in std::mem::take(&mut self.coverage) {
+            asked.scrutinee = self.unifier.zonk(&asked.scrutinee);
+            self.report_match_coverage(&asked);
         }
+        self.settle_lets();
+    }
+}
+
+/// Whether a value of type `found` would do where `wanted` is, going by what
+/// is known of both: a hole in either could be anything.
+///
+/// For wording a message, never for deciding whether to give one. The unifier
+/// answers that, and asking it here would solve variables as a side effect.
+fn could_be(found: &Type, wanted: &Type) -> bool {
+    match (found, wanted) {
+        // It never gets as far as its `;`.
+        (Type::Never, _) => false,
+        (Type::Var(_) | Type::Unknown, _) | (_, Type::Var(_) | Type::Unknown) => true,
+        (Type::Adt { name: a, home: x, args: p }, Type::Adt { name: b, home: y, args: q }) => {
+            a == b && x == y && p.len() == q.len() && p.iter().zip(q).all(|(p, q)| could_be(p, q))
+        }
+        (Type::Tuple(p), Type::Tuple(q)) => {
+            p.len() == q.len() && p.iter().zip(q).all(|(p, q)| could_be(p, q))
+        }
+        _ => found == wanted,
     }
 }
 
@@ -1147,4 +1294,15 @@ fn undetermined(ty: &Type) -> bool {
         Type::Fn { params, ret, .. } => params.iter().any(undetermined) || undetermined(ret),
         _ => false,
     }
+}
+
+/// One `match`, or the arms of a `catch` over one error type, whose coverage
+/// is still to be checked.
+pub(crate) struct Coverage {
+    pub(crate) scrutinee: Type,
+    pub(crate) arms: Vec<khora_hir::body::MatchArm>,
+    pub(crate) range: TextRange,
+    /// A `catch` has an arm for whatever these leave, so only the arms among
+    /// them that nothing reaches are worth reporting.
+    pub(crate) rest_taken: bool,
 }

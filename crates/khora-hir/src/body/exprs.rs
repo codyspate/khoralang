@@ -557,13 +557,8 @@ impl<'a> Ctx<'a> {
             if let Some(variant) = self
                 .map
                 .variants_of(only)
-                .find(|v| v.name == *only)
-                .or_else(|| {
-                    self.scope
-                        .variants
-                        .iter()
-                        .find(|v| v.name == *only && v.type_name == *only)
-                })
+                .chain(self.scope.variants_of(only))
+                .find(|v| v.name == v.type_name)
                 .cloned()
             {
                 return self.add_expr(
@@ -578,7 +573,7 @@ impl<'a> Ctx<'a> {
                         // because the two-segment path carries the module it
                         // found. Same reasoning as errata 46, which fixed the
                         // pattern side and left this one.
-                        module: self.home_of_type(&variant.type_name),
+                        module: self.home_of_type(only),
                         type_name: variant.type_name,
                         name: variant.name,
                     }),
@@ -664,6 +659,8 @@ impl<'a> Ctx<'a> {
             // clause to add and is not installed anywhere, so neither spelling
             // the capability message offers would compile there.
             let in_constant = !self.expanding.is_empty();
+            let meant = Meant::Name { near_local: near.clone().filter(|_| typo) };
+            self.body.importable.push((only.clone(), self.body.errors.len(), meant));
             if only.starts_with(|c: char| c.is_lowercase()) && !typo && !in_constant {
                 let site = self.site;
                 self.body.unresolved.push((only.clone(), self.body.errors.len(), site));
@@ -757,8 +754,13 @@ impl<'a> Ctx<'a> {
             return self.add_expr(Expr::Unresolved(segments.join("::")), range);
         }
 
-        // Cross-module resolution needs the module graph, which is a source
-        // root away; phase 2 programs are single-module.
+        // `List::empty()` with no `List`: the type is what to import. Not
+        // where the name is here and is something else, which no import mends.
+        if let [owner, _] = segments.as_slice() {
+            if self.map.item(owner).is_none() && self.scope.get(owner).is_none() {
+                self.body.importable.push((owner.clone(), self.body.errors.len(), Meant::Owner));
+            }
+        }
         self.error(
             format!("cannot resolve `{}` in this scope", segments.join("::")),
             range,

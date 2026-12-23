@@ -6,6 +6,9 @@
 //! anything to fix. These pin that the import's error is the only one, for
 //! a module that is not there and for a name a module does not have, and that
 //! a name nobody imported is still reported wherever it is used.
+//!
+//! And that a name some module exports is answered with that module, in every
+//! position a name can be missing from.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +31,11 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Every diagnostic for `program`, compiled with `std`.
 fn said(program: &str) -> Vec<String> {
+    said_beside(program, &[])
+}
+
+/// The same, with other modules in the compilation.
+fn said_beside(program: &str, others: &[&str]) -> Vec<String> {
     let mut paths = Vec::new();
     sources(&std_dir(), &mut paths);
     paths.sort();
@@ -41,6 +49,9 @@ fn said(program: &str) -> Vec<String> {
         .collect();
     let mine = SourceFile::new(&db, PathBuf::from("program.kh"), program.to_string());
     files.push(mine);
+    for (i, text) in others.iter().enumerate() {
+        files.push(SourceFile::new(&db, PathBuf::from(format!("other{i}.kh")), text.to_string()));
+    }
     SourceRoot::new(&db, files);
     khora_types::diagnostics(&db, mine).iter().map(|e| e.message.clone()).collect()
 }
@@ -135,4 +146,81 @@ fn a_poisoned_receiver_inside_a_closure_says_nothing_more() {
          pub fn main() -> Int { let g = fn () => thing.go(); 0 }\n",
     );
     assert_eq!(found, vec!["cannot find module `std.nothere`".to_string()], "{found:#?}");
+}
+
+/// **The first mistake everybody makes.** "cannot find `print` in this scope"
+/// is true, and leaves a reader who has never seen `std` to look for it.
+#[test]
+fn a_name_std_exports_is_answered_with_its_module() {
+    let found = said(
+        "module main;\n\
+         pub fn main() {\n  print(\"hi\");\n  let f = fn (x) => print(x);\n  \
+         let xs = List::empty();\n  let r = FsRead::real();\n}\n\
+         fn takes(x: Option<Int>) -> Int {\n  match x { Option::Some(v) => v, _ => 0 }\n}\n",
+    );
+    for wanted in [
+        "cannot find `print` in this scope; import it from `std::core`",
+        "cannot resolve `List::empty` in this scope; import `List` from `std::core`",
+        "cannot resolve `FsRead::real` in this scope; import `FsRead` from `std::fs`",
+        "cannot find type `Option` in this scope; import it from `std::core`",
+        "cannot find constructor `Option::Some`: `Option` is not in scope here; import it from \
+         `std::core`",
+    ] {
+        assert!(found.iter().any(|e| e == wanted), "no {wanted:?} in {found:#?}");
+    }
+    let prints = found.iter().filter(|e| e.contains("`print`")).collect::<Vec<_>>();
+    assert_eq!(prints.len(), 2, "the call and the one in a closure: {found:#?}");
+    assert_eq!(prints[0], prints[1], "{found:#?}");
+}
+
+/// **A dependency's names too, and all of the modules that have one.** Naming
+/// the first of several would send half the readers to the wrong place.
+#[test]
+fn every_module_that_exports_the_name_is_listed() {
+    let shapes = "module shapes::flat;\npub fn area(n: Int) -> Int { n }\nfn hidden() -> Int { 0 }\n";
+    let solids = "module solids;\npub fn area(n: Int) -> Int { n }\npub fn volume(n: Int) -> Int { n }\n";
+    let fields = "module fields;\npub fn area(n: Int) -> Int { n }\n";
+    let one = |name: &str| {
+        said_beside(
+            &format!("module main;\npub fn main() -> Int {{ {name}(3) }}\n"),
+            &[shapes, solids, fields],
+        )
+    };
+    assert_eq!(one("volume"), ["cannot find `volume` in this scope; import it from `solids`"]);
+    assert_eq!(
+        one("area"),
+        ["cannot find `area` in this scope; import it from `fields`, `shapes::flat` or `solids`"]
+    );
+    assert_eq!(one("hidden"), ["cannot find `hidden` in this scope"], "it is not exported");
+}
+
+/// **Only what could stand where the name is.** `s: string` was sent to
+/// `std::schema`, whose `string` is a function, and following that is a
+/// second error about the same word.
+#[test]
+fn a_name_is_not_sent_to_a_module_that_has_something_else() {
+    let kinds = "module kinds;\npub fn text() -> Int { 0 }\npub trait Shown<A> { fn shown(self: A) -> Int; }\n\
+                 pub type Id = Int;\n";
+    let one = |body: &str| said_beside(&format!("module main;\n{body}\n"), &[kinds]);
+    assert_eq!(
+        one("pub fn f(s: text) -> Int { 0 }"),
+        ["cannot find type `text` in this scope; nothing declared or imported here goes by that name"]
+    );
+    assert_eq!(one("pub fn f() -> Int { text::new() }"), ["cannot resolve `text::new` in this scope"]);
+    assert_eq!(one("pub fn f() -> Int { Shown(1) }"), ["cannot find `Shown` in this scope"]);
+    // A newtype is made by its name, which is therefore a value too.
+    assert_eq!(
+        one("pub fn f() -> Int { Id(1); 0 }"),
+        ["cannot find `Id` in this scope; import it from `kinds`"]
+    );
+}
+
+/// A close local may be what was meant, and so may the module's name.
+#[test]
+fn a_close_local_is_offered_beside_the_import() {
+    let found = said("module main;\npub fn main() -> Int { let prints = 3; print(prints); 0 }\n");
+    assert_eq!(
+        found,
+        ["cannot find `print` in this scope; import it from `std::core`, or did you mean `prints`?"]
+    );
 }

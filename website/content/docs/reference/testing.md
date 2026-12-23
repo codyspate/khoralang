@@ -243,14 +243,15 @@ One object per line, each with an `event` field:
 | `run_started` | `tests` (how many will run), `filtered_out`, `names` (in the order written) |
 | `test_started` | `name` |
 | `test_passed` | `name`, `duration_ms`, `output` |
-| `test_failed` | `name`, `kind`, `message`, `location` (a trap's, when known), `duration_ms`, `output` |
+| `test_failed` | `name`, `kind`, `message`, `location` (`file:line`, when known), `duration_ms`, `output` |
 | `run_finished` | `passed`, `failed`, `filtered_out`, `duration_ms` |
 | `not_run` | `name`, `started`, `reason`, `output`: a test with no result because another test ended the run |
 | `run_ended` | `name` (the test that ended the run, or `null`), `message`, `output`: the last event of a run that something nothing can contain ended |
 
 `kind` is `assertion` for a failed `assert` (the `message` is what `human`
 prints, such as `assertion 1 failed, at line 7`, with an `assert_that`
-sentence on the next line), `trap` for a trap the runner took (the `message`
+sentence on the next line, and the `location` is the `assert`'s own,
+`./src/ledger_test.kh:7`), `trap` for a trap the runner took (the `message`
 is the trap's sentence), and `error` for an error that escaped the test or a
 cancellation that reached it. `output` is everything the test printed.
 

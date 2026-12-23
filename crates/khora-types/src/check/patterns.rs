@@ -22,12 +22,13 @@ impl<'a> Checker<'a> {
                     .and_then(|(h, t, n)| self.types.variant_of(h.as_ref(), &t, &n))
                     .cloned();
                 if let Some(v) = variant.as_ref() {
-                    if !self.pattern_fits(pat, &v.type_name, ty) {
+                    if !self.pattern_fits(pat, v, ty) {
                         for field in &fields {
                             self.bind_pattern(*field, &Type::Unknown);
                         }
                         return;
                     }
+                    self.payload_is_whole(pat, v, Some(fields.len()));
                     // `match port { Port(n) => .. }` outside the declaring
                     // module opens a private newtype, which is a read of its
                     // value. A case's payload records no privacy (`public`
@@ -65,7 +66,7 @@ impl<'a> Checker<'a> {
                     .and_then(|(h, t, n)| self.types.variant_of(h.as_ref(), &t, &n))
                     .cloned();
                 if let Some(v) = variant.as_ref() {
-                    if !self.pattern_fits(pat, &v.type_name, ty) {
+                    if !self.pattern_fits(pat, v, ty) {
                         for (_, field) in &fields {
                             self.bind_pattern(*field, &Type::Unknown);
                         }
@@ -79,7 +80,18 @@ impl<'a> Checker<'a> {
                 let borrowed: HashMap<&str, Type> =
                     mapping.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
 
-                for (label, field) in fields.iter() {
+                for (at, (label, field)) in fields.iter().enumerate() {
+                    // **A field named twice is two tests of one value**, and
+                    // coverage reads one pattern per field: `P { y: true, y:
+                    // false }` matches nothing and was counted as covering
+                    // every `true`, so the program stopped on one.
+                    if fields[..at].iter().any(|(earlier, _)| earlier == label) {
+                        self.error(
+                            format!("this pattern names the field `{label}` twice"),
+                            self.body.pat_range(*field),
+                        );
+                        self.broken_pats.insert(pat);
+                    }
                     // Binding a private field is reading it, so `let Email {
                     // text } = e` is refused where `e.text` would be.
                     if let Some(v) = variant.as_ref() {
@@ -177,26 +189,56 @@ impl<'a> Checker<'a> {
                 }
             }
             Pat::Path(resolution) => {
-                let owner = variant_case(&resolution)
+                let variant = variant_case(&resolution)
                     .and_then(|(h, t, n)| self.types.variant_of(h.as_ref(), &t, &n))
-                    .map(|v| v.type_name.clone());
-                if let Some(owner) = owner {
-                    self.pattern_fits(pat, &owner, ty);
+                    .cloned();
+                if let Some(v) = variant {
+                    if self.pattern_fits(pat, &v, ty) {
+                        self.payload_is_whole(pat, &v, None);
+                    }
                 }
             }
             // **A literal must fit the value it is compared with**, as it must
             // fit a `let`: the code generator compares at the value's width,
-            // so a `256` let through against a `U8` would match `0`. Recorded
-            // here and checked once the types settle (`literal_pats`).
-            Pat::Literal(Literal::Int(text)) => {
-                let range = self.body.pat_range(pat);
-                self.literal_pats.push((text, ty.clone(), range));
-            }
-            Pat::Wildcard | Pat::Literal(_) | Pat::Missing => {}
+            // so a `256` let through against a `U8` would match `0`, and a
+            // `1` against a `String` panicked it. Recorded here and checked
+            // once the types settle (`literal_pats`).
+            Pat::Literal(_) => self.literal_pats.push((pat, ty.clone())),
+            Pat::Wildcard | Pat::Missing => {}
         }
     }
 
-    /// Whether a constructor pattern of `owner` can match a value of `ty`,
+    /// Reports a constructor pattern that does not name each of its case's
+    /// fields. `named` is how many it does, `None` with no parentheses.
+    ///
+    /// **A pattern shorter than its case dropped the rest in silence**, and a
+    /// longer one got as far as code generation, which blamed the type of the
+    /// extra binding. `Pay::Declined` for a case that holds a reason is the
+    /// same omission with nothing written at all, and is refused with it: a
+    /// field added to a case has to reach every pattern that names it.
+    ///
+    /// What it costs is a `(_)` on a case whose payload nobody wants.
+    fn payload_is_whole(&mut self, pat: PatId, variant: &crate::VariantInfo, named: Option<usize>) {
+        let held = variant.fields.len();
+        if named.unwrap_or(0) == held {
+            return;
+        }
+        let head = self.types.spelled(variant);
+        let names = named.map_or_else(|| "none".to_string(), |n| n.to_string());
+        let message = match held {
+            0 => format!("`{head}` holds nothing, and this pattern names {names} in it. Write `{head}`"),
+            _ => format!(
+                "`{head}` holds {held} value{}, and this pattern names {names}. Write `{head}({})` \
+                 to match it whatever it holds",
+                if held == 1 { "" } else { "s" },
+                vec!["_"; held].join(", ")
+            ),
+        };
+        self.error(message, self.body.pat_range(pat));
+        self.broken_pats.insert(pat);
+    }
+
+    /// Whether a constructor pattern of `variant` can match a value of `ty`,
     /// reporting it when it cannot.
     ///
     /// **Without this a pattern was trusted to name the right type**, and
@@ -211,12 +253,13 @@ impl<'a> Checker<'a> {
     /// parameter is refused by the unifier's own rule. An `Unknown` or a
     /// `Never` is already somebody else's error, or cannot arrive, so neither
     /// is compared.
-    fn pattern_fits(&mut self, pat: PatId, owner: &str, ty: &Type) -> bool {
+    fn pattern_fits(&mut self, pat: PatId, variant: &crate::VariantInfo, ty: &Type) -> bool {
         let settled = self.unifier.shallow(ty);
         if matches!(settled, Type::Unknown | Type::Never) {
             return true;
         }
-        let (expected, _) = self.instantiate_adt(owner);
+        let (expected, _) = self.instantiate_declared(variant.home.as_ref(), &variant.type_name);
+        let owner = &variant.type_name;
         if self.unifier.unify(&expected, &settled).is_ok() {
             return true;
         }
@@ -290,7 +333,7 @@ impl<'a> Checker<'a> {
                 self.refuse_capitalized_binding(pat, &name, &settled, declared_elsewhere, is_const);
                 continue;
             };
-            let BareCase { owner, arity, labeled, imported, only } = case;
+            let BareCase { owner, own, arity, labeled, imported, only } = case;
             // **The type's only case**: a record, or `type UserId = Int`. The
             // binding matched exactly what the case would have, so the answer
             // was right and only what it looked like was wrong. `_`, or a
@@ -310,9 +353,9 @@ impl<'a> Checker<'a> {
             // The pattern that matches the case, spelled so it compiles as
             // written: a record type's own case is `Name {}`, a payload takes
             // one `_` per field, and a type's self-named case one segment.
-            let head = if owner == name { name.clone() } else { format!("{owner}::{name}") };
-            let written = if owner == name && labeled {
-                format!("{name} {{}}")
+            let head = if own { owner.clone() } else { format!("{owner}::{name}") };
+            let written = if own && labeled {
+                format!("{owner} {{}}")
             } else if arity == 0 {
                 head
             } else {
@@ -354,6 +397,7 @@ impl<'a> Checker<'a> {
         let (owner, cases, imported) = self.cases_of(settled, declared_elsewhere)?;
         let case = cases.iter().find(|v| v.name == name)?;
         Some(BareCase {
+            own: case.name == case.type_name && !case.fields.is_empty(),
             arity: case.fields.len(),
             labeled: case.labels.iter().any(|l| !l.is_empty()),
             imported,
@@ -371,6 +415,7 @@ impl<'a> Checker<'a> {
         declared_elsewhere: &dyn Fn(&khora_hir::ModulePath, &str) -> Vec<crate::VariantInfo>,
     ) -> Option<(String, Vec<crate::VariantInfo>, Option<String>)> {
         let Type::Adt { name: owner, home, .. } = settled else { return None };
+        let spelled = self.types.homes.spelling(home.as_ref(), owner);
         let in_scope: Vec<crate::VariantInfo> =
             self.types.variants_of(home.as_ref(), owner).into_iter().cloned().collect();
         let (cases, imported) = match (in_scope.is_empty(), home) {
@@ -380,7 +425,7 @@ impl<'a> Checker<'a> {
             }
             (true, None) => return None,
         };
-        Some((owner.clone(), cases, imported))
+        Some((spelled, cases, imported))
     }
 
     /// **A2 -- the owner's decision, kept apart so it can be dropped.**
@@ -465,7 +510,12 @@ impl<'a> Checker<'a> {
         arms: &[khora_hir::body::MatchArm],
         range: TextRange,
     ) {
-        self.coverage.push((scrutinee_ty.clone(), arms.to_vec(), range));
+        self.coverage.push(Coverage {
+            scrutinee: scrutinee_ty.clone(),
+            arms: arms.to_vec(),
+            range,
+            rest_taken: false,
+        });
     }
 
     /// Whether this pattern, or one nested inside it, has already been
@@ -478,15 +528,20 @@ impl<'a> Checker<'a> {
         if self.broken_pats.contains(&pat) {
             return true;
         }
+        // A constructor that resolved to nothing, which whoever resolved it
+        // has reported. Read as the `_` it is lowered to, a misspelled case
+        // called every arm after it unreachable.
+        let nothing = |resolution: &khora_hir::Resolution| variant_case(resolution).is_none();
         match self.body.pat(pat) {
-            Pat::TupleStruct { fields, .. } => {
-                fields.iter().any(|f| self.pat_is_broken(*f))
+            Pat::TupleStruct { resolution, fields } => {
+                nothing(resolution) || fields.iter().any(|f| self.pat_is_broken(*f))
             }
             Pat::Tuple(fields) => fields.iter().any(|f| self.pat_is_broken(*f)),
-            Pat::Record { fields, .. } => {
-                fields.iter().any(|(_, f)| self.pat_is_broken(*f))
+            Pat::Record { resolution, fields } => {
+                nothing(resolution) || fields.iter().any(|(_, f)| self.pat_is_broken(*f))
             }
-            Pat::Bind(_) | Pat::Wildcard | Pat::Literal(_) | Pat::Path(_) | Pat::Missing => false,
+            Pat::Path(resolution) => nothing(resolution),
+            Pat::Bind(_) | Pat::Wildcard | Pat::Literal(_) | Pat::Missing => false,
         }
     }
 
@@ -503,9 +558,13 @@ impl<'a> Checker<'a> {
     /// a single pattern and nowhere to send a value that does not fit, so the
     /// same witness search answers both questions and there is no second
     /// notion of coverage to keep in step with the first.
-    pub(super) fn report_let_refutability(&mut self, pat: khora_hir::body::PatId, ty: &Type) {
+    ///
+    /// Asked once the body's types have settled, as a `match` is: at the `let`
+    /// itself, `let (Point { x, y }, n) = f(p)` could still have a variable
+    /// where the `Point` goes, and a variable has no cases to be covered.
+    fn report_let_refutability(&mut self, pat: khora_hir::body::PatId, ty: &Type) {
         let column = column_type(self.types, ty);
-        if matches!(column, ColumnType::Unknown) {
+        if matches!(column, ColumnType::Unknown) || self.already_refused(ty) {
             return;
         }
         // Same reason as in `report_match_coverage`: a pattern already
@@ -517,10 +576,7 @@ impl<'a> Checker<'a> {
 
         let patterns = vec![self.to_pattern(pat)];
         let types = self.types;
-        let resolve = move |name: &str| -> ColumnType {
-            let ty = if name == BOOL_TYPE { Type::Bool } else { Type::adt(name) };
-            column_type(types, &ty)
-        };
+        let resolve = move |ty: &Type| -> ColumnType { column_type(types, ty) };
 
         let missing = usefulness::missing_patterns(&patterns, &column, &resolve);
         if missing.is_empty() {
@@ -537,55 +593,86 @@ impl<'a> Checker<'a> {
         );
     }
 
-    pub(super) fn report_match_coverage(
-        &mut self,
-        scrutinee_ty: &Type,
-        arms: &[khora_hir::body::MatchArm],
-        range: TextRange,
-    ) {
-        // A guard can fail, so a guarded arm covers nothing for the purposes of
-        // exhaustiveness. Excluding them keeps the check sound.
-        let unguarded: Vec<&khora_hir::body::MatchArm> =
-            arms.iter().filter(|a| a.guard.is_none()).collect();
-        let patterns: Vec<Pattern> =
-            unguarded.iter().map(|a| self.to_pattern(a.pat)).collect();
+    /// Whether `ty` has a hole in it that an error already explains.
+    ///
+    /// **What this prevents: a second error about the first one's hole.**
+    /// `match (lod(), b) { (Shade::Dark, _) => .., (Shade::Light, _) => .. }`
+    /// with `lod` a typo has a component of no known type, whose cases can
+    /// never all be named. Only where something was reported: a hole nobody
+    /// mentioned is still counted against the arms, since a `match` wrongly
+    /// accepted stops the program and one wrongly refused does not.
+    fn already_refused(&self, ty: &Type) -> bool {
+        fn holed(ty: &Type) -> bool {
+            match ty {
+                Type::Unknown | Type::Var(_) => true,
+                Type::Adt { args, .. } => args.iter().any(holed),
+                Type::Tuple(items) => items.iter().any(holed),
+                _ => false,
+            }
+        }
+        (!self.errors.is_empty() || !self.body.errors.is_empty()) && holed(ty)
+    }
 
-        let column = column_type(self.types, scrutinee_ty);
-        if matches!(column, ColumnType::Unknown) {
+    /// Reports every refutable `let` recorded while the body was walked.
+    pub(crate) fn settle_lets(&mut self) {
+        for (pat, ty) in std::mem::take(&mut self.lets) {
+            let settled = self.unifier.zonk(&ty);
+            self.report_let_refutability(pat, &settled);
+        }
+    }
+
+    pub(crate) fn report_match_coverage(&mut self, asked: &Coverage) {
+        let Coverage { scrutinee: scrutinee_ty, arms, range, rest_taken } = asked;
+        // **Only a value that never arrives, or an error's hole, is let off.**
+        // A type with no cases to name still has values: `match f { g if g(1)
+        // > 5 => 1 }` over a function, a type parameter or an `Array` was
+        // accepted, and the program stopped when the guard was false.
+        if matches!(scrutinee_ty, Type::Never | Type::Unknown) || self.already_refused(scrutinee_ty) {
             return;
         }
+        let column = column_type(self.types, scrutinee_ty);
 
         // **A pattern already reported on says nothing about coverage.** It
         // bound `Unknown` and kept the shape it was written with, so the
         // spaces it leaves are spaces in a type it does not belong to; see
         // [`Checker::broken_pats`] for the `for` loop this showed up in.
-        if unguarded.iter().any(|arm| self.pat_is_broken(arm.pat)) {
+        if arms.iter().any(|arm| self.pat_is_broken(arm.pat)) {
             return;
         }
 
-        // Named types are expanded lazily: an ADT may contain itself, so
-        // resolving eagerly would not terminate.
-        // Named types expand lazily: an ADT may contain itself, so resolving
+        let every: Vec<Pattern> = arms.iter().map(|a| self.to_pattern(a.pat)).collect();
+        let guarded: Vec<bool> = arms.iter().map(|a| a.guard.is_some()).collect();
+        // A guard can fail, so a guarded arm covers nothing for the purposes of
+        // exhaustiveness. Excluding them keeps the check sound.
+        let patterns: Vec<Pattern> = every
+            .iter()
+            .zip(&guarded)
+            .filter(|(_, guarded)| !**guarded)
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        // Types are expanded lazily: an ADT may contain itself, so resolving
         // eagerly would not terminate. Captures the map, not the checker, so
         // reporting can still borrow `self` mutably.
         let types = self.types;
-        let resolve = move |name: &str| -> ColumnType {
-            let ty =
-                if name == BOOL_TYPE { Type::Bool } else { Type::adt(name) };
-            column_type(types, &ty)
-        };
+        let resolve = move |ty: &Type| -> ColumnType { column_type(types, ty) };
 
         let missing = usefulness::missing_patterns(&patterns, &column, &resolve);
-        if !missing.is_empty() {
-            let names: Vec<String> = missing.iter().map(|p| p.to_string()).collect();
+        if !missing.is_empty() && !rest_taken {
+            let names: Vec<String> =
+                missing.iter().take(usefulness::MOST_NAMED).map(|p| p.to_string()).collect();
+            let others = if missing.len() > names.len() { ", and there are more" } else { "" };
             self.error(
-                format!("this `match` is not exhaustive: pattern `{}` not covered", names.join("`, `")),
-                range,
+                format!(
+                    "this `match` is not exhaustive: pattern `{}` not covered{others}",
+                    names.join("`, `")
+                ),
+                *range,
             );
         }
 
-        for index in usefulness::unreachable_arms(&patterns, &column, &resolve) {
-            let Some(arm) = unguarded.get(index) else { continue };
+        for index in usefulness::unreachable_arms(&every, &guarded, &column, &resolve) {
+            let Some(arm) = arms.get(index) else { continue };
             // A bare case name before this arm is not what made it
             // unreachable: `settle_bare_names` refused that name and marked
             // it broken, and a broken pattern skips this check above.
@@ -593,7 +680,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// A constructor carrying the types of its payload, so specialization can
+    /// A written pattern as [`usefulness`] reads it.
     pub(super) fn to_pattern(&self, pat: PatId) -> Pattern {
         match self.body.pat(pat) {
             // A binding matches everything, exactly like `_`.
@@ -636,7 +723,15 @@ impl<'a> Checker<'a> {
                 match variant_case(resolution)
                     .and_then(|(h, t, n)| self.types.variant_of(h.as_ref(), &t, &n))
                 {
-                    Some(v) => Pattern::Constructor { ctor: ctor_for(self.types, v), fields: sub },
+                    Some(v) => {
+                        // **One pattern per declared field, whatever was
+                        // written.** `payload_is_whole` refuses any other
+                        // number; a short row that got here anyway would put
+                        // the next column's patterns under this one's types.
+                        let mut fields: Vec<Pattern> = sub;
+                        fields.resize(v.fields.len(), Pattern::Wildcard);
+                        Pattern::Constructor { ctor: ctor_for(self.types, v), fields }
+                    }
                     None => Pattern::Wildcard,
                 }
             }
@@ -682,7 +777,11 @@ fn pieces(count: usize) -> String {
 /// What [`Checker::settle_bare_names`] needs to write the pattern that
 /// matches a case, so that the suggestion compiles as written.
 struct BareCase {
+    /// The type, as this file spells it.
     owner: String,
+    /// The case is named as its type is and holds something, so it is
+    /// written as the type alone.
+    own: bool,
     /// Payload fields, one `_` each in the suggestion.
     arity: usize,
     /// Named fields: a record type's own case is written `Name {}`.

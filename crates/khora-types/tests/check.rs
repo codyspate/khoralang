@@ -126,7 +126,7 @@ fn a_nullary_constructor_is_a_value_of_its_type() {
 fn a_non_exhaustive_match_names_the_missing_pattern() {
     let text = format!("{ADT}fn f(r: R) -> Int {{\n  match r {{\n    R::A => 1,\n    R::B(n) => n,\n  }}\n}}\n");
     assert_reports(&text, "not exhaustive");
-    assert_reports(&text, "`C`");
+    assert_reports(&text, "`R::C`");
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn a_nested_error_pattern_that_misses_a_case_names_it() {
                }}\n\
              }}\n"
         ),
-        "Err(Denied(_))",
+        "`Result::Err(Oops::Denied(_))`",
     );
 }
 
@@ -816,7 +816,7 @@ fn a_missing_nested_constructor_is_named() {
              Holder::Full(Reason::Late(n)) => n,\n    \
              Holder::Empty => 0 - 1,\n  }}\n}}\n"
         ),
-        "Full(Lost)",
+        "`Holder::Full(Reason::Lost)`",
     );
 }
 

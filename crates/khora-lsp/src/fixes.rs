@@ -412,7 +412,7 @@ fn for_missing_try(message: &str, range: TextRange, at: &str) -> Option<Fix> {
     })
 }
 
-/// `` this `match` is not exhaustive: pattern `Blue` not covered `` — so cover
+/// `` this `match` is not exhaustive: pattern `Color::Blue` not covered `` — so cover
 /// it.
 ///
 /// **The checker names the pattern, which is the part a person cannot work
@@ -430,6 +430,11 @@ fn for_missing_try(message: &str, range: TextRange, at: &str) -> Option<Fix> {
 /// program then builds, which writing `()` here never achieved.
 fn for_missing_arms(message: &str, range: TextRange, at: &str) -> Option<Fix> {
     if !message.contains("not exhaustive") {
+        return None;
+    }
+    // A `for` is told the same about its pattern, and has a body where a
+    // `match` has arms.
+    if at.trim_start().starts_with("for ") {
         return None;
     }
     // The checker joins several with `, ` between backticks, and all of them
@@ -451,58 +456,22 @@ fn for_missing_arms(message: &str, range: TextRange, at: &str) -> Option<Fix> {
         before[last..].chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
     let inner = if indent.is_empty() { "  ".to_string() } else { indent.clone() };
 
-    // **A bare constructor name is a binding, not a match.** The checker names
-    // the missing cases unqualified -- `Green` -- and an arm reading
-    // `Green => ..` binds every remaining value to a new local called `Green`
-    // and matches all of them. The program then compiles and is wrong, and the
-    // arm after it is reported unreachable, which is a confusing way to
-    // discover that an assist did this to you.
-    //
-    // So the qualification is copied from the arms already written rather than
-    // guessed: a match whose arms say `Color::Red` gets `Color::Green`, and
-    // one whose arms are bare -- because the constructors were imported -- gets
-    // bare. A match with no arms at all says nothing about which, and is
-    // offered nothing.
-    let qualifier = qualifier_in(before)?;
-
+    // **Written as the message has them.** It spells every case with its type,
+    // the inner ones too, so what is inserted matches cases rather than
+    // binding names: `Option::Some(None)` would take every `Some`.
     let title = match patterns.as_slice() {
-        [one] => format!("Add the missing `{qualifier}{one}` arm"),
+        [one] => format!("Add the missing `{one}` arm"),
         many => format!("Add the {} missing arms", many.len()),
     };
     let written: String = patterns
         .iter()
-        .map(|pattern| format!("{inner}{qualifier}{pattern} => todo(),\n"))
+        .map(|pattern| format!("{inner}{pattern} => todo(),\n"))
         .collect();
     Some(Fix {
         title,
         range: TextRange::empty(range.start() + TextSize::of(before)),
         replacement: format!("{written}{indent}"),
     })
-}
-
-/// How the arms already written spell a constructor: `Color::` or nothing.
-///
-/// `None` when there are no arms to copy from, which is the case where this
-/// cannot be answered and so is not guessed at.
-fn qualifier_in(arms: &str) -> Option<String> {
-    let mut seen = false;
-    for line in arms.lines() {
-        let Some((pattern, _)) = line.split_once("=>") else { continue };
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-        seen = true;
-        if let Some((head, _)) = pattern.split_once("::") {
-            let head = head.trim();
-            if !head.is_empty() {
-                return Some(format!("{head}::"));
-            }
-        }
-    }
-    // Arms exist and none of them qualifies, so the constructors are in scope
-    // unqualified and a bare pattern is what this file writes.
-    seen.then(String::new)
 }
 
 /// The two parser messages that name a keyword to swap.

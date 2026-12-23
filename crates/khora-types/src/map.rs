@@ -271,6 +271,19 @@ impl TypeMap {
         self.variants_named(home, type_name, Some(case)).into_iter().find(|v| v.name == case)
     }
 
+    /// A case as a pattern in this file names it: `Color::Red`, or the type
+    /// alone for a record or a newtype, whose one case is named as it is.
+    ///
+    /// Not for a case of that name holding nothing, `type Stop = | Stop | ..`:
+    /// with nothing after it the name alone binds.
+    pub(crate) fn spelled(&self, variant: &VariantInfo) -> String {
+        let owner = self.homes.spelling(variant.home.as_ref(), &variant.type_name);
+        match variant.name == variant.type_name && !variant.fields.is_empty() {
+            true => owner,
+            false => format!("{owner}::{}", variant.name),
+        }
+    }
+
     /// The variant a type's own record shape is recorded as, found by identity.
     ///
     /// The lookup every field access wants: a `Type` knows its module, so

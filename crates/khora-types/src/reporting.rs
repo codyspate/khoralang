@@ -6,51 +6,41 @@
 
 use super::*;
 
-
-/// expand nested patterns to the right column types.
-pub(crate) fn ctor_for(_types: &TypeMap, variant: &VariantInfo) -> Ctor {
-    ctor_for_instance(variant, &std::collections::HashMap::new())
-}
-
-/// The same, with the owning type's parameters filled in.
-///
-/// **A variant's field types are written in terms of its type's parameters**,
-/// and until this they were read as written. `Result<A, E>`'s `Err` carries an
-/// `E`, which is a `Type::Param` -- and [`field_type`] answers `Opaque` for
-/// one, meaning "never reported on". So the column inside `Err` could not be
-/// expanded, `Result::Err(UserError::NotFound(id))` was not seen to cover it,
-/// and a `match` with an arm for every case of `UserError` was told
-/// "pattern `Err(_)` not covered". Errata 58.
-///
-/// The scrutinee knows what `E` is -- it is `Result<Int, UserError>` and
-/// carries its arguments -- so substituting them before asking is the whole
-/// fix.
-pub(crate) fn ctor_for_instance(
-    variant: &VariantInfo,
-    mapping: &std::collections::HashMap<&str, Type>,
-) -> Ctor {
+/// What a pattern naming `variant` tests for.
+pub(crate) fn ctor_for(types: &TypeMap, variant: &VariantInfo) -> Ctor {
+    // A record is written with its fields' names. A case that has them can be
+    // written by position, which is shorter.
+    let record = variant.name == variant.type_name && variant.labels.iter().any(|l| !l.is_empty());
     Ctor::Variant {
         name: variant.name.clone(),
-        fields: variant
-            .fields
-            .iter()
-            .map(|f| field_type(&crate::unify::substitute(f, mapping)))
-            .collect(),
+        arity: variant.fields.len(),
+        written: usefulness::Written {
+            head: types.spelled(variant),
+            labels: if record { variant.labels.clone() } else { Vec::new() },
+        },
     }
 }
 
-pub(crate) fn field_type(ty: &Type) -> FieldType {
-    match ty {
-        Type::Adt { name, .. } => FieldType::Named(name.clone()),
-        Type::Bool => FieldType::Named(BOOL_TYPE.to_string()),
-        Type::Int | Type::Str => FieldType::Unbounded,
-        _ => FieldType::Opaque,
-    }
-}
-
+/// The cases a value of type `ty` can be, each with its payload's types read
+/// at `ty`'s own arguments.
+///
+/// **What reading them as declared cost**: `Err` of a `Result<A, E>` carries
+/// an `E`, which has no cases, so an arm for every case of the error left
+/// "`Err(_)` not covered" (errata 58). Substituting at the first level only
+/// moved that one level down, to `Option<Option<Option<Int>>>`. The result is
+/// whole types, so whoever expands a payload has its arguments too.
 pub(crate) fn column_type(types: &TypeMap, ty: &Type) -> ColumnType {
     match ty {
-        Type::Bool => ColumnType::Finite(vec![Ctor::Bool(true), Ctor::Bool(false)]),
+        Type::Bool => ColumnType::Finite(
+            [true, false].map(|b| Case { ctor: Ctor::Bool(b), fields: Vec::new() }).into(),
+        ),
+        // **One shape, whose elements are the question.** This answered
+        // `Unknown`, "never report", so `match (a, b) { (true, true) => .. }`
+        // built and stopped the program when any other pair arrived.
+        Type::Tuple(items) => ColumnType::Finite(vec![Case {
+            ctor: Ctor::Tuple(items.len()),
+            fields: items.clone(),
+        }]),
         // **Every type a literal pattern can be written for.** A `U8`, a
         // `Char` or a `Float` fell to `Unknown`, which means "never report",
         // so `255 => .., 0xFF => ..` on a byte was accepted in silence and a
@@ -67,14 +57,23 @@ pub(crate) fn column_type(types: &TypeMap, ty: &Type) -> ColumnType {
             if variants.is_empty() {
                 ColumnType::Unknown
             } else {
-                // The declared parameters, paired with what this scrutinee
-                // supplied for them. Absent for a type with none, which is the
-                // ordinary case and costs an empty map.
-                let params = types.adts.get(name.as_str()).cloned().unwrap_or_default();
+                // By the declaring module, because another type of the same
+                // name may be the one `adts` holds.
+                let params = types.params_of_public(name, home);
                 let mapping: std::collections::HashMap<&str, Type> =
                     params.iter().map(String::as_str).zip(args.iter().cloned()).collect();
                 ColumnType::Finite(
-                    variants.iter().map(|v| ctor_for_instance(v, &mapping)).collect(),
+                    variants
+                        .iter()
+                        .map(|v| Case {
+                            ctor: ctor_for(types, v),
+                            fields: v
+                                .fields
+                                .iter()
+                                .map(|f| crate::unify::substitute(f, &mapping))
+                                .collect(),
+                        })
+                        .collect(),
                 )
             }
         }
@@ -88,19 +87,12 @@ pub(crate) fn column_type(types: &TypeMap, ty: &Type) -> ColumnType {
         | Type::Param(_)
         | Type::Applied { .. }
         | Type::Row { .. }
-        | Type::Tuple(_)
         | Type::Assoc { .. }
         | Type::Const(_)
         | Type::Never
         | Type::Unknown => ColumnType::Unknown,
     }
 }
-
-
-/// `Bool` has constructors but is not an ADT, so the resolver needs a name for
-/// it. Lowercase, which no declared type can be.
-pub(crate) const BOOL_TYPE: &str = "bool";
-
 
 /// The type a constructor belongs to, and the constructor's own name.
 ///

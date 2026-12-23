@@ -42,7 +42,8 @@ There is no prelude of standard-library *items*: `Option`, `Result`, `List`,
 `Dict`, `Show`, `Eq`, `print` and everything else in `std::core` has to be
 named in an `import` wherever it is written. `let x: Option<Int> = Option::None;`
 needs `Option`; a module that imports nothing gets ``cannot find type `Option`
-in this scope``.
+in this scope; import it from `std::core` ``. The message names every module
+that exports the name, in `std`, a dependency or the package itself.
 
 **Written is the whole of the rule.** A trait's methods resolve on any type that
 implements it whether or not the trait is imported, because the implementation
