@@ -772,6 +772,7 @@ fn a_musl_program_speaks_tls_to_itself() {
     let source = r#"module main;
 
 import std::core::{Array, Fiber, Result, Scope, attempt, print};
+import std::net::{Net};
 import std::net::socket::{accept_on, invalid_handle, listen_on, start};
 import std::net::tls::{TlsClient, TlsError, TlsServer, connect, receive, secure, server, shut, transmit, trusting};
 
@@ -779,7 +780,7 @@ const certificate = CERT_PEM;
 const key = KEY_PEM;
 const authority = CA_PEM;
 
-fn call(caller: TlsClient) -> () {
+fn call(caller: TlsClient) -> () with { net: Net } {
   match attempt(fn () => connect(caller, "localhost", 18991)!) {
     Result::Err(_) => print("the client could not connect"),
     Result::Ok(connection) => {
@@ -792,7 +793,7 @@ fn call(caller: TlsClient) -> () {
   }
 }
 
-fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {
+fn answer(settings: TlsServer, socket: Int) -> () with { net: Net } raises TlsError {
   let connection = secure(settings, socket)!;
   let buffer: Array<U8> = Array::new(4096, 0);
   let read = receive(connection, buffer);
@@ -801,7 +802,7 @@ fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {
 }
 
 pub fn main() -> () raises TlsError {
-  with { scope: Scope::root() } {
+  with { net: Net::real(), scope: Scope::root() } {
     start();
     let settings = server(certificate, key)!;
     let listener = (listen_on("0.0.0.0", 18991)! catch { _ => -1 });

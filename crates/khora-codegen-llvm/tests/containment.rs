@@ -213,6 +213,12 @@ fn which() -> String with {{ env: Env }} {{
     )
 }
 
+/// How a backtrace's line for the program's `function` ends. The debugger's
+/// names on Windows have no module.
+fn frame_of(function: &str) -> String {
+    if cfg!(windows) { format!(": {function}") } else { format!(": demo$main${function}") }
+}
+
 /// **Each kind of trap is contained, and says what it was.** One line per
 /// kind, in a fixed order, on both backends, with the sentence the fatal path
 /// would have printed.
@@ -296,16 +302,19 @@ ok 42
         .enumerate()
         {
             let lines: Vec<&str> = reports[n].lines().collect();
-            assert!(lines[1].contains('$'), "{}: the first frame is Khora's: {}", ran.fibers, reports[n]);
-            let at = lines.iter().position(|l| l.ends_with(&format!(": demo$main${trapping}")));
+            let first = lines[1];
+            // By its file on Windows, where a method's name is `#Decimal::add`.
+            let khoras = if cfg!(windows) { lines[2].contains(".kh:") } else { first.contains('$') };
+            assert!(khoras, "{}: the first frame is Khora's: {}", ran.fibers, reports[n]);
+            let at = lines.iter().position(|l| l.ends_with(&frame_of(trapping)));
             let at = at.unwrap_or_else(|| panic!("{}: {trapping}: {}", ran.fibers, reports[n]));
             assert!(!line || lines[at + 1].contains("main.kh:"), "{}: {}", ran.fibers, reports[n]);
         }
-        let located = reports.iter().filter(|r| r.contains("demo$main$")).count();
+        let located = reports.iter().filter(|r| r.contains("main.kh:")).count();
         assert_eq!(located, 10, "{}: {}", ran.fibers, ran.err);
         assert!(reports[9].ends_with("the next ones say only what\n"), "{}: {}", ran.fibers, reports[9]);
         assert_eq!(reports[11].lines().count(), 1, "{}: {}", ran.fibers, reports[11]);
-        assert!(!ran.err.contains("khora-rt/src"), "{}: no frame of the runtime's: {}", ran.fibers, ran.err);
+        assert!(!ran.err.contains("khora-rt"), "{}: no frame of the runtime's: {}", ran.fibers, ran.err);
     }
 }
 
@@ -331,9 +340,9 @@ pub fn main() -> Int {
         assert_eq!(ran.code, Some(0), "{}: {}", ran.fibers, ran.out);
         let lines = ran.err.lines().count();
         assert!(lines < 200, "{}: {lines} lines", ran.fibers);
-        assert!(ran.err.contains(": demo$main$divide_by_zero\n"), "{}: where: {}", ran.fibers, ran.err);
+        assert!(ran.err.contains(&(frame_of("divide_by_zero") + "\n")), "{}: where: {}", ran.fibers, ran.err);
         assert!(ran.err.contains(" frames left out ...\n"), "{}: {}", ran.fibers, ran.err);
-        assert!(ran.err.contains(": demo$main$main\n"), "{}: and who called: {}", ran.fibers, ran.err);
+        assert!(ran.err.contains(&(frame_of("main") + "\n")), "{}: and who called: {}", ran.fibers, ran.err);
     }
 }
 

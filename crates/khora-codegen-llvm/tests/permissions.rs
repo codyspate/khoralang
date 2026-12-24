@@ -1352,7 +1352,7 @@ const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: I32) -> Int;\n\
                           fn local_port(socket: Int) -> Int with { foreign: Foreign } { khora_net_local_port(I32::of(socket)) }";
 #[cfg(windows)]
 const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: Int) -> Int;\n\
-                          fn local_port(socket: Int) -> Int { khora_net_local_port(socket) }";
+                          fn local_port(socket: Int) -> Int with { foreign: Foreign } { khora_net_local_port(socket) }";
 
 /// Tries `listen_on` on each of `PORTS` and prints what each did: the port
 /// it got, read back from the socket, or the `SocketError` it raised. Then

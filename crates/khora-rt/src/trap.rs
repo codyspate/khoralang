@@ -506,38 +506,59 @@ pub(crate) fn from_khora_down(captured: &str) -> String {
         "khora_todo",
         "khora_connection_limit_fail",
     ];
-    let Some(last) = MINE.iter().filter_map(|m| captured.rfind(m)).max() else {
+    // Whole frames, so a cut never lands inside one, and never the program's
+    // own: a package may be called `khora_todo`.
+    let starts = frame_starts(captured);
+    let handler = starts.iter().enumerate().rposition(|(n, &start)| {
+        let end = starts.get(n + 1).copied().unwrap_or(captured.len());
+        let frame = &captured[start..end];
+        let mut names = frame.lines().filter(|line| !line.trim_start().starts_with("at "));
+        khora_frame(frame).is_none() && names.any(|name| MINE.iter().any(|mine| name.contains(mine)))
+    });
+    let Some(handler) = handler else {
         return captured.to_string();
     };
-    // The frame *after* the trap handler: the next line that **opens** a
-    // frame. A frame's own `at <file>:<line>` line is indented too, so
-    // "newline then spaces" finds the wrong one and cuts a frame in half —
-    // what distinguishes an opener is the number.
-    let start = captured[last..].match_indices('\n').find_map(|(i, _)| {
-        let after = last + i + 1;
-        opens_a_frame(&captured[after..]).then_some(after)
-    });
-    match start {
-        Some(start) => as_debugged(from_first_khora(trim_below_khora(&captured[start..]))),
+    match starts.get(handler + 1) {
+        Some(&start) => as_debugged(from_first_khora(trim_below_khora(&captured[start..]))),
         None => captured.to_string(),
     }
 }
 
-/// `line` as a frame of a Khora function: its number, and the function's
-/// name without the `kh$` its symbol begins with.
+/// `frame`, which begins at a frame and may run on past it, as a frame of a
+/// Khora function: its number, and the function's name without the `kh$` its
+/// symbol begins with.
 ///
-/// **The `$` is what tells.** The compiler puts one between a function's
-/// module and its name (`btrace$main$deep`), and no C or Rust symbol has one.
-/// A release build has no debug information to name a frame from, so its name
-/// is the symbol, `kh$` and all; `kh$tagged_call0`, which has no module, is a
+/// **The source file is what tells, when it is a `.kh` or a `.rs`.** Names do
+/// not tell on Windows, where the debugger's names have no module (`work`),
+/// and Rust's have the `$` that marks Khora's elsewhere
+/// (`std::thread::lifecycle::spawn_unchecked::closure$1`): a trap on a fiber
+/// printed the runtime's frames there and left out the program's.
+///
+/// **Otherwise the `$` tells**: there is no source file, or it is the one
+/// `khora run prog` was given, which may be called anything. The compiler puts
+/// a `$` between a function's module and its name (`btrace$main$deep`). A
+/// release build has no debug information to name a frame from, so its name is
+/// the symbol, `kh$` and all; `kh$tagged_call0`, which has no module, is a
 /// trampoline of the compiler's own. So is `kh$answered_call$0`, which is
-/// below every fiber's first function: a number is not a function's name.
-fn khora_frame(line: &str) -> Option<(&str, &str)> {
-    let (number, name) = line.split_once(": ")?;
-    let name = name.strip_prefix("kh$").unwrap_or(name);
-    let (_, function) = name.split_once('$')?;
-    let numbered = function.trim_end().bytes().all(|b| b.is_ascii_digit());
-    (opens_a_frame(line) && !numbered).then_some((number, name))
+/// below every fiber's first function: a number is not a function's name. What
+/// precedes the `$` is a plain word in Khora's names and a `::` path in Rust's.
+fn khora_frame(frame: &str) -> Option<(&str, &str)> {
+    let mut lines = frame.lines();
+    let line = lines.next()?;
+    let (number, whole) = line.split_once(": ")?;
+    if !opens_a_frame(line) {
+        return None;
+    }
+    let name = whole.strip_prefix("kh$").unwrap_or(whole);
+    let by_name = name.split_once('$').is_some_and(|(module, function)| {
+        module.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !function.trim_end().bytes().all(|b| b.is_ascii_digit())
+    });
+    match lines.next().and_then(|at| at.trim_start().strip_prefix("at ")) {
+        Some(file) if file.contains(".kh:") => Some((number, if by_name { name } else { whole })),
+        Some(file) if file.contains(".rs:") => None,
+        _ => by_name.then_some((number, name)),
+    }
 }
 
 /// Drops the frames above the first of Khora's: the runtime function that
@@ -546,26 +567,26 @@ fn khora_frame(line: &str) -> Option<(&str, &str)> {
 ///
 /// Unchanged when no frame is Khora's, by the rule [`from_khora_down`] gives.
 fn from_first_khora(trimmed: &str) -> &str {
-    let mut at = 0;
-    for line in trimmed.split_inclusive('\n') {
-        if khora_frame(line).is_some() {
-            return &trimmed[at..];
-        }
-        at += line.len();
-    }
-    trimmed
+    let first = frame_starts(trimmed).into_iter().find(|&start| khora_frame(&trimmed[start..]).is_some());
+    &trimmed[first.unwrap_or(0)..]
 }
 
 /// The frames, each function named as a debug build names it: without the
 /// `kh$` of its symbol, which is the linker's business and not the reader's.
 fn as_debugged(frames: &str) -> String {
-    frames
-        .split_inclusive('\n')
-        .map(|line| match khora_frame(line) {
-            Some((number, name)) => format!("{number}: {name}"),
-            None => line.to_string(),
-        })
-        .collect()
+    let mut said = String::with_capacity(frames.len());
+    let mut at = 0;
+    for line in frames.split_inclusive('\n') {
+        match khora_frame(&frames[at..]) {
+            Some((number, name)) => {
+                said.push_str(&format!("{number}: {name}"));
+                said.push_str(&line[line.trim_end_matches(['\r', '\n']).len()..]);
+            }
+            None => said.push_str(line),
+        }
+        at += line.len();
+    }
+    said
 }
 
 /// Drops the host's frames from the *bottom* of a trimmed backtrace.
@@ -579,9 +600,7 @@ fn as_debugged(frames: &str) -> String {
 /// tail is four short frames (`main`, `__libc_start_main`, `_start`) that cost
 /// nothing, which is why nobody had looked.
 ///
-/// Cuts after the last frame that names a Khora module, identified by the `$`
-/// the mangler puts in every symbol it emits (`btrace$main$deep`). A frame that
-/// opens with no `$` and no source line below it is the host's.
+/// Cuts after the last frame that [`khora_frame`] says is Khora's.
 ///
 /// **Returns the input unchanged when no Khora frame is found**, matching the
 /// rule above it: the failure mode is the noisy output this replaced, never a
@@ -590,7 +609,7 @@ fn trim_below_khora(trimmed: &str) -> &str {
     let openers = frame_starts(trimmed);
     let last_khora = openers
         .iter()
-        .rposition(|&start| khora_frame(trimmed[start..].lines().next().unwrap_or("")).is_some());
+        .rposition(|&start| khora_frame(&trimmed[start..]).is_some());
 
     match last_khora {
         Some(index) => match openers.get(index + 1) {
@@ -801,6 +820,97 @@ mod tests {
             from_khora_down(capture),
             "   3: boom$main$average\n   4: kh$tagged_call0\n   5: boom$main$main"
         );
+    }
+
+    /// **On Windows the debugger names a Khora function without its module and
+    /// Rust's closures with a `$`**, so going by names kept the runtime's
+    /// frames and dropped the program's. As captured there, paths shortened.
+    #[test]
+    fn a_windows_backtrace_keeps_the_programs_frames() {
+        let capture = concat!(
+            "   6: khora_rt::trap::khora_overflow\n",
+            "             at D:\\a\\crates\\khora-rt\\src\\trap.rs:300\n",
+            "   7: work\n",
+            "             at D:\\a\\trap_on_a_fiber\\main.kh:12\n",
+            "   8: main\n",
+            "             at D:\\a\\trap_on_a_fiber\\main.kh:16\n",
+            "   9: tagged_call0\n",
+            "  10: khora_rt::fiber::spawn_with_failure::closure$1\n",
+            "             at D:\\a\\crates\\khora-rt\\src\\fiber.rs:900\n",
+            "  11: std::sys::backtrace::__rust_begin_short_backtrace<khora_rt::fiber::closure_env$1,tuple$<> >\n",
+            "             at /rustc/0ef1bc38/library/std\\src\\sys\\backtrace.rs:166\n",
+            "  12: std::thread::lifecycle::spawn_unchecked::closure$1::closure$0\n",
+            "  13: BaseThreadInitThunk\n",
+        );
+        assert_eq!(
+            from_khora_down(capture),
+            concat!(
+                "   7: work\n             at D:\\a\\trap_on_a_fiber\\main.kh:12\n",
+                "   8: main\n             at D:\\a\\trap_on_a_fiber\\main.kh:16"
+            )
+        );
+    }
+
+    /// **A program need not be in a `.kh`**: `khora run prog` takes any file.
+    /// Going by the file alone kept std's frame and dropped the program's.
+    #[test]
+    fn a_program_in_a_file_with_another_name_keeps_its_frames() {
+        let capture = concat!(
+            "   2: khora_overflow\n",
+            "             at /home/somebody/crates/khora-rt/src/trap.rs:269:5\n",
+            "   3: main$deep\n",
+            "             at ./prog:8:56\n",
+            "   4: std$core$#List::fold$Int\n",
+            "             at /opt/khora/std/core.kh:1202:61\n",
+            "   5: main$main\n",
+            "             at ./prog:12:39\n",
+            "   6: enum2$<core::option::Option<i64> >::unwrap\n",
+            "             at /rustc/0ef1bc38/library/core/src/option.rs:1:1\n",
+            "   7: main\n",
+        );
+        assert_eq!(
+            from_khora_down(capture),
+            concat!(
+                "   3: main$deep\n             at ./prog:8:56\n",
+                "   4: std$core$#List::fold$Int\n             at /opt/khora/std/core.kh:1202:61\n",
+                "   5: main$main\n             at ./prog:12:39",
+            )
+        );
+    }
+
+    /// **A program may be called what a trap is called.** Every frame of a
+    /// package named `khora_todo` was taken for the trap handler's, and what
+    /// was printed was the C runtime's three.
+    #[test]
+    fn a_package_named_like_a_trap_keeps_its_frames() {
+        let debug = concat!(
+            "   1: khora_rt::trap::where_from\n",
+            "   2: khora_overflow\n",
+            "             at /home/somebody/crates/khora-rt/src/trap.rs:269:5\n",
+            "   3: khora_todo$main$deep\n",
+            "             at /home/me/khora_todo/src/main.kh:8:56\n",
+            "   4: call_back\n",
+            "             at /home/me/khora_todo/native/src/lib.rs:9:5\n",
+            "   5: khora_todo$main$main\n",
+            "             at /home/me/khora_todo/src/main.kh:12:39\n",
+            "   6: main\n",
+        );
+        assert_eq!(
+            from_khora_down(debug),
+            concat!(
+                "   3: khora_todo$main$deep\n             at /home/me/khora_todo/src/main.kh:8:56\n",
+                "   4: call_back\n             at /home/me/khora_todo/native/src/lib.rs:9:5\n",
+                "   5: khora_todo$main$main\n             at /home/me/khora_todo/src/main.kh:12:39",
+            )
+        );
+        let release = concat!(
+            "   1: khora_rt::trap::where_from\n",
+            "      khora_overflow\n",
+            "   2: kh$khora_todo$main$deep\n",
+            "   3: kh$khora_todo$main$main\n",
+            "   4: main\n",
+        );
+        assert_eq!(from_khora_down(release), "   2: khora_todo$main$deep\n   3: khora_todo$main$main");
     }
 
     /// Both ends of a long backtrace are kept, whole frames each, and a short
