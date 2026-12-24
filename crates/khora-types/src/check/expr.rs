@@ -419,19 +419,29 @@ impl<'a> Checker<'a> {
                             // spelled near it. Otherwise a close name in reach
                             // is what was meant: say so, and do not offer it
                             // as a capability.
-                            let message = match (self.body.bound_later(*pat), self.body.near_name(*pat)) {
-                                (Some(binding), _) => {
+                            // And a label the callee hands this closure is a
+                            // capability by itself, so a name close to one is
+                            // not asked about any further.
+                            let handed =
+                                khora_hir::did_you_mean(label, offered.iter().map(|(l, _)| l.as_str()));
+                            let message = match (self.body.bound_later(*pat), handed, self.body.near_name(*pat)) {
+                                (Some(binding), _, _) => {
                                     khora_hir::bound_later(binding, std::slice::from_ref(label))
                                 }
-                                (None, Some(near)) => format!(
-                                    "cannot find `{label}` in this scope; did you mean `{near}`?"
-                                ),
-                                (None, None) => {
+                                (None, Some(handed), _) => {
+                                    format!("cannot find `{label}` in this scope; did you mean `{handed}`?")
+                                }
+                                (None, None, near) => {
                                     // Index first: `missing_labels` points into
                                     // `errors`, and nothing removes an error
                                     // that was there before this one.
-                                    self.missing_labels.push((label.clone(), self.errors.len()));
-                                    format!("cannot find `{label}` in this scope")
+                                    self.missing_labels.push((label.clone(), *pat, self.errors.len()));
+                                    match near.or(self.body.near_constant(*pat)) {
+                                        Some(near) => format!(
+                                            "cannot find `{label}` in this scope; did you mean `{near}`?"
+                                        ),
+                                        None => format!("cannot find `{label}` in this scope"),
+                                    }
                                 }
                             };
                             self.error(message, self.body.pat_range(*pat));
@@ -668,6 +678,13 @@ impl<'a> Checker<'a> {
                 // found `Decimal`". A right operand that is a variable too, or
                 // an `Int`, leaves the default as it was: `fn x => x + 1` is
                 // an `Int` function.
+                // An operand nothing is known about, because of a name that did
+                // not resolve, decides nothing: taken for an `Int`, it made the
+                // `String` a function returns a second error about the first.
+                if matches!(left, Type::Unknown) && self.has_a_reported_hole(lhs) {
+                    let right = self.infer(rhs);
+                    return self.unifier.zonk(&right);
+                }
                 if matches!(left, Type::Var(_)) {
                     let right = self.infer(rhs);
                     let right = self.unifier.zonk(&right);
@@ -2088,6 +2105,14 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 if let BindingRow::Nothing = raised_binding {
+                    // What the operand raises is unknown rather than nothing,
+                    // and why has been said.
+                    if raised.is_empty() && self.has_a_reported_hole(inner) {
+                        everything = true;
+                        self.bind_pattern(arm.pat, &Type::Unknown);
+                        self.infer(arm.body);
+                        continue;
+                    }
                     let complaint = if raised.is_empty() {
                         "this `catch` arm binds the failure, but the operand raises \
                          nothing for it to bind"
@@ -2293,6 +2318,7 @@ impl<'a> Checker<'a> {
                 scrutinee: at.unwrap_or_else(|| Type::adt(owner)),
                 arms: mine,
                 range,
+                of_catch: true,
                 rest_taken: everything,
             });
         }
@@ -2418,10 +2444,10 @@ impl<'a> Checker<'a> {
             if opaque || names.contains(owner) {
                 continue;
             }
-            if unsolved.is_empty() {
+            if !unsolved.is_empty() {
+                self.named_late.push((owner.clone(), unsolved.clone(), inner, range));
+            } else if !self.has_a_reported_hole(inner) {
                 self.error(format!("nothing in this expression raises `{owner}`"), range);
-            } else {
-                self.named_late.push((owner.clone(), unsolved.clone(), range));
             }
         }
 

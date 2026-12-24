@@ -176,6 +176,7 @@ function the_surroundings(message, line) {
         || message ~ /^this argument: `[a-z_]+: [^`]+` is required here but not provided/ \
         || message ~ /makes a real `[^`]+`, and `example` is not where the program starts/ \
         || message ~ /^`[a-z_]+` is a capability, and nothing here provides it/ \
+        || message ~ /^`example` (calls|uses) `[^`]+`, but its signature does not ask for / \
         || message ~ /^`(break|continue)` outside a loop/ \
         || message ~ /^this `return`: expected / \
         || message ~ /^this expression cannot be assigned to$/ \
@@ -199,14 +200,16 @@ function elided_body(message, line,    i, depth, opened, text) {
     return 0
 }
 
-# Rule 5: what follows from rule 1.
+# Rule 5: what follows from rule 1. A `catch` around a call to a name the block
+# never declared lists the cases that call raises, and the checker, which cannot
+# know them, asks for every case of the type.
 function follows(message) {
     return message ~ /binds the failure, but the operand raises nothing/ \
         || message ~ /^nothing in this expression raises / \
         || message ~ /^the type of this closure was never pinned down/ \
         || message ~ /^this has to be a closure written here or a named function/ \
         || message ~ /^no record type has exactly the fields / \
-        || (raises_nothing && message ~ /^this `match` is not exhaustive/)
+        || ((raises_nothing || outside_name) && message ~ /^this `catch` is not exhaustive/)
 }
 
 # Rule 6: a block that restates `std`'s own declarations, which is how the
@@ -219,8 +222,10 @@ function restates_std(message,    name) {
 }
 
 END {
-    for (i = 1; i <= count; i++)
+    for (i = 1; i <= count; i++) {
         if (said[i] ~ /^nothing in this expression raises /) raises_nothing = 1
+        if (about_outside(said[i])) outside_name = 1
+    }
     for (i = 1; i <= count; i++) {
         message = said[i]
         if (message ~ /^[0-9]+ error\(s\)/) continue

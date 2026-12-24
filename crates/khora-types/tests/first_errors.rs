@@ -297,7 +297,7 @@ pub fn main() -> Int {
 fn a_capability_used_without_a_with_says_where_it_comes_from() {
     let found = said(MISSING_WITH);
     let head = found.first().expect("an error");
-    assert!(head.message.contains("`clock` is a capability"), "{found:#?}");
+    assert!(head.message.contains("calls `clock.monotonic_millis`"), "{found:#?}");
     assert!(head.message.contains("with { clock: Clock }"), "{found:#?}");
     assert!(head.message.contains("clock: Clock"), "{found:#?}");
     assert!(!head.message.contains("did you mean `Clock`"), "{found:#?}");
@@ -351,7 +351,7 @@ fn stamp(xs: List<Int>) -> List<Int> {
 }
 ";
     let head = first(program);
-    assert!(head.message.contains("`clock` is a capability"), "{head:#?}");
+    assert!(head.message.contains("calls `clock.monotonic_millis`"), "{head:#?}");
     assert!(head.message.contains("with { clock: Clock }"), "{head:#?}");
     assert_clean(&program.replace(
         "fn stamp(xs: List<Int>) -> List<Int> {",
@@ -375,7 +375,7 @@ fn untimed(x: Int) -> Int {
 }
 ";
     let head = first(program);
-    assert!(head.message.contains("`timer` is a capability"), "{head:#?}");
+    assert!(head.message.contains("`untimed` calls `timer.monotonic_millis`"), "{head:#?}");
     assert!(head.message.contains("with { timer: Clock }"), "{head:#?}");
     assert_eq!(head.span, "timer");
 }
@@ -393,7 +393,7 @@ pub fn main() -> Int {
 }
 ";
     let head = first(program);
-    assert!(head.message.contains("`clock` is a capability"), "{head:#?}");
+    assert!(head.message.contains("calls `clock.monotonic_millis`"), "{head:#?}");
     assert!(head.message.contains("with { clock: Clock::real() } { .. }"), "{head:#?}");
     assert!(!head.message.contains("after the return type"), "{head:#?}");
     assert!(!head.message.contains("among the parameters"), "{head:#?}");

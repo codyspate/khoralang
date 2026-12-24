@@ -377,41 +377,6 @@ fn is_the_builtin(db: &dyn Db, file: SourceFile, module: &khora_hir::ModulePath,
     })
 }
 
-/// Whether `file`'s `main` is one a build runs: `src/main.kh`, a file in
-/// `src/bin/`, or a file outside any `src` -- a script, run directly. The
-/// same layout rule `misplaced-main` applies, so the warning and this agree
-/// about which `main` is the program.
-///
-/// **A `src` that is only a directory's name is not a package's.** A script
-/// in `~/src/notes/` has a `src` above it and no manifest beside that `src`,
-/// and its `main` is a program like any script's. Asked of the disk, and only
-/// for a file the layout does not already answer yes for.
-pub fn could_be_entry_point(db: &dyn Db, file: SourceFile) -> bool {
-    let parts: Vec<String> = file
-        .path(db)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let Some(src) = parts.iter().rposition(|part| part == "src") else { return true };
-    let by_layout = match &parts[src + 1..] {
-        [only] => only == "main.kh",
-        [folder, _file] => folder == "bin",
-        _ => false,
-    };
-    // By the real path, so that `src/notes/x.kh` run from the home directory
-    // is asked about the same `src` as when it is named in full.
-    let beside_a_manifest = || match file.path(db).canonicalize() {
-        Ok(real) => real
-            .ancestors()
-            .find(|dir| dir.file_name().is_some_and(|name| name == "src"))
-            .and_then(|src| src.parent())
-            .is_some_and(|package| package.join("khora.toml").is_file()),
-        // Not on disk, so nothing says it is a script.
-        Err(_) => true,
-    };
-    by_layout || !beside_a_manifest()
-}
-
 /// What a `main` may not be.
 ///
 /// **These were the backend's, and the backend runs after `khora check` has
@@ -441,7 +406,7 @@ pub(crate) fn entry_point_shape_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
         // `src/cli.kh`, say -- is an ordinary function that `misplaced-main`
         // warns about, and `khora build --lib` builds it; refusing what it
         // returns refused a library that builds.
-        let entry = could_be_entry_point(db, file);
+        let entry = khora_hir::could_be_entry_point(db, file);
 
         // `main` is what the program runs, so a `main` with nothing to run is
         // not a signature written ahead of its body: it is a program that
@@ -508,12 +473,17 @@ pub(crate) fn entry_point_shape_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
                 1 => (named[0].clone(), "it"),
                 n => (format!("{} and {}", named[..n - 1].join(", "), named[n - 1]), "them"),
             };
-            found.push(HirError {
-                message: format!(
+            let message = match entry {
+                true => format!(
                     "`main` requires {wanted}, and nothing calls `main` to supply {them}. An \
                      entry point installs its capabilities rather than asking for them: \
                      wrap the body in a `with {{ .. }}` block"
                 ),
+                // A real one is refused there as well.
+                false => format!("`main` requires {wanted}, and {}", khora_hir::NOT_A_PROGRAMS_MAIN),
+            };
+            found.push(HirError {
+                message,
                 range: clause.syntax().text_range(),
             });
         }

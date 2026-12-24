@@ -303,14 +303,15 @@ pub(crate) struct Checker<'a> {
     /// by [`Checker::close_open_rows`]: what a body needs is a *lower* bound,
     /// and a tail nothing ever widened is empty.
     pub(crate) open_requires: Vec<Type>,
-    /// Each label a lambda named and nothing offered it, with the index of
-    /// its "cannot find" in `errors`.
+    /// Each label a lambda named and nothing offered it, by the binding
+    /// lowering invented for it, with the index of its "cannot find" in
+    /// `errors`.
     ///
     /// The checker has no database, and saying that a name is a capability
     /// needs one, to find the label in the program's `with` clauses. So the
     /// query that owns this checker rewrites these afterwards, the way
     /// lowering rewrites its own: see `khora_hir::missing_capability`.
-    pub(crate) missing_labels: Vec<(String, usize)>,
+    pub(crate) missing_labels: Vec<(String, PatId, usize)>,
     /// The function a closure literal is being passed to, set just before it
     /// is checked as an argument and taken by the closure as it starts.
     ///
@@ -361,9 +362,9 @@ pub(crate) struct Checker<'a> {
     pub(crate) owner_rows: Vec<(Type, Vec<(String, Type)>)>,
     /// Error types a `catch` arm names that nothing in its operand was
     /// known to raise when it was checked, beside tails not solved yet:
-    /// the type, those tails, and the `catch`. See
+    /// the type, those tails, the operand and the `catch`. See
     /// [`Checker::check_late_named_arms`].
-    pub(crate) named_late: Vec<(String, Vec<Type>, TextRange)>,
+    pub(crate) named_late: Vec<(String, Vec<Type>, ExprId, TextRange)>,
     /// The named arms of a `catch` whose operand has tails not solved yet,
     /// with those tails.
     ///
@@ -1312,6 +1313,9 @@ pub(crate) struct Coverage {
     pub(crate) scrutinee: Type,
     pub(crate) arms: Vec<khora_hir::body::MatchArm>,
     pub(crate) range: TextRange,
+    /// Whether these are a `catch`'s arms, so that a missing one is said of
+    /// the word the reader wrote.
+    pub(crate) of_catch: bool,
     /// A `catch` has an arm for whatever these leave, so only the arms among
     /// them that nothing reaches are worth reporting.
     pub(crate) rest_taken: bool,

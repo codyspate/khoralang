@@ -611,14 +611,17 @@ pub struct Body {
     pub by_type: Vec<LocalId>,
     pub root: Option<ExprId>,
     pub errors: Vec<HirError>,
-    /// The lower-case names this body could not resolve and had no close
-    /// local for, each with the index of its "cannot find" in
-    /// [`Body::errors`] and whether the body is an entry point's.
+    /// The lower-case names this body could not resolve, each with the index
+    /// of its "cannot find" in [`Body::errors`] and whether the body is an
+    /// entry point's.
     ///
     /// Kept so that [`bodies`] can tell a missing `with` from a typo once it
     /// knows the program's capability labels, which it reads only when one of
     /// these exists.
-    unresolved: Vec<(String, usize, crate::Site)>,
+    unresolved: Vec<(crate::Mention, usize, crate::Site)>,
+    /// The operations read through each capability a lambda named and could
+    /// not resolve (`evidence`), for the checker to say which effect has them.
+    receivers: std::collections::HashMap<PatId, crate::Receiver>,
     /// The names an `import` may bring in, each with the index of its error in
     /// [`Body::errors`]. Kept for [`Body::unresolved`]'s reason, and read by
     /// [`name_the_imports`].
@@ -630,6 +633,9 @@ pub struct Body {
     /// to search; without this, `fn x => log + x` beside a local `logs` lost
     /// the "did you mean `logs`?" an unresolved name gets anywhere else.
     near_names: std::collections::HashMap<PatId, String>,
+    /// The same for a constant's name. Apart from the locals because a
+    /// capability the program knows by the name written comes before it.
+    near_constants: std::collections::HashMap<PatId, String>,
     /// For a capability a lambda named and could not resolve (`evidence`),
     /// the `with` binding being made when it was named, if that `with` binds
     /// the label later. See [`Body::bound_later`].
@@ -721,6 +727,24 @@ impl Body {
     /// misspelling of; see the `near_names` field.
     pub fn near_name(&self, id: PatId) -> Option<&str> {
         self.near_names.get(&id).map(String::as_str)
+    }
+
+    /// The constant an invented capability binding is probably a misspelling
+    /// of; see the `near_constants` field.
+    pub fn near_constant(&self, id: PatId) -> Option<&str> {
+        self.near_constants.get(&id).map(String::as_str)
+    }
+
+    /// What an invented capability binding was asked to do, `None` when it was
+    /// only named.
+    pub fn receiver(&self, id: PatId) -> Option<&crate::Receiver> {
+        self.receivers.get(&id)
+    }
+
+    /// The names this body could not resolve outside a lambda, for a message
+    /// about one inside to show the whole row.
+    pub fn mentions(&self) -> impl Iterator<Item = &crate::Mention> {
+        self.unresolved.iter().map(|(mention, _, _)| mention)
     }
 
     /// For an invented capability binding, the `with` binding whose value
@@ -864,10 +888,7 @@ pub fn bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
                 let lowered = (|| {
                     let name = f.name()?.ident()?;
                     let body = f.body()?;
-                    let site = match name.as_str() {
-                        "main" => crate::Site::EntryPoint,
-                        _ => crate::Site::Function,
-                    };
+                    let site = crate::site_of(db, file, &name);
                     let lowered = lower_function(map, scope, &contexts, &constants, &rows, &f, &body, site);
                     Some((name, lowered))
                 })();
@@ -923,17 +944,42 @@ pub fn bodies(db: &dyn Db, file: SourceFile) -> Vec<(String, Body)> {
     // A lower-case name nothing resolved may be a capability this function
     // never asked for. Decided here, once the whole file is lowered, because
     // it reads other files, and only for the names that need it.
-    for (_, body) in &mut out {
+    for (name, body) in &mut out {
         // First, so that a capability's message is the one that stands.
         name_the_imports(db, file, body);
-        for (label, at, site) in std::mem::take(&mut body.unresolved) {
-            let said = crate::capabilities::missing_capability(db, file, &label, site);
-            if let Some(message) = said {
-                body.errors[at].message = message;
-            }
-        }
+        name_the_effects(db, file, name, body);
     }
     out
+}
+
+/// Says what a body should have asked for, in the errors about names that were
+/// not found and that are a capability's.
+fn name_the_effects(db: &dyn Db, file: SourceFile, name: &str, body: &mut Body) {
+    if body.unresolved.is_empty() {
+        return;
+    }
+    let mentions: Vec<crate::Mention> = body.mentions().cloned().collect();
+    let mut told_already: Vec<usize> = Vec::new();
+    for (said, (mention, at, site)) in crate::unasked(db, file, name, &mentions).into_iter().zip(&body.unresolved) {
+        let message = match said {
+            crate::Said::Message(message) => Some(message),
+            crate::Said::Already => {
+                told_already.push(*at);
+                None
+            }
+            crate::Said::Nothing if mention.near_local => None,
+            crate::Said::Nothing => crate::missing_capability(db, file, &mention.label, *site),
+        };
+        if let Some(message) = message {
+            body.errors[*at].message = message;
+        }
+    }
+    // Nothing reads the indices again: `importable` is spent.
+    let mut index = 0;
+    body.errors.retain(|_| {
+        index += 1;
+        !told_already.contains(&(index - 1))
+    });
 }
 
 /// Says which module to import a name from, in the errors about names that
@@ -1211,8 +1257,7 @@ fn methods(
         .collect()
 }
 
-/// Lowers one function body. `site` is [`crate::Site::EntryPoint`] for a
-/// top-level `main`, the only function nothing in the program calls.
+/// Lowers one function body. `site` is [`crate::site_of`] it.
 #[allow(clippy::too_many_arguments)]
 fn lower_function(
     map: &crate::ItemMap,
@@ -1599,10 +1644,14 @@ impl<'a> Ctx<'a> {
         let constants = self.constants.iter().map(|(name, _)| name.as_str());
         let imported = self.scope.names.iter().map(|(name, _)| name.as_str());
         let variants = self.scope.variants.iter().map(|(_, v)| v.name.as_str());
+        // **A local over anything as close**: it is nearer, and a tie is no
+        // suggestion at all. `usres` is as far from the local `users` as from
+        // the type `Users`, which is what a local is usually named after.
         crate::did_you_mean(
             wanted,
-            locals.chain(items).chain(constants).chain(imported).chain(variants),
+            locals.clone().chain(items).chain(constants).chain(imported).chain(variants),
         )
+        .or_else(|| crate::did_you_mean(wanted, locals))
     }
 
     /// Whether `name` is a local or parameter in scope here: a value, so a

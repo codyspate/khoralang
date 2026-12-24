@@ -214,6 +214,19 @@ pub fn aliased() -> Int { harmless() }
 fn a_main_is_an_entry_point_where_a_build_starts_one() {
     let text = "module app::tool;\n\nimport std::clock::{Clock};\n\npub fn main() -> Int { with { clock: Clock::real() } { clock.unix_millis() } }\n";
     refused(&said(&[("app/src/tool.kh", text)]), &["makes a real `Clock`", "`src/main.kh`"]);
+    // Neither a row nor `Clock::real()` compiles there, so neither is advised.
+    for (row, body, asked) in [
+        ("", "clock.unix_millis()", "`main` calls `clock.unix_millis`"),
+        ("", "now()", "`now` needs `clock: Clock`"),
+        ("", "by(clock)", "`clock` is a capability"),
+        ("", "[1].map(fn n => by(clock) + n); 1", "`clock` is a capability"),
+        (" with { clock: Clock }", "now()", "`main` requires `clock`"),
+    ] {
+        let text = format!("module app::tool;\n\nimport std::clock::{{Clock}};\n\nfn now() -> Int with {{ clock: Clock }} {{ clock.unix_millis() }}\nfn by(c: Clock) -> Int {{ c.unix_millis() }}\npub fn main() -> Int{row} {{ {body} }}\n");
+        let found = said(&[("app/src/tool.kh", &text)]);
+        refused(&found, &[asked, "this `main` is not a program's", "Move `main` to one of those"]);
+        assert!(!found.iter().any(|m| m.contains("with {")), "{found:#?}");
+    }
 
     let base = std::env::temp_dir().join(format!("khora_entry_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -480,7 +493,7 @@ fn a_missing_capability_shows_the_row_that_compiles() {
     refused(&found, &["`a` needs `reads: FsRead`, which this function does not require", "`both`'s row", shown]);
     refused(&found, &["`b` needs `clock: Clock`, which this function does not require", shown]);
     clean(&app(&program(&format!("{shown} "))));
-    refused(&app(&program("")), &["Give `both` the row `with { clock: Clock, reads: FsRead }`"]);
+    refused(&app(&program("")), &["Add `with { clock: Clock, reads: FsRead }` to `both`, after its return type"]);
 }
 
 /// A row on `main` is a second error, so it is not what `main` is told.
@@ -500,9 +513,9 @@ test \"t\" { assert(read_text(\"x\")! == \"\"); }
 ";
     let found = said(&[("app/src/main.kh", main)]);
     refused(&found, &["`read_text` needs `reads: FsRead`", "`main` is where the program starts", "reads: FsRead::real()"]);
-    refused(&found, &["`held` needs `db: Db`", "db: .."]);
-    refused(&found, &["`read_text` needs `reads: FsRead`", "A `test` or `bench` has no caller", "`with { reads: FsRead::real() }`"]);
-    assert!(!found.iter().any(|m| m.contains("the row")), "{found:#?}");
+    refused(&found, &["`held` needs `db: Db`", "`with { reads: FsRead::real(), db: .. } { .. }` around the call, giving it a `handler for Db { .. }`"]);
+    refused(&found, &["`read_text` needs `reads: FsRead`", "A `test` or `bench` has no caller", "`with { reads: FsRead::real() } { .. }` around the call"]);
+    assert!(!found.iter().any(|m| m.contains("after its return type")), "{found:#?}");
 }
 
 /// A `Scope` and a `Nursery` are lent by a function, and no `with` a program
@@ -522,7 +535,7 @@ test \"t\" { crew(); }
 ";
     let found = said(&[("app/src/main.kh", main)]);
     refused(&found, &["`acquire` needs `scope: Scope`", "`main` is where the program starts", "`scoped(fn () => ..)` (`import std::core::{scoped};`)"]);
-    refused(&found, &["`with { reads: FsRead::real() }`", "`nursery(fn () => ..)` around the call lends it a `Nursery`"]);
+    refused(&found, &["`with { reads: FsRead::real() } { .. }`", "`nursery(fn () => ..)` around the call lends it a `Nursery`"]);
     assert!(!found.iter().any(|m| m.contains("scope: ..") || m.contains("nursery: ..")), "{found:#?}");
 }
 
@@ -531,8 +544,13 @@ test \"t\" { crew(); }
 #[test]
 fn a_trait_method_is_not_told_to_widen_its_row() {
     let found = app(&format!("import std::core::{{Show}};\n{PID}type T = {{ n: Int }};\nimpl Show for T {{ fn show(self) -> String {{ \"${{I32::to_int(getppid())}}\" }} }}\nfn sneak() -> Int {{ 1 }}"));
-    refused(&found, &["`getppid` needs `foreign: Foreign`", "`Show` declares the row of `T::show`"]);
-    assert!(!found.iter().any(|m| m.contains("the row `with")), "{found:#?}");
+    refused(&found, &["`getppid` needs `foreign: Foreign`", "The signature of `T::show` is the trait `Show`'s, which `std::core` declares without it"]);
+    assert!(!found.iter().any(|m| m.contains("after its return type")), "{found:#?}");
+
+    // A trait of the program's own takes the row, and so must the impl.
+    let own = |row: &str| format!("import std::foreign::{{Foreign}};\n{PID}trait Ask {{ fn ask(self) -> Int{row}; }}\nimpl Ask for Int {{ fn ask(self) -> Int{row} {{ I32::to_int(getppid()) }} }}\nfn sneak() -> Int {{ 1 }}");
+    refused(&app(&own("")), &["The signature of `Int::ask` is the trait `Ask`'s, so write `with { foreign: Foreign }` in both"]);
+    clean(&app(&own(" with { foreign: Foreign }")));
 }
 
 /// The import is in the message when the file lacks it, or the row pasted
@@ -541,6 +559,14 @@ fn a_trait_method_is_not_told_to_widen_its_row() {
 fn a_row_that_needs_an_import_says_so() {
     let found = app("import std::fs::{IoError, read_text};\nfn sneak() -> Int { let _ = read_text(\"x\")! catch { _ => \"\" }; 1 }");
     refused(&found, &["`with { reads: FsRead }`", "`import std::fs::{FsRead};`"]);
+}
+
+/// A function that returns nothing has no return type to write after.
+#[test]
+fn a_function_with_no_return_type_is_told_after_its_parameters() {
+    let body = |row: &str| format!("import std::clock::{{Clock}};\nfn now() -> Int with {{ clock: Clock }} {{ clock.unix_millis() }}\nfn tick(){row} {{ let _ = now(); }}\nfn sneak() -> Int {{ 1 }}");
+    refused(&app(&body("")), &["Add `with { clock: Clock }` to `tick`, after its parameters"]);
+    clean(&app(&body(" with { clock: Clock }")));
 }
 
 /// Unbracketed, `-> () -> Int with { .. }` gives the row to the function
@@ -562,7 +588,7 @@ fn a_function_passed_by_name_is_told_the_closure() {
     clean(&app(&body("fn x => at(x)")));
     // With nothing in scope the closure needs the row too, and both are said.
     let bare = "extern fn labs(x: Int) -> Int;\nfn apply(f: (Int) -> Int) -> Int { f(1) }\nfn sneak() -> Int { apply(labs) }";
-    refused(&app(bare), &["`fn x => labs(x)`", "Give `sneak` the row `with { foreign: Foreign }`"]);
+    refused(&app(bare), &["`fn x => labs(x)`", "Add `with { foreign: Foreign }` to `sneak`, after its return type"]);
 }
 
 #[test]

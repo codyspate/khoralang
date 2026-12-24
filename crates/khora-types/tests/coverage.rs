@@ -116,7 +116,7 @@ fn a_catch_is_checked_at_the_errors_own_arguments() {
     assert!(found.is_empty(), "{found:?}");
     assert_eq!(
         errors(&format!("{raises}fn f() -> Int {{ r()! catch {{ {arms} }} }}\n")),
-        not_covered("`Gx::X(Maybe::Some(false))`")
+        ["this `catch` is not exhaustive: pattern `Gx::X(Maybe::Some(false))` not covered"]
     );
 }
 

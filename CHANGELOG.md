@@ -221,11 +221,45 @@ write.
 
 ### Diagnostics
 
-- **A missing capability names the function and shows its whole row**, with the
-  import if the file lacks it: ``Give `load` the row `with { reads: FsRead }` ``.
-  In `main`, a test and an export it says to make the real one, since nothing
-  could pass a row to those. A missing `raises` names the function too, and
-  offers `catch`.
+- **A missing `with` line is explained as one.** A function that calls
+  `users.find_name(id)` and does not ask for `users` was told ``cannot find
+  `users` in this scope; did you mean `Users`?`` and then, of a `catch` that
+  was right, ``nothing in this expression raises `UserError` ``. It is one
+  message, which names the function, the effect and the line to add:
+
+      `display_name` calls `users.find_name`, but its signature does not ask
+      for the effect `Users`. Add `with { users: Users }` after its return type
+
+  A function that has a row is shown the row it should have, whole. `main`, a
+  `test` and a `bench` are shown the `with` block that installs a handler.
+  When two effects have the operation, both are named. The editor offers the
+  row as a quick fix. `khora check --fix` does not: it changes only files that
+  compile.
+
+- **Calling a function that needs a capability yours lacks shows the row to
+  write**, with the import if the file lacks it: ``Add `with { reads: FsRead }`
+  to `load`, after its return type``. In `main`, a test and an export it shows
+  the `with` block that makes the real one, or that installs a handler the file
+  already has, since nothing could pass a row to those.
+
+- **A failure nobody handles names the function and both ways out**: ``Declare
+  `raises UserError` on `display_name`, or handle it here with `catch { .. }` ``.
+  In a method of a trait impl it names the trait as well, and the editor no
+  longer offers to add `raises` to the impl alone.
+
+- **What follows from a name that does not resolve is not an error of its own.**
+  Nothing is said about the `catch` around it, or about `+` on what it would
+  have returned. An effect whose operations a function calls without asking for
+  it is reported at the first call only.
+
+- **A `catch` that leaves a case out is called a `catch`**, where the error
+  said "this `match` is not exhaustive".
+
+- **"Did you mean" suggests a misspelled constant.** A constant of the same
+  file was counted twice, as a tie with itself, and never suggested.
+
+- **Two letters swapped are one mistake to "did you mean"**: `usres` beside
+  `users` got no suggestion.
 
 ## 0.5.0-rc.4 — 2026-12-23
 

@@ -22,10 +22,15 @@
 pub mod body;
 mod capabilities;
 mod importing;
+mod unasked;
 pub mod derive;
 
-pub use capabilities::{bound_later, has_real, missing_capability, Site};
+pub use capabilities::{bound_later, missing_capability, site_of, Site};
 pub use importing::{import_from, Position};
+pub use unasked::{
+    clause_place, could_be_entry_point, handler_for, lent, trait_of, unasked, Mention, OfTrait, Receiver, Said,
+    NOT_A_PROGRAMS_MAIN,
+};
 
 use khora_db::{Db, SourceFile};
 use khora_syntax::ast::{self, AstNode};
@@ -1412,7 +1417,9 @@ pub fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -
         }
         match best {
             Some((seen, _)) if distance > seen => {}
-            Some((seen, _)) if distance == seen => tied = true,
+            // The same name listed twice is one suggestion: a file's constants are
+            // among its items too, and a local can be bound twice.
+            Some((seen, same)) if distance == seen => tied |= same != candidate,
             _ => {
                 best = Some((distance, candidate));
                 tied = false;
@@ -1425,21 +1432,31 @@ pub fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -
     }
 }
 
-/// Levenshtein distance, two rows at a time.
+/// Levenshtein distance, with two neighboring letters swapped counting as one
+/// edit rather than two.
+///
+/// **Because swapping two letters is one slip of the fingers**, and at two
+/// edits a five-letter name was past the limit: `usres` beside a local `users`
+/// got no suggestion at all.
 ///
 /// Public so the type checker's near-case suggestion measures a typo the
 /// way [`did_you_mean`] does; two copies would drift, and a case name and a
 /// function name that are equally close would then disagree about it.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut before_that = vec![0usize; b.len() + 1];
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     let mut current = vec![0usize; b.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         current[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != *cb);
+            let cost = usize::from(ca != cb);
             current[j + 1] = (previous[j] + cost).min(previous[j + 1] + 1).min(current[j] + 1);
+            if i > 0 && j > 0 && *ca == b[j - 1] && a[i - 1] == *cb {
+                current[j + 1] = current[j + 1].min(before_that[j - 1] + 1);
+            }
         }
+        std::mem::swap(&mut before_that, &mut previous);
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
@@ -1475,6 +1492,16 @@ mod did_you_mean_tests {
         did_you_mean(name, candidates.iter().copied())
     }
 
+    /// Five letters allow one edit, and a swap is one.
+    #[test]
+    fn two_letters_swapped_are_one_mistake() {
+        assert_eq!(suggest("usres", &["users"]), Some("users".to_string()));
+        assert_eq!(suggest("usres", &["user", "urges"]), None);
+        assert_eq!(super::edit_distance("ab", "ba"), 1);
+        assert_eq!(super::edit_distance("kitten", "sitting"), 3);
+        assert_eq!(super::edit_distance("", "abc"), 3);
+    }
+
     #[test]
     fn a_transposition_is_found() {
         assert_eq!(suggest("prnt", &["print", "parse"]), Some("print".to_string()));
@@ -1494,6 +1521,14 @@ mod did_you_mean_tests {
     #[test]
     fn a_tie_suggests_nothing() {
         assert_eq!(suggest("cat", &["car", "bat"]), None);
+    }
+
+    /// One name listed twice is not a tie: a file's constants are among its
+    /// items as well, and a local can be bound twice.
+    #[test]
+    fn a_name_listed_twice_does_not_tie_with_itself() {
+        assert_eq!(suggest("no_user", &["no_users", "no_users"]), Some("no_users".to_string()));
+        assert_eq!(suggest("cat", &["car", "car", "bat"]), None);
     }
 
     /// A short name has no near neighbors worth naming: at two characters

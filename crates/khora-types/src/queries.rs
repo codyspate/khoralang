@@ -575,20 +575,52 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
         // A label a lambda named and nothing offers, which lowering deferred
         // to the checker (`invented_capability`). Said the way lowering says
         // it outside a lambda, when the program knows it as a capability.
-        for (label, at) in std::mem::take(&mut checker.missing_labels) {
-            let site = match (name.as_str(), name.starts_with(khora_hir::TEST_PREFIX)) {
-                ("main", _) | (_, true) => khora_hir::Site::EntryPoint,
-                _ => khora_hir::Site::Function,
-            };
+        let missing = std::mem::take(&mut checker.missing_labels);
+        // With the names lowering reported on first, so that a row shown here
+        // has theirs too and a name it has explained is not explained again.
+        let mut mentions: Vec<khora_hir::Mention> = body.mentions().cloned().collect();
+        let of_lowering = mentions.len();
+        mentions.extend(missing.iter().map(|(label, pat, _)| khora_hir::Mention {
+            label: label.clone(),
+            receiver: body.receiver(*pat).cloned(),
+            near_local: body.near_name(*pat).is_some(),
+            near_constant: body.near_constant(*pat).is_some(),
+        }));
+        let said = match missing.is_empty() {
+            true => Vec::new(),
+            false => khora_hir::unasked(db, file, name, &mentions),
+        };
+        let mut told_already: Vec<usize> = Vec::new();
+        for ((label, pat, at), said) in missing.into_iter().zip(said.into_iter().skip(of_lowering)) {
+            match said {
+                khora_hir::Said::Message(message) => {
+                    reported[at].message = message;
+                    continue;
+                }
+                khora_hir::Said::Already => {
+                    told_already.push(at);
+                    continue;
+                }
+                khora_hir::Said::Nothing if body.near_name(pat).is_some() => continue,
+                khora_hir::Said::Nothing => {}
+            }
+            let site = khora_hir::site_of(db, file, name);
             if let Some(better) = khora_hir::missing_capability(db, file, &label, site) {
                 reported[at].message = better;
             } else if let Some(from) =
                 khora_hir::import_from(db, file, &label, khora_hir::Position::Value)
             {
                 // A function's name, not a capability's: `fn () => print(x)`.
-                reported[at].message.push_str(&format!("; import it from {from}"));
+                // Over the message rather than after it, which may end in a
+                // constant spelled nearly the same.
+                reported[at].message = format!("cannot find `{label}` in this scope; import it from {from}");
             }
         }
+        let mut index = 0;
+        reported.retain(|_| {
+            index += 1;
+            !told_already.contains(&(index - 1))
+        });
         if checking == Checking::Exported {
             // Lowering's errors first: they are reported at the declaration
             // already, and leave the checker nothing sound to say.

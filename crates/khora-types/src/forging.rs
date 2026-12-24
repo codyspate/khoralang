@@ -407,7 +407,7 @@ pub(crate) fn entry_of(db: &dyn Db, file: SourceFile, name: &str) -> Option<Entr
         return Some(Entry::Test);
     }
     if crate::mono::is_main(db, file, name) && !khora_db::is_plugin_target() {
-        return crate::reporting::could_be_entry_point(db, file).then_some(Entry::Main);
+        return khora_hir::could_be_entry_point(db, file).then_some(Entry::Main);
     }
     plugin_exports(db, file).iter().any(|export| export == name).then_some(Entry::Export)
 }
@@ -561,10 +561,8 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
                 )
             } else if name == "main" {
                 format!(
-                    "`{owner}::{function}` makes a real `{effect}`, and this `main` is not a \
-                     program's: a package's programs are `src/main.kh` and each file in \
-                     `src/bin`. Move `main` to one of those, or take the capability from the \
-                     caller"
+                    "`{owner}::{function}` makes a real `{effect}`, and {}",
+                    khora_hir::NOT_A_PROGRAMS_MAIN
                 )
             } else {
                 format!(

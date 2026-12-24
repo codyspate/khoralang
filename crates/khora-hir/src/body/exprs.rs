@@ -91,11 +91,16 @@ impl<'a> Ctx<'a> {
             },
             ast::Expr::Unit(_) => self.add_expr(Expr::Unit, range),
             ast::Expr::Field(e) => {
+                let name = e.field().and_then(|f| f.ident()).unwrap_or_default();
                 let base = match e.base() {
-                    Some(b) => self.lower_receiver(&b, range),
+                    Some(b) => {
+                        let called = e.syntax().parent().is_some_and(|p| {
+                            matches!(p.kind(), khora_syntax::SyntaxKind::CALL_EXPR | khora_syntax::SyntaxKind::PIPE_EXPR)
+                        });
+                        self.lower_receiver(&b, &name, called)
+                    }
                     None => self.add_expr(Expr::Missing, range),
                 };
-                let name = e.field().and_then(|f| f.ident()).unwrap_or_default();
                 self.add_expr(Expr::Field { base, name }, range)
             }
             ast::Expr::Call(e) => {
@@ -383,10 +388,20 @@ impl<'a> Ctx<'a> {
     ///
     /// A receiver whose name is a top-level function is never meaningful
     /// otherwise. Khora's functions have no methods.
-    fn lower_receiver(&mut self, e: &ast::Expr, range: TextRange) -> ExprId {
+    ///
+    /// `operation` is the `f`, and `called` whether it is called: what a name
+    /// that resolves to nothing was asked to do says which effect it was
+    /// meant to be. See [`crate::unasked`].
+    fn lower_receiver(&mut self, e: &ast::Expr, operation: &str, called: bool) -> ExprId {
         let ast::Expr::Path(path) = e else { return self.lower_expr(e) };
+        let range = e.syntax().text_range();
+        let before = self.body.unresolved.len();
         if self.lambdas.is_empty() {
-            return self.lower_expr(e);
+            let lowered = self.lower_expr(e);
+            if let Some((mention, _, _)) = self.body.unresolved.get_mut(before) {
+                mention.receiver = Some(crate::Receiver { operations: vec![operation.to_string()], called });
+            }
+            return lowered;
         }
         let segments: Vec<String> = path
             .syntax()
@@ -413,7 +428,20 @@ impl<'a> Ctx<'a> {
             return self.lower_expr(e);
         }
 
-        self.invented_capability(only, range)
+        let named = self.invented_capability(only, range);
+        // Not in a constant's initializer, which has no signature to add a
+        // `with` to: the function that mentions it is not what lacks one.
+        let open = self.lambda_evidence.last().filter(|_| self.expanding.is_empty());
+        if let Some((_, pat)) = open.and_then(|open| open.iter().find(|(l, _)| l == only)) {
+            let asked = self.body.receivers.entry(*pat).or_insert(crate::Receiver { operations: Vec::new(), called });
+            asked.operations.push(operation.to_string());
+        }
+        named
+    }
+
+    /// Whether `name` is a constant, of this file or imported.
+    fn is_constant(&self, name: &str) -> bool {
+        self.constants.iter().any(|(constant, _)| constant == name) || self.is_imported_const(name)
     }
 
     /// Whether `name` is a constant this file imported.
@@ -459,12 +487,18 @@ impl<'a> Ctx<'a> {
             return self.add_expr(Expr::Local(local), range);
         }
         // Asked before the binding exists, so the name does not suggest
-        // itself. Only a local counts, as at the top level.
-        let near = self.nearest_name(label).filter(|n| self.is_local(n));
+        // itself. Only a local counts against a capability, as at the top
+        // level; a constant is kept apart, for a name that is not one.
+        let nearest = self.nearest_name(label);
+        let constant = nearest.clone().filter(|n| !self.is_local(n) && self.is_constant(n));
+        let near = nearest.filter(|n| self.is_local(n));
         let local = self.declare(label.to_string(), false, range);
         let pat = self.add_pat(Pat::Bind(local), range);
         if let Some(near) = near {
             self.body.near_names.insert(pat, near);
+        }
+        if let Some(constant) = constant {
+            self.body.near_constants.insert(pat, constant);
         }
         if let Some(binding) = self.bound_before(label) {
             self.body.bound_later.insert(pat, binding);
@@ -661,9 +695,14 @@ impl<'a> Ctx<'a> {
             let in_constant = !self.expanding.is_empty();
             let meant = Meant::Name { near_local: near.clone().filter(|_| typo) };
             self.body.importable.push((only.clone(), self.body.errors.len(), meant));
-            if only.starts_with(|c: char| c.is_lowercase()) && !typo && !in_constant {
+            // A local that is itself a capability is what a name close to it
+            // meant, whatever effects there are.
+            let of_a_capability = typo && self.in_scope.iter().any(|(label, _)| Some(label) == near.as_ref());
+            if only.starts_with(|c: char| c.is_lowercase()) && !of_a_capability && !in_constant {
                 let site = self.site;
-                self.body.unresolved.push((only.clone(), self.body.errors.len(), site));
+                let near_constant = near.as_deref().is_some_and(|n| self.is_constant(n));
+                let mention = crate::Mention { label: only.clone(), receiver: None, near_local: typo, near_constant };
+                self.body.unresolved.push((mention, self.body.errors.len(), site));
             }
             self.error(message, range);
             return self.add_expr(Expr::Unresolved(only.clone()), range);

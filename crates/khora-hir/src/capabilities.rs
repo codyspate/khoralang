@@ -25,11 +25,11 @@ use khora_syntax::SyntaxKind;
 use crate::{file_scope, item_map, ItemKind, ModulePath};
 
 /// A label some `with` clause or `row` gives a capability.
-struct Known {
+pub(crate) struct Known {
     /// The effect, as the declaring file names it.
-    effect: String,
+    pub(crate) effect: String,
     /// The module that declares the effect, for an import line.
-    home: Option<ModulePath>,
+    pub(crate) home: Option<ModulePath>,
 }
 
 /// Where the name went unresolved, which decides which spelling compiles.
@@ -37,9 +37,31 @@ struct Known {
 pub enum Site {
     /// An ordinary function: a `with` clause or a parameter brings it in.
     Function,
-    /// `main`, a `test` or a `bench`: nothing calls one to supply a
-    /// capability, so the only spelling that compiles is installing it.
+    /// `main`, a `test`, a `bench` or an export: nothing in the program calls
+    /// one to supply a capability, so the only spelling that compiles is
+    /// installing it.
     EntryPoint,
+    /// A `main` that no build starts, where neither compiles.
+    StrayMain,
+}
+
+/// The [`Site`] of the body `key` of `file`.
+pub fn site_of(db: &dyn Db, file: SourceFile, key: &str) -> Site {
+    let export = || {
+        khora_db::parse(db, file).source_file().decls().any(|decl| match decl {
+            ast::Decl::Fn(f) => {
+                f.is_extern() && f.body().is_some() && f.name().and_then(|n| n.ident()).as_deref() == Some(key)
+            }
+            _ => false,
+        })
+    };
+    if key == "main" && !crate::could_be_entry_point(db, file) {
+        Site::StrayMain
+    } else if key == "main" || crate::is_test(key) || export() {
+        Site::EntryPoint
+    } else {
+        Site::Function
+    }
 }
 
 /// What to say about `label`, a lower-case name `file` could not resolve,
@@ -77,6 +99,13 @@ pub fn missing_capability(
         // have**: nothing calls `main` to supply either, and following that
         // advice met a second refusal. An entry point installs the handler.
         Site::EntryPoint => {
+            // Lent by a function, and nothing a `with` can make.
+            if let Some(lent) = crate::lent(db, file, &known.home, &effect) {
+                return Some(format!(
+                    "`{label}` is a capability, and nothing here provides it. Nothing calls an entry point to \
+                     supply one{lent}"
+                ));
+            }
             let handler = if has_real(db, file, &known.home, &effect) {
                 format!("{effect}::real()")
             } else {
@@ -92,6 +121,9 @@ pub fn missing_capability(
                  installs its capabilities rather than asking for them: {import}wrap the body \
                  in {wrap}"
             )
+        }
+        Site::StrayMain => {
+            format!("`{label}` is a capability, and nothing here provides it, and {}", crate::NOT_A_PROGRAMS_MAIN)
         }
     })
 }
@@ -128,7 +160,7 @@ pub fn bound_later(binding: &str, labels: &[String]) -> String {
 
 /// Whether the effect has a `real()` handler: `pub fn real() -> Effect` in
 /// an `impl Effect` of the module that declares it.
-pub fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect: &str) -> bool {
+pub(crate) fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect: &str) -> bool {
     let source = match home {
         Some(home) => {
             let Some(root) = khora_db::source_root(db) else { return false };
@@ -158,7 +190,7 @@ pub fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect
 /// The first `with` or `row` field named `label` that holds an effect,
 /// looking in `file` first and then in every other file by path, so the same
 /// program always gets the same answer.
-fn known_label(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
+pub(crate) fn known_label(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
     if let Some(found) = labels_in(db, file, label) {
         return Some(found);
     }
@@ -170,7 +202,7 @@ fn known_label(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
 
 /// A field named `label` in one of `file`'s `with` clauses or `row`
 /// declarations, whose type is an effect.
-fn labels_in(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
+pub(crate) fn labels_in(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
     let parsed = khora_db::parse(db, file);
     let root = parsed.source_file();
     root.syntax()
@@ -192,7 +224,7 @@ fn labels_in(db: &dyn Db, file: SourceFile, label: &str) -> Option<Known> {
 /// Where `file` gets the effect it calls `name`, if `name` is an effect
 /// there: `Some(home)` for a declaration or an import, with `home` absent only
 /// for a file that declares no module.
-fn effect_home(db: &dyn Db, file: SourceFile, name: &str) -> Option<Option<ModulePath>> {
+pub(crate) fn effect_home(db: &dyn Db, file: SourceFile, name: &str) -> Option<Option<ModulePath>> {
     let items = item_map(db, file);
     if let Some(item) = items.item(name) {
         return (item.kind == ItemKind::Effect).then(|| items.module.clone());

@@ -117,6 +117,7 @@ pub fn for_diagnostic(
         None => {
             let mut out = for_parse_error(message, range);
             out.extend(enclosing.and_then(|sig| for_missing_clause(message, sig)));
+            out.extend(enclosing.and_then(|sig| for_unasked_effect(message, sig)));
             out.extend(for_missing_try(message, range, at));
             out.extend(for_misspelling(message, range));
             out.extend(for_missing_field(message, range, source));
@@ -184,24 +185,25 @@ fn for_bare_case(message: &str, range: TextRange) -> Option<Fix> {
 /// Matched on the clause that says so, with the entry read out of the
 /// backticks in front of it. Both halves are written by `Clause::verb` and
 /// `Clause::describe` in `khora-types`, and `rows.rs` there pins both sentences
-/// whole — so a rewording breaks a test that quotes it, rather than quietly
-/// dropping the action.
+/// — so a rewording breaks a test that quotes it, rather than quietly
+/// dropping the action. What follows them is advice, and is read only for
+/// whether the clause is an answer at all.
 ///
 /// **Not offered where the clause would be a second error.** Nothing calls
-/// `main` or a test to supply a `with` row, C cannot receive a failure, and
-/// a trait's method has the row its trait declares;
-/// the message says what to write instead, and that is a block around code
-/// this does not have in hand.
+/// `main` or a test to supply a `with` row, C cannot receive a failure, and a
+/// trait's method has the signature its trait declares, which is what its
+/// callers see. The message says what to write instead, and that is a block
+/// around code this does not have in hand, or an edit in two places.
 fn for_missing_clause(message: &str, sig: &Signature) -> Option<Fix> {
-    let (head, rest, requires) = match message.split_once(", which this function does not require") {
-        Some((head, rest)) => (head, rest, true),
+    let (head, advice, requires) = match message.split_once(", which this function does not require") {
+        Some((head, advice)) => (head, advice, true),
         None => {
-            let (head, rest) = message.split_once(", which this function does not raise")?;
-            (head, rest, false)
+            let (head, advice) = message.split_once(", which this function does not raise")?;
+            (head, advice, false)
         }
     };
-    let elsewhere = ["where the program starts", "has no caller", "called from", "declares the row of"];
-    if elsewhere.iter().any(|phrase| rest.contains(phrase)) {
+    let elsewhere = ["where the program starts", "has no caller", "called from", " the trait `", "not a program's"];
+    if elsewhere.iter().any(|phrase| advice.contains(phrase)) {
         return None;
     }
     let entry = head.rsplit_once("needs `")?.1.strip_suffix('`')?;
@@ -213,6 +215,37 @@ fn for_missing_clause(message: &str, sig: &Signature) -> Option<Fix> {
     } else {
         add_to_raises(entry, sig)
     }
+}
+
+/// `` `f` calls `users.find`, but its signature does not ask for the effect
+/// `Users`. Add `with { users: Users }` after its return type ``, made an edit.
+///
+/// The message has the whole clause, any other effect the function lacks
+/// included, so it is written as it stands: over the row there is, or where
+/// one goes. What that costs: a row written over several lines comes back on
+/// one, until the file is formatted.
+///
+/// **Only where the clause is the whole answer.** `main` and a `test` install
+/// a handler, which is the reader's to choose; a trait's method needs the
+/// clause in the trait as well; a function that returns a function needs
+/// brackets put around its return type; and an effect with type arguments
+/// needs those. The message says each of these another way, or is caught here.
+fn for_unasked_effect(message: &str, sig: &Signature) -> Option<Fix> {
+    let (_, advice) = message.split_once("the effect `")?;
+    let (_, advice) = advice.split_once(". Add `with ").or_else(|| advice.split_once(". Make its row `with "))?;
+    let (row, place) = advice.split_once('`')?;
+    if row.contains("<..>") || place.contains("in brackets") {
+        return None;
+    }
+    // A row with a comment in it is the reader's to edit: this writes over it.
+    if sig.with_row.as_ref().is_some_and(|there| there.text.contains("//") || there.text.contains("/*")) {
+        return None;
+    }
+    let title = format!("Write `with {row}` in this function's signature");
+    Some(match &sig.with_row {
+        Some(there) => Fix { title, range: there.range, replacement: row.to_string() },
+        None => Fix { title, range: TextRange::empty(sig.clauses_at), replacement: format!(" with {row}") },
+    })
 }
 
 /// `with { .. }` is a set, so the entry goes on the end of it.
@@ -426,7 +459,7 @@ fn for_missing_try(message: &str, range: TextRange, at: &str) -> Option<Fix> {
 }
 
 /// `` this `match` is not exhaustive: pattern `Color::Blue` not covered `` — so cover
-/// it.
+/// it. A `catch` is told the same, and its arms are written the same way.
 ///
 /// **The checker names the pattern, which is the part a person cannot work
 /// out from the error.** Writing the arm from there is mechanical: it goes
@@ -654,7 +687,7 @@ mod tests {
     #[test]
     fn a_missing_capability_is_added_when_the_message_shows_the_row() {
         let (text, sig) = signature("fn run() -> Int { load() }");
-        let message = format!("{NEEDS_DB}. Give `run` the row `with {{ db: Db }}`, after its return type");
+        let message = format!("{NEEDS_DB}. Add `with {{ db: Db }}` to `run`, after its return type");
         let fixes = for_diagnostic(&message, None, range(), "load()", "", Some(&sig));
         assert_eq!(applied(&text, &fixes[0]), "fn run() -> Int with { db: Db } { load() }");
     }
@@ -665,10 +698,12 @@ mod tests {
     fn a_clause_an_entry_point_cannot_have_is_not_offered() {
         let (_, sig) = signature("fn main() -> Int { load() }");
         for message in [
-            format!("{NEEDS_DB}. `main` is where the program starts, so it makes the real one: `with {{ db: .. }}`, around the call"),
-            format!("{NEEDS_DB}. A `test` or `bench` has no caller, so it makes its own: `with {{ db: .. }}`, around the call"),
-            format!("{NEEDS_DB}. `load` is called from outside the program, so it makes the real one: `with {{ db: .. }}`, around the call"),
-            format!("{NEEDS_DB}. `Show` declares the row of `T::show`, so it cannot ask for more here"),
+            format!("{NEEDS_DB}. `main` is where the program starts, so it makes its own: `with {{ db: .. }} {{ .. }}` around the call"),
+            format!("{NEEDS_DB}. A `test` or `bench` has no caller, so it makes its own: `with {{ db: .. }} {{ .. }}` around the call"),
+            format!("{NEEDS_DB}. `load` is called from outside the program, so it makes its own: `with {{ db: .. }} {{ .. }}` around the call"),
+            format!("{NEEDS_DB}, and this `main` is not a program's: a package's programs are `src/main.kh` and each file in `src/bin`"),
+            format!("{NEEDS_DB}. The signature of `Desk::ask` is the trait `Ask`'s, so write `with {{ db: Db }}` in both"),
+            format!("{NEEDS_ERR}. Declare `raises DbError` on `Desk::ask` and in the trait `Ask`, or handle it here with `catch {{ .. }}`"),
             format!("{NEEDS_ERR}. `size` is called from C, which cannot receive a failure: handle it here with `catch {{ .. }}`"),
         ] {
             assert!(for_diagnostic(&message, None, range(), "load()", "", Some(&sig)).is_empty(), "{message}");
@@ -738,6 +773,17 @@ mod tests {
         let after = applied(&text, &fixes[0]);
         assert_eq!(after, "fn main() -> Int with { log: Log } raises DbError { load() }");
         assert!(khora_syntax::parse(&format!("module m;\n{after}\n")).errors().is_empty(), "{after}");
+    }
+
+    /// The advice after the words the fix is found by does not hide them. Where
+    /// it says a clause is no answer,
+    /// `a_clause_an_entry_point_cannot_have_is_not_offered`.
+    #[test]
+    fn the_advice_after_a_missing_clause_is_read() {
+        let (text, sig) = signature("fn load_all() -> Int { load() }");
+        let raises = format!("{NEEDS_ERR}. Declare `raises DbError` on `load_all`, or handle it here with `catch {{ .. }}`");
+        let fixes = for_diagnostic(&raises, None, range(), "load()", "", Some(&sig));
+        assert_eq!(applied(&text, &fixes[0]), "fn load_all() -> Int raises DbError { load() }");
     }
 
     /// **Nothing is offered without a signature to edit**, which is the state a

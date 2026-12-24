@@ -5549,6 +5549,93 @@ fn a_missing_capability_is_offered_the_clause_it_names() {
     assert_eq!(edits[0].pointer("/range/end"), edits[0].pointer("/range/start"), "an insert");
 }
 
+/// The declarations the tests of an effect nobody asked for share.
+const USERS: &str = "module main;\n\ntype Gone = | Gone;\n\neffect Users {\n  find: Int -> Int raises Gone,\n}\n\n\
+                     effect Mail {\n  post: Int -> Int,\n}\n\n";
+
+/// **A `with` that was never written is written in full**, from a receiver
+/// that resolved to nothing. The edit is on the signature, the squiggle on the
+/// call, and what the edit leaves has to compile.
+#[test]
+fn an_effect_never_asked_for_is_added_to_the_signature() {
+    for (before, after) in [
+        ("fn go(id: Int) -> Int raises Gone { users.find(id)! }", "fn go(id: Int) -> Int with { users: Users } raises Gone { users.find(id)! }"),
+        (
+            "fn go(id: Int) -> Int\n  with {\n    mail: Mail,\n  }\n  raises Gone\n{ mail.post(users.find(id)!) }",
+            "fn go(id: Int) -> Int\n  with { mail: Mail, users: Users }\n  raises Gone\n{ mail.post(users.find(id)!) }",
+        ),
+        ("fn go(id: Int) raises Gone { users.find(id)!; }", "fn go(id: Int) with { users: Users } raises Gone { users.find(id)!; }"),
+        ("fn go(id: Int) -> Int with { Users } raises Gone { users.find(id)! }", "fn go(id: Int) -> Int with { users: Users } raises Gone { users.find(id)! }"),
+    ] {
+        let (title, fixed) = applied(&format!("{USERS}{before}\n"), "`go` calls `users.find`");
+        assert_eq!(fixed, format!("{USERS}{after}\n"), "{title}");
+        assert!(title.contains("`with {"), "{title}");
+        let w = workspace(&[("src/main.kh", &fixed)]);
+        let reported = session(&[initialize(&w.root), did_open(&w.root.join("src/main.kh"), &fixed), exit()]);
+        assert_eq!(last_diagnostics(&reported), Vec::<Value>::new(), "{fixed}");
+    }
+}
+
+/// The label the signature has, in place of the one that was written.
+#[test]
+fn an_effect_under_another_label_is_offered_that_label() {
+    let text = format!("{USERS}fn go(id: Int) -> Int with {{ db: Users }} raises Gone {{ users.find(id)! }}\n");
+    let (_, fixed) = applied(&text, "did you mean `db`?");
+    assert_eq!(fixed, text.replace("users.find", "db.find"));
+}
+
+/// Two edits, or none that a signature can hold: nothing is offered rather
+/// than half of one.
+#[test]
+fn an_effect_with_no_one_place_to_go_is_offered_nothing() {
+    for body in [
+        "pub fn main() -> Int raises Gone { users.find(1)! }",
+        "trait Ask { fn ask(self) -> Int raises Gone; }\nimpl Ask for Int { fn ask(self) -> Int raises Gone { users.find(self)! } }",
+        "fn go() -> () -> Int raises Gone { let n = users.find(1)!; fn () => n }",
+        // Written over, the row would lose its comment.
+        "fn go(id: Int) -> Int with {\n  // where receipts go\n  mail: Mail,\n} raises Gone { mail.post(users.find(id)!) }",
+    ] {
+        let text = format!("{USERS}{body}\n");
+        let w = workspace(&[("src/main.kh", &text)]);
+        let file = w.root.join("src/main.kh");
+        let found = last_diagnostics(&session(&[initialize(&w.root), did_open(&file, &text), exit()]));
+        let about: Vec<Value> = found
+            .into_iter()
+            .filter(|d| d.get("message").and_then(Value::as_str).is_some_and(|m| m.contains("calls `users.find`")))
+            .collect();
+        assert_eq!(about.len(), 1, "{body}");
+        let replies = session(&[initialize(&w.root), did_open(&file, &text), code_action(&file, about, 2), exit()]);
+        assert_eq!(result_of(&replies, 2), json!([]), "{body}");
+    }
+}
+
+/// The message goes on after the words the fix is found by.
+#[test]
+fn an_unhandled_failure_is_offered_the_raises_clause() {
+    let text = format!("{USERS}fn go(id: Int) -> Int with {{ users: Users }} {{ users.find(id)! }}\n");
+    let (_, fixed) = applied(&text, "which this function does not raise. Declare");
+    assert_eq!(fixed, text.replace("with { users: Users } {", "with { users: Users } raises Gone {"));
+
+    // Not on an impl alone, where it would compile and lose the failure.
+    let text = "module main;\n\ntype Gone = | Gone;\n\nfn risky() -> Int raises Gone { raise Gone::Gone }\n\n\
+                trait Ask { fn ask(self) -> Int; }\n\nimpl Ask for Int { fn ask(self) -> Int { risky()! } }\n";
+    let w = workspace(&[("src/main.kh", text)]);
+    let file = w.root.join("src/main.kh");
+    let found = last_diagnostics(&session(&[initialize(&w.root), did_open(&file, text), exit()]));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let replies = session(&[initialize(&w.root), did_open(&file, text), code_action(&file, found, 2), exit()]);
+    assert_eq!(result_of(&replies, 2), json!([]));
+}
+
+/// The arm goes in a `catch` as it does in a `match`.
+#[test]
+fn a_catch_missing_a_case_is_offered_the_arm() {
+    let text = "module main;\n\ntype Bad = | One | Two;\n\nfn risky() -> Int raises Bad { raise Bad::One }\n\n\
+                fn go() -> Int {\n  risky()! catch {\n    Bad::One => 1,\n  }\n}\n";
+    let (_, fixed) = applied(text, "this `catch` is not exhaustive");
+    assert!(fixed.contains("    Bad::One => 1,\n") && fixed.contains("Bad::Two => todo(),\n"), "{fixed}");
+}
+
 // --- signature help ---------------------------------------------------------
 
 fn signature_help(path: &Path, line: u32, character: u32, id: i64) -> Value {

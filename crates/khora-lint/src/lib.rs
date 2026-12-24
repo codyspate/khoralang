@@ -390,7 +390,7 @@ fn misplaced_main(db: &dyn Db, file: SourceFile, out: &mut Vec<Finding>) {
     // directly is a script, and telling somebody their one-file program is in
     // the wrong place would be worse than saying nothing. The checker's own
     // rule for which `main` may make a real capability, so the two agree.
-    if khora_types::could_be_entry_point(db, file) {
+    if khora_hir::could_be_entry_point(db, file) {
         return;
     }
 

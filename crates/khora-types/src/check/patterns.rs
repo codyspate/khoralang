@@ -514,6 +514,7 @@ impl<'a> Checker<'a> {
             scrutinee: scrutinee_ty.clone(),
             arms: arms.to_vec(),
             range,
+            of_catch: false,
             rest_taken: false,
         });
     }
@@ -622,7 +623,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn report_match_coverage(&mut self, asked: &Coverage) {
-        let Coverage { scrutinee: scrutinee_ty, arms, range, rest_taken } = asked;
+        let Coverage { scrutinee: scrutinee_ty, arms, range, of_catch, rest_taken } = asked;
         // **Only a value that never arrives, or an error's hole, is let off.**
         // A type with no cases to name still has values: `match f { g if g(1)
         // > 5 => 1 }` over a function, a type parameter or an `Array` was
@@ -662,9 +663,10 @@ impl<'a> Checker<'a> {
             let names: Vec<String> =
                 missing.iter().take(usefulness::MOST_NAMED).map(|p| p.to_string()).collect();
             let others = if missing.len() > names.len() { ", and there are more" } else { "" };
+            let written = if *of_catch { "catch" } else { "match" };
             self.error(
                 format!(
-                    "this `match` is not exhaustive: pattern `{}` not covered{others}",
+                    "this `{written}` is not exhaustive: pattern `{}` not covered{others}",
                     names.join("`, `")
                 ),
                 *range,

@@ -645,8 +645,8 @@ impl<'a> Checker<'a> {
                 self.opaque_arms.extend(late.arms);
             }
         }
-        for (owner, tails, range) in std::mem::take(&mut self.named_late) {
-            if forgotten(self, &tails) {
+        for (owner, tails, inner, range) in std::mem::take(&mut self.named_late) {
+            if forgotten(self, &tails) || self.has_a_reported_hole(inner) {
                 continue;
             }
             let raised = tails.iter().any(|t| {
@@ -657,6 +657,26 @@ impl<'a> Checker<'a> {
                 self.error(format!("nothing in this expression raises `{owner}`"), range);
             }
         }
+    }
+
+    /// Whether something in `within` has no type because of an error already
+    /// reported, so that what `within` raises is unknown.
+    ///
+    /// **What this prevents: a `catch` blamed for a name that did not
+    /// resolve.** `users.find_name(id)! catch { UserError::NotFound(_) => .. }`
+    /// without a `users` was told that nothing in it raises `UserError`, which
+    /// reads as though the `catch` were wrong. What it costs: a `catch` that
+    /// is wrong as well is told so only once the name is right.
+    pub(super) fn has_a_reported_hole(&self, within: ExprId) -> bool {
+        if self.errors.is_empty() && self.body.errors.is_empty() {
+            return false;
+        }
+        let whole = self.body.range(within);
+        self.exprs.iter().any(|(id, ty)| {
+            whole.contains_range(self.body.range(*id))
+                && (matches!(self.body.expr(*id), Expr::Unresolved(_) | Expr::Missing)
+                    || matches!(self.unifier.zonk(ty), Type::Unknown))
+        })
     }
 
     /// What one pending raise leaves over: nothing if a `catch` in its own
@@ -1453,6 +1473,20 @@ impl<'a> Checker<'a> {
             if empty && !fallible {
                 continue;
             }
+            // `List::map(ids, users.find)` raises what `users.find` does, and
+            // with no `users` nothing says what that is. Asking for a `!` would
+            // be a guess, about a name that has been reported.
+            let undecided = match &row {
+                Type::Row { fields, tail: Some(tail) } => fields.is_empty() && matches!(**tail, Type::Var(_)),
+                other => matches!(other, Type::Var(_)),
+            };
+            // The site is the callee; the hole is among the call's arguments.
+            let call = || {
+                self.body.exprs().find(|(_, e)| matches!(e, Expr::Call { callee, .. } if Some(*callee) == site))
+            };
+            if clause == Clause::Raises && undecided && call().is_some_and(|(id, _)| self.has_a_reported_hole(id)) {
+                continue;
+            }
             // Satisfied means *subsumed*, not equal: a caller providing
             // `{ ledger, ai }` can call something needing only `{ ledger }`.
             // Opening the demand is that check — its labels must all be
@@ -1626,13 +1660,10 @@ impl<'a> Checker<'a> {
         match clause {
             Clause::Requires => match entry {
                 Some(entry) => self.install(entry, &name, &owed.requires),
-                None => match self.name.split_once('#') {
-                    Some((of, _)) if !of.is_empty() => format!(
-                        ". `{of}` declares the row of `{name}`, so it cannot ask for more here: put it in \
-                         the trait's row, or keep the capability in the value `{name}` is called on"
-                    ),
-                    _ => self.widen_with(&name, &owed.requires),
-                },
+                None if self.name == "main" && !khora_hir::could_be_entry_point(self.db, self.file) => {
+                    format!(", and {}", khora_hir::NOT_A_PROGRAMS_MAIN)
+                }
+                None => self.widen_with(&name, &owed.requires),
             },
             Clause::Raises => self.widen_raises(entry, &name, &owed.raises),
         }
@@ -1653,50 +1684,55 @@ impl<'a> Checker<'a> {
             None => format!("{{ {} }}", entries.join(", ")),
         };
         let import = self.imports_for(owed);
+        // A row on the impl's method alone is refused: a caller through the
+        // trait would not be told of it.
+        match khora_hir::trait_of(self.db, self.file, self.name) {
+            Some(khora_hir::OfTrait { name: of, of_std: Some(home) }) => {
+                return format!(
+                    ". The signature of `{name}` is the trait `{of}`'s, which `{}` declares without it: make the \
+                     call in a function that has `with {row}` and give this method the result, or keep the \
+                     capability in the value `{name}` is called on",
+                    home.segments().join("::")
+                );
+            }
+            Some(khora_hir::OfTrait { name: of, of_std: None }) => {
+                return format!(
+                    ". The signature of `{name}` is the trait `{of}`'s, so write `with {row}` in both{import}, or \
+                     keep the capability in the value `{name}` is called on"
+                );
+            }
+            None => {}
+        }
         if had_a_row {
             format!(". Make `{name}`'s row `with {row}`{import}")
-        } else if let ret @ Type::Fn { .. } = &self.signature.ret {
-            // Unbracketed, the row is read as the returned function's own.
-            format!(". Give `{name}` the row `with {row}`, after its return type in brackets, `-> ({ret})`{import}")
         } else {
-            format!(". Give `{name}` the row `with {row}`, after its return type{import}")
+            let place = khora_hir::clause_place(self.db, self.file, self.name);
+            let place = place.unwrap_or_else(|| "after its return type".to_string());
+            format!(". Add `with {row}` to `{name}`, {place}{import}")
         }
     }
 
     /// The `with` block that makes what an entry point's body needs.
     ///
-    /// **A `Scope` or a `Nursery` has no real one to make.** `scoped` and
-    /// `nursery` lend it to the function they are given, so those are what the
-    /// message shows; `with { scope: .. }` left the reader nothing to write.
+    /// In the words of `khora_hir::unasked`, which says the same of an operation
+    /// called with nothing bound: one remedy, one sentence.
     fn install(&self, entry: crate::forging::Entry, name: &str, owed: &[(String, Type)]) -> String {
-        let lender = |ty: &Type| match ty {
-            Type::Adt { name, home: Some(home), .. } if home.segments().join("::") == "std::core" => {
-                [("Scope", "scoped"), ("Nursery", "nursery")].iter().find(|(effect, _)| effect == name).map(|(_, f)| *f)
-            }
+        let place = match entry {
+            crate::forging::Entry::Main => format!("`{name}` is where the program starts"),
+            crate::forging::Entry::Test => "A `test` or `bench` has no caller".to_string(),
+            crate::forging::Entry::Export => format!("`{name}` is called from outside the program"),
+        };
+        let lent = |ty: &Type| match ty {
+            Type::Adt { name, home, .. } => khora_hir::lent(self.db, self.file, home, name),
             _ => None,
         };
-        let lent: Vec<&str> = owed.iter().filter_map(|(_, ty)| lender(ty)).collect();
-        let owed: Vec<(String, Type)> = owed.iter().filter(|(_, ty)| lender(ty).is_none()).cloned().collect();
+        let lending: String = owed.iter().filter_map(|(_, ty)| lent(ty)).collect();
+        let owed: Vec<(String, Type)> = owed.iter().filter(|(_, ty)| lent(ty).is_none()).cloned().collect();
         let owed = owed.as_slice();
-        let mut lending = String::new();
-        for function in &lent {
-            let import = match self.scope.names.iter().any(|(n, _)| n == function) {
-                true => String::new(),
-                false => format!(" (`import std::core::{{{function}}};`)"),
-            };
-            lending.push_str(&format!(". `{function}(fn () => ..)`{import} around the call lends it a `{}`", match *function {
-                "scoped" => "Scope",
-                _ => "Nursery",
-            }));
-        }
         if owed.is_empty() {
-            let place = match entry {
-                crate::forging::Entry::Main => format!("`{name}` is where the program starts"),
-                crate::forging::Entry::Test => "A `test` or `bench` has no caller".to_string(),
-                crate::forging::Entry::Export => format!("`{name}` is called from outside the program"),
-            };
             return format!(". {place}, so no row can supply it{lending}");
         }
+        let mut unmade: Vec<String> = Vec::new();
         let mut bindings: Vec<(bool, String)> = owed
             .iter()
             .map(|(label, ty)| {
@@ -1704,30 +1740,27 @@ impl<'a> Checker<'a> {
                     Type::Adt { name, home: Some(home), .. } => Some((home, name)),
                     _ => None,
                 };
-                let real = home.is_some_and(|(home, effect)| {
-                    khora_hir::has_real(self.db, self.file, &Some(home.clone()), effect)
+                let handler = home.and_then(|(home, effect)| {
+                    khora_hir::handler_for(self.db, self.file, &Some(home.clone()), effect, effect)
                 });
                 // `std`'s first: a package's constructor may take one of
                 // them, and a `with` binds in the order written.
                 let of_std = home.is_some_and(|(h, _)| h.segments().first().is_some_and(|s| s == "std"));
-                (!of_std, if real { format!("{label}: {ty}::real()") } else { format!("{label}: ..") })
+                let handler = handler.unwrap_or_else(|| {
+                    unmade.push(format!("a `handler for {ty} {{ .. }}`"));
+                    "..".to_string()
+                });
+                (!of_std, format!("{label}: {handler}"))
             })
             .collect();
         bindings.sort();
         let bindings: Vec<String> = bindings.into_iter().map(|(_, b)| b).collect();
-        let block = format!("with {{ {} }}", bindings.join(", "));
+        let giving = match unmade.as_slice() {
+            [] => String::new(),
+            all => format!(", giving it {}", all.join(" and ")),
+        };
         let import = self.imports_for(owed);
-        match entry {
-            crate::forging::Entry::Main => {
-                format!(". `{name}` is where the program starts, so it makes the real one: `{block}`, around the call{import}{lending}")
-            }
-            crate::forging::Entry::Test => {
-                format!(". A `test` or `bench` has no caller, so it makes its own: `{block}`, around the call{import}{lending}")
-            }
-            crate::forging::Entry::Export => {
-                format!(". `{name}` is called from outside the program, so it makes the real one: `{block}`, around the call{import}{lending}")
-            }
-        }
+        format!(". {place}, so it makes its own: `with {{ {} }} {{ .. }}` around the call{giving}{import}{lending}", bindings.join(", "))
     }
 
     /// The `raises` clause `name` should have, and the other way out.
@@ -1735,6 +1768,18 @@ impl<'a> Checker<'a> {
         if entry == Some(crate::forging::Entry::Export) {
             return format!(". `{name}` is called from C, which cannot receive a failure: handle it here with `catch {{ .. }}`");
         }
+        // **Never on the impl alone.** A caller through the trait expects no
+        // failure, and nothing refuses such an impl: the program compiles and
+        // stops with the failure unsaid.
+        let of_trait = khora_hir::trait_of(self.db, self.file, self.name);
+        if let Some(khora_hir::OfTrait { name: of, of_std: Some(home) }) = &of_trait {
+            return format!(
+                ". The signature of `{name}` is the trait `{of}`'s, which `{}` declares without it: handle it here \
+                 with `catch {{ .. }}`",
+                home.segments().join("::")
+            );
+        }
+        let and_trait = of_trait.map(|of| format!(" and in the trait `{}`", of.name)).unwrap_or_default();
         let (mut fields, tail) = match self.unifier.zonk(&self.signature.raises) {
             Type::Row { fields, tail } => (fields, tail),
             other => (Vec::new(), Some(Box::new(other))),
@@ -1749,7 +1794,7 @@ impl<'a> Checker<'a> {
         }
         let import = self.imports_for(owed);
         format!(
-            ". Declare `raises {}` on `{name}`{import}, or handle it here with `catch {{ .. }}`",
+            ". Declare `raises {}` on `{name}`{and_trait}{import}, or handle it here with `catch {{ .. }}`",
             terms.join(" + ")
         )
     }
