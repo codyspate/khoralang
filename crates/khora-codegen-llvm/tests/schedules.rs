@@ -74,6 +74,7 @@ fn run(name: &str, source: &str) -> Ran {
 /// which is the point: it is a library function, not a compiler feature.
 const PRELUDE: &str = "module t;
 import std::core::{Raised, Result, attempt};
+import std::foreign::{Foreign};
 fn print(value: Int);
 extern fn khora_live_count() -> Int;
 extern fn khora_tick() -> Int;
@@ -122,12 +123,12 @@ fn describe(r: Result<Int, Raised<Oops>>) -> Int {{
   match r {{ Result::Ok(v) => v, Result::Err(e) => 0 - 1 }}
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   print(describe(attempt(fn () => halve(8)!)));
   print(describe(attempt(fn () => halve(7)!)));
   print(khora_live_count());
   0
-}}
+}} }}
 "
         ),
     );
@@ -144,17 +145,17 @@ fn retry_runs_again_until_it_works() {
             "{PRELUDE}
 /// Fails the first two times it is called, then works. Counting is the
 /// runtime's job, so that the count survives being retried.
-fn flaky() -> Int raises Oops {{
+fn flaky() -> Int with {{ foreign: Foreign }} raises Oops {{
   let n = khora_tick();
   print(n);
   if n < 3 {{ raise Oops::Bad }}
   n
 }}
 
-pub fn main() -> Int raises Oops {{
+pub fn main() -> Int raises Oops {{ with {{ foreign: Foreign::real() }} {{
   print(retry(Schedule::times(5), fn () => flaky()!)!);
   0
-}}
+}} }}
 "
         ),
     );
@@ -221,11 +222,11 @@ fn work() -> Int {{
   match outcome {{ Result::Ok(v) => v, Result::Err(e) => 0 - 1 }}
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   print(work());
   print(khora_live_count());
   0
-}}
+}} }}
 "
         ),
     );

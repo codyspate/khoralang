@@ -152,8 +152,8 @@ fn a_dependency_importing_a_raw_socket_is_refused_as_network() {
     assert!(output.contains("net.kh:3:1"), "{output}");
 }
 
-/// `Router::listen` binds a port with no capability and no import of
-/// `std::net::socket`; a dependency that comes to import `Router` is refused
+/// `Router::listen` binds a port with no import of `std::net::socket`, and
+/// its `net: Net` does not say whether the package dials or listens; a dependency that comes to import `Router` is refused
 /// as listening.
 #[test]
 fn a_dependency_importing_a_router_is_refused_as_listening() {

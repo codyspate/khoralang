@@ -96,15 +96,19 @@ costs you. Time coarse stages first, then subdivide the one that dominates.
 A program can be slow because it is allocating, and that does not look like a
 hot loop. The runtime can tell you how many objects are live, through an
 `extern` declaration — it is not a `std` function, so you declare the symbol
-yourself:
+yourself, and [calling it needs `Foreign`](/docs/reference/ffi/#calling-c-needs-foreign):
 
 ```khora
+import std::foreign::{Foreign};
+
 extern fn khora_live_count() -> Int;
 
 test "counting words allocates a constant number of objects" {
-  let before = khora_live_count();
-  let _ = count(sample);
-  assert_that(khora_live_count() == before, "the count leaked objects");
+  with { foreign: Foreign::real() } {
+    let before = khora_live_count();
+    let _ = count(sample);
+    assert_that(khora_live_count() == before, "the count leaked objects");
+  }
 }
 ```
 

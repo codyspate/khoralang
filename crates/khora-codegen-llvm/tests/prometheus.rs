@@ -513,8 +513,9 @@ import std::core::{ChildFailed, List, SharedFn};
 import std::net::http::{HttpError, Request, Response, Router};
 import prometheus::metrics::{MetricError, Registry};
 import prometheus::serve::{MountError, mount};
+import std::net::{Net};
 
-pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
+pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError { with { net: Net::real() } {
   let registry = Registry::new();
   let hits = registry.counter("hello_total", "Greetings.", List::Nil)!.labels(List::Nil)!;
   Router::new()
@@ -524,7 +525,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
        }))
     |> mount(registry)!
     |> Router::listen("0.0.0.0", @PORT@)!
-}
+} }
 "#;
 
 struct Server {

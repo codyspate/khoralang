@@ -11,12 +11,13 @@ service needs, in a package it can pin.
 
 ```khora
 import std::clock::{Clock};
+import std::net::{Net};
 import std::net::http::{HttpClient};
 import std::random::{Random};
 import otlp::exporter::{Exporter};
 
 pub fn main() -> Int raises HttpError + ChildFailed {
-  with { client: HttpClient::real() } {
+  with { client: HttpClient::real(), net: Net::real() } {
     nursery(fn () =>
       Exporter::running("checkout", "http://localhost:4318",
         Clock::real(), Random::real(), fn tracer =>
@@ -34,8 +35,10 @@ which is where the specification puts it. The default OTLP/HTTP port is 4318.
 **The program supplies the clock, the randomness and the HTTP client.** The
 exporter takes them as arguments and a `with` row rather than making them,
 so its signature says it reads the clock, draws span ids and sends requests.
-Only the package being built may call `Clock::real()` and the rest; a library
-that made its own would be refused at `khora check`.
+Only a program's `main` and the other places it starts may call `Clock::real()`
+and the rest; a library that made its own would be refused at `khora check`.
+`Net` is for the server in this example: the exporter sends through
+`HttpClient` and asks for no `Net`.
 
 ## What it does when the collector is down
 

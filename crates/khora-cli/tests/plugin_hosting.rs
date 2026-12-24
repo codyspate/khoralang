@@ -84,6 +84,7 @@ const HOST: &str = r#"module host::main;
 import std::core::{Array, Fiber, List, Never, Option, Raised, Result, Scope, Shared, Show, attempt, join_all, print, scoped, timeout};
 import std::clock::{Clock};
 import std::env::{Env};
+import std::foreign::{Foreign};
 import std::fs::{FsRead, IoError};
 import plugin_host::host::{Grant, Plugin, PluginError, PluginHost, Variable, call, errors, instances, load, output};
 
@@ -150,7 +151,7 @@ fn stranger() -> String with { plugins: PluginHost } {
 }
 
 fn run(case: String, bytes: Array<U8>, other: Array<U8>) -> ()
-  with { plugins: PluginHost, reads: FsRead, env: Env, clock: Clock, scope: Scope }
+  with { plugins: PluginHost, reads: FsRead, env: Env, clock: Clock, foreign: Foreign, scope: Scope }
   raises PluginError
 {
   if case == "passenv" {
@@ -223,13 +224,13 @@ fn run(case: String, bytes: Array<U8>, other: Array<U8>) -> ()
     let mut i = 0;
     while i < callers {
       let target = if i < 4 { spinning } else { load(bytes, granted(3000)!)! };
-      fibers = List::Cons(Fiber::spawn(fn () => with { reads: FsRead::real(), plugins: PluginHost::real() } {
+      fibers = List::Cons(Fiber::spawn(fn () => {
         let _ = attempt(fn () => call(target, "spin", List::Nil)!);
         0
       }), fibers);
       i = i + 1;
     };
-    let reader = Fiber::spawn(fn () => with { clock: Clock::real(), reads: FsRead::real() } {
+    let reader = Fiber::spawn(fn () => {
       clock.sleep(300);
       let began = clock.monotonic_millis();
       let size = match attempt(fn () => reads.read("modules/plug.wasm")!) { Result::Ok(b) => Array::length(b), Result::Err(_) => 0 - 1 };
@@ -237,7 +238,7 @@ fn run(case: String, bytes: Array<U8>, other: Array<U8>) -> ()
       0
     });
     let _ = reader.join()!;
-    let caller = Fiber::spawn(fn () => with { clock: Clock::real(), reads: FsRead::real(), plugins: PluginHost::real() } {
+    let caller = Fiber::spawn(fn () => {
       let began = clock.monotonic_millis();
       let said = shown(attempt(fn () => call(other_plugin, "add", [1, 2])!));
       print("another plugin's call took ${Int::to_string(clock.monotonic_millis() - began)} ms: ${said}");
@@ -251,7 +252,7 @@ fn run(case: String, bytes: Array<U8>, other: Array<U8>) -> ()
     let began = clock.monotonic_millis();
     let spawned = scoped(fn () => {
       let p = load(bytes, granted(5000)!)!;
-      let f = Fiber::spawn(fn () => with { reads: FsRead::real(), plugins: PluginHost::real() } {
+      let f = Fiber::spawn(fn () => {
         let r = attempt(fn () => call(p, "spin", List::Nil)!);
         print("the detached call answered: ${shown(r)}");
         0
@@ -352,7 +353,7 @@ fn file(path: String) -> Array<U8> with { reads: FsRead } raises IoError {
 
 pub fn main() -> Int raises PluginError + IoError {
   let args = with { env: Env::real() } { env.arguments() };
-  with { reads: FsRead::real(), plugins: PluginHost::real(), env: Env::real(), clock: Clock::real() } {
+  with { foreign: Foreign::real(), reads: FsRead::real(), plugins: PluginHost::real(), env: Env::real(), clock: Clock::real() } {
     let bytes = file(arg(args, 2))!;
     let other = file(arg(args, 3))!;
     scoped(fn () => run(arg(args, 1), bytes, other)!)!

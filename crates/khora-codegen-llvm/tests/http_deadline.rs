@@ -127,6 +127,7 @@ fn a_call_past_its_deadline_times_out_and_lets_go() {
 import std::core::{{Result, print}};
 import std::clock::{{Clock}};
 import std::net::http::{{Answer, Call, CallError, HttpClient}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_live_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
@@ -134,17 +135,15 @@ extern fn khora_monotonic_millis() -> Int;
 /// The status, or -1 for `TimedOut` after exactly the 200 ms asked for, or
 /// -2 for anything else (printed). An `Int`, so nothing the call made is
 /// still alive when the live count is read.
-fn ask(url: String) -> Int {{
-  with {{ http: HttpClient::within(200) }} {{
-    match http.send(Call::get(url)) {{
-      Result::Ok(answer) => answer.status,
-      Result::Err(CallError::TimedOut(200)) => -1,
-      Result::Err(why) => {{ print(\"failed ${{why.show()}}\"); -2 }},
-    }}
+fn ask(url: String) -> Int with {{ http: HttpClient }} {{
+  match http.send(Call::get(url)) {{
+    Result::Ok(answer) => answer.status,
+    Result::Err(CallError::TimedOut(200)) => -1,
+    Result::Err(why) => {{ print(\"failed ${{why.show()}}\"); -2 }},
   }}
 }}
 
-fn timed(name: String, url: String) -> () {{
+fn timed(name: String, url: String) -> () with {{ foreign: Foreign, http: HttpClient }} {{
   let before = khora_live_count();
   let began = khora_monotonic_millis();
   let answer = ask(url);
@@ -155,13 +154,13 @@ fn timed(name: String, url: String) -> () {{
   if took >= 2000 {{ print(\"${{name}} took ${{took}} ms\") }};
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real(), http: HttpClient::within(200) }} {{
   timed(\"silent\", \"http://127.0.0.1:{silent}/\");
   timed(\"dripping\", \"http://127.0.0.1:{dripping}/\");
   print(\"lingering\");
   with {{ clock: Clock::real() }} {{ clock.sleep(3000) }};
   0
-}}
+}} }}
 "
         );
         let exe = build(&format!("http_deadline_{backend}"), &source);
@@ -538,16 +537,14 @@ import std::core::{{Fiber, Result, print}};
 import std::clock::{{Clock}};
 import std::net::http::{{Call, CallError, HttpClient}};
 
-fn call() -> () {{
-  with {{ http: HttpClient::real() }} {{
-    match http.send(Call::get(\"http://127.0.0.1:{port}/\")) {{
-      Result::Ok(_) => print(\"answered\"),
-      Result::Err(why) => print(\"failed ${{why.show()}}\"),
-    }}
+fn call() -> () with {{ http: HttpClient }} {{
+  match http.send(Call::get(\"http://127.0.0.1:{port}/\")) {{
+    Result::Ok(_) => print(\"answered\"),
+    Result::Err(why) => print(\"failed ${{why.show()}}\"),
   }}
 }}
 
-fn round(spin: Int) -> Int {{
+fn round(spin: Int) -> Int with {{ http: HttpClient }} {{
   let f = Fiber::spawn(fn () => call());
   let mut i = 0;
   while i < spin {{ i = i + 1 }};
@@ -556,7 +553,7 @@ fn round(spin: Int) -> Int {{
   if Fiber::canceled(f) {{ 1 }} else {{ 0 }}
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ http: HttpClient::real() }} {{
   let mut k = 0;
   let mut canceled = 0;
   while k < 1000 {{
@@ -567,7 +564,7 @@ pub fn main() -> Int {{
   print(\"lingering\");
   with {{ clock: Clock::real() }} {{ clock.sleep(5000) }};
   0
-}}
+}} }}
 "
             ),
         );

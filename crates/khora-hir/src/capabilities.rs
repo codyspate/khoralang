@@ -128,7 +128,7 @@ pub fn bound_later(binding: &str, labels: &[String]) -> String {
 
 /// Whether the effect has a `real()` handler: `pub fn real() -> Effect` in
 /// an `impl Effect` of the module that declares it.
-fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect: &str) -> bool {
+pub fn has_real(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, effect: &str) -> bool {
     let source = match home {
         Some(home) => {
             let Some(root) = khora_db::source_root(db) else { return false };

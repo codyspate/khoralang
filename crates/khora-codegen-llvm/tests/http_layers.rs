@@ -61,6 +61,7 @@ const CHAIN: &str = "module demo::main;
 import std::core::{List, Option, Scope, print};
 import std::net::socket::{accept_on, invalid_handle, listen_on, set_receive_timeout, start};
 import std::net::http::{Connection, Incoming, Request, Response, matches, over_socket};
+import std::net::{Net};
 
 fn print(value: String);
 
@@ -96,7 +97,7 @@ fn measure() -> Stage {
 }
 
 /// The whole server. Framing, keep-alive and refusals come from `Connection`.
-fn serve(stages: List<Stage>, socket: Int) -> () {
+fn serve(stages: List<Stage>, socket: Int) -> () with { net: Net } {
   let connection = Connection::over(over_socket(socket));
   let mut going = true;
   while going {
@@ -115,7 +116,7 @@ fn serve(stages: List<Stage>, socket: Int) -> () {
   Connection::shut(connection)
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { net: Net::real() } {
   with { scope: Scope::root() } {
     start();
     let stages = [greet(), measure()];
@@ -131,7 +132,7 @@ pub fn main() -> () {
       rounds = rounds + 1
     }
   }
-}
+} }
 ";
 
 struct Server {

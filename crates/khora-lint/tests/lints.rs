@@ -37,6 +37,18 @@ const EFFECT: &str = "module m;\n\
                       now: () -> Int,\n\
                       }\n";
 
+/// **A capability in front of a C call is the check on that call**, so the
+/// body reads nothing of it and it is not waste: `std::net::socket::receive`
+/// is this shape. The same function without the C call is still told.
+#[test]
+fn a_capability_that_guards_a_c_call_is_not_unused() {
+    let db = KhoraDatabase::new();
+    let guard = format!("{EFFECT}extern fn getppid() -> I32;\nfn parent() -> I32 with {{ clock: Clock }} {{ getppid() }}\n");
+    assert!(!names(&lint(&db, &guard)).contains(&"unused-capability"), "{guard}");
+    let idle = format!("{EFFECT}fn parent() -> Int with {{ clock: Clock }} {{ 1 }}\n");
+    assert!(names(&lint(&db, &idle)).contains(&"unused-capability"), "{idle}");
+}
+
 // --- misplaced main --------------------------------------------------------
 
 /// The same, for a file at a chosen path: this lint asks the layout, not the
@@ -51,6 +63,24 @@ fn lint_at(db: &dyn Db, path: &str, text: &str) -> Vec<Finding> {
 }
 
 const PROGRAM: &str = "module m;\nfn print(v: Int);\npub fn main() -> Int { print(1); 0 }\n";
+
+/// A script under a directory that is only called `src` is a script; with a
+/// manifest beside that `src`, the same file is a package's.
+#[test]
+fn a_script_under_a_directory_called_src_is_not_misplaced() {
+    let base = std::env::temp_dir().join(format!("khora_lint_src_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let notes = base.join("src").join("notes");
+    std::fs::create_dir_all(&notes).expect("a directory");
+    let script = notes.join("tool.kh");
+    std::fs::write(&script, PROGRAM).expect("a script");
+    let script = script.to_str().expect("a path in UTF-8");
+    let alone = names(&lint_at(&KhoraDatabase::new(), script, PROGRAM)).contains(&"misplaced-main");
+    std::fs::write(base.join("khora.toml"), "[package]\nname = \"app\"\n").expect("a manifest");
+    let packaged = names(&lint_at(&KhoraDatabase::new(), script, PROGRAM)).contains(&"misplaced-main");
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!alone && packaged, "alone: {alone}, in a package: {packaged}");
+}
 
 /// A `main` anywhere under `src` but the two places allowed to have one.
 ///

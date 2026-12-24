@@ -821,13 +821,14 @@ fn the_http_server_registers_an_accepted_connection_before_any_cancellation_poin
 import std::core::{ChildFailed, SharedFn, bounded_nursery};
 import std::net::http::{Response, Router};
 import std::net::socket::{listen_on};
+import std::net::{Net};
 
-pub fn main() -> () raises ChildFailed {
+pub fn main() -> () raises ChildFailed { with { net: Net::real() } {
   bounded_nursery(4, fn () =>
     Router::new()
       |> Router::get(\"/x\", SharedFn::of(fn _ => Response::text(200, \"ok\")))
       |> Router::serve_forever((listen_on(\"0.0.0.0\", 0)! catch { _ => -1 }))!)! catch { _ => () };
-}
+} }
 ";
     let body = std_function_ir("polls_accepting", main, "#Router::accepting$_{}");
     let lines: Vec<&str> = body.lines().collect();

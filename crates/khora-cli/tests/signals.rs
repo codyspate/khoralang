@@ -314,12 +314,13 @@ pub fn main() -> Int raises Stop + ChildFailed {
 const INFALLIBLE: &str = r#"module app::main;
 
 import std::core::{print};
+import std::foreign::{Foreign};
 
 extern fn pause() -> Int;
 
 pub fn main() -> Int {
   print("ready");
-  pause()
+  with { foreign: Foreign::real() } { pause() }
 }
 "#;
 

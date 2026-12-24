@@ -219,16 +219,18 @@ fn a_name_whose_first_address_is_silent_connects_through_the_second() {
 import std::core::{{Result, print}};
 import std::net::http::{{Answer, Call, CallError, HttpClient}};
 import std::net::socket::{{SocketError, connect_by, shut, start}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_monotonic_millis() -> Int;
 
-fn timed(name: String, began: Int, worked: Bool) -> () {{
+fn timed(name: String, began: Int, worked: Bool) -> () with {{ foreign: Foreign }} {{
   let took = khora_monotonic_millis() - began;
   print("${{name}} ${{worked}} raced ${{took >= 200 && took < 1000}}");
   if took < 200 || took >= 1000 {{ print("${{name}} took ${{took}} ms") }};
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real(), net: Net::real() }} {{
   if start() {{}} else {{ print("no sockets") }};
   let began = khora_monotonic_millis();
   let handle = connect_by("localhost", {port}, khora_monotonic_millis() + 5000)! catch {{ e => {{ print("${{e}}"); -1 }} }};
@@ -243,7 +245,7 @@ pub fn main() -> Int {{
   }};
   timed("http", asked, answered);
   0
-}}
+}} }}
 "#
     );
     let exe = build("connect_happy_eyeballs", &source);
@@ -316,29 +318,29 @@ import std::core::{{Fiber, Shared, print}};
 import std::clock::{{Clock}};
 import std::fs::{{FsRead}};
 import std::net::socket::{{connect_by, connect_to, start}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 extern fn khora_monotonic_millis() -> Int;
 
-fn dial(dialing: Shared<Bool>) -> () {{
+fn dial(dialing: Shared<Bool>) -> () with {{ net: Net }} {{
   Shared::set(dialing, true);
   let c = connect_to("localhost", {port})! catch {{ _ => -1 }};
   print("TAIL connect_to returned ${{c}}");
 }}
 
-fn warm() -> () {{
+fn warm() -> () with {{ foreign: Foreign, net: Net }} {{
   let _ = connect_by("localhost", {port}, khora_monotonic_millis() + 100)! catch {{ _ => -1 }};
 }}
 
 /// Says `what` and parks until the test has counted: nothing the test
 /// counts changes between the two.
-fn counted(what: String) -> () with {{ clock: Clock }} {{
+fn counted(what: String) -> () with {{ clock: Clock, reads: FsRead }} {{
   print(what);
-  with {{ reads: FsRead::real() }} {{
-    while !(reads.exists("{signals}/${{what}}")! catch {{ _ => false }}) {{ clock.sleep(5) }}
-  }}
+  while !(reads.exists("{signals}/${{what}}")! catch {{ _ => false }}) {{ clock.sleep(5) }}
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ clock: Clock::real(), reads: FsRead::real(), net: Net::real(), foreign: Foreign::real() }} {{
   if start() {{}} else {{ print("no sockets") }};
   with {{ clock: Clock::real() }} {{
     // A race that times out first, on a fiber of its own as the measured one
@@ -359,7 +361,7 @@ pub fn main() -> Int {{
     counted("done");
   }};
   0
-}}
+}} }}
 "#,
         signals = signals.dir.display()
     );
@@ -712,39 +714,41 @@ import std::core::{{Fiber, Shared, Result, Scope, attempt, print, scoped}};
 import std::clock::{{Clock}};
 import std::net::socket::{{start, connect_to}};
 import std::net::tls::{{TlsError, client as tls_client, connect as tls_connect}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_live_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
 
-fn dial(dialing: Shared<Bool>) -> () {{
+fn dial(dialing: Shared<Bool>) -> () with {{ net: Net }} {{
   Shared::set(dialing, true);
   let c = connect_to(\"127.0.0.1\", {port})! catch {{ _ => -1 }};
   print(\"TAIL connect_to returned ${{c}}\");
 }}
 
-fn secure_dial(dialing: Shared<Bool>) -> () with {{ scope: Scope }} raises TlsError {{
+fn secure_dial(dialing: Shared<Bool>) -> () with {{ net: Net, scope: Scope }} raises TlsError {{
   let trust = tls_client()!;
   Shared::set(dialing, true);
   let _session = tls_connect(trust, \"localhost\", {port})!;
   print(\"TAIL tls connect returned\");
 }}
 
-fn tls_dial(dialing: Shared<Bool>) -> () {{
+fn tls_dial(dialing: Shared<Bool>) -> () with {{ net: Net }} {{
   match attempt(fn () => scoped(fn () => secure_dial(dialing)!)!) {{
     Result::Err(_) => print(\"TAIL tls connect failed\"),
     Result::Ok(_) => (),
   }}
 }}
 
-fn nap(dialing: Shared<Bool>) -> () {{
+fn nap(dialing: Shared<Bool>) -> () with {{ clock: Clock }} {{
   Shared::set(dialing, true);
-  with {{ clock: Clock::real() }} {{ clock.sleep(60000) }};
+  clock.sleep(60000);
   print(\"TAIL sleep returned\");
 }}
 
 /// Spawns one of the three, waits until it says it is in, cancels it, and
 /// answers how long the cancel took to land.
-fn cut(which: Int, dialing: Shared<Bool>) -> Int with {{ clock: Clock }} {{
+fn cut(which: Int, dialing: Shared<Bool>) -> Int with {{ clock: Clock, foreign: Foreign, net: Net }} {{
   let f = if which == 0 {{
     Fiber::spawn(fn () => dial(dialing))
   }} else if which == 1 {{
@@ -764,7 +768,7 @@ fn cut(which: Int, dialing: Shared<Bool>) -> Int with {{ clock: Clock }} {{
   if Fiber::canceled(f) {{ took }} else {{ -1 }}
 }}
 
-fn round(name: String, which: Int) -> () with {{ clock: Clock }} {{
+fn round(name: String, which: Int) -> () with {{ clock: Clock, foreign: Foreign, net: Net }} {{
   let dialing = Shared::of(false);
   let before = khora_live_count();
   let took = cut(which, dialing);
@@ -776,7 +780,7 @@ fn round(name: String, which: Int) -> () with {{ clock: Clock }} {{
   if !fast || !entered {{ print(\"${{name}} took ${{took}} ms, entered ${{entered}}\") }};
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ net: Net::real(), clock: Clock::real(), foreign: Foreign::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   with {{ clock: Clock::real() }} {{
     round(\"sleep\", 2);
@@ -785,7 +789,7 @@ pub fn main() -> Int {{
     round(\"tls connect\", 1);
   }};
   0
-}}
+}} }}
 "
     )
 }
@@ -846,32 +850,33 @@ fn a_nursery_returns_promptly_when_a_child_fails_beside_one_inside_connect() {
 import std::core::{{Nursery, Shared, Result, attempt, nursery, print}};
 import std::clock::{{Clock}};
 import std::net::socket::{{start, connect_to}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
+import std::fs::{{FsRead}};
 
 extern fn khora_monotonic_millis() -> Int;
 
 pub type Oops = | Bad;
 
-fn dial(dialing: Shared<Bool>) -> () {{
+fn dial(dialing: Shared<Bool>) -> () with {{ net: Net }} {{
   Shared::set(dialing, true);
   let c = connect_to(\"127.0.0.1\", {port})! catch {{ _ => -1 }};
   print(\"TAIL connect_to returned ${{c}}\");
 }}
 
-fn doomed(dialing: Shared<Bool>, raised: Shared<Int>) -> () raises Oops {{
-  with {{ clock: Clock::real() }} {{
-    while !Shared::get(dialing) {{ clock.sleep(5) }};
-    clock.sleep(100);
-  }};
+fn doomed(dialing: Shared<Bool>, raised: Shared<Int>) -> () with {{ clock: Clock, foreign: Foreign }} raises Oops {{
+  while !Shared::get(dialing) {{ clock.sleep(5) }};
+  clock.sleep(100);
   Shared::set(raised, khora_monotonic_millis());
   raise Oops::Bad
 }}
 
-fn both(dialing: Shared<Bool>, raised: Shared<Int>) -> () with {{ nursery: Nursery }} {{
+fn both(dialing: Shared<Bool>, raised: Shared<Int>) -> () with {{ clock: Clock, foreign: Foreign, net: Net, nursery: Nursery }} {{
   nursery.spawn(fn () => doomed(dialing, raised)!);
   nursery.spawn(fn () => dial(dialing));
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ net: Net::real(), clock: Clock::real(), reads: FsRead::real(), foreign: Foreign::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   let dialing = Shared::of(false);
   let raised = Shared::of(0);
@@ -884,7 +889,7 @@ pub fn main() -> Int {{
   print(\"within a second ${{took < 1000}}\");
   if took >= 1000 {{ print(\"took ${{took}} ms\") }};
   0
-}}
+}} }}
 "
     );
     let exe = build("connect_nursery", &source);
@@ -924,6 +929,8 @@ fn a_failed_connect_raises_the_case_for_how_it_failed() {
         "module main;
 import std::core::{{print}};
 import std::net::socket::{{SocketError, connect_by, connect_to, shut, start}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_monotonic_millis() -> Int;
 
@@ -935,20 +942,20 @@ fn why(e: SocketError) -> String {{
   }}
 }}
 
-fn connected(h: Int) -> String {{
+fn connected(h: Int) -> String with {{ net: Net }} {{
   shut(h);
   if h >= 0 {{ \"connected\" }} else {{ \"a negative handle ${{h}}\" }}
 }}
 
-fn by(port: Int, within: Int) -> String raises SocketError {{
+fn by(port: Int, within: Int) -> String with {{ foreign: Foreign, net: Net }} raises SocketError {{
   connected(connect_by(\"127.0.0.1\", port, khora_monotonic_millis() + within)!)
 }}
 
-fn to(port: Int) -> String raises SocketError {{
+fn to(port: Int) -> String with {{ net: Net }} raises SocketError {{
   connected(connect_to(\"127.0.0.1\", port)!)
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ net: Net::real(), foreign: Foreign::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   let began = khora_monotonic_millis();
   print(by({quiet}, 300)! catch {{ e => why(e) }});
@@ -958,7 +965,7 @@ pub fn main() -> Int {{
   print(by({closed}, 5000)! catch {{ e => why(e) }});
   print(to({closed})! catch {{ e => why(e) }});
   0
-}}
+}} }}
 ",
         quiet = quiet.port
     );
@@ -1053,15 +1060,16 @@ fn a_program_starts_lookup_threads_only_for_its_lookups() {
 import std::core::{{print}};
 import std::clock::{{Clock}};
 import std::net::socket::{{SocketError, connect_to, shut, start}};
+import std::net::{{Net}};
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ clock: Clock::real(), net: Net::real() }} {{
   if start() {{}} else {{ print("no sockets") }};
   let handle = connect_to("{host}", {port})! catch {{ _ => -1 }};
   if handle >= 0 {{ shut(handle) }};
   print("ready");
   with {{ clock: Clock::real() }} {{ clock.sleep(5000) }};
   0
-}}
+}} }}
 "#
         )
     };

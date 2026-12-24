@@ -43,7 +43,7 @@ Everything is in `plugin_host::host`.
 | item | what it is |
 | --- | --- |
 | `PluginHost` | the capability: an effect with `load`, `call`, `output` and `errors` |
-| `PluginHost::real()` | the real host, which takes the `FsRead` in scope; only the program being built may make one |
+| `PluginHost::real()` | the real host, which takes the `FsRead` and the `Foreign` in scope; made [where the program starts](/docs/reference/capabilities/#real-capabilities-are-made-where-the-program-starts) |
 | `Grant::limited(memory, deadline)` | a grant of `memory` bytes and `deadline` milliseconds a call |
 | `grant.read(name, dir)` | the same grant, letting the plugin read beneath `dir` as `name/...`; raises `NotHeld` for a directory the program cannot read all of itself |
 | `grant.env(key, value)` | the same grant, showing the plugin `key` with `value` |
@@ -51,7 +51,7 @@ Everything is in `plugin_host::host`.
 | `load(bytes, grant)` | compiles and instantiates a module; closed when the caller's scope ends |
 | `call(plugin, export, args)` | calls an export taking and returning `Int`s |
 | `output(plugin)`, `errors(plugin)` | what the plugin printed since last asked |
-| `instances()` | how many instances the real host holds, for a test that nothing leaks |
+| `instances()` | how many instances the real host holds, for a test that nothing leaks; needs `with { foreign: Foreign }` |
 | `PluginError` | every way a load or call fails; derives `Show` and `Eq` |
 
 `load` needs `with { plugins: PluginHost, scope: Scope }`, `read` needs

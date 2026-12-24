@@ -46,24 +46,25 @@ import std::env::{Env, EnvError};
 import std::net::http::{BodyWriter, HttpError, Response, Router, StreamError};
 import std::net::socket::{local_port};
 import std::net::tls::{TlsError, server as tls_server};
+import std::net::{Net};
 
-fn pause(millis: Int) -> () { with { clock: Clock::real() } { clock.sleep(millis) } }
+fn pause(millis: Int) -> () with { clock: Clock } { clock.sleep(millis) }
 
-fn setting(name: String, otherwise: Int) -> Int raises EnvError {
-  match with { env: Env::real() } { env.variable(name)! } {
+fn setting(name: String, otherwise: Int) -> Int with { env: Env } raises EnvError {
+  match { env.variable(name)! } {
     Option::None => otherwise,
     Option::Some(text) => match Int::of_string(text) { Option::Some(n) => n, Option::None => otherwise },
   }
 }
 
-fn counted(inside: Shared<Int>, millis: Int, said: String) -> Response {
+fn counted(inside: Shared<Int>, millis: Int, said: String) -> Response with { clock: Clock } {
   let _ = Shared::update(inside, fn n => n + 1);
   pause(millis);
   let _ = Shared::update(inside, fn n => n - 1);
   Response::text(200, said)
 }
 
-fn pooled(inside: Shared<Int>, asks: Channel<Channel<Int>>) -> Response {
+fn pooled(inside: Shared<Int>, asks: Channel<Channel<Int>>) -> Response with { clock: Clock } {
   let _ = Shared::update(inside, fn n => n + 1);
   pause(1500);
   let reply: Channel<Int> = Channel::bounded(1);
@@ -83,7 +84,7 @@ fn pool(asks: Channel<Channel<Int>>) -> () {
   }
 }
 
-fn ticks(body: BodyWriter) -> () raises StreamError {
+fn ticks(body: BodyWriter) -> () with { clock: Clock } raises StreamError {
   let mut n = 0;
   while n < 10 {
     body.write("tick ${n}\n")!;
@@ -92,11 +93,11 @@ fn ticks(body: BodyWriter) -> () raises StreamError {
   }
 }
 
-fn forever(body: BodyWriter) -> () raises StreamError {
+fn forever(body: BodyWriter) -> () with { clock: Clock } raises StreamError {
   loop { body.write("tick\n")!; pause(20) }
 }
 
-fn swallow(body: BodyWriter) -> () {
+fn swallow(body: BodyWriter) -> () with { clock: Clock } {
   let mut n = 0;
   while n < 1000000 {
     body.write("tick\n")! catch { _ => n = 1000000 };
@@ -106,7 +107,7 @@ fn swallow(body: BodyWriter) -> () {
 }
 
 fn serve(router: Router<{}>, form: Int) -> ()
-  with { scope: Scope }
+  with { net: Net, scope: Scope }
   raises HttpError + TlsError + ChildFailed
 {
   let cert = @CERT@;
@@ -128,7 +129,7 @@ fn serve(router: Router<{}>, form: Int) -> ()
   }
 }
 
-pub fn main() raises HttpError + TlsError + ChildFailed + EnvError {
+pub fn main() raises HttpError + TlsError + ChildFailed + EnvError { with { clock: Clock::real(), env: Env::real(), net: Net::real() } {
   let form = setting("FORM", 0)!;
   let limit = setting("LIMIT", 256)!;
   let grace = setting("GRACE", -1)!;
@@ -142,8 +143,8 @@ pub fn main() raises HttpError + TlsError + ChildFailed + EnvError {
     |> Router::get("/large", SharedFn::of(fn _r => { let _ = counted(inside, 1500, ""); Response::text(200, large) }))
     |> Router::get("/stuck", SharedFn::of(fn _r => counted(inside, 60000, "never")))
     |> Router::get("/pooled", SharedFn::of(fn _r => pooled(inside, asks)))
-    |> Router::get("/ticks", SharedFn::of(fn _r => Response::streamed(200, [], SharedFn::of(ticks))))
-    |> Router::get("/forever", SharedFn::of(fn _r => Response::streamed(200, [], SharedFn::of(forever))))
+    |> Router::get("/ticks", SharedFn::of(fn _r => Response::streamed(200, [], SharedFn::of(fn body => ticks(body)!))))
+    |> Router::get("/forever", SharedFn::of(fn _r => Response::streamed(200, [], SharedFn::of(fn body => forever(body)!))))
     |> Router::get("/swallow", SharedFn::of(fn _r => Response::streamed(200, [], SharedFn::of(fn b => swallow(b)))))
     |> Router::reading_within(60000, 60000)
     |> Router::serving_at_most(limit);
@@ -155,7 +156,7 @@ pub fn main() raises HttpError + TlsError + ChildFailed + EnvError {
       serve(router, form)!
     })!
   })!
-}
+} }
 "#;
 
 /// What every script shares. Each thing wrong is a line on standard output,

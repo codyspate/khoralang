@@ -27,7 +27,9 @@ The current standard library includes APIs for:
 - exact `Decimal` arithmetic, in [`std::decimal`](/docs/stdlib/decimal/);
 - HTTP client/server building blocks, in [`std::net::http`](/docs/stdlib/api/net/http/),
   over [`std::net::socket`](/docs/stdlib/api/net/socket/);
+- the capability to use the network, in [`std::net`](/docs/stdlib/api/net/);
 - TLS, in [`std::net::tls`](/docs/stdlib/api/net/tls/);
+- the capability to call C, in [`std::foreign`](/docs/stdlib/api/foreign/);
 - structured concurrency and shared state, in [`std::core`](/docs/stdlib/api/core/);
 - database capability and row/cell vocabulary, in [`std::db`](/docs/stdlib/api/db/);
 - tracing context and W3C propagation vocabulary, in

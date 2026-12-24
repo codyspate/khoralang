@@ -42,6 +42,8 @@ language rule, a supported feature, and unfinished work.
   minor release, outside the compatibility promise.
 - [Database queries trail Go's](#performance-against-other-servers) on the
   TechEmpower query tests; JSON and fortunes do not.
+- [A signature leaves a few things out](/docs/reference/capabilities/#what-a-signature-does-not-tell-you):
+  output, traps, memory, elapsed time, and whatever C code does.
 - [The permission table is not a sandbox](#the-permission-table-is-not-a-sandbox):
   it limits a program you trust, per program rather than per package; a
   symbolic link swapped between the check and the open is not caught, a grant
@@ -371,27 +373,22 @@ has the whole model. What it leaves open:
 
 - **Grants are per program, not per package.** Every dependency holds what the
   root package's table grants, and a dependency's own table is not read. A
-  dependency cannot make a real capability for itself (only the package being
-  built may call `FsRead::real()` and the like), so every capability it holds
+  dependency cannot make a real capability for itself (only the program's entry
+  points may call `FsRead::real()` and the like), so every capability it holds
   was handed to it; within that, it holds the whole program's grants. What
   each dependency reaches is recorded per package in `khora.lock`, and a build
   refuses one that comes to reach more until `khora approve` ([What each
   dependency reaches](/docs/reference/modules-and-packages/#what-each-dependency-reaches));
   that is a change to review, not a limit on what the approved reach does.
-- **A dependency's signature is not a full account of what it reaches.** Raw
-  sockets (`std::net::socket`, `std::net::tls`) need no capability row, and
-  are limited only by `[permissions] network` and `listen` at run time; under
-  the default `allow`, every host is granted. Reading the time of day to the
-  second is not guarded either: `std::net::http`'s `Connection` writes it into
-  every `Date` header.
-- **`extern fn` reaches the operating system with no check at all.** The
-  `extern` key decides which packages may declare one; once declared, nothing
-  the table says applies to what it does. Under the default `allow` every
-  package may, so a dependency can reach anything through one: use
-  `default = "deny"` and an `extern` list to hold dependencies to their
-  signatures. A dependency's `extern fn`s are part of its recorded reach, so
-  one that starts declaring a new one is refused until approved; what the
-  approved one does is still unchecked.
+- **A signature is not a full account of what a function does.** It names the
+  capabilities the function and everything it calls reach through; [what it does
+  not tell you](/docs/reference/capabilities/#what-a-signature-does-not-tell-you)
+  is a short list, with printing, traps and elapsed time on it.
+- **What an `extern fn` does is not checked at all.** A function that calls one
+  says `foreign: Foreign`, and the `extern` key decides which packages may
+  declare one; nothing the table says applies to what the C code then does. A
+  dependency's `extern fn`s are part of its recorded reach, so one that starts
+  declaring a new one is refused until approved.
 - **A symbolic link that changes between the check and the open.** `std::fs`
   follows the links on a path, checks where they lead, and then opens the path
   — which follows the links as they are at that moment. Something else on the

@@ -20,15 +20,16 @@ module main;
 
 import std::core::{ChildFailed, Option, SharedFn};
 import std::clock::{Clock};
+import std::net::{Net};
 import std::net::http::{BodyWriter, HttpError, Request, Response, Router, Sse, StreamError};
 
 /// Counts down from `from`, an event a second, each with its number as its
 /// `id` so a browser that reconnects says where it got to.
-fn countdown(events: BodyWriter, from: Int) -> () raises StreamError {
+fn countdown(events: BodyWriter, from: Int) -> () with { clock: Clock } raises StreamError {
   let mut left = from;
   while left > 0 {
     Sse::event_with_id(events, Int::to_string(left), "tick", Int::to_string(left))!;
-    with { clock: Clock::real() } { clock.sleep(1000) };
+    clock.sleep(1000);
     left = left - 1
   };
   Sse::event(events, "done", "liftoff")!
@@ -45,16 +46,18 @@ fn start_from(request: Request) -> Int {
   }
 }
 
-fn stream(request: Request) -> Response {
+fn stream(request: Request) -> Response with { clock: Clock } {
   let from = start_from(request);
   Sse::response(SharedFn::of(fn events => countdown(events, from)!))
 }
 
 pub fn main() raises HttpError + ChildFailed {
-  Router::new()
-    |> Router::serving_at_most(1000)
-    |> Router::get("/countdown", SharedFn::of(stream))
-    |> Router::listen("0.0.0.0", 8080)!
+  with { clock: Clock::real(), net: Net::real() } {
+    Router::new()
+      |> Router::serving_at_most(1000)
+      |> Router::get("/countdown", SharedFn::of(fn request => stream(request)))
+      |> Router::listen("0.0.0.0", 8080)!
+  }
 }
 ```
 
@@ -107,10 +110,10 @@ events learns late, and the fix is to write more often — `Sse::comment` sends
 a line the browser ignores:
 
 ```khora
-fn quiet_feed(events: BodyWriter) -> () raises StreamError {
+fn quiet_feed(events: BodyWriter) -> () with { clock: Clock } raises StreamError {
   loop {
     Sse::comment(events, "still here")!;
-    with { clock: Clock::real() } { clock.sleep(15000) };
+    clock.sleep(15000);
   }
 }
 ```

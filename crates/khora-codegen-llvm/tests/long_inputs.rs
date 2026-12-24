@@ -543,6 +543,7 @@ import std::core::{ChildFailed, List, Result, SharedFn, Validated};
 import std::json::{JsonError, parse};
 import std::net::http::{HttpError, Request, Response, Router};
 import std::schema::{Decode, Raw, Rejection, decode};
+import std::net::{Net};
 
 derive(Decode)
 pub type Nest = { pub inner: List<Nest> };
@@ -560,12 +561,12 @@ fn take(req: Request) -> Response {
   }
 }
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { net: Net::real() } {
   Router::new()
     |> Router::post("/nest", SharedFn::of(take))
     |> Router::holding(1048576)
     |> Router::listen("0.0.0.0", @PORT@)!
-}
+} }
 "#;
 
 /// Its own ports, one per backend; `tests/traps_in_a_server.rs` lists the

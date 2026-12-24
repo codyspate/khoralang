@@ -207,10 +207,11 @@ fn a_pipeline_materializes_nothing() {
         "combinators_live",
         r#"module main;
 import std::core::{Iterator, Range, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
-fn live_during(n: Int) -> Int {
+fn live_during(n: Int) -> Int with { foreign: Foreign } {
   Iterator::fold(
     Iterator::map(Iterator::filter(Range::Of(0, n), fn i => i % 2 == 0), fn i => i * 2),
     0,
@@ -218,11 +219,11 @@ fn live_during(n: Int) -> Int {
   )
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   print(Int::to_string(live_during(100)));
   print(Int::to_string(live_during(1000)));
   print(Int::to_string(live_during(10000)));
-}
+} }
 "#,
     );
     let counts: Vec<&str> = out.trim().lines().collect();

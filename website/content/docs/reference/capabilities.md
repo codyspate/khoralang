@@ -13,7 +13,7 @@ fn load_user(id: Id) -> User with { store: Store } raises StoreError
 
 `with { store: Store }` is the requirement. Callers supply it with a `with`
 block. Nothing reaches a database, a clock or the network without a caller
-passing it in.
+passing it in, up to `main`, which makes the real ones.
 
 ## Capability row on a declaration
 
@@ -109,8 +109,8 @@ pub fn main() -> Int {
 
 **The label is chosen by the function you are calling, not by you.** A row entry
 named `fs:` will not satisfy a function that declared `reads: FsRead`; the error
-says so — ``needs `reads: FsRead`, which this function does not require`` — but
-it is worth knowing before you meet it, because the labels are effectively part
+says so — ``needs `reads: FsRead`, which this function does not require`` — and
+shows the row to write, but it is worth knowing before you meet it, because the labels are effectively part
 of `std`'s public API:
 
 | Capability | Label | From |
@@ -125,6 +125,8 @@ of `std`'s public API:
 | `Tracer` | `tracer` | [`std::trace`](/docs/stdlib/api/trace/) |
 | `Db` | `db` | [`std::db`](/docs/stdlib/api/db/) |
 | `HttpClient` | `client` | [`std::net::http`](/docs/stdlib/api/net/http/) |
+| `Net` | `net` | [`std::net`](/docs/stdlib/api/net/) |
+| `Foreign` | `foreign` | [`std::foreign`](/docs/stdlib/api/foreign/) |
 | `Process` | `process` | [`std::process`](/docs/stdlib/api/process/) |
 | `Nursery` | `nursery` | [`std::core`](/docs/stdlib/api/core/) |
 | `Scope` | `scope` | [`std::core`](/docs/stdlib/api/core/) |
@@ -133,96 +135,174 @@ Every `real()` reaches the actual machine. A test installs a handler of its own
 instead — see [Testing capabilities](/docs/cookbook/testing-capabilities/),
 which is what the seam is for.
 
-## Only the program makes a real capability
+## A signature says what a function reaches
+
+**If a function's signature names no capability, it and everything it calls
+reach nothing outside the program, except what [the list
+below](#what-a-signature-does-not-tell-you) names.** That holds for your own
+functions and for a dependency's. Three rules make it so.
+
+### Real capabilities are made where the program starts
 
 `Clock::real()`, `SecureRandom::real()`, `Random::real()`, `Env::real()`,
-`FsRead::real()`, `FsWrite::real()`, `Process::real()`, and `HttpClient::real()`
-with its variants `within`, `bounded` and `bounded_within`, may be named only in
-the **package being built**: the one `khora build`, `run`, `test` or `check`
-is pointed at. Any module of it may, and so may its tests. In a package that is
-a dependency of the build, naming one is an error:
+`FsRead::real()`, `FsWrite::real()`, `Process::real()`, `Net::real()`,
+`Foreign::real()`, and `HttpClient::real()` with its variants `within`,
+`bounded` and `bounded_within`, may be named only in a body that something
+outside the program calls, in the **package being built** (the one `khora
+build`, `run`, `test` or `check` is pointed at):
+
+- a program's `main`: the one in `src/main.kh`, in a file in `src/bin/`, or in
+  a script run on its own;
+- a `test` or a `bench` block;
+- a `pub extern fn` with a body, which a C program or a plugin's host calls.
+
+A closure written in one of those counts as part of it. Anywhere else, naming
+one is an error, and the error says what to write:
 
 ```text
-error: `Clock::real` makes a real `Clock`, and only the package being built may make
-one; `dep` is a dependency here. Take it from the caller instead, so this function's
-signature says it uses it: `with { clock: Clock }` after the return type, or
-`clock: Clock` among the parameters. Only code inside a `test` block is exempt; a
-helper the tests call takes it the same way
+error: `Clock::real` makes a real `Clock`, and `elapsed` is not where the program
+starts: only `main`, a `test` or `bench` block, and a `pub extern fn` with a body may
+make one. Take it from the caller instead, so the signature says it: `with { clock:
+Clock }` after the return type, or `clock: Clock` among the parameters. Then make it
+in `main`: `with { clock: Clock::real() } { .. }`
 ```
 
 **Why:** a capability row is how a reader knows what a function touches. A
-handler made out of nothing needs no row, so a library function written
-`fn parse(text: String) -> Doc` could build a real `FsRead` and read your files
-while its signature said it read nothing. With the rule, every capability a
-dependency holds came from a caller, and the caller's signature shows that
-too.
-
-**What a library writes instead** is the row, and leaves the handler to the
-program:
+handler made out of nothing needs no row, so `fn parse(text: String) -> Doc`
+could build a real `FsRead` and read your files while its signature said it read
+nothing. With the rule, every capability a function holds came from its caller,
+and the caller's signature shows that too, up to `main`.
 
 ```khora
 import std::clock::{Clock};
+import std::core::{print};
 
 /// Seconds since `started`, by whatever clock the caller installed.
-pub fn elapsed(started: Int) -> Int with { clock: Clock } {
+fn elapsed(started: Int) -> Int with { clock: Clock } {
   clock.unix_seconds() - started
+}
+
+pub fn main() {
+  with { clock: Clock::real() } { print("${elapsed(0)}") }
 }
 ```
 
-The program installs the real one once, at its entry point, and a test
-installs a fixed one. A capability that a library's fibers keep using after the
-call returns is taken the same way: a fiber spawned inside a function with
-`with { clock: Clock }` keeps the clock it was spawned with. Use the labels in
-the table above, which are the ones the error suggests: `SecureRandom`'s is
-`nonces` rather than `random`, which is `Random`'s, because a function may
-need both and a row cannot hold one label twice.
+A capability that a function's fibers keep using after the call returns is taken
+the same way: a fiber spawned inside a function with `with { clock: Clock }`
+keeps the clock it was spawned with. Use the labels in the table above, which are
+the ones the error suggests: `SecureRandom`'s is `nonces` rather than `random`,
+which is `Random`'s, because a function may need both and a row cannot hold one
+label twice.
 
 The rule is on the name, wherever it is written: an alias
 (`import std::clock::{Clock as C}`), a function value (`let f = Clock::real`),
-a `const` and a trait impl in the dependency are all refused.
-`Random::seeded`, `Log::plain` and the other constructors that do not reach the
-machine are open to everyone. `Log::json` reads the clock for each line's
-timestamp, and takes it from a `with { clock: Clock }` row like any other
-function that does.
+a `const`, a trait impl and a method are all refused. `main` may hand a
+constructor on, as in `retrying(Clock::real)`, because the function that takes it
+says `() -> Clock` in its signature. `Random::seeded`, `Log::plain` and the other
+constructors that do not reach the machine are open to everyone. `Log::json`
+reads the clock for each line's timestamp, and takes it from a
+`with { clock: Clock }` row like any other function that does.
 
-**Tests.** Code inside a dependency's `test` block is exempt: it runs only
-when that package is the one being tested, which makes it the package being
-built. Only the block is: a helper function the tests call, in the same file
-or in a `_test.kh` module, is a function the package's own code could call
-too, so it is checked like one. Give the helper the capability as a parameter
-or a row, and make it in the test.
+**An entry point is called from outside only.** Naming a `main` or an export that
+makes a capability from inside the program is refused, since a call to it would
+reach that capability from a function whose row says nothing. Move what both need
+into a function that takes the capability.
 
-### What the rule does not cover
+**Tests.** Only the block is an entry point: a helper function the tests call, in
+the same file or in a `_test.kh` module, is a function the package's own code
+could call too, so it is checked like one. Give the helper the capability as a
+parameter or a row, and make it in the test.
 
-The rule is about **capability constructors**: no package but the one being
-built can make a capability out of nothing. It does not make every
-dependency's signature a complete account of what it reaches. Three things
-reach the machine with no capability row, and the manifest, not the type
-checker, is what limits them. The first two are listed among a dependency's
-[reach in `khora.lock`](/docs/reference/modules-and-packages/#what-each-dependency-reaches),
-so a dependency that starts using one is refused until approved:
+**In a dependency** nothing makes one but its own `test` and `bench` blocks,
+which run only when that package is the one being tested. Its `main` and its
+exports are not your program's entry points.
 
-- **Raw sockets and TLS.** `std::net::socket` (`connect_to`, `connect_by`,
-  `listen_on`) and `std::net::tls` take no capability, so a dependency can dial
-  out or listen from a function with no row. `[permissions] network` and
-  `listen` are checked when they are called, so under `default = "deny"` a host
-  the program did not grant is refused at run time; under the default `allow`,
-  every host is granted. The `postgres` package dials its server this way.
-  `Router::listen` and its siblings in `std::net::http` bind a port the same
-  way, with no import of `std::net::socket`; a dependency's reach counts an
-  import of `Router` or `listen_on` as `listen`.
-- **`extern fn`.** A foreign function reaches the operating system without any
-  capability, and that includes the runtime's own clock, file and process
-  functions. `[permissions] extern` names the packages that may declare one.
-  **Under the default `allow`, every package may**, so a dependency can reach
-  anything through one `extern fn`; set `default = "deny"` and list the
-  packages you trust with `extern = [..]` to make signatures binding.
-- **The time of day, to the second.** `Connection::over` and
-  `Connection::holding` in `std::net::http`, which every server's `Router`
-  uses, read the real clock for the `Date` header of each response they write
-  (`Connection::timed` takes the clock instead). A dependency that drives a
-  `Connection` over a `Transport` of its own can read the time back from those
-  headers. Knowing the current time to the second is not guarded.
+### The network needs `Net`
+
+Everything in the standard library that opens a socket, binds a port or serves on
+one needs `net: Net` in its row: `std::net::socket`, `std::net::tls`, and
+`Router::listen`, `listen_quietly`, `listen_tls`, `bound`, `serve_forever` and
+`serve_secured` in `std::net::http`.
+
+```khora
+import std::net::{Net};
+import std::net::socket::{SocketError, connect_to, shut};
+
+fn answers(host: String, port: Int) -> Bool with { net: Net } {
+  let socket = connect_to(host, port)! catch { _ => -1 };
+  if socket < 0 { false } else { shut(socket); true }
+}
+```
+
+**Reading and writing on a socket number needs it as well.** The number is an
+`Int`, and `transmit(4, "..")` writes to whatever connection happens to be 4, so
+holding one is no evidence that anybody opened it for you. A `TlsConnection` and
+a `Transport` cannot be made up that way: each came from a function that had
+`Net`, so using one needs nothing more. The same goes for what is built on them,
+such as the `Db` a `postgres` pool lends, whose row says `db: Db`.
+
+`HttpClient` is a capability of its own, and a function that sends requests asks
+for `client: HttpClient` and not for `Net`. `[permissions] network` and `listen`
+say which hosts and ports, and are checked when a function dials or binds.
+
+### C needs `Foreign`
+
+An `extern fn` with no body needs `foreign: Foreign` in the row of whatever uses
+it. The declaration does not write it, and the C function is not passed anything
+for it:
+
+```khora
+import std::foreign::{Foreign};
+
+extern fn getppid() -> I32;
+
+fn parent() -> Int with { foreign: Foreign } { I32::to_int(getppid()) }
+```
+
+The row belongs to the function, so a function value or a closure over it keeps
+it. A `with` row written on the declaration is needed as well as `foreign`. See
+[Foreign function interface](/docs/reference/ffi/#calling-c-needs-foreign).
+
+`Net` and `Foreign` have no operations: holding one is all there is to it. So a
+`handler for Net {}` would be as good as the real one, and writing one is an
+error, in a test too.
+
+### What a signature does not tell you
+
+These reach outside the program, or observe something there, from a function whose
+row is empty:
+
+- **Standard output and standard error.** `print`, `std::log::eprint` and
+  `Log::plain` write to them; `Router::listen` announces itself with a `print`.
+- **Stopping the program.** A trap -- an index out of bounds, an overflow, a
+  `todo` -- ends it, with a message on standard error. So does running out of
+  memory or stack.
+- **Memory, processor time and fibers.** Any function may allocate, loop, and
+  start fibers, which on the thread backend are operating-system threads.
+- **How long something takes.** `timeout`, `Fiber::cancel_within` and the limits
+  an HTTP connection keeps run on the real clock, so a function can learn that
+  time has passed. `Connection::over` and `Connection::holding` in
+  `std::net::http` also write the time of day, to the second, into the `Date`
+  header of each response, where a `Transport` of the caller's can read it;
+  `Connection::timed` takes a clock instead.
+- **The trace a request belongs to.** `std::trace::current` answers the
+  identifiers of the span it is called in.
+- **What a value it was given can do.** A closure, a `Db`, a `Transport` or a
+  record holding a capability does what its maker allowed. The function's
+  parameters show that it takes one; the row does not repeat it.
+- **What C code does.** `foreign: Foreign` says C is called, not what the C code
+  reaches. C that writes where it should not can change any function's memory,
+  one with an empty row included.
+- **A C name a package defines.** A `pub extern fn` with a body is a global
+  symbol in a native program, and one named `write` takes the C library's place
+  for everything in it. It is recorded as `export write` in the package's
+  [reach](/docs/reference/modules-and-packages/#what-each-dependency-reaches),
+  and `[permissions] extern` governs it.
+
+**This is not a sandbox.** It is what the compiler checks about code written in
+Khora, for a reader deciding where to look. [What the permission table is, and
+what it is not](#what-the-permission-table-is-and-what-it-is-not) says what to use
+for code you do not trust.
 
 ## Postfix `with`
 
@@ -524,14 +604,14 @@ capability it cannot use, or grant the kind.
 `Env::real()` is not refused: its `arguments` reads the command line with no
 grant, so a program under `env = []` can still use it for that, and reading a
 variable through it is refused when the program runs, with
-`EnvError::Denied`. `Clock`,
-`Random` and `SecureRandom` have no key, and nothing refuses them. A test
+`EnvError::Denied`. Neither is `Net::real()`, which two keys govern and either
+may grant something. `Clock`, `Random`, `SecureRandom` and `Foreign` have no such
+key, and nothing refuses them. A test
 block is held to the same rule, since it runs under the same grants.
-**Listening and raw sockets are checked only when they run**: `listen_on`,
-`Router::listen`, `std::net::socket::connect_to` and `std::net::tls::connect`
-are functions rather than capabilities a program makes, so under a denied
-`listen` or `network` they check and build, and each call is refused with
-`Denied`. In a
+**Listening and raw sockets are checked against the manifest only when they
+run**: under a denied `listen` or `network`, `listen_on`, `Router::listen`,
+`std::net::socket::connect_to` and `std::net::tls::connect` check and build, and
+each call is refused with `Denied`. In a
 workspace each package answers to its own manifest. A plugin built or checked
 as a plugin (`--plugin`, `KHORA_TARGET=plugin`) is refused nothing by its
 own manifest, because the host that loads it decides what it may read; a
@@ -706,22 +786,20 @@ code that is trying to get out:
 - **A dependency's own `[permissions]` table is ignored.** Only the root
   package's table is compiled in. A library cannot narrow itself, and cannot
   widen the program it is part of.
-- **Only the package being built makes a real capability.** A dependency that
-  calls `FsRead::real()`, `Env::real()`, `Process::real()` or any of the
-  others is refused at `khora check`, so every capability a dependency holds
-  was handed to it by a caller. That is a rule about capabilities, not about
-  everything a dependency can reach: raw sockets, `extern fn` and the time of
-  day reach the machine with no row ([What the rule does not
-  cover](#what-the-rule-does-not-cover)). The package being built may make
-  them in any module, and is still held to the table at run time: a grant it
-  does not have is refused inside the real handler.
+- **Only the program's entry points make a real capability.** Every capability
+  another function holds was handed to it, in a dependency and in the package
+  being built, and its signature says so ([A signature says what a function
+  reaches](#a-signature-says-what-a-function-reaches)). The table still decides at
+  run time how far a real one reaches: a grant the program does not have is
+  refused inside the real handler.
 - **`std`'s own implementation modules are closed to every package.**
   `std::process::shell`, the half of `std::process` each target writes for
   itself, would run a shell with no `Process` capability and no `process`
   grant; naming it outside `std` is an error, in the package being built as
   much as in a dependency. Use `std::process`.
-- **`extern fn` is the door out.** A foreign function reaches the operating
-  system without any capability, so nothing the table says applies to it. The
+- **`extern fn` is the door out.** A foreign function is outside everything the
+  table checks: the caller's row says `foreign: Foreign`, and what the C code then
+  opens or reads is its own business. The
   `extern` key is what governs it: it names the packages that may declare one,
   `std` always may, and under `default = "deny"` a table with no `extern` key
   allows `std` alone, so a program that wants its own `extern fn` lists its
@@ -732,9 +810,8 @@ code that is trying to get out:
   dependency's does: outside a plugin, a C symbol a dependency defines takes
   the place of the C library's function of that name for the whole program,
   so a dependency defining `write` would silence the program's output.
-  **Under the default `allow`, every package may declare one**, and a
-  dependency can reach anything through it: use `deny` if a dependency's
-  signature is meant to bind it.
+  **Under the default `allow`, every package may declare one**; use `deny` to
+  list the ones that may.
 - **The checks are made by the program itself, in-process.** A link swapped
   between the check and the open, a library that writes over memory, or a
   native library linked in, is not something the table can see.

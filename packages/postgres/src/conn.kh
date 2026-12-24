@@ -3,13 +3,13 @@ module postgres::conn;
 import std::core::{Array, Fiber, Iterator, List, Map, Option, Pair, Raised, Region, Result, Split, Step, Vector, assert, assert_that, attempt, print, scoped, timeout};
 import std::db::{Cell, DbError, Row};
 import std::decimal::{Decimal};
-import std::net::socket::{SocketError, accept_on, accepted_open, connect_by, connect_to, connected_to, invalid_handle, listen_on, nothing_yet, receive, receive_now, set_deadline, set_receive_timeout, shut, start, timed_out, transmit_bytes};
+import std::net::{Net};
+import std::net::socket::{SocketError, accept_on, accepted_open, connect_by, connect_to, connected_to, deadline_clock, invalid_handle, listen_on, nothing_yet, receive, receive_now, set_deadline, set_receive_timeout, shut, start, timed_out, transmit_bytes};
 import std::net::tls::{Refusal, TlsConnection, TlsError, receive as tls_receive, receive_now as tls_receive_now, set_deadline as tls_set_deadline, set_receive_timeout as tls_set_receive_timeout, shut as tls_shut, timed_out as tls_timed_out, transmit_bytes as tls_transmit_bytes, trusting, upgrade_saying};
 import postgres::wire::{Message, Reader, Writer, cancel_request as cancel_frame, framed, message_at, message_width, password, payload_width, prepare_and_run, query, run_prepared, run_prepared_each, sasl_initial, sasl_response, ssl_request, startup, terminate};
 import std::crypto::{Base64, SecureRandom};
 import postgres::scram::{Opening, ScramError, Session, begin, finish, verify};
-
-extern fn khora_monotonic_millis() -> Int;
+import std::foreign::{Foreign};
 
 /// A connection to a PostgreSQL server, and the conversation it has.
 ///
@@ -357,9 +357,15 @@ fn ipv6_loopback(h: String) -> Bool {
   }
 }
 
-/// Where a connection goes and how it is secured: what a second connection
-/// to the same server needs.
-type Server = { host: String, port: Int, tls: Tls };
+/// Where a connection goes, how it is secured and the network it was dialed
+/// with: what a second connection to the same server needs.
+///
+/// **`net` is kept so that a query's row does not name it.** Opening a
+/// connection takes `net: Net`, and a function holding a [`Connection`] or a
+/// `Db` was handed what that `Net` opened; asked for on every statement, it
+/// would put the network in the signature of every function with a query in
+/// it, which `db: Db` already says.
+type Server = { host: String, port: Int, tls: Tls, net: Net };
 
 /// What the server calls the process serving a connection, and the key that
 /// lets a client ask it to stop: `BackendKeyData`.
@@ -607,7 +613,7 @@ fn extend(head: Array<U8>, from: Int, tail: Array<U8>, tail_len: Int) -> Array<U
 /// count, or a negative number.
 fn send(c: Connection, bytes: Array<U8>) -> Int {
   match c.tls {
-    Option::None => transmit_bytes(c.handle, bytes),
+    Option::None => with { net: c.server.net } { transmit_bytes(c.handle, bytes) },
     Option::Some(session) => tls_transmit_bytes(session, bytes),
   }
 }
@@ -615,7 +621,7 @@ fn send(c: Connection, bytes: Array<U8>) -> Int {
 /// A read into `inbox` that waits: the count, 0 at the end, or negative.
 fn read_in(c: Connection) -> Int {
   match c.tls {
-    Option::None => receive(c.handle, c.inbox),
+    Option::None => with { net: c.server.net } { receive(c.handle, c.inbox) },
     Option::Some(session) => tls_receive(session, c.inbox),
   }
 }
@@ -623,7 +629,7 @@ fn read_in(c: Connection) -> Int {
 /// A read into `inbox` that does not wait, with `receive_now`'s answers.
 fn read_now(c: Connection) -> Int {
   match c.tls {
-    Option::None => receive_now(c.handle, c.inbox),
+    Option::None => with { net: c.server.net } { receive_now(c.handle, c.inbox) },
     Option::Some(session) => tls_receive_now(session, c.inbox),
   }
 }
@@ -632,7 +638,7 @@ fn read_now(c: Connection) -> Int {
 /// lifts it.
 fn put_deadline(c: Connection, at: Int) -> () {
   let _ = match c.tls {
-    Option::None => set_deadline(c.handle, at),
+    Option::None => with { net: c.server.net } { set_deadline(c.handle, at) },
     Option::Some(session) => tls_set_deadline(session, at),
   };
 }
@@ -640,17 +646,20 @@ fn put_deadline(c: Connection, at: Int) -> () {
 /// Whether running out of time is what ended the last read or write.
 fn ran_out(c: Connection) -> Bool {
   match c.tls {
-    Option::None => timed_out(c.handle),
+    Option::None => with { net: c.server.net } { timed_out(c.handle) },
     Option::Some(session) => tls_timed_out(session),
   }
 }
+
+/// What the clock a deadline is held to says now.
+fn now(c: Connection) -> Int { with { net: c.server.net } { deadline_clock() } }
 
 /// Gives the exchange about to happen `millis` to finish, or as long as it
 /// takes when `millis` is 0. With no limit in force and none wanted this
 /// touches nothing, so a connection without one pays nothing for it.
 fn hold_to(c: Connection, millis: Int) -> () {
   if millis > 0 {
-    put_deadline(c, khora_monotonic_millis() + millis);
+    put_deadline(c, now(c) + millis);
     c.bound = millis
   } else if c.bound > 0 {
     put_deadline(c, 0 - 1);
@@ -671,7 +680,7 @@ fn lost(c: Connection, why: String) -> PgError {
 /// socket otherwise: one close either way.
 fn hang_up_socket(c: Connection) -> () {
   match c.tls {
-    Option::None => shut(c.handle),
+    Option::None => with { net: c.server.net } { shut(c.handle) },
     Option::Some(session) => tls_shut(session),
   }
 }
@@ -777,8 +786,9 @@ fn server_error(m: Message) -> PgError {
 /// `Tls::for_host(host)` says: plain to a loopback address, and TLS with
 /// full verification to anything else.
 ///
-/// **`nonces` is where the SCRAM nonce comes from**, so a program passes
-/// `SecureRandom::real()`: `with { nonces: SecureRandom::real() } { .. }`.
+/// **`net` is what it dials with, and `nonces` is where the SCRAM nonce comes
+/// from**, so a program passes the real ones:
+/// `with { net: Net::real(), nonces: SecureRandom::real() } { .. }`.
 ///
 /// **There is no connect timeout.** A host that is unroutable rather than
 /// refusing takes the operating system's own connect timeout, which is
@@ -791,7 +801,7 @@ pub fn open(
   database: String,
   secret: String,
 ) -> Result<Connection, PgError>
-  with { nonces: SecureRandom }
+  with { net: Net, nonces: SecureRandom }
 {
   open_tls(host, port, user, database, secret, Tls::for_host(host), 0)
 }
@@ -821,7 +831,7 @@ pub fn open_within(
   secret: String,
   millis: Int,
 ) -> Result<Connection, PgError>
-  with { nonces: SecureRandom }
+  with { net: Net, nonces: SecureRandom }
 {
   open_tls(host, port, user, database, secret, Tls::for_host(host), millis)
 }
@@ -846,7 +856,7 @@ pub fn open_tls(
   tls: Tls,
   millis: Int,
 ) -> Result<Connection, PgError>
-  with { nonces: SecureRandom }
+  with { net: Net, nonces: SecureRandom }
 {
   match dial_tls(host, port, user, database, secret, tls, millis) {
     Result::Ok(c) => Result::Ok(c),
@@ -882,12 +892,12 @@ pub fn dial_tls(
   tls: Tls,
   millis: Int,
 ) -> Result<Connection, Failed>
-  with { nonces: SecureRandom }
+  with { net: Net, nonces: SecureRandom }
 {
   if !start() {
     Result::Err(passing(PgError::Unreachable("the socket layer would not start")))
   } else {
-    let began = khora_monotonic_millis();
+    let began = deadline_clock();
     let by = if millis > 0 { began + millis } else { 0 - 1 };
     match dialed(host, port, by) {
       // **Lasting**, so a pool does not retry it: the manifest will say the
@@ -917,12 +927,12 @@ pub fn dial_tls(
           // Closed by `guard`'s finalizer, which is still armed, when this
           // function returns: one close, on every way out.
           Result::Err(failed) => Result::Err({
-              why: if millis > 0 { unanswered(failed.why, millis, khora_monotonic_millis() - began) } else { failed.why },
+              why: if millis > 0 { unanswered(failed.why, millis, deadline_clock() - began) } else { failed.why },
               lasting: failed.lasting,
             }),
           Result::Ok(session) => {
             held.session = session;
-            let c = connection(handle, session, { host: host, port: port, tls: tls });
+            let c = connection(handle, session, { host: host, port: port, tls: tls, net: net });
             let answer = greet(c, user, database, secret, millis, began);
             // Only a connection handed back is kept open.
             held.armed = is_err(answer);
@@ -942,7 +952,7 @@ pub fn dial_tls(
 /// Calls no function value, so it has no entry poll: what can stop here is
 /// the connect itself, and a fiber canceled there gets no socket, so there
 /// is nothing yet for `dial_tls` to register.
-fn dialed(host: String, port: Int, by: Int) -> Result<Int, SocketError> {
+fn dialed(host: String, port: Int, by: Int) -> Result<Int, SocketError> with { net: Net } {
   Result::Ok(connect_by(host, port, by)!) catch { why => Result::Err(why) }
 }
 
@@ -955,7 +965,7 @@ type Dialing = { socket: Int, mut session: Option<TlsConnection>, mut armed: Boo
 ///
 /// Built here, in a function that calls no function value, so the closure
 /// it returns has no entry poll for a cancellation to stop it at.
-fn opening(held: Dialing) -> () -> () {
+fn opening(held: Dialing) -> (() -> ()) with { net: Net } {
   fn () => if held.armed {
     match held.session {
       Option::None => shut(held.socket),
@@ -986,7 +996,7 @@ fn greet(c: Connection, user: String, database: String, secret: String, millis: 
         Result::Ok(c)
       },
       Result::Err(why) =>
-        Result::Err(if millis > 0 { unanswered(why, millis, khora_monotonic_millis() - began) } else { why }),
+        Result::Err(if millis > 0 { unanswered(why, millis, now(c) - began) } else { why }),
     }
   }
 }
@@ -998,7 +1008,7 @@ fn is_err<A, E>(r: Result<A, E>) -> Bool {
 /// Lifts the per-read bound `open_tls` put on the handshake.
 fn clear_timeout(c: Connection) -> () {
   match c.tls {
-    Option::None => { let _ = set_receive_timeout(c.handle, 0); () },
+    Option::None => { let _ = with { net: c.server.net } { set_receive_timeout(c.handle, 0) }; () },
     Option::Some(session) => { let _ = tls_set_receive_timeout(session, 0); () },
   }
 }
@@ -1008,7 +1018,7 @@ fn clear_timeout(c: Connection) -> () {
 /// against `host`. `deadline` bounds the TLS handshake; negative is none.
 ///
 /// The socket stays the caller's on every failure, open; see `open_tls`.
-fn secure(handle: Int, host: String, port: Int, tls: Tls, deadline: Int) -> Result<Option<TlsConnection>, Failed> {
+fn secure(handle: Int, host: String, port: Int, tls: Tls, deadline: Int) -> Result<Option<TlsConnection>, Failed> with { net: Net } {
   let at = "${host}:${Int::to_string(port)}";
   match tls {
     Tls::Off => Result::Ok(Option::None),
@@ -1058,7 +1068,7 @@ fn secure(handle: Int, host: String, port: Int, tls: Tls, deadline: Int) -> Resu
 /// machine's roots are read once per process by the runtime, so what a
 /// connection pays for its client is an allocation, or a copy of the roots
 /// when `roots` adds to them.
-fn upgraded(handle: Int, host: String, port: Int, roots: String, deadline: Int) -> Result<Option<TlsConnection>, Failed> {
+fn upgraded(handle: Int, host: String, port: Int, roots: String, deadline: Int) -> Result<Option<TlsConnection>, Failed> with { net: Net } {
   let why: Array<Int> = Array::new(1, 0);
   match attempt(fn () => scoped(fn () => upgrade_saying(trusting(roots)!, handle, host, deadline, why))!) {
     Result::Ok(Option::Some(session)) => Result::Ok(Option::Some(session)),
@@ -1281,7 +1291,7 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
 /// a TLS session's own goodbye is a write as well, so the socket is given a
 /// deadline already past before the session is closed.
 pub fn close(c: Connection) -> () {
-  if usable(c) && !mid_reply(c) { send(c, terminate()); () } else { put_deadline(c, khora_monotonic_millis()) };
+  if usable(c) && !mid_reply(c) { send(c, terminate()); () } else { put_deadline(c, now(c)) };
   hang_up_socket(c);
 }
 
@@ -1352,7 +1362,12 @@ pub fn cancel_request(c: Connection) -> Option<CancelRequest> {
 /// A host name that resolves to several servers may reach another of them,
 /// which ignores it.
 pub fn send_cancel(request: CancelRequest, millis: Int) -> () {
-  let by = khora_monotonic_millis() + millis;
+  with { net: request.server.net } { deliver(request, millis) }
+}
+
+/// `send_cancel`, over the network the connection it is for was dialed with.
+fn deliver(request: CancelRequest, millis: Int) -> () with { net: Net } {
+  let by = deadline_clock() + millis;
   let at = request.server;
   match dialed(at.host, at.port, by) {
     Result::Err(_) => (),
@@ -1407,16 +1422,16 @@ pub fn stop_statement(c: Connection, millis: Int) -> () {
       // Whatever it answers: a request still on its way would stop the next
       // statement sent here.
       c.broken = true;
-      let by = khora_monotonic_millis() + millis;
+      let by = now(c) + millis;
       let mut patience = 50;
       let mut asking = true;
       while asking {
-        send_cancel(request, by - khora_monotonic_millis());
-        let next = khora_monotonic_millis() + patience;
+        send_cancel(request, by - now(c));
+        let next = now(c) + patience;
         patience = patience * 2;
         // A request that never finished going out has no reply to wait for;
         // closing the connection ends it.
-        asking = !c.sending && !answered_by(c, if next < by { next } else { by }) && khora_monotonic_millis() < by
+        asking = !c.sending && !answered_by(c, if next < by { next } else { by }) && now(c) < by
       }
     },
   }
@@ -2215,13 +2230,13 @@ fn to_list<A>(v: Vector<A>) -> List<A> {
 // to this module, and a test in a separate module is outside it.
 
 /// The server of a test connection that never dials it.
-fn nowhere() -> Server {
-  { host: "127.0.0.1", port: 0, tls: Tls::Off }
+fn nowhere() -> Server with { net: Net } {
+  { host: "127.0.0.1", port: 0, tls: Tls::Off, net: net }
 }
 
 /// A connection whose buffer already holds `bytes`, so `next_message` answers
 /// from it without reading the socket.
-fn holding(bytes: Array<U8>) -> Connection {
+fn holding(bytes: Array<U8>) -> Connection with { net: Net } {
   { ..connection(invalid_handle(), Option::None, nowhere()), pending: bytes }
 }
 
@@ -2231,24 +2246,26 @@ fn holding(bytes: Array<U8>) -> Connection {
 /// keep that megabyte until its next query. The last message of a reply is
 /// `ReadyForQuery`, which usually ends a read, so this is the ordinary case.
 test "taking the last buffered message lets the buffer go" {
-  let bytes = Writer::new();
-  Writer::raw(bytes, framed(68, Array::new(3000, 120)));
-  Writer::raw(bytes, framed(90, Array::new(1, 73)));
-  let c = holding(Writer::finish(bytes));
+  with { net: Net::real() } {
+    let bytes = Writer::new();
+    Writer::raw(bytes, framed(68, Array::new(3000, 120)));
+    Writer::raw(bytes, framed(90, Array::new(1, 73)));
+    let c = holding(Writer::finish(bytes));
 
-  match next_message(c) {
-    Result::Ok(m) => assert(m.kind == 68 && payload_width(m) == 3000),
-    Result::Err(_) => assert(false),
-  };
-  // One message still waiting, so the buffer is still needed.
-  assert(Array::length(c.pending) == 3000 + 5 + 6);
+    match next_message(c) {
+      Result::Ok(m) => assert(m.kind == 68 && payload_width(m) == 3000),
+      Result::Err(_) => assert(false),
+    };
+    // One message still waiting, so the buffer is still needed.
+    assert(Array::length(c.pending) == 3000 + 5 + 6);
 
-  match next_message(c) {
-    Result::Ok(m) => assert(m.kind == 90),
-    Result::Err(_) => assert(false),
-  };
-  assert(Array::length(c.pending) == 0);
-  assert(c.start == 0);
+    match next_message(c) {
+      Result::Ok(m) => assert(m.kind == 90),
+      Result::Err(_) => assert(false),
+    };
+    assert(Array::length(c.pending) == 0);
+    assert(c.start == 0);
+  }
 }
 
 /// A connection to a loopback socket this test holds the other end of, and
@@ -2260,7 +2277,7 @@ test "taking the last buffered message lets the buffer go" {
 /// port another program holds is skipped rather than failed on.
 type Wire = { client: Connection, server: Int, listener: Int };
 
-fn wire() -> Wire {
+fn wire() -> Wire with { net: Net } {
   // Winsock refuses every socket call until it is started; on Linux and
   // macOS this does nothing. `connect` starts it the same way. A start that
   // failed shows as the negative handles [`wired`] refuses, each test's first
@@ -2307,7 +2324,7 @@ fn wire() -> Wire {
 ///
 /// What it costs: a loopback accept that takes longer than two seconds fails
 /// the test, and the test says so.
-fn accepted_from(listener: Int, client: Int) -> Int {
+fn accepted_from(listener: Int, client: Int) -> Int with { net: Net } {
   match timeout(2000, fn () => accept_on(listener)) {
     Option::None => stray_handle(),
     Option::Some(server) => if server < 0 {
@@ -2332,7 +2349,7 @@ fn stray_handle() -> Int { -9 }
 /// **For the tests' [`Wire`]s, which carry a handle either way** so that
 /// [`wired`] can name the cause in its first assertion rather than the test
 /// failing on a raise with no sentence attached.
-fn local_dial(port: Int) -> Int {
+fn local_dial(port: Int) -> Int with { net: Net } {
   connect_to("127.0.0.1", port)! catch {
     SocketError::Denied(_) => refused_handle(),
     SocketError::Unreachable(_) => invalid_handle(),
@@ -2344,7 +2361,7 @@ fn local_dial(port: Int) -> Int {
 /// [`refused_handle`] when `[permissions] listen` does not grant it, and
 /// `invalid_handle()` when the port will not bind, which [`wire`] takes as
 /// a cue to try the next one.
-fn local_listen(port: Int) -> Int {
+fn local_listen(port: Int) -> Int with { net: Net } {
   listen_on("127.0.0.1", port)! catch {
     SocketError::Denied(_) => refused_handle(),
     SocketError::Unreachable(_) => invalid_handle(),
@@ -2362,7 +2379,7 @@ type Listening = { handle: Int, port: Int };
 /// A listener on the first port from `from` that binds, below 47400 -- the
 /// range [`wired`] names, so one grant covers every test here -- and the
 /// port it got.
-fn listening_from(from: Int) -> Listening {
+fn listening_from(from: Int) -> Listening with { net: Net } {
   let mut port = from;
   let mut listener = invalid_handle();
   while listener == invalid_handle() && port < 47400 {
@@ -2374,7 +2391,7 @@ fn listening_from(from: Int) -> Listening {
 
 /// A [`Wire`] whose server end is whatever [`accepted_from`] answered, so
 /// [`wired`] can say what went wrong with it.
-fn wire_of(client: Int, server: Int, listener: Int) -> Wire {
+fn wire_of(client: Int, server: Int, listener: Int) -> Wire with { net: Net } {
   let c: Connection = { ..connection(client, Option::None, nowhere()), inbox: Array::new(read_size(), 255) };
   { client: c, server: server, listener: listener }
 }
@@ -2385,24 +2402,26 @@ fn wire_of(client: Int, server: Int, listener: Int) -> Wire {
 /// [`accepted_from`] waits on. It gives up at its deadline with
 /// [`stray_handle`], which is the one thing [`wired`] must refuse here.
 test "an accept that never sees its own client gives up" {
-  let _started = start();
-  // The client dials the low end of the range, which the grant has to cover,
-  // and that listener closes at once, so the tests beside this one can have
-  // the port back. Ours waits at the high end, which nothing dials.
-  let theirs = listening_from(47100);
-  let client = local_dial(theirs.port);
-  shut(theirs.handle);
-  let ours = listening_from(47390);
-  // Through `wired` first, so a refused connect or a port range with
-  // nothing free fails here, saying which.
-  assert(wired(wire_of(client, 0, theirs.handle)) && ours.handle >= 0);
-  let started = khora_monotonic_millis();
-  let server = accepted_from(ours.handle, client);
-  let waited = khora_monotonic_millis() - started;
-  assert(server == stray_handle());
-  assert_that(waited >= 1900 && waited < 10000, "waited ${Int::to_string(waited)} ms");
-  shut(client);
-  shut(ours.handle)
+  with { net: Net::real() } {
+    let _started = start();
+    // The client dials the low end of the range, which the grant has to cover,
+    // and that listener closes at once, so the tests beside this one can have
+    // the port back. Ours waits at the high end, which nothing dials.
+    let theirs = listening_from(47100);
+    let client = local_dial(theirs.port);
+    shut(theirs.handle);
+    let ours = listening_from(47390);
+    // Through `wired` first, so a refused connect or a port range with
+    // nothing free fails here, saying which.
+    assert(wired(wire_of(client, 0, theirs.handle)) && ours.handle >= 0);
+    let started = deadline_clock();
+    let server = accepted_from(ours.handle, client);
+    let waited = deadline_clock() - started;
+    assert(server == stray_handle());
+    assert_that(waited >= 1900 && waited < 10000, "waited ${Int::to_string(waited)} ms");
+    shut(client);
+    shut(ours.handle)
+  }
 }
 
 /// **The other half: a connection that arrives and is not this client's.**
@@ -2413,20 +2432,22 @@ test "an accept that never sees its own client gives up" {
 /// accepted connections shows. The client's own connection, still queued,
 /// is accepted next and is its.
 test "an accepted connection from another client is refused" {
-  let _started = start();
-  let ours = listening_from(47100);
-  let stranger = local_dial(ours.port);
-  let client = local_dial(ours.port);
-  assert(wired(wire_of(client, 0, ours.handle)) && stranger >= 0);
-  let open = accepted_open();
-  assert(accepted_from(ours.handle, client) == stray_handle());
-  assert_that(accepted_open() == open, "a refused connection left ${Int::to_string(accepted_open() - open)} open");
-  let own = accepted_from(ours.handle, client);
-  assert(wired(wire_of(client, own, ours.handle)) && connected_to(own, client));
-  shut(own);
-  shut(client);
-  shut(stranger);
-  shut(ours.handle)
+  with { net: Net::real() } {
+    let _started = start();
+    let ours = listening_from(47100);
+    let stranger = local_dial(ours.port);
+    let client = local_dial(ours.port);
+    assert(wired(wire_of(client, 0, ours.handle)) && stranger >= 0);
+    let open = accepted_open();
+    assert(accepted_from(ours.handle, client) == stray_handle());
+    assert_that(accepted_open() == open, "a refused connection left ${Int::to_string(accepted_open() - open)} open");
+    let own = accepted_from(ours.handle, client);
+    assert(wired(wire_of(client, own, ours.handle)) && connected_to(own, client));
+    shut(own);
+    shut(client);
+    shut(stranger);
+    shut(ours.handle)
+  }
 }
 
 /// Whether `w` is connected at both ends, saying why when it is not.
@@ -2465,7 +2486,7 @@ fn piece(bytes: Array<U8>, from: Int, to: Int) -> Array<U8> {
   out
 }
 
-fn unwire(w: Wire) -> () {
+fn unwire(w: Wire) -> () with { net: Net } {
   shut(w.client.handle);
   shut(w.server);
   shut(w.listener)
@@ -2490,36 +2511,38 @@ fn same_bytes(a: Array<U8>, b: Array<U8>) -> Bool {
 /// the 8-byte `SSLRequest` and then nothing: no startup message, no user
 /// name, no password exchange.
 test "a server that answers N is refused, and hears nothing after the request" {
-  let w = server_wire();
-  assert(wired(w));
-  transmit_bytes(w.server, Array::new(1, 78));
-  let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
-  let said = match got {
-    Result::Err(failed) => match failed.why {
-      PgError::Refused(why, _) => if failed.lasting { why } else { "NOT LASTING" },
-      _ => "not a refusal",
-    },
-    Result::Ok(_) => "secured",
-  };
-  // Lasting: a pool must not retry it on its fast schedule.
-  assert_that(said != "NOT LASTING", "an N was not marked as a refusal a retry cannot change");
-  // What the reader needs: that this was the default, and the exact call
-  // that turns it off.
-  assert_that(String::contains(said, "does not offer TLS"), said);
-  assert_that(String::contains(said, "the default for a host that is not loopback"), said);
-  assert_that(String::contains(said, "conn::open_tls(.., Tls::Off, ..)"), said);
-  assert_that(String::contains(said, "pool::open_tls(.., Tls::Off, ..)"), said);
-  assert_that(String::contains(said, "Tls::sslmode(\"disable\", \"\")"), said);
-  assert_that(!String::contains(said, "this connection requires it"), said);
-  let heard: Array<U8> = Array::new(64, 0);
-  let read = receive(w.server, heard);
-  assert_that(read == 8, "the server heard ${Int::to_string(read)} bytes, not the 8 of an SSLRequest");
-  assert_that(same_bytes(piece(heard, 0, 8), ssl_request()), "the 8 bytes were not an SSLRequest");
-  // Nothing more: the client has written all it is going to.
-  shut(w.client.handle);
-  assert_that(receive(w.server, heard) == 0, "the client sent more after the N");
-  shut(w.server);
-  shut(w.listener)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    transmit_bytes(w.server, Array::new(1, 78));
+    let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
+    let said = match got {
+      Result::Err(failed) => match failed.why {
+        PgError::Refused(why, _) => if failed.lasting { why } else { "NOT LASTING" },
+        _ => "not a refusal",
+      },
+      Result::Ok(_) => "secured",
+    };
+    // Lasting: a pool must not retry it on its fast schedule.
+    assert_that(said != "NOT LASTING", "an N was not marked as a refusal a retry cannot change");
+    // What the reader needs: that this was the default, and the exact call
+    // that turns it off.
+    assert_that(String::contains(said, "does not offer TLS"), said);
+    assert_that(String::contains(said, "the default for a host that is not loopback"), said);
+    assert_that(String::contains(said, "conn::open_tls(.., Tls::Off, ..)"), said);
+    assert_that(String::contains(said, "pool::open_tls(.., Tls::Off, ..)"), said);
+    assert_that(String::contains(said, "Tls::sslmode(\"disable\", \"\")"), said);
+    assert_that(!String::contains(said, "this connection requires it"), said);
+    let heard: Array<U8> = Array::new(64, 0);
+    let read = receive(w.server, heard);
+    assert_that(read == 8, "the server heard ${Int::to_string(read)} bytes, not the 8 of an SSLRequest");
+    assert_that(same_bytes(piece(heard, 0, 8), ssl_request()), "the 8 bytes were not an SSLRequest");
+    // Nothing more: the client has written all it is going to.
+    shut(w.client.handle);
+    assert_that(receive(w.server, heard) == 0, "the client sent more after the N");
+    shut(w.server);
+    shut(w.listener)
+  }
 }
 
 /// **An `ErrorResponse` before TLS is named as one, and not read.** A server
@@ -2529,20 +2552,22 @@ test "a server that answers N is refused, and hears nothing after the request" {
 /// shown nor read, and nothing more is sent. "Byte 69" is what it used to
 /// say, which is the ASCII of `E` and told the reader nothing.
 test "an error message before TLS is named and not shown" {
-  let w = server_wire();
-  assert(wired(w));
-  transmit_bytes(w.server, Array::new(1, 69));
-  let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
-  let said = match got {
-    Result::Err(failed) => match failed.why { PgError::Refused(why, _) => why, _ => "not a refusal" },
-    Result::Ok(_) => "secured",
-  };
-  assert_that(String::contains(said, "answered the TLS request with an error message"), said);
-  assert_that(String::contains(said, "not shown: it arrived before TLS, unauthenticated"), said);
-  assert_that(!String::contains(said, "byte 69"), said);
-  shut(w.client.handle);
-  shut(w.server);
-  shut(w.listener)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    transmit_bytes(w.server, Array::new(1, 69));
+    let got = secure(w.client.handle, "db.example.com", 5432, Tls::Verify(""), 0 - 1);
+    let said = match got {
+      Result::Err(failed) => match failed.why { PgError::Refused(why, _) => why, _ => "not a refusal" },
+      Result::Ok(_) => "secured",
+    };
+    assert_that(String::contains(said, "answered the TLS request with an error message"), said);
+    assert_that(String::contains(said, "not shown: it arrived before TLS, unauthenticated"), said);
+    assert_that(!String::contains(said, "byte 69"), said);
+    shut(w.client.handle);
+    shut(w.server);
+    shut(w.listener)
+  }
 }
 
 /// **A `rootcert` that is not PEM is refused saying to pass the contents**,
@@ -2550,21 +2575,23 @@ test "an error message before TLS is named and not shown" {
 /// path is what somebody copying a connection string passes; without the
 /// hint the message only says "not readable", and the path looks right.
 test "roots that are a path are refused saying to pass the contents" {
-  let w = server_wire();
-  assert(wired(w));
-  let got = upgraded(w.client.handle, "db.example.com", 5432, "/etc/ssl/certs/global-bundle.pem", 0 - 1);
-  let said = match got {
-    Result::Err(failed) => match failed.why {
-      PgError::Unsupported(why) => if failed.lasting { why } else { "NOT LASTING" },
-      _ => "not unsupported",
-    },
-    Result::Ok(_) => "secured",
-  };
-  assert_that(String::contains(said, "not readable PEM certificates"), said);
-  assert_that(String::contains(said, "pass the file's contents, not its path"), said);
-  shut(w.client.handle);
-  shut(w.server);
-  shut(w.listener)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let got = upgraded(w.client.handle, "db.example.com", 5432, "/etc/ssl/certs/global-bundle.pem", 0 - 1);
+    let said = match got {
+      Result::Err(failed) => match failed.why {
+        PgError::Unsupported(why) => if failed.lasting { why } else { "NOT LASTING" },
+        _ => "not unsupported",
+      },
+      Result::Ok(_) => "secured",
+    };
+    assert_that(String::contains(said, "not readable PEM certificates"), said);
+    assert_that(String::contains(said, "pass the file's contents, not its path"), said);
+    shut(w.client.handle);
+    shut(w.server);
+    shut(w.listener)
+  }
 }
 
 /// **Each read appends only the bytes it received, though the inbox is the
@@ -2574,26 +2601,28 @@ test "roots that are a path are refused saying to pass the contents" {
 /// one alone, split across reads the way a socket delivers them, and each
 /// must come out whole and then nothing more.
 test "next_message reads only what arrived, into a reused inbox" {
-  let w = wire();
-  assert(wired(w));
-  let long = framed(68, Array::new(3000, 120));
-  let short = framed(90, Array::new(1, 73));
-  transmit_bytes(w.server, long);
-  match next_message(w.client) {
-    Result::Ok(m) => assert(m.kind == 68 && payload_width(m) == 3000),
-    Result::Err(_) => assert(false),
-  };
-  // In two pieces: a header that is not yet a message, then the rest.
-  transmit_bytes(w.server, piece(short, 0, 3));
-  transmit_bytes(w.server, piece(short, 3, Array::length(short)));
-  match next_message(w.client) {
-    Result::Ok(m) => assert(m.kind == 90 && payload_width(m) == 1 && U8::to_int(Array::get(m.buffer, m.from)) == 73),
-    Result::Err(_) => assert(false),
-  };
-  // Nothing left over from the long read.
-  assert(Array::length(w.client.pending) - w.client.start == 0);
-  assert(!w.client.broken);
-  unwire(w)
+  with { net: Net::real() } {
+    let w = wire();
+    assert(wired(w));
+    let long = framed(68, Array::new(3000, 120));
+    let short = framed(90, Array::new(1, 73));
+    transmit_bytes(w.server, long);
+    match next_message(w.client) {
+      Result::Ok(m) => assert(m.kind == 68 && payload_width(m) == 3000),
+      Result::Err(_) => assert(false),
+    };
+    // In two pieces: a header that is not yet a message, then the rest.
+    transmit_bytes(w.server, piece(short, 0, 3));
+    transmit_bytes(w.server, piece(short, 3, Array::length(short)));
+    match next_message(w.client) {
+      Result::Ok(m) => assert(m.kind == 90 && payload_width(m) == 1 && U8::to_int(Array::get(m.buffer, m.from)) == 73),
+      Result::Err(_) => assert(false),
+    };
+    // Nothing left over from the long read.
+    assert(Array::length(w.client.pending) - w.client.start == 0);
+    assert(!w.client.broken);
+    unwire(w)
+  }
 }
 
 /// **The lease check keeps only what arrived as well.** A server may send a
@@ -2602,34 +2631,36 @@ test "next_message reads only what arrived, into a reused inbox" {
 /// skip. Leftover inbox bytes would be judged as a message of their own and
 /// a healthy connection reported broken.
 test "still_open keeps only what arrived from a reused inbox" {
-  let w = wire();
-  assert(wired(w));
-  // A long message read first, so the inbox holds 3000 bytes of it.
-  transmit_bytes(w.server, framed(68, Array::new(3000, 120)));
-  match next_message(w.client) {
-    Result::Ok(m) => assert(m.kind == 68),
-    Result::Err(_) => assert(false),
-  };
-  let status = Writer::new();
-  Writer::cstring(status, "TimeZone");
-  Writer::cstring(status, "UTC");
-  let unasked = framed(83, Writer::finish(status));
-  transmit_bytes(w.server, unasked);
-  // `still_open` reads only what has already arrived, and loopback delivery
-  // isn't instant everywhere: on macOS the first look could find nothing and
-  // leave `pending` empty. Each look keeps what it found and changes nothing
-  // else, so look until the message is there, or give up after a bound.
-  let mut looks = 0;
-  while Array::length(w.client.pending) - w.client.start < Array::length(unasked) && looks < 200000 {
-    assert(still_open(w.client));
-    looks = looks + 1
-  };
-  assert(Array::length(w.client.pending) - w.client.start == Array::length(unasked));
-  match next_message(w.client) {
-    Result::Ok(m) => assert(m.kind == 83),
-    Result::Err(_) => assert(false),
-  };
-  unwire(w)
+  with { net: Net::real() } {
+    let w = wire();
+    assert(wired(w));
+    // A long message read first, so the inbox holds 3000 bytes of it.
+    transmit_bytes(w.server, framed(68, Array::new(3000, 120)));
+    match next_message(w.client) {
+      Result::Ok(m) => assert(m.kind == 68),
+      Result::Err(_) => assert(false),
+    };
+    let status = Writer::new();
+    Writer::cstring(status, "TimeZone");
+    Writer::cstring(status, "UTC");
+    let unasked = framed(83, Writer::finish(status));
+    transmit_bytes(w.server, unasked);
+    // `still_open` reads only what has already arrived, and loopback delivery
+    // isn't instant everywhere: on macOS the first look could find nothing and
+    // leave `pending` empty. Each look keeps what it found and changes nothing
+    // else, so look until the message is there, or give up after a bound.
+    let mut looks = 0;
+    while Array::length(w.client.pending) - w.client.start < Array::length(unasked) && looks < 200000 {
+      assert(still_open(w.client));
+      looks = looks + 1
+    };
+    assert(Array::length(w.client.pending) - w.client.start == Array::length(unasked));
+    match next_message(w.client) {
+      Result::Ok(m) => assert(m.kind == 83),
+      Result::Err(_) => assert(false),
+    };
+    unwire(w)
+  }
 }
 
 /// A `RowDescription` with these columns, as the server frames it.
@@ -2687,67 +2718,71 @@ fn row_of(values: List<Option<String>>) -> Array<U8> {
 /// a second description (two statements) must not keep the first one's
 /// names.
 test "a reply's rows carry their names and read integers from their digits" {
-  let bytes = Writer::new();
-  Writer::raw(bytes, description(["id", "message", "big"], [23, 25, 20]));
-  Writer::raw(bytes, row_of([Option::Some("7"), Option::Some("hello"), Option::Some("-9000000000")]));
-  Writer::raw(bytes, row_of([Option::Some("-12"), Option::None, Option::Some("")]));
-  // Not digits, and too long to be safe: both go the slow way.
-  Writer::raw(bytes, row_of([Option::Some(" 3"), Option::Some("é"), Option::Some("9223372036854775807")]));
-  Writer::raw(bytes, framed(67, String::bytes("SELECT 3\u{0}")));
-  Writer::raw(bytes, framed(90, Array::new(1, 73)));
-  let c = holding(Writer::finish(bytes));
+  with { net: Net::real() } {
+    let bytes = Writer::new();
+    Writer::raw(bytes, description(["id", "message", "big"], [23, 25, 20]));
+    Writer::raw(bytes, row_of([Option::Some("7"), Option::Some("hello"), Option::Some("-9000000000")]));
+    Writer::raw(bytes, row_of([Option::Some("-12"), Option::None, Option::Some("")]));
+    // Not digits, and too long to be safe: both go the slow way.
+    Writer::raw(bytes, row_of([Option::Some(" 3"), Option::Some("é"), Option::Some("9223372036854775807")]));
+    Writer::raw(bytes, framed(67, String::bytes("SELECT 3\u{0}")));
+    Writer::raw(bytes, framed(90, Array::new(1, 73)));
+    let c = holding(Writer::finish(bytes));
 
-  match collect(c) {
-    Result::Err(_) => assert(false),
-    Result::Ok(answer) => {
-      assert(answer.tag == "SELECT 3");
-      assert(List::length(answer.rows) == 3);
-      for row in answer.rows {
-        assert(row.columns == ["id", "message", "big"]);
-      };
-      match answer.rows {
-        List::Cons(first, later) => {
-          assert(first.cells == [Cell::Number(7), Cell::Text("hello"), Cell::Number(-9000000000)]);
-          match later {
-            List::Cons(second, last) => {
-              assert(second.cells == [Cell::Number(-12), Cell::Null, Cell::Text("")]);
-              match last {
-                List::Cons(third, _none) =>
-                  assert(third.cells == [Cell::Text(" 3"), Cell::Text("é"), Cell::Number(9223372036854775807)]),
-                List::Nil => assert(false),
-              }
-            },
+    match collect(c) {
+      Result::Err(_) => assert(false),
+      Result::Ok(answer) => {
+        assert(answer.tag == "SELECT 3");
+        assert(List::length(answer.rows) == 3);
+        for row in answer.rows {
+          assert(row.columns == ["id", "message", "big"]);
+        };
+        match answer.rows {
+          List::Cons(first, later) => {
+            assert(first.cells == [Cell::Number(7), Cell::Text("hello"), Cell::Number(-9000000000)]);
+            match later {
+              List::Cons(second, last) => {
+                assert(second.cells == [Cell::Number(-12), Cell::Null, Cell::Text("")]);
+                match last {
+                  List::Cons(third, _none) =>
+                    assert(third.cells == [Cell::Text(" 3"), Cell::Text("é"), Cell::Number(9223372036854775807)]),
+                  List::Nil => assert(false),
+                }
+              },
+              List::Nil => assert(false),
+            }
+          },
+          List::Nil => assert(false),
+        }
+      },
+    };
+    assert(!c.open_transaction);
+  }
+}
+
+test "a second description in one reply names the rows after it" {
+  with { net: Net::real() } {
+    let bytes = Writer::new();
+    Writer::raw(bytes, description(["a"], [23]));
+    Writer::raw(bytes, row_of([Option::Some("1")]));
+    Writer::raw(bytes, description(["b"], [25]));
+    Writer::raw(bytes, row_of([Option::Some("1")]));
+    Writer::raw(bytes, framed(90, Array::new(1, 73)));
+    let c = holding(Writer::finish(bytes));
+    match collect(c) {
+      Result::Err(_) => assert(false),
+      Result::Ok(answer) => match answer.rows {
+        List::Cons(first, rest) => {
+          assert(first.columns == ["a"] && first.cells == [Cell::Number(1)]);
+          match rest {
+            List::Cons(second, _none) => assert(second.columns == ["b"] && second.cells == [Cell::Text("1")]),
             List::Nil => assert(false),
           }
         },
         List::Nil => assert(false),
-      }
-    },
-  };
-  assert(!c.open_transaction);
-}
-
-test "a second description in one reply names the rows after it" {
-  let bytes = Writer::new();
-  Writer::raw(bytes, description(["a"], [23]));
-  Writer::raw(bytes, row_of([Option::Some("1")]));
-  Writer::raw(bytes, description(["b"], [25]));
-  Writer::raw(bytes, row_of([Option::Some("1")]));
-  Writer::raw(bytes, framed(90, Array::new(1, 73)));
-  let c = holding(Writer::finish(bytes));
-  match collect(c) {
-    Result::Err(_) => assert(false),
-    Result::Ok(answer) => match answer.rows {
-      List::Cons(first, rest) => {
-        assert(first.columns == ["a"] && first.cells == [Cell::Number(1)]);
-        match rest {
-          List::Cons(second, _none) => assert(second.columns == ["b"] && second.cells == [Cell::Text("1")]),
-          List::Nil => assert(false),
-        }
       },
-      List::Nil => assert(false),
-    },
-  };
+    };
+  }
 }
 
 /// **What a read appends to.** `extend` is what joins the unread end of the
@@ -2780,16 +2815,18 @@ test "extend keeps the unread head and appends only what arrived" {
 /// A buffer holding the start of the next message is kept: dropping it would
 /// lose those bytes, and the reply would be read out of step.
 test "a partial message after the last whole one is kept" {
-  let bytes = Writer::new();
-  Writer::raw(bytes, framed(90, Array::new(1, 73)));
-  Writer::u8(bytes, 68);
-  let c = holding(Writer::finish(bytes));
+  with { net: Net::real() } {
+    let bytes = Writer::new();
+    Writer::raw(bytes, framed(90, Array::new(1, 73)));
+    Writer::u8(bytes, 68);
+    let c = holding(Writer::finish(bytes));
 
-  match next_message(c) {
-    Result::Ok(m) => assert(m.kind == 90),
-    Result::Err(_) => assert(false),
-  };
-  assert(Array::length(c.pending) - c.start == 1);
+    match next_message(c) {
+      Result::Ok(m) => assert(m.kind == 90),
+      Result::Err(_) => assert(false),
+    };
+    assert(Array::length(c.pending) - c.start == 1);
+  }
 }
 
 extern fn khora_alloc_count() -> Int;
@@ -2804,14 +2841,14 @@ extern fn khora_alloc_count() -> Int;
 /// What the client wrote for one request, a message at a time, up to and
 /// including its `Sync`: `P name` for a Parse, `B statement` for a Bind, `C
 /// name` for a Close, and the bare letter for the rest.
-fn written(w: Wire) -> List<String> {
+fn written(w: Wire) -> List<String> with { net: Net } {
   written_through(w.server, 1)
 }
 
 /// `written`, read from the server's end `server` until `syncs` requests
 /// have arrived. Takes the handle and not the `Wire`, so a fiber playing the
 /// server can call it.
-fn written_through(server: Int, syncs: Int) -> List<String> {
+fn written_through(server: Int, syncs: Int) -> List<String> with { net: Net } {
   let inbox: Array<U8> = Array::new(read_size(), 0);
   let mut bytes: Array<U8> = Array::new(0, 0);
   let mut at = 0;
@@ -2857,7 +2894,7 @@ fn written_through(server: Int, syncs: Int) -> List<String> {
 
 /// A loopback connection whose server end gives up on a read after a second,
 /// so a test that expected a request that never came fails rather than hangs.
-fn server_wire() -> Wire {
+fn server_wire() -> Wire with { net: Net } {
   let w = wire();
   set_receive_timeout(w.server, 1000);
   w
@@ -2923,7 +2960,7 @@ fn shown(sent: List<String>) -> String {
 /// answered, and what it wrote.
 type Ran = { got: Result<Answer, PgError>, sent: List<String> };
 
-fn run_once(w: Wire, sql: String, n: Int, reply: Array<U8>) -> Ran {
+fn run_once(w: Wire, sql: String, n: Int, reply: Array<U8>) -> Ran with { net: Net } {
   transmit_bytes(w.server, reply);
   let got = ask(w.client, sql, [Cell::Number(n)]);
   { got: got, sent: written(w) }
@@ -2934,16 +2971,18 @@ fn run_once(w: Wire, sql: String, n: Int, reply: Array<U8>) -> Ran {
 /// and runs it, with no `Parse` and no `Describe`, and reads its row by the
 /// columns the first run was told.
 test "a statement's second run sends no Parse" {
-  let w = server_wire();
-  assert(wired(w));
-  let sql = "select $1::int4 as n";
-  let first = run_once(w, sql, 7, first_reply(7));
-  assert(answered(first.got, 7));
-  assert_that(first.sent == ["P khora_1", "B khora_1", "D", "E", "S"], "first run wrote ${shown(first.sent)}");
-  let second = run_once(w, sql, 8, later_reply(8));
-  assert(answered(second.got, 8));
-  assert_that(second.sent == ["B khora_1", "E", "S"], "second run wrote ${shown(second.sent)}");
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let sql = "select $1::int4 as n";
+    let first = run_once(w, sql, 7, first_reply(7));
+    assert(answered(first.got, 7));
+    assert_that(first.sent == ["P khora_1", "B khora_1", "D", "E", "S"], "first run wrote ${shown(first.sent)}");
+    let second = run_once(w, sql, 8, later_reply(8));
+    assert(answered(second.got, 8));
+    assert_that(second.sent == ["B khora_1", "E", "S"], "second run wrote ${shown(second.sent)}");
+    unwire(w)
+  }
 }
 
 /// **Any refusal forgets the statement, and closes it on the server.** A
@@ -2953,24 +2992,26 @@ test "a statement's second run sends no Parse" {
 /// call parses it again under a new name, closing the old one in the same
 /// write, and then succeeds.
 test "an error in a prepared statement forgets it, and the next call prepares it again" {
-  let w = server_wire();
-  assert(wired(w));
-  let sql = "select $1::int4 as n";
-  assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
-  let refused = run_once(w, sql, 2, refusal());
-  assert(!answered(refused.got, 2));
-  assert_that(refused.sent == ["B khora_1", "E", "S"], "refused run wrote ${shown(refused.sent)}");
-  let again = run_once(w, sql, 3, first_reply(3));
-  assert(answered(again.got, 3));
-  assert_that(
-    again.sent == ["C khora_1", "P khora_2", "B khora_2", "D", "E", "S"],
-    "the run after the refusal wrote ${shown(again.sent)}",
-  );
-  let after = run_once(w, sql, 4, later_reply(4));
-  assert(answered(after.got, 4));
-  assert_that(after.sent == ["B khora_2", "E", "S"], "the run after that wrote ${shown(after.sent)}");
-  assert(!w.client.broken);
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let sql = "select $1::int4 as n";
+    assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
+    let refused = run_once(w, sql, 2, refusal());
+    assert(!answered(refused.got, 2));
+    assert_that(refused.sent == ["B khora_1", "E", "S"], "refused run wrote ${shown(refused.sent)}");
+    let again = run_once(w, sql, 3, first_reply(3));
+    assert(answered(again.got, 3));
+    assert_that(
+      again.sent == ["C khora_1", "P khora_2", "B khora_2", "D", "E", "S"],
+      "the run after the refusal wrote ${shown(again.sent)}",
+    );
+    let after = run_once(w, sql, 4, later_reply(4));
+    assert(answered(after.got, 4));
+    assert_that(after.sent == ["B khora_2", "E", "S"], "the run after that wrote ${shown(after.sent)}");
+    assert(!w.client.broken);
+    unwire(w)
+  }
 }
 
 /// **A reply left arriving by a caller stopped mid-read is read before the
@@ -2982,17 +3023,19 @@ test "an error in a prepared statement forgets it, and the next call prepares it
 /// ahead of the next statement's, a row holding 6. The next statement must be
 /// answered 6.
 test "a reply nobody read is not the next statement's answer" {
-  let w = server_wire();
-  assert(wired(w));
-  let sql = "select $1::int4 as n";
-  assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
-  // Written, and its reply never read: what a stopped caller leaves.
-  assert(send_frames(w.client, run_prepared(List::Nil, "khora_1", [Option::Some("5")])));
-  transmit_bytes(w.server, later_reply(5));
-  let next = run_once(w, sql, 6, later_reply(6));
-  assert_that(answered(next.got, 6), "the next statement was not answered its own row");
-  assert(!mid_reply(w.client));
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let sql = "select $1::int4 as n";
+    assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
+    // Written, and its reply never read: what a stopped caller leaves.
+    assert(send_frames(w.client, run_prepared(List::Nil, "khora_1", [Option::Some("5")])));
+    transmit_bytes(w.server, later_reply(5));
+    let next = run_once(w, sql, 6, later_reply(6));
+    assert_that(answered(next.got, 6), "the next statement was not answered its own row");
+    assert(!mid_reply(w.client));
+    unwire(w)
+  }
 }
 
 /// **A batch nobody finished reading is not the next statement's answer
@@ -3005,22 +3048,24 @@ test "a reply nobody read is not the next statement's answer" {
 /// second reply as its own. Here a batch of three is written and none of its
 /// replies read; the next statement must be answered its own row, 6.
 test "a batch nobody read to the end is not the next statement's answer" {
-  let w = server_wire();
-  assert(wired(w));
-  let sql = "select $1::int4 as n";
-  assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
-  // Written, and its replies never read: what a stopped borrower leaves.
-  let sets = [[Option::Some("3")], [Option::Some("4")], [Option::Some("5")]];
-  assert(send_batch(w.client, run_prepared_each(List::Nil, "khora_1", sets), 3));
-  let _batch = written_through(w.server, 3);
-  transmit_bytes(w.server, later_reply(3));
-  transmit_bytes(w.server, later_reply(4));
-  transmit_bytes(w.server, later_reply(5));
-  assert(mid_reply(w.client));
-  let next = run_once(w, sql, 6, later_reply(6));
-  assert_that(answered(next.got, 6), "the next statement was answered part of the batch");
-  assert(!mid_reply(w.client));
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let sql = "select $1::int4 as n";
+    assert(answered(run_once(w, sql, 1, first_reply(1)).got, 1));
+    // Written, and its replies never read: what a stopped borrower leaves.
+    let sets = [[Option::Some("3")], [Option::Some("4")], [Option::Some("5")]];
+    assert(send_batch(w.client, run_prepared_each(List::Nil, "khora_1", sets), 3));
+    let _batch = written_through(w.server, 3);
+    transmit_bytes(w.server, later_reply(3));
+    transmit_bytes(w.server, later_reply(4));
+    transmit_bytes(w.server, later_reply(5));
+    assert(mid_reply(w.client));
+    let next = run_once(w, sql, 6, later_reply(6));
+    assert_that(answered(next.got, 6), "the next statement was answered part of the batch");
+    assert(!mid_reply(w.client));
+    unwire(w)
+  }
 }
 
 /// A reply to a simple query: its `CommandComplete` tag, then a
@@ -3054,19 +3099,21 @@ fn refused_inside() -> Array<U8> {
 /// answers that with an error that aborts the whole transaction. A refused
 /// verb moves nothing.
 test "a transaction verb's reply read by settle still moves the depth" {
-  let w = server_wire();
-  assert(wired(w));
-  set_transaction_depth(w.client, 2);
-  // Written, and its reply never read by its caller.
-  assert(send_moving(w.client, query("RELEASE SAVEPOINT khora_sp_1"), 1, 0));
-  transmit_bytes(w.server, verb_reply("RELEASE", 84));
-  assert(settle(w.client));
-  assert_that(transaction_depth(w.client) == 1, "depth ${Int::to_string(transaction_depth(w.client))} after an unread RELEASE");
-  assert(send_moving(w.client, query("SAVEPOINT khora_sp_1"), 2, 0));
-  transmit_bytes(w.server, refused_inside());
-  assert(settle(w.client));
-  assert_that(transaction_depth(w.client) == 1, "a refused SAVEPOINT moved the depth to ${Int::to_string(transaction_depth(w.client))}");
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    set_transaction_depth(w.client, 2);
+    // Written, and its reply never read by its caller.
+    assert(send_moving(w.client, query("RELEASE SAVEPOINT khora_sp_1"), 1, 0));
+    transmit_bytes(w.server, verb_reply("RELEASE", 84));
+    assert(settle(w.client));
+    assert_that(transaction_depth(w.client) == 1, "depth ${Int::to_string(transaction_depth(w.client))} after an unread RELEASE");
+    assert(send_moving(w.client, query("SAVEPOINT khora_sp_1"), 2, 0));
+    transmit_bytes(w.server, refused_inside());
+    assert(settle(w.client));
+    assert_that(transaction_depth(w.client) == 1, "a refused SAVEPOINT moved the depth to ${Int::to_string(transaction_depth(w.client))}");
+    unwire(w)
+  }
 }
 
 /// **The 513th distinct statement pushes out the one used longest ago, not
@@ -3075,28 +3122,30 @@ test "a transaction verb's reply read by settle still moves the depth" {
 /// arrives. Statement 1 is closed on the server in the next write, statement
 /// 0 is still prepared, and statement 1 is parsed again when it comes back.
 test "the 513th distinct statement evicts the least recently used one" {
-  let w = server_wire();
-  assert(wired(w));
-  let mut i = 0;
-  let mut fine = true;
-  while i < 512 {
-    let ran = run_once(w, "select ${Int::to_string(i)} + $1::int4 as n", i, first_reply(i));
-    fine = fine && answered(ran.got, i) && List::length(ran.sent) == 5;
-    i = i + 1
-  };
-  assert_that(fine, "preparing 512 statements");
-  let reused = run_once(w, "select 0 + $1::int4 as n", 0, later_reply(0));
-  assert_that(reused.sent == ["B khora_1", "E", "S"], "statement 0 again wrote ${shown(reused.sent)}");
-  let newest = run_once(w, "select 512 + $1::int4 as n", 512, first_reply(512));
-  assert(answered(newest.got, 512));
-  assert_that(newest.sent == ["P khora_513", "B khora_513", "D", "E", "S"], "statement 512 wrote ${shown(newest.sent)}");
-  let kept = run_once(w, "select 0 + $1::int4 as n", 0, later_reply(0));
-  assert(answered(kept.got, 0));
-  assert_that(kept.sent == ["C khora_2", "B khora_1", "E", "S"], "statement 0 after the eviction wrote ${shown(kept.sent)}");
-  let back = run_once(w, "select 1 + $1::int4 as n", 1, first_reply(1));
-  assert(answered(back.got, 1));
-  assert_that(back.sent == ["P khora_514", "B khora_514", "D", "E", "S"], "statement 1 again wrote ${shown(back.sent)}");
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let mut i = 0;
+    let mut fine = true;
+    while i < 512 {
+      let ran = run_once(w, "select ${Int::to_string(i)} + $1::int4 as n", i, first_reply(i));
+      fine = fine && answered(ran.got, i) && List::length(ran.sent) == 5;
+      i = i + 1
+    };
+    assert_that(fine, "preparing 512 statements");
+    let reused = run_once(w, "select 0 + $1::int4 as n", 0, later_reply(0));
+    assert_that(reused.sent == ["B khora_1", "E", "S"], "statement 0 again wrote ${shown(reused.sent)}");
+    let newest = run_once(w, "select 512 + $1::int4 as n", 512, first_reply(512));
+    assert(answered(newest.got, 512));
+    assert_that(newest.sent == ["P khora_513", "B khora_513", "D", "E", "S"], "statement 512 wrote ${shown(newest.sent)}");
+    let kept = run_once(w, "select 0 + $1::int4 as n", 0, later_reply(0));
+    assert(answered(kept.got, 0));
+    assert_that(kept.sent == ["C khora_2", "B khora_1", "E", "S"], "statement 0 after the eviction wrote ${shown(kept.sent)}");
+    let back = run_once(w, "select 1 + $1::int4 as n", 1, first_reply(1));
+    assert(answered(back.got, 1));
+    assert_that(back.sent == ["P khora_514", "B khora_514", "D", "E", "S"], "statement 1 again wrote ${shown(back.sent)}");
+    unwire(w)
+  }
 }
 
 // --- a pipelined batch -------------------------------------------------------
@@ -3143,7 +3192,7 @@ fn said_bytes(said: Said) -> Array<U8> {
 
 /// Plays `turns` on the server's end `server`, and answers everything the
 /// client wrote, in order.
-fn play(server: Int, turns: List<Turn>) -> List<String> {
+fn play(server: Int, turns: List<Turn>) -> List<String> with { net: Net } {
   let heard: Vector<String> = Vector::new();
   for turn in turns {
     for line in written_through(server, turn.hear) { Vector::push(heard, line) };
@@ -3186,7 +3235,7 @@ fn is_closed(got: Result<Answer, PgError>) -> Bool {
 
 /// Prepares `select $1::int4 as n` on `w` as `khora_1`, so a batch on it is
 /// pipelined from its first set, and says whether that went right.
-fn prepared(w: Wire) -> Bool {
+fn prepared(w: Wire) -> Bool with { net: Net } {
   answered(run_once(w, "select $1::int4 as n", 0, first_reply(0)).got, 0)
 }
 
@@ -3197,21 +3246,23 @@ fn prepared(w: Wire) -> Bool {
 /// waiting for two more. A `Sync` per set is what makes each set its own
 /// implicit transaction, failing alone.
 test "a batch goes out in one write, each set with its own Sync" {
-  let w = server_wire();
-  assert(wired(w));
-  assert(prepared(w));
-  let handle = w.server;
-  let server = Fiber::spawn(fn () =>
-    play(handle, [{ hear: 3, say: [Said::Later(1), Said::Later(2), Said::Later(3)] }]));
-  let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
-  let sent = Fiber::join(server)!;
-  assert_that(
-    sent == ["B khora_1", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S"],
-    "the batch wrote ${shown(sent)}",
-  );
-  assert_that(List::length(got) == 3 && counted_from(got, 1), "the batch's answers were not 1, 2, 3");
-  assert(!w.client.broken);
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    assert(prepared(w));
+    let handle = w.server;
+    let server = Fiber::spawn(fn () =>
+      play(handle, [{ hear: 3, say: [Said::Later(1), Said::Later(2), Said::Later(3)] }]));
+    let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
+    let sent = Fiber::join(server)!;
+    assert_that(
+      sent == ["B khora_1", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S"],
+      "the batch wrote ${shown(sent)}",
+    );
+    assert_that(List::length(got) == 3 && counted_from(got, 1), "the batch's answers were not 1, 2, 3");
+    assert(!w.client.broken);
+    unwire(w)
+  }
 }
 
 /// **A statement's first use in a batch prepares it the ordinary way.** The
@@ -3219,21 +3270,23 @@ test "a batch goes out in one write, each set with its own Sync" {
 /// its answer read -- because the columns of the rest are not known until
 /// it has been described; the rest go out together behind the new name.
 test "a batch on a statement not yet prepared prepares it with its first set" {
-  let w = server_wire();
-  assert(wired(w));
-  let handle = w.server;
-  let server = Fiber::spawn(fn () => play(handle, [
-        { hear: 1, say: [Said::First(1)] },
-        { hear: 2, say: [Said::Later(2), Said::Later(3)] },
-      ]));
-  let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
-  let sent = Fiber::join(server)!;
-  assert_that(
-    sent == ["P khora_1", "B khora_1", "D", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S"],
-    "the batch wrote ${shown(sent)}",
-  );
-  assert(counted_from(got, 1));
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let handle = w.server;
+    let server = Fiber::spawn(fn () => play(handle, [
+          { hear: 1, say: [Said::First(1)] },
+          { hear: 2, say: [Said::Later(2), Said::Later(3)] },
+        ]));
+    let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
+    let sent = Fiber::join(server)!;
+    assert_that(
+      sent == ["P khora_1", "B khora_1", "D", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S"],
+      "the batch wrote ${shown(sent)}",
+    );
+    assert(counted_from(got, 1));
+    unwire(w)
+  }
 }
 
 /// **A set the server refuses fails alone.** The sets before and after it
@@ -3241,26 +3294,28 @@ test "a batch on a statement not yet prepared prepares it with its first set" {
 /// served after the refusal proves the server still holds it, so the next
 /// run binds it without a parse.
 test "a refused set in a batch fails alone" {
-  let w = server_wire();
-  assert(wired(w));
-  assert(prepared(w));
-  let handle = w.server;
-  let server = Fiber::spawn(fn () =>
-    play(handle, [{ hear: 3, say: [Said::Later(1), Said::Refused, Said::Later(3)] }]));
-  let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
-  let _sent = Fiber::join(server)!;
-  match got {
-    List::Cons(one, List::Cons(two, List::Cons(three, List::Nil))) => {
-      assert(answered(one, 1));
-      assert_that(is_refused(two), "the second set was not refused");
-      assert(answered(three, 3));
-    },
-    _ => assert_that(false, "${Int::to_string(List::length(got))} answers for 3 sets"),
-  };
-  let after = run_once(w, "select $1::int4 as n", 4, later_reply(4));
-  assert(answered(after.got, 4));
-  assert_that(after.sent == ["B khora_1", "E", "S"], "the run after the batch wrote ${shown(after.sent)}");
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    assert(prepared(w));
+    let handle = w.server;
+    let server = Fiber::spawn(fn () =>
+      play(handle, [{ hear: 3, say: [Said::Later(1), Said::Refused, Said::Later(3)] }]));
+    let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
+    let _sent = Fiber::join(server)!;
+    match got {
+      List::Cons(one, List::Cons(two, List::Cons(three, List::Nil))) => {
+        assert(answered(one, 1));
+        assert_that(is_refused(two), "the second set was not refused");
+        assert(answered(three, 3));
+      },
+      _ => assert_that(false, "${Int::to_string(List::length(got))} answers for 3 sets"),
+    };
+    let after = run_once(w, "select $1::int4 as n", 4, later_reply(4));
+    assert(answered(after.got, 4));
+    assert_that(after.sent == ["B khora_1", "E", "S"], "the run after the batch wrote ${shown(after.sent)}");
+    unwire(w)
+  }
 }
 
 /// **A batch refused from its first set to its last asks the rest again,
@@ -3269,33 +3324,35 @@ test "a refused set in a batch fails alone" {
 /// time, the first call would be refused and the second would parse the
 /// statement again and succeed, so a batch answers the same.
 test "a batch refused throughout is asked again after a fresh parse" {
-  let w = server_wire();
-  assert(wired(w));
-  assert(prepared(w));
-  let handle = w.server;
-  let server = Fiber::spawn(fn () => play(handle, [
-        { hear: 3, say: [Said::Refused, Said::Refused, Said::Refused] },
-        { hear: 1, say: [Said::First(2)] },
-        { hear: 1, say: [Said::Later(3)] },
-      ]));
-  let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
-  let sent = Fiber::join(server)!;
-  assert_that(
-    sent == [
-      "B khora_1", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S",
-      "C khora_1", "P khora_2", "B khora_2", "D", "E", "S",
-      "B khora_2", "E", "S",
-    ],
-    "the batch and its retry wrote ${shown(sent)}",
-  );
-  match got {
-    List::Cons(one, rest) => {
-      assert_that(is_refused(one), "the first set was not refused");
-      assert_that(counted_from(rest, 2), "the sets after the refusal were not answered after a fresh parse");
-    },
-    List::Nil => assert(false),
-  };
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    assert(prepared(w));
+    let handle = w.server;
+    let server = Fiber::spawn(fn () => play(handle, [
+          { hear: 3, say: [Said::Refused, Said::Refused, Said::Refused] },
+          { hear: 1, say: [Said::First(2)] },
+          { hear: 1, say: [Said::Later(3)] },
+        ]));
+    let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
+    let sent = Fiber::join(server)!;
+    assert_that(
+      sent == [
+        "B khora_1", "E", "S", "B khora_1", "E", "S", "B khora_1", "E", "S",
+        "C khora_1", "P khora_2", "B khora_2", "D", "E", "S",
+        "B khora_2", "E", "S",
+      ],
+      "the batch and its retry wrote ${shown(sent)}",
+    );
+    match got {
+      List::Cons(one, rest) => {
+        assert_that(is_refused(one), "the first set was not refused");
+        assert_that(counted_from(rest, 2), "the sets after the refusal were not answered after a fresh parse");
+      },
+      List::Nil => assert(false),
+    };
+    unwire(w)
+  }
 }
 
 /// **A reply cut off in the middle of a batch breaks the connection, and
@@ -3303,35 +3360,37 @@ test "a batch refused throughout is asked again after a fresh parse" {
 /// replies may still be on their way, so reading on would take them as the
 /// answers to whatever is asked next.
 test "a batch whose reply is cut off answers every later set as out of step" {
-  let w = server_wire();
-  assert(wired(w));
-  assert(prepared(w));
-  let handle = w.server;
-  let server = Fiber::spawn(fn () =>
-    play(handle, [{ hear: 3, say: [Said::Later(1), Said::Cut(2, 7)] }]));
-  let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
-  let _sent = Fiber::join(server)!;
-  assert(w.client.broken);
-  match got {
-    List::Cons(one, List::Cons(two, List::Cons(three, List::Nil))) => {
-      assert(answered(one, 1));
-      assert(is_closed(two));
-      // Told the earlier reply was cut off, not that a read of its own
-      // failed: it never touched the socket.
-      assert_that(
-        match three { Result::Err(PgError::Closed(why)) => why == "an earlier reply on this connection was cut off, so it cannot be used again", _ => false },
-        "the set after the cut was read for",
-      );
-    },
-    _ => assert_that(false, "${Int::to_string(List::length(got))} answers for 3 sets"),
-  };
-  unwire(w)
+  with { net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    assert(prepared(w));
+    let handle = w.server;
+    let server = Fiber::spawn(fn () =>
+      play(handle, [{ hear: 3, say: [Said::Later(1), Said::Cut(2, 7)] }]));
+    let got = ask_many(w.client, "select $1::int4 as n", numbered(3));
+    let _sent = Fiber::join(server)!;
+    assert(w.client.broken);
+    match got {
+      List::Cons(one, List::Cons(two, List::Cons(three, List::Nil))) => {
+        assert(answered(one, 1));
+        assert(is_closed(two));
+        // Told the earlier reply was cut off, not that a read of its own
+        // failed: it never touched the socket.
+        assert_that(
+          match three { Result::Err(PgError::Closed(why)) => why == "an earlier reply on this connection was cut off, so it cannot be used again", _ => false },
+          "the set after the cut was read for",
+        );
+      },
+      _ => assert_that(false, "${Int::to_string(List::length(got))} answers for 3 sets"),
+    };
+    unwire(w)
+  }
 }
 
 /// What `ask` allocated over `n` runs of an already prepared statement,
 /// counting nothing the test did to play the server, and whether every run
 /// answered right and sent no `Parse`.
-fn spent_asking(w: Wire, sql: String, n: Int) -> Spent {
+fn spent_asking(w: Wire, sql: String, n: Int) -> Spent with { foreign: Foreign, net: Net } {
   let mut total = 0;
   let mut right = true;
   let mut i = 0;
@@ -3353,16 +3412,18 @@ fn spent_asking(w: Wire, sql: String, n: Int) -> Spent {
 /// made it 44. What is counted is the cost of sixteen more runs, so the
 /// first run's parse is not in it.
 test "a prepared statement's run allocates a bounded amount" {
-  let w = server_wire();
-  assert(wired(w));
-  let sql = "select $1::int4 as n";
-  assert(answered(run_once(w, sql, 0, first_reply(0)).got, 0));
-  let small = spent_asking(w, sql, 16);
-  let large = spent_asking(w, sql, 32);
-  let per_run = (large.count - small.count) / 16;
-  assert_that(per_run <= 40, "a prepared run allocated ${Int::to_string(per_run)}");
-  assert(small.right && large.right);
-  unwire(w)
+  with { foreign: Foreign::real(), net: Net::real() } {
+    let w = server_wire();
+    assert(wired(w));
+    let sql = "select $1::int4 as n";
+    assert(answered(run_once(w, sql, 0, first_reply(0)).got, 0));
+    let small = spent_asking(w, sql, 16);
+    let large = spent_asking(w, sql, 32);
+    let per_run = (large.count - small.count) / 16;
+    assert_that(per_run <= 40, "a prepared run allocated ${Int::to_string(per_run)}");
+    assert(small.right && large.right);
+    unwire(w)
+  }
 }
 
 /// A reply of `rows` rows of the fortunes page's shape -- an `int4` and a
@@ -3384,7 +3445,7 @@ fn fortunes_reply(rows: Int) -> Array<U8> {
 /// `fortunes_reply` wrote.
 type Spent = { count: Int, right: Bool };
 
-fn spent_reading(bytes: Array<U8>, rows: Int) -> Spent {
+fn spent_reading(bytes: Array<U8>, rows: Int) -> Spent with { foreign: Foreign, net: Net } {
   let c = holding(bytes);
   let before = khora_alloc_count();
   let answer = collect(c);
@@ -3411,9 +3472,11 @@ fn spent_reading(bytes: Array<U8>, rows: Int) -> Spent {
 /// What is counted is the cost of sixteen more rows, so the reply's fixed
 /// cost is not in it.
 test "reading a row allocates its cells once" {
-  let small = spent_reading(fortunes_reply(16), 16);
-  let large = spent_reading(fortunes_reply(32), 32);
-  assert(small.right && large.right);
-  let per_row = (large.count - small.count) / 16;
-  assert_that(per_row <= 16, "a row of two columns allocated ${Int::to_string(per_row)}");
+  with { net: Net::real(), foreign: Foreign::real() } {
+    let small = spent_reading(fortunes_reply(16), 16);
+    let large = spent_reading(fortunes_reply(32), 32);
+    assert(small.right && large.right);
+    let per_row = (large.count - small.count) / 16;
+    assert_that(per_row <= 16, "a row of two columns allocated ${Int::to_string(per_row)}");
+  }
 }

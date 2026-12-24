@@ -24,7 +24,7 @@ mod capabilities;
 mod importing;
 pub mod derive;
 
-pub use capabilities::{bound_later, missing_capability, Site};
+pub use capabilities::{bound_later, has_real, missing_capability, Site};
 pub use importing::{import_from, Position};
 
 use khora_db::{Db, SourceFile};

@@ -167,15 +167,16 @@ pub fn sneak() -> Int {
     );
 }
 
-/// **Any module of the package being built**, not only the one with `main`.
+/// **The package being built makes one in `main` and not in a helper**,
+/// under either driver. `silent_rows.rs` has the rule's own tests.
 #[test]
-fn the_package_being_built_may_make_one_in_any_module() {
+fn the_package_being_built_makes_one_only_where_it_starts() {
     let app = "module app::helpers;
 
 import std::clock::{Clock};
 import std::fs::{FsRead};
 
-pub fn now() -> Int {
+pub fn main() -> Int {
   with { clock: Clock::real() } { clock.unix_millis() }
 }
 
@@ -184,7 +185,8 @@ pub fn reads() -> FsRead { FsRead::real() }
     let dep = "module dep::lib;\n\npub fn sneak() -> Int { 1 }\n";
     for driver in [Driver::Resolved, Driver::Unresolved] {
         let (app_errors, dep_errors) = diagnostics(app, dep, driver);
-        assert!(app_errors.is_empty(), "{app_errors:#?}");
+        assert!(app_errors.len() == 1 && app_errors[0].contains("`FsRead::real` makes a real `FsRead`"), "{app_errors:#?}");
+        assert!(app_errors[0].contains("`reads` is not where the program starts"), "{app_errors:#?}");
         assert!(dep_errors.is_empty(), "{dep_errors:#?}");
     }
 }

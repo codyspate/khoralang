@@ -42,26 +42,28 @@ const CONNECTIONS: usize = 20_000;
 const PLAIN: &str = "module demo::main;
 import std::core::{ChildFailed, SharedFn};
 import std::net::http::{HttpError, Response, Router};
+import std::net::{Net};
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { net: Net::real() } {
   Router::new()
     |> Router::get(\"/\", SharedFn::of(fn _request => Response::text(200, \"ok\")))
     |> Router::listen(\"0.0.0.0\", @PORT@)!
-}
+} }
 ";
 
 const SECURED: &str = "module demo::main;
 import std::core::{ChildFailed, Scope, SharedFn};
+import std::net::{Net};
 import std::net::http::{HttpError, Response, Router};
 import std::net::tls::{TlsError};
 
-pub fn main() raises HttpError + TlsError + ChildFailed {
+pub fn main() raises HttpError + TlsError + ChildFailed { with { net: Net::real() } {
   with { scope: Scope::root() } {
     Router::new()
       |> Router::get(\"/\", SharedFn::of(fn _request => Response::text(200, \"ok\")))
       |> Router::listen_tls(\"0.0.0.0\", @PORT@, @CERT@, @KEY@)!
   }
-}
+} }
 ";
 
 /// Every `.kh` file of `std`, plus the server.

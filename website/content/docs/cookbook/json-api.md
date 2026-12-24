@@ -19,6 +19,7 @@ module main;
 
 import std::core::{ChildFailed, Result, SharedFn, Validated};
 import std::json::{parse};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 import std::schema::{Decode, Encode, Raw};
 
@@ -59,9 +60,11 @@ fn create_user(request: Request) -> Response {
 pub fn main()
   raises HttpError + ChildFailed
 {
-  Router::new()
-    |> Router::post("/users", SharedFn::of(create_user))
-    |> Router::listen("0.0.0.0", 8080)!
+  with { net: Net::real() } {
+    Router::new()
+      |> Router::post("/users", SharedFn::of(create_user))
+      |> Router::listen("0.0.0.0", 8080)!
+  }
 }
 ```
 

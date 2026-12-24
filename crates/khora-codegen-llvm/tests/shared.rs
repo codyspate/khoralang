@@ -153,6 +153,7 @@ fn a_cell_releases_what_it_held() {
         "shared_leaks",
         "module main;
 import std::core::{List, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -163,11 +164,11 @@ fn work() -> () {
   print(Int::to_string(List::length(Shared::get(names))))
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   work();
   let live = khora_live_count();
   print(Int::to_string(live))
-}
+} }
 ",
     );
     assert_eq!(out, "0\n0\n", "the trailing 0 is the live-object count");
@@ -191,6 +192,7 @@ fn a_cell_replaced_inside_its_own_update_survives_the_update() {
         "shared_cell_in_a_field",
         "module main;
 import std::core::{Shared, String, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -210,10 +212,10 @@ fn work() -> () {
   print(Int::to_string(swap_inside(h)))
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   work();
   print(Int::to_string(khora_live_count()))
-}
+} }
 ",
     );
     assert_eq!(out, "3\n0\n", "`new` is three bytes; the trailing 0 is the live-object count");
@@ -328,6 +330,7 @@ fn a_dict_can_be_emptied_without_leaking() {
         "dict_leaks",
         "module main;
 import std::core::{Dict, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -341,12 +344,12 @@ fn work() -> Int {
   kept + Dict::size(d)
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let total = work();
   let live = khora_live_count();
   print(Int::to_string(total));
   print(Int::to_string(live))
-}
+} }
 ",
     );
     assert_eq!(out, "200\n0\n", "200 distinct keys in, none left, nothing leaked");
@@ -442,6 +445,7 @@ fn a_record_read_out_of_a_cell_is_the_readers_own() {
         "shared_record_get",
         r#"module main;
 import std::core::{List, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -458,11 +462,11 @@ fn work() -> Int {
   a + b + read(Shared::get(cell))
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "10 0\n", "three reads, and the trailing 0 is the live-object count");
@@ -478,6 +482,7 @@ fn a_record_read_out_of_a_temporary_cell_is_not_leaked() {
         "shared_record_temporary",
         r#"module main;
 import std::core::{List, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -492,11 +497,11 @@ fn work() -> Int {
   a + b
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "6 0\n", "the trailing 0 is the live-object count");
@@ -511,6 +516,7 @@ fn an_update_lends_a_record_and_hands_back_the_cells_own() {
         "shared_record_update",
         r#"module main;
 import std::core::{List, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -531,11 +537,11 @@ fn work() -> Int {
   a + read(kept) + n + read(Shared::get(cell))
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "18 0\n", "the trailing 0 is the live-object count");
@@ -555,6 +561,7 @@ fn a_modify_with_a_small_carrier_does_not_leak_its_halves() {
         "shared_modify_inline_carrier",
         r#"module main;
 import std::core::{Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -566,11 +573,11 @@ fn work() -> Int {
   a + b + d + String::byte_length(Shared::get(c))
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "9 0\n", "the trailing 0 is the live-object count");
@@ -589,6 +596,7 @@ fn a_shared_function_releases_what_it_captured() {
         "shared_fn_capture",
         r#"module main;
 import std::core::{SharedFn, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -600,11 +608,11 @@ fn work() -> Int {
   a + b + String::byte_length(s)
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "15 0\n", "the trailing 0 is the live-object count");
@@ -618,6 +626,7 @@ fn a_nested_record_read_out_of_a_cell_is_the_readers_own() {
         "shared_record_nested",
         r#"module main;
 import std::core::{List, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -633,11 +642,11 @@ fn work() -> Int {
   read(o.inner) + String::byte_length(p.label) + read(Shared::get(cell).inner)
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "8 0\n", "the trailing 0 is the live-object count");
@@ -651,6 +660,7 @@ fn an_inline_enum_read_out_of_a_cell_is_the_readers_own() {
         "shared_enum_inline",
         r#"module main;
 import std::core::{List, Option, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -673,11 +683,11 @@ fn work() -> Int {
   a + b + c + d
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#,
     );
     assert_eq!(out, "10 0\n", "the trailing 0 is the live-object count");

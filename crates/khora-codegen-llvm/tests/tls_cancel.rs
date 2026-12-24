@@ -115,6 +115,7 @@ import std::clock::{{Clock}};
 import std::core::{{ChildFailed, Fiber, Nursery, Result, Scope, Shared, acquire, attempt, nursery, scoped}};
 import std::net::socket::{{accept_on, invalid_handle, listen_on, shut as shut_socket, start}};
 import std::net::tls::{{TlsConnection, TlsError, TlsServer, secure, server, shut}};
+import std::net::{{Net}};
 
 fn print(value: String);
 
@@ -125,11 +126,11 @@ fn mark() -> Int raises Oops {{ 1 }}
 
 /// A loop whose back-edge is a cancellation point, so the stop is noticed
 /// while the session is still held rather than after the program has ended.
-fn waiting() -> () raises Oops {{
+fn waiting() -> () with {{ clock: Clock }} raises Oops {{
   let mut spins = 0;
   while spins < 600 {{
     let _ = mark()!;
-    with {{ clock: Clock::real() }} {{ clock.sleep(10) }};
+    clock.sleep(10);
     spins = spins + 1;
   }}
 }}
@@ -139,7 +140,7 @@ fn waiting() -> () raises Oops {{
 /// The `acquire` is the whole subject: the release is registered with the
 /// region, and the only way out of here is a cancellation, so a release that
 /// does not run on that path does not run at all.
-fn hold(holding: Shared<Bool>) -> () with {{ scope: Scope }} raises Oops {{
+fn hold(holding: Shared<Bool>) -> () with {{ clock: Clock, net: Net, scope: Scope }} raises Oops {{
   let settings = attempt(fn () => server(\"{certificate}\", \"{key}\")!);
   match settings {{
     Result::Err(_) => print(\"the certificate was refused, so this proves nothing\"),
@@ -180,24 +181,22 @@ fn hold(holding: Shared<Bool>) -> () with {{ scope: Scope }} raises Oops {{
 /// nursery already closed and the test failed. Bounded, so a handshake that
 /// never completes still ends the run and fails by name below. The 200 ms
 /// after is margin for the holder to reach its loop's first check.
-fn doomed(holding: Shared<Bool>) -> () raises Oops {{
-  with {{ clock: Clock::real() }} {{
-    let mut waited = 0;
-    while !Shared::get(holding) && waited < 30000 {{ clock.sleep(10); waited = waited + 10 }};
-    clock.sleep(200)
-  }};
+fn doomed(holding: Shared<Bool>) -> () with {{ clock: Clock }} raises Oops {{
+  let mut waited = 0;
+  while !Shared::get(holding) && waited < 30000 {{ clock.sleep(10); waited = waited + 10 }};
+  clock.sleep(200);
   raise Oops::Bad
 }}
 
 /// **Adoption order is load-bearing.** A nursery notices failures in the order
 /// it adopted, so with the holder first the doomed child is not looked at
 /// until the holder has finished, and nothing is ever canceled.
-fn both(holding: Shared<Bool>) -> () with {{ nursery: Nursery }} {{
+fn both(holding: Shared<Bool>) -> () with {{ clock: Clock, net: Net, nursery: Nursery }} {{
   nursery.spawn(fn () => doomed(holding)!);
   nursery.spawn(fn () => scoped(fn () => hold(holding)!)!);
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ net: Net::real(), clock: Clock::real() }} {{
   // WSAStartup on Windows, and nothing anywhere else. Without it every socket
   // call fails and the program reports a port it could not bind.
   if start() {{}} else {{ print(\"no sockets\") }};
@@ -214,7 +213,7 @@ pub fn main() -> Int {{
   with {{ clock: Clock::real() }} {{ clock.sleep({LINGER}) }};
   print(\"done\");
   0
-}}
+}} }}
 "
     )
 }
@@ -371,19 +370,21 @@ fn a_canceled_trust_store_build_leaves_no_client_open() {
 
 import std::core::{ChildFailed, Fiber, Result, attempt, print, scoped};
 import std::net::tls::{trusting};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_tls_clients_open() -> Int;
 
 const authority = CA_PEM;
 
-fn once(pem: String) -> Bool {
+fn once(pem: String) -> Bool with { net: Net } {
   match attempt(fn () => scoped(fn () => { let _c = trusting(pem)!; true })!) {
     Result::Ok(b) => b,
     Result::Err(_) => false,
   }
 }
 
-fn builds(pem: String) -> () {
+fn builds(pem: String) -> () with { net: Net } {
   let mut i = 0;
   while i < 1000000 { let _ = once(pem); i = i + 1 }
 }
@@ -395,7 +396,7 @@ fn spin(k: Int) -> Int {
   s
 }
 
-pub fn main() -> Int raises ChildFailed {
+pub fn main() -> Int raises ChildFailed { with { net: Net::real(), foreign: Foreign::real() } {
   let mut made = 0;
   let mut i = 0;
   while i < 200 { if once(authority) && once("") { made = made + 1 }; i = i + 1 };
@@ -413,7 +414,7 @@ pub fn main() -> Int raises ChildFailed {
   };
   print("canceled ${Int::to_string(canceled)} open ${Int::to_string(khora_tls_clients_open())}");
   0
-}
+} }
 "#
     .replace("CA_PEM", &format!("{:?}", fixture("ca.cert.pem")));
     for (backend, ran) in crate::claims::on_both("tls_trust_cancel", &program, std::time::Duration::from_secs(240)) {

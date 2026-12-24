@@ -532,9 +532,10 @@ fn a_server_given_only_a_port_is_told_the_address_comes_first() {
     let found = said(
         "module main;\n\
          import std::core::{ChildFailed};\n\
+         import std::net::{Net};\n\
          import std::net::http::{HttpError, Router};\n\
          pub fn main() -> Int raises HttpError + ChildFailed {\n  \
-         Router::new() |> Router::listen(8080)!;\n  0\n}\n",
+         with { net: Net::real() } { Router::new() |> Router::listen(8080)! };\n  0\n}\n",
     );
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(

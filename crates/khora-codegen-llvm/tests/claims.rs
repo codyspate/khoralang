@@ -200,6 +200,7 @@ fn tally(stdout: &str, name: &str) -> Tally {
 const HARNESS: &str = r#"module main;
 
 import std::core::{Channel, Claim, Fiber, Option, Region, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_sleep(millis: Int) -> ();
 
@@ -216,7 +217,7 @@ fn spin(n: Int) -> Int {
 // the job then waits, one back-edge per millisecond, until the cancel stops
 // it there: a cut mid-job in every holding round, however slowly this fiber
 // was scheduled. The other rounds keep the jittered cancel.
-fn serve(job: Int, busy: Shared<Int>, hold: Bool) -> () raises Halt {
+fn serve(job: Int, busy: Shared<Int>, hold: Bool) -> () with { foreign: Foreign } raises Halt {
   Shared::set(busy, 1);
   if hold {
     let mut i = 0;
@@ -231,7 +232,7 @@ fn bump(cell: Shared<Int>) -> () {
 }
 
 // The control: the loop the cookbook warns about.
-fn plain(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () raises Halt {
+fn plain(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () with { foreign: Foreign } raises Halt {
   let _ = Channel::send(ready, 1);
   loop {
     match Channel::receive(jobs) {
@@ -244,7 +245,7 @@ fn plain(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned
   }
 }
 
-fn claimed(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () raises Halt {
+fn claimed(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () with { foreign: Foreign } raises Halt {
   let _ = Channel::send(ready, 1);
   loop {
     match Channel::claim(jobs, fn _ => bump(abandoned)) {
@@ -260,7 +261,7 @@ fn claimed(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandon
 
 // The cookbook's hand-written pattern, for code that cannot use `claim`:
 // nothing at all between the receive and the defer.
-fn manual(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () raises Halt {
+fn manual(jobs: Channel<Int>, ready: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>, busy: Shared<Int>, hold: Bool) -> () with { foreign: Foreign } raises Halt {
   let _ = Channel::send(ready, 1);
   loop {
     match Channel::receive(jobs) {
@@ -290,7 +291,7 @@ fn drain(jobs: Channel<Int>) -> Int {
   left
 }
 
-fn series(name: String, which: Int) -> () {
+fn series(name: String, which: Int) -> () with { foreign: Foreign } {
   let rounds = 200;
   let mut r = 0;
   let mut seed = 12345;
@@ -337,11 +338,11 @@ fn series(name: String, which: Int) -> () {
   print("${name} taken ${taken} served ${served_all} abandoned ${abandoned_all} lost ${lost} unbalanced ${unbalanced}");
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   series("plain", 0);
   series("claim", 1);
   series("manual", 2);
-}
+} }
 "#;
 
 /// **Two hundred cancels landing at jittered moments lose no claimed job.**
@@ -385,6 +386,7 @@ fn a_cancel_racing_the_take_loses_nothing_and_leaks_nothing() {
     const SOURCE: &str = r#"module main;
 
 import std::core::{Channel, Claim, Fiber, Option, Shared, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -445,7 +447,7 @@ fn round(seed: Int, plain: Bool) -> Int {
   if taken != s + a { 1000 } else if a == 1 { 1 } else if s == 1 { 100 } else { 10000 }
 }
 
-fn series(name: String, plain: Bool) -> () {
+fn series(name: String, plain: Bool) -> () with { foreign: Foreign } {
   let before = khora_live_count();
   let mut r = 0;
   let mut lost = 0;
@@ -463,10 +465,10 @@ fn series(name: String, plain: Bool) -> () {
   print("${name} lost ${lost} abandoned ${abandoned} served ${served} live ${delta}");
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   series("plain", true);
   series("claim", false);
-}
+} }
 "#;
     for (backend, ran) in on_both("claims_race", SOURCE, Duration::from_secs(240)) {
         assert!(!ran.hung, "`{backend}` hung: {}", ran.stdout);

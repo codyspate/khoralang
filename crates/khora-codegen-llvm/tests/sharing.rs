@@ -33,6 +33,7 @@ use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 const HEAD: &str = "module main;
 
 import std::core::{print, Fiber, Fibers, Channel, Shared, Region, List, Option};
+import std::foreign::{Foreign};
 
 fn make(n: Int) -> List<String> {
   let mut xs = List::Nil;
@@ -1092,11 +1093,11 @@ fn the_owner_check_traps_on_a_foreign_count() {
         &format!(
             "{HEAD}\nextern fn khora_rc_check(word: Int) -> ();
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   khora_rc_check({word});
   print(\"not trapped\");
   0
-}}"
+}} }}"
         ),
         khora_codegen_llvm::Profile::Debug,
     );

@@ -3,6 +3,7 @@ module std::net::socket;
 import std::core::{Array, Eq, List, Option, Ptr, Show};
 import std::permissions::{granted_listen, may_dial, unbracketed};
 import std::permissions::grants::{listen as listen_grants, network};
+import std::net::{Net};
 import std::net::address::{Ip};
 
 //! # On Windows
@@ -48,6 +49,7 @@ extern fn khora_net_close(handle: Int) -> I32;
 extern fn khora_net_local_port(handle: Int) -> Int;
 extern fn khora_net_peer_port(handle: Int) -> Int;
 extern fn khora_net_accepted_open() -> Int;
+extern fn khora_monotonic_millis() -> Int;
 
 /// `INVALID_SOCKET` is `(SOCKET)~0`, which read as a signed handle is -1.
 pub fn invalid_handle() -> Int { -1 }
@@ -115,7 +117,16 @@ pub fn start() -> Bool {
 /// it opened. The socket is made last, inside the lambdas that lend the
 /// buffers it needs, because each of those lambdas checks for a
 /// cancellation when it is entered. The check raises before any of them.
-pub fn listen_on(address: String, port: Int) -> Int raises SocketError {
+///
+/// ```khora
+/// with { net: Net::real() } {
+///   let server = listen_on("127.0.0.1", 8080)!;
+///   let connection = accept_on(server);
+///   shut(connection);
+///   shut(server)
+/// }
+/// ```
+pub fn listen_on(address: String, port: Int) -> Int with { net: Net } raises SocketError {
   match bound_ip(address) {
     Option::None => invalid_handle(),
     Option::Some(ip) =>
@@ -274,7 +285,18 @@ fn sockaddr_of(ip: Ip, port: Int) -> Array<U8> {
 }
 
 /// Waits for a connection. [`invalid_handle`] if the wait failed.
-pub fn accept_on(server: Int) -> Int {
+///
+/// ```khora
+/// fn greet_each(server: Int) -> () with { net: Net } {
+///   loop {
+///     let connection = accept_on(server);
+///     if connection == invalid_handle() { break };
+///     transmit(connection, "hello\n");
+///     shut(connection)
+///   }
+/// }
+/// ```
+pub fn accept_on(server: Int) -> Int with { net: Net } {
   let taken = khora_net_accept(server, Ptr::null(), Ptr::null());
   if taken < 0 { taken } else {
     // Prepared here rather than inside the runtime's `accept`, so that every
@@ -306,7 +328,14 @@ pub fn accept_on(server: Int) -> Int {
 /// The runtime keeps the deadline and a scheduler timer enforces it. A read
 /// that runs out still comes back negative, which is what every caller here
 /// already treats as a connection to give up on.
-pub fn set_receive_timeout(handle: Int, millis: Int) -> Bool {
+///
+/// ```khora
+/// fn patiently(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
+///   set_receive_timeout(connection, 5000);
+///   receive(connection, buffer)
+/// }
+/// ```
+pub fn set_receive_timeout(handle: Int, millis: Int) -> Bool with { net: Net } {
   khora_net_set_timeout(handle, millis) == I32::of(0)
 }
 
@@ -317,9 +346,31 @@ pub fn set_receive_timeout(handle: Int, millis: Int) -> Bool {
 /// each read on its own and is renewed by every byte, so a peer that sends
 /// one byte a second never trips it. Both apply when both are set: a read
 /// gives up at whichever comes first, and comes back negative.
-pub fn set_deadline(handle: Int, deadline: Int) -> Bool {
+///
+/// ```khora
+/// fn within_a_second(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
+///   set_deadline(connection, deadline_clock() + 1000);
+///   receive(connection, buffer)
+/// }
+/// ```
+pub fn set_deadline(handle: Int, deadline: Int) -> Bool with { net: Net } {
   khora_net_set_deadline(handle, deadline) == I32::of(0)
 }
+
+/// What the clock a deadline is held to says now: `deadline_clock() + 2000` is
+/// two seconds away for [`set_deadline`] and [`connect_by`].
+///
+/// **`Clock::monotonic_millis`, read with the network instead.** A function
+/// that dials under a time limit has to name an instant on the clock the
+/// runtime will compare it with, and a test's stand-in for `Clock` is another
+/// clock: a deadline taken from one would end at once or never.
+///
+/// ```khora
+/// fn dialed(host: String) -> Int with { net: Net } raises SocketError {
+///   connect_by(host, 5432, deadline_clock() + 2000)!
+/// }
+/// ```
+pub fn deadline_clock() -> Int with { net: Net } { khora_monotonic_millis() }
 
 /// Whether the deadline from [`set_deadline`] is what ended a read or write
 /// on this connection.
@@ -330,7 +381,13 @@ pub fn set_deadline(handle: Int, deadline: Int) -> Bool {
 /// telling a timeout from a broken peer by the time would call that a
 /// timeout. This says what the read itself gave up on. It stays true until
 /// the deadline is set again.
-pub fn expired(handle: Int) -> Bool {
+///
+/// ```khora
+/// fn why_it_ended(connection: Int) -> String with { net: Net } {
+///   if expired(connection) { "the deadline passed" } else { "the peer left" }
+/// }
+/// ```
+pub fn expired(handle: Int) -> Bool with { net: Net } {
   khora_net_expired(handle) == I32::of(1)
 }
 
@@ -342,14 +399,27 @@ pub fn expired(handle: Int) -> Bool {
 /// per-read limit and nothing else needs this one to tell that limit running
 /// out from a peer that closed or reset, which are a negative read too.
 /// Setting either limit again starts the account again.
-pub fn timed_out(handle: Int) -> Bool {
+///
+/// ```khora
+/// fn why_it_ended(connection: Int) -> String with { net: Net } {
+///   if timed_out(connection) { "nothing arrived in time" } else { "the peer left" }
+/// }
+/// ```
+pub fn timed_out(handle: Int) -> Bool with { net: Net } {
   khora_net_timed_out(handle) == I32::of(1)
 }
 
 /// Reads what has arrived into `buffer`, and says how many bytes that was.
 ///
 /// Zero means the other end closed; negative means the read failed.
-pub fn receive(connection: Int, buffer: Array<U8>) -> Int {
+///
+/// ```khora
+/// fn first_bytes(connection: Int) -> Int with { net: Net } {
+///   let buffer: Array<U8> = Array::new(4096, U8::of(0));
+///   receive(connection, buffer)
+/// }
+/// ```
+pub fn receive(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
   Array::with_data(buffer, fn (into, n) =>
     khora_net_recv(connection, into, n))
 }
@@ -362,7 +432,13 @@ pub fn receive(connection: Int, buffer: Array<U8>) -> Int {
 /// A peer that has reset the connection (a killed client, a load balancer)
 /// is a failed write like any other: the write returns a negative number,
 /// and no `SIGPIPE` stops the program.
-pub fn transmit(connection: Int, text: String) -> Int {
+///
+/// ```khora
+/// fn greeted(connection: Int) -> Bool with { net: Net } {
+///   transmit(connection, "hello\n") >= 0
+/// }
+/// ```
+pub fn transmit(connection: Int, text: String) -> Int with { net: Net } {
   String::with_data(text, fn (from, n) =>
     khora_net_send(connection, from, n))
 }
@@ -441,7 +517,14 @@ pub type SocketError =
 /// than when the operating system gives up, which can be minutes. A name
 /// lookup cannot be waited on that way; it runs on the blocking pool, and a
 /// canceled caller stops waiting for it and leaves it to finish alone.
-pub fn connect_to(host: String, port: Int) -> Int raises SocketError {
+///
+/// ```khora
+/// fn answers(host: String, port: Int) -> Bool with { net: Net } {
+///   let connection = connect_to(host, port)! catch { _ => -1 };
+///   if connection < 0 { false } else { shut(connection); true }
+/// }
+/// ```
+pub fn connect_to(host: String, port: Int) -> Int with { net: Net } raises SocketError {
   if !may_reach(host, port) {
     raise SocketError::Denied(authority(host, port))
   } else {
@@ -462,7 +545,13 @@ pub fn connect_to(host: String, port: Int) -> Int raises SocketError {
 ///
 /// `[permissions] network` governs this, as it does [`connect_to`]: a
 /// refusal is `SocketError::Denied` before anything is looked up.
-pub fn connect_by(host: String, port: Int, deadline: Int) -> Int raises SocketError {
+///
+/// ```khora
+/// fn dialed(host: String) -> Int with { net: Net } raises SocketError {
+///   connect_by(host, 5432, deadline_clock() + 2000)!
+/// }
+/// ```
+pub fn connect_by(host: String, port: Int, deadline: Int) -> Int with { net: Net } raises SocketError {
   if !may_reach(host, port) {
     raise SocketError::Denied(authority(host, port))
   } else {
@@ -507,7 +596,13 @@ fn authority(host: String, port: Int) -> String {
 /// What it costs: nothing extra, since the runtime keeps the count for every
 /// accept anyway. It counts every fiber's accepts, so a test reads it where
 /// nothing else is accepting.
-pub fn accepted_open() -> Int {
+///
+/// ```khora
+/// test "every connection was closed" {
+///   with { net: Net::real() } { assert(accepted_open() == 0) }
+/// }
+/// ```
+pub fn accepted_open() -> Int with { net: Net } {
   khora_net_accepted_open()
 }
 
@@ -518,7 +613,15 @@ pub fn accepted_open() -> Int {
 /// a test can dial it. IPv4 and IPv6 alike.
 ///
 /// What it costs: one `getsockname`.
-pub fn local_port(handle: Int) -> Int {
+///
+/// ```khora
+/// with { net: Net::real() } {
+///   let server = listen_on("127.0.0.1", 0)!;
+///   print("listening on ${local_port(server)}");
+///   shut(server)
+/// }
+/// ```
+pub fn local_port(handle: Int) -> Int with { net: Net } {
   khora_net_local_port(handle)
 }
 
@@ -534,7 +637,16 @@ pub fn local_port(handle: Int) -> Int {
 /// own port. False for a handle that is not a connected socket.
 ///
 /// What it costs: two system calls, `getpeername` and `getsockname`.
-pub fn connected_to(accepted: Int, dialed: Int) -> Bool {
+///
+/// ```khora
+/// fn accepted_mine(server: Int, dialed: Int) -> Bool with { net: Net } {
+///   let accepted = accept_on(server);
+///   let mine = connected_to(accepted, dialed);
+///   shut(accepted);
+///   mine
+/// }
+/// ```
+pub fn connected_to(accepted: Int, dialed: Int) -> Bool with { net: Net } {
   let theirs = khora_net_peer_port(accepted);
   theirs >= 0 && theirs == khora_net_local_port(dialed)
 }
@@ -558,7 +670,13 @@ fn may_listen(ip: Ip, address: String, port: Int) -> Bool {
 /// [`transmit`] takes a `String`, which is right for a protocol made of text
 /// and wrong for one made of bytes: a wire protocol frames its messages with a
 /// length nobody wrote as characters.
-pub fn transmit_bytes(connection: Int, bytes: Array<U8>) -> Int {
+///
+/// ```khora
+/// fn sent(connection: Int, frame: Array<U8>) -> Bool with { net: Net } {
+///   transmit_bytes(connection, frame) >= 0
+/// }
+/// ```
+pub fn transmit_bytes(connection: Int, bytes: Array<U8>) -> Int with { net: Net } {
   Array::with_data(bytes, fn (from, n) => khora_net_send(connection, from, n))
 }
 
@@ -580,7 +698,14 @@ pub fn transmit_bytes(connection: Int, bytes: Array<U8>) -> Int {
 /// which is until the kernel abandons the half-closed connection by itself,
 /// two minutes on Windows and one on Linux. A receive deadline shortens that
 /// wait wherever a caller has set one, and most callers have not.
-pub fn shut(handle: Int) -> () {
+///
+/// ```khora
+/// with { net: Net::real() } {
+///   let connection = connect_to("127.0.0.1", 5432)!;
+///   shut(connection)
+/// }
+/// ```
+pub fn shut(handle: Int) -> () with { net: Net } {
   shutdown(handle, I32::of(1));
   drain(handle, 8);
   // The runtime remembers this socket's receive deadline, and handles are
@@ -599,7 +724,13 @@ pub fn shut(handle: Int) -> () {
 /// connection is still usable tells them apart with `nothing_yet`. The one
 /// to reach for when the bytes are worth waiting for is `receive`; this is
 /// for `shut`, which wants only what is already in hand.
-pub fn receive_now(connection: Int, buffer: Array<U8>) -> Int {
+///
+/// ```khora
+/// fn is_quiet(connection: Int, buffer: Array<U8>) -> Bool with { net: Net } {
+///   nothing_yet(receive_now(connection, buffer))
+/// }
+/// ```
+pub fn receive_now(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
   Array::with_data(buffer, fn (into, n) => khora_net_recv_now(connection, into, n))
 }
 
@@ -612,7 +743,7 @@ pub fn receive_now(connection: Int, buffer: Array<U8>) -> Int {
 pub fn nothing_yet(read: Int) -> Bool { read == -1 }
 
 /// Reads and discards what has already arrived, at most `rounds` times.
-fn drain(handle: Int, rounds: Int) -> () {
+fn drain(handle: Int, rounds: Int) -> () with { net: Net } {
   if rounds <= 0 {
   } else {
     let leftovers: Array<U8> = Array::new(1024, 0);

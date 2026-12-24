@@ -181,16 +181,29 @@ fn for_bare_case(message: &str, range: TextRange) -> Option<Fix> {
 
 /// `` `f` needs `db: Db`, which this function does not require ``, made an edit.
 ///
-/// Matched on the tail, which names the clause, with the entry read out of the
+/// Matched on the clause that says so, with the entry read out of the
 /// backticks in front of it. Both halves are written by `Clause::verb` and
 /// `Clause::describe` in `khora-types`, and `rows.rs` there pins both sentences
 /// whole — so a rewording breaks a test that quotes it, rather than quietly
 /// dropping the action.
+///
+/// **Not offered where the clause would be a second error.** Nothing calls
+/// `main` or a test to supply a `with` row, C cannot receive a failure, and
+/// a trait's method has the row its trait declares;
+/// the message says what to write instead, and that is a block around code
+/// this does not have in hand.
 fn for_missing_clause(message: &str, sig: &Signature) -> Option<Fix> {
-    let (head, requires) = match message.strip_suffix(", which this function does not require") {
-        Some(head) => (head, true),
-        None => (message.strip_suffix(", which this function does not raise")?, false),
+    let (head, rest, requires) = match message.split_once(", which this function does not require") {
+        Some((head, rest)) => (head, rest, true),
+        None => {
+            let (head, rest) = message.split_once(", which this function does not raise")?;
+            (head, rest, false)
+        }
     };
+    let elsewhere = ["where the program starts", "has no caller", "called from", "declares the row of"];
+    if elsewhere.iter().any(|phrase| rest.contains(phrase)) {
+        return None;
+    }
     let entry = head.rsplit_once("needs `")?.1.strip_suffix('`')?;
     if entry.is_empty() {
         return None;
@@ -634,6 +647,32 @@ mod tests {
         let fixes = for_diagnostic(NEEDS_DB, None, range(), "load()", "", Some(&sig));
         assert_eq!(fixes.len(), 1);
         assert_eq!(applied(&text, &fixes[0]), "fn main() -> Int with { log: Log, db: Db } { load() }");
+    }
+
+    /// The message goes on to show the row to write, and the edit is still
+    /// read out of the front of it.
+    #[test]
+    fn a_missing_capability_is_added_when_the_message_shows_the_row() {
+        let (text, sig) = signature("fn run() -> Int { load() }");
+        let message = format!("{NEEDS_DB}. Give `run` the row `with {{ db: Db }}`, after its return type");
+        let fixes = for_diagnostic(&message, None, range(), "load()", "", Some(&sig));
+        assert_eq!(applied(&text, &fixes[0]), "fn run() -> Int with { db: Db } { load() }");
+    }
+
+    /// **A row on `main`, on a test or a failure out of an export is a second
+    /// error**, so an action that wrote one would trade one for another.
+    #[test]
+    fn a_clause_an_entry_point_cannot_have_is_not_offered() {
+        let (_, sig) = signature("fn main() -> Int { load() }");
+        for message in [
+            format!("{NEEDS_DB}. `main` is where the program starts, so it makes the real one: `with {{ db: .. }}`, around the call"),
+            format!("{NEEDS_DB}. A `test` or `bench` has no caller, so it makes its own: `with {{ db: .. }}`, around the call"),
+            format!("{NEEDS_DB}. `load` is called from outside the program, so it makes the real one: `with {{ db: .. }}`, around the call"),
+            format!("{NEEDS_DB}. `Show` declares the row of `T::show`, so it cannot ask for more here"),
+            format!("{NEEDS_ERR}. `size` is called from C, which cannot receive a failure: handle it here with `catch {{ .. }}`"),
+        ] {
+            assert!(for_diagnostic(&message, None, range(), "load()", "", Some(&sig)).is_empty(), "{message}");
+        }
     }
 
     #[test]

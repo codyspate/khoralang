@@ -1013,11 +1013,12 @@ fn only_the_root_package_may_link_a_native_library() {
         "module app::main;\n\
          \n\
          import std::core::{print};\n\
+         import std::foreign::{Foreign};\n\
          \n\
          extern fn doubled(n: Int) -> Int;\n\
          \n\
          pub fn main() -> Int {\n\
-         \x20 print(\"${doubled(21)}\");\n\
+         \x20 print(\"${with { foreign: Foreign::real() } { doubled(21) }}\");\n\
          \x20 0\n\
          }\n",
     )
@@ -2023,9 +2024,9 @@ fn polymorphic_recursion_that_sends_its_region_is_refused() {
 fn an_extern_fn_that_disagrees_with_another_declaration_of_its_symbol_is_refused() {
     let (ok, output) = check(
         "extern_symbol_collision",
-        "module m;\n\
+        "module m; import std::foreign::{Foreign};\n\
          extern fn listen(fd: Int) -> Int;\n\
-         pub fn main() -> Int { listen(-1) }\n",
+         pub fn main() -> Int { with { foreign: Foreign::real() } { listen(-1) } }\n",
     );
     assert!(!ok, "a second `listen` with a different signature must not check:\n{output}");
     assert!(output.contains("extern_symbol_collision.kh:2"), "at the user's declaration:\n{output}");
@@ -2048,8 +2049,9 @@ fn an_extern_fn_that_agrees_with_another_declaration_of_its_symbol_checks() {
     let (ok, output) = check(
         "extern_symbol_agrees",
         "module m;\n\
+         import std::foreign::{Foreign};\n\
          extern fn close(handle: I32) -> I32;\n\
-         pub fn main() -> Int { I32::to_int(close(I32::of(-1))) }\n",
+         pub fn main() -> Int { with { foreign: Foreign::real() } { I32::to_int(close(I32::of(-1))) } }\n",
     );
     assert!(ok, "the same signature under the same symbol is one function:\n{output}");
 }
@@ -2062,8 +2064,8 @@ fn two_modules_declaring_one_symbol_differently_are_both_told() {
         "extern_symbol_two_modules",
         &[
             ("khora.toml", MANIFEST),
-            ("src/main.kh", "module main;\nimport main::other::{twice};\nextern fn abs(n: Int) -> Int;\npub fn main() -> Int { abs(twice(-1)) }\n"),
-            ("src/other.kh", "module main::other;\nextern fn abs(n: I32) -> I32;\npub fn twice(n: Int) -> Int { I32::to_int(abs(I32::of(n))) * 2 }\n"),
+            ("src/main.kh", "module main;\nimport main::other::{twice}; import std::foreign::{Foreign};\nextern fn abs(n: Int) -> Int;\npub fn main() -> Int { with { foreign: Foreign::real() } { abs(twice(-1)) } }\n"),
+            ("src/other.kh", "module main::other; import std::foreign::{Foreign};\nextern fn abs(n: I32) -> I32;\npub fn twice(n: Int) -> Int with { foreign: Foreign } { I32::to_int(abs(I32::of(n))) * 2 }\n"),
         ],
     );
     assert!(!ok, "{output}");

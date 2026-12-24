@@ -246,6 +246,9 @@ Declare a C symbol with contextual `extern` before `fn`:
 extern fn strlen(text: Ptr) -> Int;
 ```
 
+A function that calls it needs `foreign: Foreign` in its `with` row, which the
+declaration does not write ([FFI](./ffi/#calling-c-needs-foreign)).
+
 A public external function can form part of a generated C-compatible library surface:
 
 ```khora

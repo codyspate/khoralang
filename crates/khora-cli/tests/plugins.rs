@@ -414,7 +414,7 @@ fn an_extern_outside_the_world_is_refused_at_link() {
     if !have_wasm_runtime() {
         return;
     }
-    let source = "module o::lib;\nimport std::core::{Ptr};\nextern fn open(path: Ptr, flags: Int) -> Int;\npub extern fn go() -> Int { open(Ptr::null(), 0) }\n";
+    let source = "module o::lib;\nimport std::core::{Ptr};\nimport std::foreign::{Foreign};\nextern fn open(path: Ptr, flags: Int) -> Int;\npub extern fn go() -> Int { with { foreign: Foreign::real() } { open(Ptr::null(), 0) } }\n";
     let out = build_plugin("o", source).expect_err("an undefined `open` is refused");
     assert!(out.contains("undefined symbol: open"), "{out}");
 }

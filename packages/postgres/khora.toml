@@ -15,10 +15,11 @@ version = "0.2.0"
 publish = true
 
 # A driver reaches the operating system through `std::net::socket`, which is
-# `std`'s to declare. The `extern fn`s this package declares itself are the
-# runtime's clock and counters, used by `conn.kh` and its tests, so a
-# dependent whose `[permissions]` says `default = "deny"` lists this package
-# under `extern` -- see `docs/design/permissions.md`.
+# `std`'s to declare. The one `extern fn` this package declares itself is the
+# runtime's allocation counter, which only the tests in `conn.kh` call; it is
+# still a declaration, so a dependent whose `[permissions]` says
+# `default = "deny"` lists this package under `extern` -- see
+# `docs/design/permissions.md`.
 
 # Bounds a connect with `timeout`, encodes SCRAM with `Base64` and carries
 # failures as `Raised`, all previews in 0.5.

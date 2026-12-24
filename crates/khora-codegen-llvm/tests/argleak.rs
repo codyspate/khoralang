@@ -92,6 +92,7 @@ const BACKENDS: [&str; 2] = ["threads", "scheduler"];
 /// Declarations every program below shares.
 const PRELUDE: &str = r#"module main;
 import std::core::{Iterator, Step, List, Range, Fiber, Channel, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -147,7 +148,7 @@ fn r_nested(xs: List<Int>, at: Int) -> Int raises Bad { let acc = List::Cons(0, 
 fn r_raise(xs: List<Int>, at: Int) -> Int raises Bad { let acc = List::Cons(0, xs); pair(acc, if at == 4 { raise Bad::Bad(4) } else { xs }) }
 fn r_caught(xs: List<Int>, at: Int) -> Int { let acc = List::Cons(0, xs); pair(acc, faill(4, at)!) catch { Bad::Bad(_) => 0 } }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let xs = [1, 2, 3, 4, 5];
   let mut j = 0;
   let mut sink = 0;
@@ -174,7 +175,7 @@ pub fn main() -> Int {
     + (r_plus(xs, 9)! catch { Bad::Bad(_) => 0 }) + r_caught(xs, 9);
   print("sink ${sink} values ${n}");
   0
-}
+} }
 "#,
         "let 0\nfresh 0\nmut 0\nmethod 0\nctor 0\ncons 0\npipe 0\nclosure 0\nrecord 0\n\
          list 0\ntuple 0\ninterp 0\nplus 0\nnested 0\nraise 0\ncaught 0\nsink 0 values 61\n",
@@ -207,7 +208,7 @@ fn c_call(xs: List<Int>) -> Int {
   total
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let xs = [1, 2, 3, 4, 5];
   let mut j = 0;
   let mut sink = 0;
@@ -220,7 +221,7 @@ pub fn main() -> Int {
   b = khora_live_count(); j = 0; while j < 10 { sink = sink + c_call(xs); j = j + 1; }; a = khora_live_count(); print("continue call ${a - b}");
   print("sink ${sink} values ${t_call(xs, false)} ${t_ctor(xs, false)} ${t_plus(xs, false)}");
   0
-}
+} }
 "#,
         "return call 0\nreturn ctor 0\nreturn plus 0\nbreak call 0\nbreak record 0\n\
          continue call 0\nsink 390 values 11 11 3\n",
@@ -238,7 +239,7 @@ fn a_cancellation_in_an_argument_releases_the_arguments_before_it() {
 fn spin(ready: Channel<Int>) -> List<Int> { Channel::send(ready, 1); let mut i = 0; loop { i = i + 1; } }
 fn held(xs: List<Int>, ready: Channel<Int>) -> Int { let acc = List::Cons(0, xs); pair(acc, spin(ready)) }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let xs = [1, 2, 3, 4, 5];
   let before = khora_live_count();
   let mut k = 0;
@@ -255,7 +256,7 @@ pub fn main() -> Int {
   let after = khora_live_count();
   print("stopped ${stopped} delta ${after - before}");
   0
-}
+} }
 "#,
         "stopped 20 delta 0\n",
     );

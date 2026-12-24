@@ -35,6 +35,7 @@ use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 const CROSSINGS: &str = "module main;
 
 import std::core::{print, Fiber, Fibers, Channel, Shared, List, Option, Outcome, ChildFailed};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -104,12 +105,14 @@ fn crossings() -> Int raises ChildFailed {
   here1 + r1 + r2 + here3 + r3 + here4 + r4 + here5 + r6
 }
 
-pub fn main() -> Int raises ChildFailed {
+pub fn main() -> Int raises ChildFailed { with { foreign: Foreign::real() } {
+  // Not 0 with `KHORA_UNBOXED=0`: the `Foreign` in scope is an object then.
+  let before = khora_live_count();
   let total = crossings()!;
-  let live = khora_live_count();
+  let live = khora_live_count() - before;
   print(\"total ${total} live ${live}\");
   0
-}
+} }
 ";
 
 /// What a correct run prints. The total is fixed by the sizes in the fixture.

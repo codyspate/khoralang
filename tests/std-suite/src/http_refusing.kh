@@ -23,10 +23,10 @@ fn wire(pieces: List<String>, pause: Int) -> Wire {
 
 /// A transport whose reads are `wire`'s pieces, each after its pause, then
 /// the peer closing. It writes down the deadlines it is given and keeps none.
-fn scripted(wire: Wire) -> Transport {
+fn scripted(wire: Wire) -> Transport with { clock: Clock } {
   {
     receive: fn buffer => {
-      if wire.pause > 0 { with { clock: Clock::real() } { clock.sleep(wire.pause) } } else {};
+      if wire.pause > 0 { clock.sleep(wire.pause) } else {};
       match wire.pieces {
         List::Nil => 0,
         List::Cons(piece, rest) => {
@@ -65,7 +65,7 @@ fn read_all(connection: Connection) -> String {
   seen
 }
 
-fn read(pieces: List<String>) -> String { read_all(Connection::over(scripted(wire(pieces, 0)))) }
+fn read(pieces: List<String>) -> String with { clock: Clock } { read_all(Connection::over(scripted(wire(pieces, 0)))) }
 
 const ADMIN: String = "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n";
 const POST: String = "POST /a HTTP/1.1\r\nHost: x\r\n";
@@ -74,127 +74,139 @@ const POST: String = "POST /a HTTP/1.1\r\nHost: x\r\n";
 type Case = { text: String, status: Int };
 
 test "nothing after a refused request is read as one" {
-  let te = "Transfer-Encoding: chunked\r\n";
-  let cases: List<Case> = [
-    { text: "${POST}Content-Length: -5\r\n\r\n", status: 400 },
-    { text: "${POST}Content-Length: 23\r\nContent-Length: 0\r\n\r\n", status: 400 },
-    { text: "${POST}Content-Length: 4\r\n${te}\r\n17\r\n", status: 400 },
-    { text: "POST /a HTTP/1.0\r\n${te}\r\n17\r\n", status: 400 },
-    { text: "${POST}Transfer-Encoding: gzip, chunked\r\n\r\n17\r\n", status: 501 },
-    { text: "${POST}Content-Length : 23\r\n\r\n", status: 400 },
-    { text: "${POST}X: a\r\n Content-Length: 23\r\n\r\n", status: 400 },
-    { text: "${POST}X: a\nContent-Length: 23\r\n\r\n", status: 400 },
-    { text: "${POST}Content-Length: 99999\r\n\r\n", status: 413 },
-    { text: "${POST}${te}\r\nzz\r\n", status: 400 },
-    { text: "${POST}${te}\r\n5\nhello\r\n0\r\n\r\n", status: 400 },
-    { text: "${POST}${te}\r\n5 \r\nhello\r\n0\r\n\r\n", status: 400 },
-    { text: "${POST}${te}\r\n2\r\nhello\r\n0\r\n\r\n", status: 400 },
-    // Two bytes where a line should end, that are not the end of a line.
-    { text: "${POST}${te}\r\n5\r\nhello!!0\r\n\r\n", status: 400 },
-    { text: "${POST}${te}\r\n5\r\nhello\n\n0\r\n\r\n", status: 400 },
-    { text: "${POST}${te}\r\n5\r!hello\r\n0\r\n\r\n", status: 400 },
-    { text: "${POST}${te}\r\n0\r\nX: a\r!\r\n", status: 400 },
-    { text: "${POST}${te}\r\n0\r\n\r!", status: 400 },
-    { text: "${POST}${te}\r\n0\r\n", status: 400 },
-    { text: "${POST}${te}\r\n1869f\r\n", status: 413 },
-    { text: "TRACE / HTTP/1.1\r\nHost: x\r\n\r\n", status: 400 },
-  ];
-  for case in cases {
-    let got = read(["${case.text}${ADMIN}"]);
-    assert_that(got == "[${case.status}]", "[${case.text}]: ${got}, not [${case.status}]");
-    let w = wire(["${case.text}${ADMIN}"], 0);
-    let _ = read_all(Connection::over(scripted(w)));
-    assert_that(String::contains(w.written, "Connection: close\r\n"), "[${case.text}] was answered ${w.written}");
-  };
+  with { clock: Clock::real() } {
+    let te = "Transfer-Encoding: chunked\r\n";
+    let cases: List<Case> = [
+      { text: "${POST}Content-Length: -5\r\n\r\n", status: 400 },
+      { text: "${POST}Content-Length: 23\r\nContent-Length: 0\r\n\r\n", status: 400 },
+      { text: "${POST}Content-Length: 4\r\n${te}\r\n17\r\n", status: 400 },
+      { text: "POST /a HTTP/1.0\r\n${te}\r\n17\r\n", status: 400 },
+      { text: "${POST}Transfer-Encoding: gzip, chunked\r\n\r\n17\r\n", status: 501 },
+      { text: "${POST}Content-Length : 23\r\n\r\n", status: 400 },
+      { text: "${POST}X: a\r\n Content-Length: 23\r\n\r\n", status: 400 },
+      { text: "${POST}X: a\nContent-Length: 23\r\n\r\n", status: 400 },
+      { text: "${POST}Content-Length: 99999\r\n\r\n", status: 413 },
+      { text: "${POST}${te}\r\nzz\r\n", status: 400 },
+      { text: "${POST}${te}\r\n5\nhello\r\n0\r\n\r\n", status: 400 },
+      { text: "${POST}${te}\r\n5 \r\nhello\r\n0\r\n\r\n", status: 400 },
+      { text: "${POST}${te}\r\n2\r\nhello\r\n0\r\n\r\n", status: 400 },
+      // Two bytes where a line should end, that are not the end of a line.
+      { text: "${POST}${te}\r\n5\r\nhello!!0\r\n\r\n", status: 400 },
+      { text: "${POST}${te}\r\n5\r\nhello\n\n0\r\n\r\n", status: 400 },
+      { text: "${POST}${te}\r\n5\r!hello\r\n0\r\n\r\n", status: 400 },
+      { text: "${POST}${te}\r\n0\r\nX: a\r!\r\n", status: 400 },
+      { text: "${POST}${te}\r\n0\r\n\r!", status: 400 },
+      { text: "${POST}${te}\r\n0\r\n", status: 400 },
+      { text: "${POST}${te}\r\n1869f\r\n", status: 413 },
+      { text: "TRACE / HTTP/1.1\r\nHost: x\r\n\r\n", status: 400 },
+    ];
+    for case in cases {
+      let got = read(["${case.text}${ADMIN}"]);
+      assert_that(got == "[${case.status}]", "[${case.text}]: ${got}, not [${case.status}]");
+      let w = wire(["${case.text}${ADMIN}"], 0);
+      let _ = read_all(Connection::over(scripted(w)));
+      assert_that(String::contains(w.written, "Connection: close\r\n"), "[${case.text}] was answered ${w.written}");
+    };
+  }
 }
 
 /// **However the chunks and the pieces they arrive in fall.** One stream of
 /// a chunked request, with extensions and trailers, and a counted one after
 /// it, cut at every pair of offsets a few apart.
 test "a chunked body reads the same however the stream is cut" {
-  let stream = "${POST}transfer-encoding:\tChunked \r\n\r\n5\r\nhello\r\n000C ;a=\"b\"\r\n, chunk\r\n0:)\r\n00;x\r\nContent-Length: 99\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nxyz";
-  let want = "[/a hello, chunk\r\n0:)][/b xyz]";
-  let n = String::byte_length(stream);
-  let mut first = 0;
-  while first < n {
-    let mut second = first + 1;
-    while second < n {
-      let got = read([String::slice(stream, 0, first + 1), String::slice(stream, first + 1, second + 1), String::slice(stream, second + 1, n)]);
-      assert_that(got == want, "cuts at ${first + 1}, ${second + 1}: ${got}");
-      second = second + 5
+  with { clock: Clock::real() } {
+    let stream = "${POST}transfer-encoding:\tChunked \r\n\r\n5\r\nhello\r\n000C ;a=\"b\"\r\n, chunk\r\n0:)\r\n00;x\r\nContent-Length: 99\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nxyz";
+    let want = "[/a hello, chunk\r\n0:)][/b xyz]";
+    let n = String::byte_length(stream);
+    let mut first = 0;
+    while first < n {
+      let mut second = first + 1;
+      while second < n {
+        let got = read([String::slice(stream, 0, first + 1), String::slice(stream, first + 1, second + 1), String::slice(stream, second + 1, n)]);
+        assert_that(got == want, "cuts at ${first + 1}, ${second + 1}: ${got}");
+        second = second + 5
+      };
+      first = first + 1
     };
-    first = first + 1
-  };
+  }
 }
 
 /// **A chunked body is held to the size a counted one is**, by the bytes it
 /// carries and not by its framing: here a chunk per byte, six bytes on the
 /// wire for one in the body.
 test "a chunked body may be as large as a counted one and no larger" {
-  let head = "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
-  let limit = String::byte_length(head) + 100;
-  let of = fn (size: Int) => read_all(Connection::holding(
-      scripted(wire(["${head}${String::repeat("1\r\nz\r\n", size)}0\r\n\r\n${ADMIN}"], 0)), limit));
-  let most = "[/a ${String::repeat("z", 99)}][/admin ]";
-  assert_that(of(99) == most, "99 bytes: ${of(99)}");
-  assert_that(of(100) == "[413]", "100 bytes: ${of(100)}");
-  // A head that fills the buffer by itself is as large with no body to come.
-  let full = read_all(Connection::holding(scripted(wire(["${head}0\r\n\r\n${ADMIN}"], 0)), String::byte_length(head)));
-  assert_that(full == "[413]", "a head of the whole limit: ${full}");
-  // What is dropped is not free: extensions and trailers have a limit too.
-  let long = String::repeat("e", 200);
-  let extended = read_all(Connection::holding(scripted(wire(["${head}1;${long}\r\nz\r\n0\r\n\r\n${ADMIN}"], 0)), limit));
-  assert_that(extended == "[413]", "a long extension: ${extended}");
-  let trailed = read_all(Connection::holding(scripted(wire(["${head}0\r\nX: ${long}\r\n\r\n${ADMIN}"], 0)), limit));
-  assert_that(trailed == "[413]", "long trailers: ${trailed}");
+  with { clock: Clock::real() } {
+    let head = "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let limit = String::byte_length(head) + 100;
+    let of = fn (size: Int) => read_all(Connection::holding(
+        scripted(wire(["${head}${String::repeat("1\r\nz\r\n", size)}0\r\n\r\n${ADMIN}"], 0)), limit));
+    let most = "[/a ${String::repeat("z", 99)}][/admin ]";
+    assert_that(of(99) == most, "99 bytes: ${of(99)}");
+    assert_that(of(100) == "[413]", "100 bytes: ${of(100)}");
+    // A head that fills the buffer by itself is as large with no body to come.
+    let full = read_all(Connection::holding(scripted(wire(["${head}0\r\n\r\n${ADMIN}"], 0)), String::byte_length(head)));
+    assert_that(full == "[413]", "a head of the whole limit: ${full}");
+    // What is dropped is not free: extensions and trailers have a limit too.
+    let long = String::repeat("e", 200);
+    let extended = read_all(Connection::holding(scripted(wire(["${head}1;${long}\r\nz\r\n0\r\n\r\n${ADMIN}"], 0)), limit));
+    assert_that(extended == "[413]", "a long extension: ${extended}");
+    let trailed = read_all(Connection::holding(scripted(wire(["${head}0\r\nX: ${long}\r\n\r\n${ADMIN}"], 0)), limit));
+    assert_that(trailed == "[413]", "long trailers: ${trailed}");
+  }
 }
 
 /// **A request that stops before its end is not a shorter request.**
 test "a request cut short is refused, and a connection that ends is not" {
-  assert_that(read([]) == "", "nothing: ${read([])}");
-  assert_that(read([ADMIN]) == "[/admin ]", "one, whole: ${read([ADMIN])}");
-  let cut: List<String> = [
-    "GET /a HTT",
-    "GET /a HTTP/1.1\r\nHost: x\r\n",
-    "${POST}Content-Length: 5\r\n\r\nhell",
-    "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
-    "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
-  ];
-  for text in cut {
-    let got = read([text]);
-    assert_that(got == "[400]", "[${text}]: ${got}");
-  };
+  with { clock: Clock::real() } {
+    assert_that(read([]) == "", "nothing: ${read([])}");
+    assert_that(read([ADMIN]) == "[/admin ]", "one, whole: ${read([ADMIN])}");
+    let cut: List<String> = [
+      "GET /a HTT",
+      "GET /a HTTP/1.1\r\nHost: x\r\n",
+      "${POST}Content-Length: 5\r\n\r\nhell",
+      "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+      "${POST}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+    ];
+    for text in cut {
+      let got = read([text]);
+      assert_that(got == "[400]", "[${text}]: ${got}");
+    };
+  }
 }
 
 /// **A transport that keeps no deadline still has slow clients cut off**,
 /// because the connection looks at the clock as well.
 test "a request that takes too long to arrive is refused" {
-  let slow = fn (pieces: List<String>, head: Int, body: Int) =>
-  read_all(Connection::over(scripted(wire(pieces, 40))) |> Connection::reading_within(head, body));
-  let head = ["G", "E", "T", " ", "/", "a", " ", "HTTP/1.1\r\nHost: x\r\n\r\n"];
-  assert_that(slow(head, 100, 0) == "[408]", "a slow head: ${slow(head, 100, 0)}");
-  assert_that(slow(head, 5000, 1) == "[/a ]", "a slow head with time: ${slow(head, 5000, 1)}");
-  assert_that(slow(head, 0, 0) == "[/a ]", "a slow head with no limit: ${slow(head, 0, 0)}");
-  let body = ["${POST}Content-Length: 6\r\n\r\n", "a", "b", "c", "d", "e", "f"];
-  assert_that(slow(body, 1, 100) == "[408]", "a slow body: ${slow(body, 1, 100)}");
-  assert_that(slow(body, 1, 5000) == "[/a abcdef]", "a slow body with time: ${slow(body, 1, 5000)}");
-  // As good as no limit, and no reason to end the process.
-  let ever = 9223372036854775807;
-  assert_that(slow(head, ever, ever) == "[/a ]", "a slow head with the largest limit: ${slow(head, ever, ever)}");
+  with { clock: Clock::real() } {
+    let slow = fn (pieces: List<String>, head: Int, body: Int) =>
+    read_all(Connection::over(scripted(wire(pieces, 40))) |> Connection::reading_within(head, body));
+    let head = ["G", "E", "T", " ", "/", "a", " ", "HTTP/1.1\r\nHost: x\r\n\r\n"];
+    assert_that(slow(head, 100, 0) == "[408]", "a slow head: ${slow(head, 100, 0)}");
+    assert_that(slow(head, 5000, 1) == "[/a ]", "a slow head with time: ${slow(head, 5000, 1)}");
+    assert_that(slow(head, 0, 0) == "[/a ]", "a slow head with no limit: ${slow(head, 0, 0)}");
+    let body = ["${POST}Content-Length: 6\r\n\r\n", "a", "b", "c", "d", "e", "f"];
+    assert_that(slow(body, 1, 100) == "[408]", "a slow body: ${slow(body, 1, 100)}");
+    assert_that(slow(body, 1, 5000) == "[/a abcdef]", "a slow body with time: ${slow(body, 1, 5000)}");
+    // As good as no limit, and no reason to end the process.
+    let ever = 9223372036854775807;
+    assert_that(slow(head, ever, ever) == "[/a ]", "a slow head with the largest limit: ${slow(head, ever, ever)}");
+  }
 }
 
 /// **A request that arrives whole asks nothing of the transport**, and one
 /// that does not leaves nothing set on it: a deadline left on a socket cuts
 /// off the answer.
 test "a deadline is set only while a request is arriving" {
-  let whole = wire([ADMIN, "${POST}Content-Length: 1\r\n\r\na"], 0);
-  let _ = read_all(Connection::over(scripted(whole)));
-  assert_that(List::is_empty(whole.deadlines), "${List::length(whole.deadlines)} set for requests that arrived whole");
+  with { clock: Clock::real() } {
+    let whole = wire([ADMIN, "${POST}Content-Length: 1\r\n\r\na"], 0);
+    let _ = read_all(Connection::over(scripted(whole)));
+    assert_that(List::is_empty(whole.deadlines), "${List::length(whole.deadlines)} set for requests that arrived whole");
 
-  let pieces = wire(["POST /a HTT", "P/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", "a", "b"], 0);
-  let got = read_all(Connection::over(scripted(pieces)));
-  assert_that(got == "[/a ab]", got);
-  // Newest first: the body's cleared, the body's, the head's cleared, the
-  // head's, at the defaults.
-  assert_that("${pieces.deadlines}" == "[0, 60000, 0, 10000]", "${pieces.deadlines}");
+    let pieces = wire(["POST /a HTT", "P/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", "a", "b"], 0);
+    let got = read_all(Connection::over(scripted(pieces)));
+    assert_that(got == "[/a ab]", got);
+    // Newest first: the body's cleared, the body's, the head's cleared, the
+    // head's, at the defaults.
+    assert_that("${pieces.deadlines}" == "[0, 60000, 0, 10000]", "${pieces.deadlines}");
+  }
 }

@@ -29,7 +29,7 @@ sidebar:
 | `unlabeled-flag` | `allow` | A `true` or `false` passed without a label to a parameter declared `Bool` that is not the first. In the `idiomatic` group. |
 | `unreachable-code` | `warn` | A statement that cannot run, because the one before it left the block. |
 | `unused-binding` | `warn` | A binding nothing reads — locals, parameters, and the names a pattern binds. |
-| `unused-capability` | `warn` | A capability a signature asks for that its body cannot be using. |
+| `unused-capability` | `warn` | A capability a signature asks for that its body cannot be using. A function that calls an `extern fn` declared in its file is not checked. |
 | `unused-import` | `warn` | An imported name the file never mentions. |
 | `useless-allow` | `allow` | A `// @klint allow` that suppressed nothing. |
 

@@ -54,6 +54,7 @@ const HEAD: &str = "module demo::main;
 import std::core::{List, Option};
 import std::clock::{Clock};
 import std::env::{Env, EnvError, variable_or};
+import std::foreign::{Foreign};
 
 fn print(value: String);
 extern fn khora_print_int(value: Int);
@@ -76,10 +77,10 @@ fn a_program_can_read_its_arguments() {
             "{HEAD}
 fn work() -> Int with {{ env: Env }} {{ show_all(env.arguments()); 0 }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ env: Env::real() }} {{ khora_print_int(work()); }}
   0
-}}
+}} }}
 "
         ),
     );
@@ -120,10 +121,10 @@ fn an_argument_that_is_not_ascii_survives() {
             "{HEAD}
 fn work() -> Int with {{ env: Env }} {{ show_all(env.arguments()); 0 }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ env: Env::real() }} {{ khora_print_int(work()); }}
   0
-}}
+}} }}
 "
         ),
     );
@@ -160,10 +161,10 @@ fn count(items: List<String>) -> Int {{
 
 fn work() -> Int with {{ env: Env }} {{ count(env.arguments()) }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ env: Env::real() }} {{ khora_print_int(work()); }}
   0
-}}
+}} }}
 "
         ),
     );
@@ -187,10 +188,10 @@ fn work() -> Int with {{ env: Env }} {{
   0
 }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ env: Env::real() }} {{ khora_print_int(work()); }}
   0
-}}
+}} }}
 "
         ),
     );
@@ -214,10 +215,10 @@ fn a_program_can_ask_the_time() {
             "{HEAD}
 fn work() -> Int with {{ clock: Clock }} {{ clock.unix_seconds() }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ clock: Clock::real() }} {{ khora_print_int(work()); }}
   0
-}}
+}} }}
 "
         ),
     );
@@ -248,7 +249,7 @@ fn work() -> Int with {{ env: Env }} {{
   0
 }}
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   with {{ env: handler for Env {{
     variable: fn name => Option::Some(\"/pretend\"),
     arguments: fn () => List::Cons(\"fake\", List::Nil),
@@ -256,7 +257,7 @@ fn main() -> Int {{
     khora_print_int(work());
   }}
   0
-}}
+}} }}
 "
         ),
     );

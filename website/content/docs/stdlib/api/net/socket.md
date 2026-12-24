@@ -140,7 +140,7 @@ that skipped this would work everywhere except there. Call it anyway.
 ### listen_on
 
 ```khora
-pub fn listen_on(address: String, port: Int) -> Int raises SocketError
+pub fn listen_on(address: String, port: Int) -> Int with { net: Net } raises SocketError
 ```
 
 A socket listening on `port` at `address`, or [`invalid_handle`](#invalid_handle) when
@@ -198,18 +198,38 @@ it opened. The socket is made last, inside the lambdas that lend the
 buffers it needs, because each of those lambdas checks for a
 cancellation when it is entered. The check raises before any of them.
 
+```khora
+with { net: Net::real() } {
+  let server = listen_on("127.0.0.1", 8080)!;
+  let connection = accept_on(server);
+  shut(connection);
+  shut(server)
+}
+```
+
 ### accept_on
 
 ```khora
-pub fn accept_on(server: Int) -> Int
+pub fn accept_on(server: Int) -> Int with { net: Net }
 ```
 
 Waits for a connection. [`invalid_handle`](#invalid_handle) if the wait failed.
 
+```khora
+fn greet_each(server: Int) -> () with { net: Net } {
+  loop {
+    let connection = accept_on(server);
+    if connection == invalid_handle() { break };
+    transmit(connection, "hello\n");
+    shut(connection)
+  }
+}
+```
+
 ### set_receive_timeout
 
 ```khora
-pub fn set_receive_timeout(handle: Int, millis: Int) -> Bool
+pub fn set_receive_timeout(handle: Int, millis: Int) -> Bool with { net: Net }
 ```
 
 How long a read will wait before giving up, in milliseconds.
@@ -224,10 +244,17 @@ ever. The runtime keeps the deadline and a scheduler timer enforces it. A
 read that runs out still comes back negative, which is what every caller
 here already treats as a connection to give up on.
 
+```khora
+fn patiently(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
+  set_receive_timeout(connection, 5000);
+  receive(connection, buffer)
+}
+```
+
 ### set_deadline
 
 ```khora
-pub fn set_deadline(handle: Int, deadline: Int) -> Bool
+pub fn set_deadline(handle: Int, deadline: Int) -> Bool with { net: Net }
 ```
 
 Holds every later read and write on `handle` to `clock.monotonic_millis()`
@@ -238,10 +265,37 @@ each read on its own and is renewed by every byte, so a peer that sends
 one byte a second never trips it. Both apply when both are set: a read
 gives up at whichever comes first, and comes back negative.
 
+```khora
+fn within_a_second(connection: Int, buffer: Array<U8>) -> Int with { net: Net } {
+  set_deadline(connection, deadline_clock() + 1000);
+  receive(connection, buffer)
+}
+```
+
+### deadline_clock
+
+```khora
+pub fn deadline_clock() -> Int with { net: Net }
+```
+
+What the clock a deadline is held to says now: `deadline_clock() + 2000` is
+two seconds away for [`set_deadline`](#set_deadline) and [`connect_by`](#connect_by).
+
+**`Clock::monotonic_millis`, read with the network instead.** A function
+that dials under a time limit has to name an instant on the clock the
+runtime will compare it with, and a test's stand-in for `Clock` is another
+clock: a deadline taken from one would end at once or never.
+
+```khora
+fn dialed(host: String) -> Int with { net: Net } raises SocketError {
+  connect_by(host, 5432, deadline_clock() + 2000)!
+}
+```
+
 ### expired
 
 ```khora
-pub fn expired(handle: Int) -> Bool
+pub fn expired(handle: Int) -> Bool with { net: Net }
 ```
 
 Whether the deadline from [`set_deadline`](#set_deadline) is what ended a read or write
@@ -254,10 +308,16 @@ telling a timeout from a broken peer by the time would call that a
 timeout. This says what the read itself gave up on. It stays true until
 the deadline is set again.
 
+```khora
+fn why_it_ended(connection: Int) -> String with { net: Net } {
+  if expired(connection) { "the deadline passed" } else { "the peer left" }
+}
+```
+
 ### timed_out
 
 ```khora
-pub fn timed_out(handle: Int) -> Bool
+pub fn timed_out(handle: Int) -> Bool with { net: Net }
 ```
 
 Whether a limit is what ended a read or write on this connection: the
@@ -269,20 +329,33 @@ per-read limit and nothing else needs this one to tell that limit running
 out from a peer that closed or reset, which are a negative read too.
 Setting either limit again starts the account again.
 
+```khora
+fn why_it_ended(connection: Int) -> String with { net: Net } {
+  if timed_out(connection) { "nothing arrived in time" } else { "the peer left" }
+}
+```
+
 ### receive
 
 ```khora
-pub fn receive(connection: Int, buffer: Array<U8>) -> Int
+pub fn receive(connection: Int, buffer: Array<U8>) -> Int with { net: Net }
 ```
 
 Reads what has arrived into `buffer`, and says how many bytes that was.
 
 Zero means the other end closed; negative means the read failed.
 
+```khora
+fn first_bytes(connection: Int) -> Int with { net: Net } {
+  let buffer: Array<U8> = Array::new(4096, U8::of(0));
+  receive(connection, buffer)
+}
+```
+
 ### transmit
 
 ```khora
-pub fn transmit(connection: Int, text: String) -> Int
+pub fn transmit(connection: Int, text: String) -> Int with { net: Net }
 ```
 
 Writes all of `text`, waiting for room when the peer is slow, and says how
@@ -294,10 +367,16 @@ A peer that has reset the connection (a killed client, a load balancer)
 is a failed write like any other: the write returns a negative number,
 and no `SIGPIPE` stops the program.
 
+```khora
+fn greeted(connection: Int) -> Bool with { net: Net } {
+  transmit(connection, "hello\n") >= 0
+}
+```
+
 ### connect_to
 
 ```khora
-pub fn connect_to(host: String, port: Int) -> Int raises SocketError
+pub fn connect_to(host: String, port: Int) -> Int with { net: Net } raises SocketError
 ```
 
 Opens a connection to `host` on `port`, and answers the connected socket.
@@ -333,10 +412,17 @@ than when the operating system gives up, which can be minutes. A name
 lookup cannot be waited on that way; it runs on the blocking pool, and a
 canceled caller stops waiting for it and leaves it to finish alone.
 
+```khora
+fn answers(host: String, port: Int) -> Bool with { net: Net } {
+  let connection = connect_to(host, port)! catch { _ => -1 };
+  if connection < 0 { false } else { shut(connection); true }
+}
+```
+
 ### connect_by
 
 ```khora
-pub fn connect_by(host: String, port: Int, deadline: Int) -> Int raises SocketError
+pub fn connect_by(host: String, port: Int, deadline: Int) -> Int with { net: Net } raises SocketError
 ```
 
 [`connect_to`](#connect_to), giving up once `clock.monotonic_millis()` reaches
@@ -350,10 +436,16 @@ carries no deadline; [`set_deadline`](#set_deadline) puts one on it.
 `[permissions] network` governs this, as it does [`connect_to`](#connect_to): a
 refusal is `SocketError::Denied` before anything is looked up.
 
+```khora
+fn dialed(host: String) -> Int with { net: Net } raises SocketError {
+  connect_by(host, 5432, deadline_clock() + 2000)!
+}
+```
+
 ### accepted_open
 
 ```khora
-pub fn accepted_open() -> Int
+pub fn accepted_open() -> Int with { net: Net }
 ```
 
 How many connections [`accept_on`](#accept_on) has returned that nothing has closed
@@ -367,10 +459,16 @@ What it costs: nothing extra, since the runtime keeps the count for every
 accept anyway. It counts every fiber's accepts, so a test reads it where
 nothing else is accepting.
 
+```khora
+test "every connection was closed" {
+  with { net: Net::real() } { assert(accepted_open() == 0) }
+}
+```
+
 ### local_port
 
 ```khora
-pub fn local_port(handle: Int) -> Int
+pub fn local_port(handle: Int) -> Int with { net: Net }
 ```
 
 The port `handle` is bound to, or -1 if it is not a bound socket.
@@ -381,10 +479,18 @@ a test can dial it. IPv4 and IPv6 alike.
 
 What it costs: one `getsockname`.
 
+```khora
+with { net: Net::real() } {
+  let server = listen_on("127.0.0.1", 0)!;
+  print("listening on ${local_port(server)}");
+  shut(server)
+}
+```
+
 ### connected_to
 
 ```khora
-pub fn connected_to(accepted: Int, dialed: Int) -> Bool
+pub fn connected_to(accepted: Int, dialed: Int) -> Bool with { net: Net }
 ```
 
 Whether `accepted`, a connection [`accept_on`](#accept_on) returned, is the other end
@@ -400,10 +506,19 @@ own port. False for a handle that is not a connected socket.
 
 What it costs: two system calls, `getpeername` and `getsockname`.
 
+```khora
+fn accepted_mine(server: Int, dialed: Int) -> Bool with { net: Net } {
+  let accepted = accept_on(server);
+  let mine = connected_to(accepted, dialed);
+  shut(accepted);
+  mine
+}
+```
+
 ### transmit_bytes
 
 ```khora
-pub fn transmit_bytes(connection: Int, bytes: Array<U8>) -> Int
+pub fn transmit_bytes(connection: Int, bytes: Array<U8>) -> Int with { net: Net }
 ```
 
 Writes all of `bytes`, and says how many went: every one of them, or a
@@ -414,10 +529,16 @@ and wrong for one made of bytes: a wire protocol frames its messages with a
 length nobody wrote as characters. Postgres is the first caller, and a
 `String` would have meant deciding what its bytes mean on the way through.
 
+```khora
+fn sent(connection: Int, frame: Array<U8>) -> Bool with { net: Net } {
+  transmit_bytes(connection, frame) >= 0
+}
+```
+
 ### shut
 
 ```khora
-pub fn shut(handle: Int) ->()
+pub fn shut(handle: Int) ->() with { net: Net }
 ```
 
 Closes a connection, letting the other end finish first.
@@ -431,10 +552,17 @@ peer that holds the connection open and says nothing would otherwise hold
 `shut` until the kernel abandoned the half-closed connection by itself,
 which here is `tcp_fin_timeout` — sixty seconds by default.
 
+```khora
+with { net: Net::real() } {
+  let connection = connect_to("127.0.0.1", 5432)!;
+  shut(connection)
+}
+```
+
 ### receive_now
 
 ```khora
-pub fn receive_now(connection: Int, buffer: Array<U8>) -> Int
+pub fn receive_now(connection: Int, buffer: Array<U8>) -> Int with { net: Net }
 ```
 
 Reads what has already arrived, without waiting for more.
@@ -444,6 +572,12 @@ Zero means the other end closed. Negative means nothing can be read now:
 failed (the peer reset the connection, say). A caller that only wants to
 stop reading treats every negative alike; one checking whether a
 connection is still usable tells them apart with `nothing_yet`.
+
+```khora
+fn is_quiet(connection: Int, buffer: Array<U8>) -> Bool with { net: Net } {
+  nothing_yet(receive_now(connection, buffer))
+}
+```
 
 ### nothing_yet
 

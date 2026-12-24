@@ -444,6 +444,9 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             signature.raises = Type::row(Vec::new(), Some(unifier.fresh()));
         }
         let mut checker = Checker {
+            db,
+            file,
+            name,
             types,
             body,
             signature: &signature,

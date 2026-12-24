@@ -70,8 +70,9 @@ fn listener(address: &str) -> String {
         "module demo::main;
 import std::core::{{print}};
 import std::net::socket::{{SocketError, accept_on, invalid_handle, listen_on, local_port, shut, start}};
+import std::net::{{Net}};
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ net: Net::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   let server = listen_on(\"{address}\", 0)! catch {{ e => {{ print(\"refused ${{e}}\"); -2 }} }};
   if server == invalid_handle() {{
@@ -87,7 +88,7 @@ pub fn main() -> Int {{
     }};
     0
   }}
-}}
+}} }}
 "
     )
 }
@@ -239,14 +240,15 @@ fn a_router_on_port_zero_announces_where_it_is() {
 import std::core::{SharedFn, print};
 import std::net::http::{Response, Router};
 import std::net::socket::{start};
+import std::net::{Net};
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   if start() {} else { print(\"no sockets\") };
   let router = Router::new()
     |> Router::get(\"/health\", SharedFn::of(fn _ => Response::text(200, \"ok\")));
   Router::listen(router, \"127.0.0.1\", 0)! catch { _ => print(\"stopped\") };
   0
-}
+} }
 ",
     );
     let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().expect("the program should start");

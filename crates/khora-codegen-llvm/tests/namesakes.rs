@@ -201,9 +201,10 @@ fn std_listens_while_the_program_has_its_own_listen() {
             r#"module main;
 import std::core::{print};
 import std::net::socket::{start, listen_on, shut, invalid_handle};
+import std::net::{Net};
 type Oops = | Bad;
 fn listen() -> Int raises Oops { raise Oops::Bad }
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   if start() {
     let server = (listen_on("0.0.0.0", 0)! catch { _ => -1 });
     if server == invalid_handle() { print("could not listen") } else {
@@ -214,7 +215,7 @@ pub fn main() -> Int {
   let mine = listen()! catch { Oops::Bad => 5 };
   print("${mine}");
   0
-}
+} }
 "#,
         )],
         "listening\n5\n",
@@ -279,21 +280,23 @@ fn a_program_extern_and_a_program_function_of_one_name_are_both_called() {
                 r#"module main;
 import std::core::{print};
 import main::util::{distance};
+import std::foreign::{Foreign};
 type Oops = | Bad;
 fn abs() -> Int raises Oops { raise Oops::Bad }
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let mine = abs()! catch { Oops::Bad => 9 };
   print("${mine} ${distance(0 - 4)}");
   0
-}
+} }
 "#,
             ),
             (
                 "util.kh",
                 r#"module main::util;
+import std::foreign::{Foreign};
 extern fn abs(n: I32) -> I32;
 /// How far `n` is from zero, from C.
-pub fn distance(n: Int) -> Int { I32::to_int(abs(I32::of(n))) }
+pub fn distance(n: Int) -> Int with { foreign: Foreign } { I32::to_int(abs(I32::of(n))) }
 "#,
             ),
         ],
@@ -377,7 +380,8 @@ pub extern fn labs(n: Int) -> Int;
 import std::core::{print, Fiber};
 import main::a_mine::{Oops, labs as mine};
 import main::z_c::{labs};
-pub fn main() -> Int {
+import std::foreign::{Foreign};
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let f = labs;
   let g = fn (n: Int) => labs(n);
   let child = Fiber::spawn(fn () => labs(0 - 9));
@@ -385,7 +389,7 @@ pub fn main() -> Int {
   let m = mine(1)! catch { Oops::Bad => 7 };
   print("${f(0 - 4)} ${g(0 - 5)} ${j} ${m}");
   0
-}
+} }
 "#,
             ),
         ],
@@ -412,11 +416,12 @@ fn a_dependency_function_named_like_the_program_extern_is_called_as_itself() {
             "src/main.kh",
             r#"module app::main;
 import std::core::{print};
+import std::foreign::{Foreign};
 import dep::{Oops, abs as dabs};
 extern fn abs(n: I32) -> I32;
 pub fn main() -> Int {
   let n = dabs()! catch { Oops::Bad => 7 };
-  print("${n} ${I32::to_int(abs(I32::of(0 - 4)))}");
+  print("${n} ${with { foreign: Foreign::real() } { I32::to_int(abs(I32::of(0 - 4))) }}");
   0
 }
 "#,

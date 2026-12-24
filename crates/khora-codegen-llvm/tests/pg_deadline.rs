@@ -282,6 +282,7 @@ import postgres::pool::{Health, Pool, Reconnect, close, health, open_tls, open_w
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
 
 fn ask(sql: String) -> Result<Int, DbError> with { db: Db } {
   match db.query(sql, []) {
@@ -316,9 +317,9 @@ fn timed(name: String, pool: Pool, limit: Int, within: Int, body: () -> Result<I
   print("${name}: ${answer}" + (if took < within { ", in time" } else { ", after ${took} ms" }));
 }
 
-fn main() -> Int {
+fn main() -> Int { with { net: Net::real() } {
   with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { go() }
-}
+} }
 "#;
 
 fn program(port: u16, body: &str) -> String {
@@ -375,7 +376,7 @@ fn a_stopped_borrower_does_not_wait_for_the_server() {
         "pg_deadline_stopped",
         0,
         2,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
   timed("in a transaction", pool, 1000, 3000, fn () => transaction(fn () => ask("hold")));
   timed("a bare statement", pool, 1000, 3000, fn () => ask("hold"));
@@ -429,7 +430,7 @@ fn an_abandoned_statement_is_stopped_before_anybody_borrows() {
         "pg_deadline_quiet",
         0,
         1,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 2, Reconnect::default());
   timed("a bare statement", pool, 1000, 3000, fn () => ask("hold"));
   timed("canceled", pool, 20000, 20000, fn () => {
@@ -468,7 +469,7 @@ fn the_server_is_asked_until_the_statement_has_stopped() {
         "pg_deadline_again",
         0,
         4,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
   timed("overtaken", pool, 1000, 20000, fn () => ask("overtaken"));
   timed("a batch", pool, 1000, 20000, fn () => { let _ = db.query_each("hold later", [[], [], []]); Result::Ok(0) });
@@ -509,7 +510,7 @@ fn a_borrower_stopped_while_sending_does_not_wait() {
         "pg_deadline_sending",
         0,
         2,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
   let mut big = "0123456789abcdef";
   let mut doublings = 0;
@@ -562,7 +563,7 @@ fn a_statement_limit_answers_what_is_known() {
         "pg_deadline_limit",
         0,
         3,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 1, { ..Reconnect::default(), statement: Option::Some(1000) });
   timed("a bare statement", pool, 20000, 4000, fn () => ask("hold"));
   timed("in a transaction", pool, 20000, 4000, fn () => transaction(fn () => ask("hold")));
@@ -614,7 +615,7 @@ fn health_says_why_while_the_pool_is_reconnecting() {
         "pg_deadline_health",
         6,
         0,
-        r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+        r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let plan = { ..Reconnect::default(), fast: Schedule::UpTo(Schedule::backoff(100, 200), 30000) };
   let pool = open_with(Fibers::open(), SETTINGS, 1, plan);
   let mut waiting = true;
@@ -665,7 +666,7 @@ fn a_refusal_carries_its_code_through_a_transaction() {
   }
 }
 
-fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
   code("alone", pool, fn () => ask("fail 23505"));
   code("in a transaction", pool, fn () => transaction(fn () => ask("fail 40001")));
@@ -704,7 +705,7 @@ fn sigterm_does_not_wait_for_the_server() {
             &format!("pg_deadline_sigterm_{backend}"),
             &program(
                 server.port,
-                r#"fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let pool = open_with(Fibers::open(), SETTINGS, 2, Reconnect::default());
   timed("not reached", pool, 60000, 1, fn () => transaction(fn () => ask("hold")));
   close(pool);
@@ -761,6 +762,7 @@ import postgres::pool::{open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
 
 fn pay(sql: String) -> Result<(), DbError> with { db: Db } {
   transaction(fn () => match db.query(sql, []) {
@@ -777,7 +779,7 @@ fn told(answer: Result<Result<(), DbError>, DbError>) -> Response {
   }
 }
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { net: Net::real() } {
   with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } {
     let settings: Settings = { host: "127.0.0.1", port: PORT, user: "khora", database: "khora", secret: "correct-horse" };
     scoped(fn () => {
@@ -797,7 +799,7 @@ pub fn main() raises HttpError + ChildFailed {
         |> Router::listen("127.0.0.1", 0)!
     })!
   }
-}
+} }
 "#;
 
 /// Everything the service at `port` sends for `path` before it closes.
@@ -980,7 +982,7 @@ fn a_real_server_stops_waiting_for_the_lock() {
         let (relay, seen) = openings(port);
         let body = r#"const waiting = "select count(*)::int4 from pg_locks where not granted";
 
-fn go() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: "localhost", port: PORT, user: "khora", database: "khora", secret: "khora" };
   let pool = open_tls(Fibers::open(), settings, TLS_EXPR, 2, Reconnect::default());
   let _ = with_db(pool, fn () => {

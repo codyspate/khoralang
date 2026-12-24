@@ -110,6 +110,13 @@ pub(crate) struct LateArms {
 }
 
 pub(crate) struct Checker<'a> {
+    /// The database, for the advice a refusal ends in: whether a capability
+    /// has a real handler, and what this file has in scope.
+    pub(crate) db: &'a dyn khora_db::Db,
+    /// The file the body is in.
+    pub(crate) file: khora_db::SourceFile,
+    /// The body's own key, for a message that names the function.
+    pub(crate) name: &'a str,
     pub(crate) types: &'a TypeMap,
     pub(crate) body: &'a Body,
     pub(crate) signature: &'a Signature,
@@ -519,7 +526,10 @@ impl<'a> Checker<'a> {
                 // they are joined rather than folded into "but its body ...",
                 // which produced "but its body `A` is a type the caller
                 // chooses".
-                other => format!("this function returns `{expected}`; {other}"),
+                other => {
+                    let remedy = self.closure_remedy(&other, &expected, &actual, range);
+                    format!("this function returns `{expected}`; {other}{remedy}")
+                }
             };
             self.error(message, range);
             self.blame_lost_value(root, &expected, &actual);

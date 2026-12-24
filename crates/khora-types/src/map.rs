@@ -976,6 +976,10 @@ pub fn type_map(db: &dyn Db, file: SourceFile) -> TypeMap {
                         &generics,
                         homes,
                     );
+                let requires = match f.is_extern() && f.body().is_none() {
+                    true => crate::foreign_calls::with_foreign(db, file, requires),
+                    false => requires,
+                };
                 let raises =
                     row_of_syntax(
                         f.raises_clause().and_then(|c| c.row()).as_ref(),

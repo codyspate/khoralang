@@ -20,12 +20,13 @@ use crate::claims::{build, on_both, BACKENDS};
 const SERVER: &str = r#"module demo::main;
 import std::core::{ChildFailed, List, Option, SharedFn, print};
 import std::net::http::{BodyWriter, HttpError, Request, Response, Router, StreamError};
+import std::net::{Net};
 
 fn next(request: Request) -> String {
   match Request::query(request, "next") { Option::Some(to) => to, Option::None => "/" }
 }
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { net: Net::real() } {
   Router::new()
     |> Router::get("/redirect", SharedFn::of(fn r => Response::text(302, "") |> Response::with_header("Location", next(r))))
     |> Router::get("/cookie", SharedFn::of(fn _r => Response::text(200, "secret") |> Response::with_header("Set-Cookie", "a=b\rX-Injected: 1")))
@@ -36,7 +37,7 @@ pub fn main() raises HttpError + ChildFailed {
     |> Router::get("/empty", SharedFn::of(fn _r => Response::text(200, "secret") |> Response::with_header("", "1")))
     |> Router::get("/stream", SharedFn::of(fn _r => Response::streamed(200, [{ name: "X-One", value: "a\nX-Injected: 1" }], SharedFn::of(fn b => { print("the producer ran"); b.write("secret")! }))))
     |> Router::listen("127.0.0.1", 0)!
-}
+} }
 "#;
 
 /// The routes above, and what the server says about each.
@@ -114,17 +115,16 @@ fn a_call_with_a_header_that_is_not_one_line_is_refused() {
 import std::core::{List, Result, print};
 import std::net::http::{Call, CallError, HttpClient};
 import std::net::socket::{listen_on, local_port, start};
+import std::net::{Net};
 
-fn ask(call: Call) -> () {
-  with { http: HttpClient::within(300) } {
-    match http.send(call) {
-      Result::Ok(_) => print("answered"),
-      Result::Err(why) => print(why.show()),
-    }
+fn ask(call: Call) -> () with { http: HttpClient } {
+  match http.send(call) {
+    Result::Ok(_) => print("answered"),
+    Result::Err(why) => print(why.show()),
   }
 }
 
-pub fn main() {
+pub fn main() { with { http: HttpClient::within(300), net: Net::real() } {
   start();
   let port = local_port(listen_on("127.0.0.1", 0)! catch { _ => -1 });
   let url = "http://127.0.0.1:${port}/";
@@ -133,7 +133,7 @@ pub fn main() {
   ask(Call::get(url) |> Call::with_header("X-One", "a\u{0}b"));
   ask(Call::get(url) |> Call::with_header("X-One:", "a"));
   ask(Call::get("${url}a HTTP/1.1\r\nX-Injected: 1\r\n\r\n") |> Call::with_header("X-One", "a"));
-}
+} }
 "#;
     let value = "CallError::BadHeader(the value of the header `X-One` has a line break or a NUL in it)\n";
     for (backend, ran) in on_both("http_headers_call", program, Duration::from_secs(120)) {

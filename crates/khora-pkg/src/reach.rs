@@ -23,8 +23,8 @@
 //!   is imported unqualified, so this also sees a capability arriving in a
 //!   record field or a return value, which no row of the package names.
 //! - `network std::net::socket` and `network std::net::tls`: an import from
-//!   either. They dial and listen with no capability, under `[permissions]
-//!   network` and `listen` alone.
+//!   either. They need `net: Net`, which is recorded as a capability too;
+//!   this line says that the package handles sockets itself.
 //! - `listen`: an import of an item that binds a port
 //!   ([`khora_types::LISTENERS`]: `listen_on`, and `Router`, whose `listen`
 //!   needs no import of `std::net::socket`), or of another dependency's
@@ -389,8 +389,8 @@ enum Named {
     Declared { module: String, name: String },
 }
 
-/// What a name can reach the machine through, with no capability of the
-/// caller's: a capability, or a port to bind.
+/// What a name can reach the machine through: a capability, or a port to
+/// bind, which `Net` in a row does not tell from dialing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Authority {
     Capability(&'static str),

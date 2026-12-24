@@ -212,8 +212,8 @@ fn native_project(build: &str, source: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const DOUBLED: &str = "module main;\nimport std::core::{print};\nextern fn doubled(n: Int) -> Int;\n\
-                       fn main() -> Int { print(\"${doubled(21)}\"); 0 }\n";
+const DOUBLED: &str = "module main;\nimport std::core::{print};\nimport std::foreign::{Foreign};\nextern fn doubled(n: Int) -> Int;\n\
+                       fn main() -> Int { print(\"${with { foreign: Foreign::real() } { doubled(21) }}\"); 0 }\n";
 
 /// **A musl build does not take a native library from the host.**
 ///
@@ -284,9 +284,9 @@ fn a_musl_build_finds_libm_in_libc() {
     }
     let (_tmp, project) = native_project(
         "link = [\"m\", \"pthread\", \"dl\"]\n",
-        "module main;\nimport std::core::{print};\nextern fn cbrt(x: Float) -> Float;\n\
+        "module main;\nimport std::core::{print};\nimport std::foreign::{Foreign};\nextern fn cbrt(x: Float) -> Float;\n\
          extern fn sin(x: Float) -> Float;\nextern fn exp(x: Float) -> Float;\n\
-         fn main() -> Int { print(\"${cbrt(27.0)} ${sin(0.0)} ${exp(0.0)}\"); 0 }\n",
+         fn main() -> Int { with { foreign: Foreign::real() } { print(\"${cbrt(27.0)} ${sin(0.0)} ${exp(0.0)}\") }; 0 }\n",
     );
     let (ok, out) = khora(&project, &["build", ".", "--target", "x86_64-unknown-linux-musl"]);
     assert!(ok, "{out}");

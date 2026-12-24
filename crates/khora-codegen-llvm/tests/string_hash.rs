@@ -248,11 +248,12 @@ fn fifty_thousand_colliding_keys_insert_as_fast_as_ordinary_ones() {
         &format!(
             "module main;
 import std::core::{{Map, Option, print}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_monotonic_millis() -> Int;
 
 {}
-fn fill(key: (Int) -> String) -> Int {{
+fn fill(key: (Int) -> String) -> Int with {{ foreign: Foreign }} {{
   let map: Map<String, Int> = Map::new();
   let began = khora_monotonic_millis();
   let mut i = 0;
@@ -266,12 +267,12 @@ fn fill(key: (Int) -> String) -> Int {{
   took
 }}
 
-pub fn main() -> () {{
+pub fn main() -> () {{ with {{ foreign: Foreign::real() }} {{
   let before = fill(fn i => \"!\" + colliding(i));
   let flooded = fill(fn i => colliding(i));
   let after = fill(fn i => \"!\" + colliding(i));
   print(\"${{before}} ${{flooded}} ${{after}}\");
-}}
+}} }}
 ",
             key_function(&colliding_blocks())
         ),

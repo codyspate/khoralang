@@ -416,7 +416,7 @@ matter, and review a lockfile change like any other dependency change.
 
 ### What each dependency reaches
 
-Only the package being built may make a real capability, so a dependency's
+Only the program's entry points may make a real capability, so a dependency's
 authority comes from what its code names. `khora.lock` records that for every
 dependency, beside its source:
 
@@ -427,10 +427,11 @@ source = "path"
 path = "../postgres"
 reach = [
     "capability Clock",
+    "capability Foreign",
+    "capability Net",
     "capability Random",
     "capability SecureRandom",
     "extern khora_alloc_count",
-    "extern khora_monotonic_millis",
     "listen",
     "network std::net::socket",
     "network std::net::tls",
@@ -441,22 +442,23 @@ Each line is one of five things:
 
 - `capability <Effect>`: the package names a capability only a program may
   make -- `Clock`, `SecureRandom`, `Random`, `Env`, `FsRead`, `FsWrite`,
-  `Process` or `HttpClient`. It imports the effect, or imports a type,
+  `Process`, `HttpClient`, `Net` or `Foreign`. It imports the effect, or imports a type,
   function, effect or row from another dependency whose declaration names it,
   so a capability carried in a record's field counts as well as one in a
   `with` row.
 - `network std::net::socket` or `network std::net::tls`: it imports from a raw
-  network module, which connects and listens with no capability, limited only
+  network module, where `net: Net` lets a function connect and listen, limited
   by `[permissions] network` and `listen`.
 - `listen`: it imports something that binds a port -- `listen_on` from
   `std::net::socket`, or `Router` from `std::net::http`, whose `listen`,
   `listen_quietly`, `listen_tls` and `bound` bind one -- or a declaration of
-  another dependency that hands a `Router` over. Binding takes no capability,
-  only `[permissions] listen`. A package that imports `Router` to build routes
+  another dependency that hands a `Router` over. `Net` covers dialing and
+  listening alike, so this line is what tells a package that may listen from one
+  that only dials. A package that imports `Router` to build routes
   for somebody else to serve shows `listen` too; importing only `Request` and
   `Response` does not.
-- `extern <name>`: it declares a foreign function, which reaches the operating
-  system with no capability at all.
+- `extern <name>`: it declares a foreign function, which can do anything the
+  process can. The functions that call it say `foreign: Foreign`.
 - `export <name>`: it defines a `pub extern fn` with a body. In a plugin that
   is what the host calls; in a native program it is a global C symbol, and one
   named like a C library function takes that function's place for the whole

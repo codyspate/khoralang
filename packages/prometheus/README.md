@@ -12,6 +12,7 @@ system's business, and this is the one most services use.
 ```khora
 import std::core::{ChildFailed, List, SharedFn};
 import std::clock::{Clock};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 import prometheus::metrics::{MetricError, Registry, default_buckets};
 import prometheus::serve::{MountError, mount};
@@ -22,7 +23,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
   let seconds = registry.histogram("http_request_seconds", "Time to answer.", ["route"], default_buckets())!;
   let ok = requests.labels(["/orders", "200"])!;
   let timing = seconds.labels(["/orders"])!;
-  with { clock: Clock::real() } {
+  with { clock: Clock::real(), net: Net::real() } {
     Router::new()
       |> Router::get("/orders", SharedFn::of(fn (_request: Request) => {
            let began = clock.monotonic_millis();

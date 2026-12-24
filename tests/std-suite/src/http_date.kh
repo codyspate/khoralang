@@ -10,6 +10,7 @@ module std_suite::http_date;
 import std::core::{Iterator, List, Option, Shared, Split, Step, assert_that};
 import std::clock::{Clock};
 import std::net::http::{Connection, Incoming, Request, Response, Transport};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -109,29 +110,31 @@ test "a response carries Date as an IMF-fixdate from the connection's clock" {
 /// string, so an answer in a second already formatted allocates fewer
 /// objects than one in a new second.
 test "Date changes with the second and is cached within it" {
-  let hands = Shared::of(784111777000);
-  let wire: Wire = { pieces: [GET, GET, GET, GET], written: [] };
-  let connection = Connection::timed(scripted(wire), 8192, stopped(hands));
-  let first = answer_one(connection, wire, Response::text(200, "a"));
+  with { foreign: Foreign::real() } {
+    let hands = Shared::of(784111777000);
+    let wire: Wire = { pieces: [GET, GET, GET, GET], written: [] };
+    let connection = Connection::timed(scripted(wire), 8192, stopped(hands));
+    let first = answer_one(connection, wire, Response::text(200, "a"));
 
-  Shared::set(hands, 784111777999);
-  let before_same = khora_alloc_count();
-  let second = answer_one(connection, wire, Response::text(200, "a"));
-  let same_second = khora_alloc_count() - before_same;
-  assert_that(only_date(second) == only_date(first), "within one second: ${only_date(second)}");
+    Shared::set(hands, 784111777999);
+    let before_same = khora_alloc_count();
+    let second = answer_one(connection, wire, Response::text(200, "a"));
+    let same_second = khora_alloc_count() - before_same;
+    assert_that(only_date(second) == only_date(first), "within one second: ${only_date(second)}");
 
-  Shared::set(hands, 784111778000);
-  let before_next = khora_alloc_count();
-  let third = answer_one(connection, wire, Response::text(200, "a"));
-  let next_second = khora_alloc_count() - before_next;
-  assert_that(only_date(third) == "Sun, 06 Nov 1994 08:49:38 GMT", "the next second: ${only_date(third)}");
-  assert_that(same_second < next_second,
-    "an answer in a formatted second allocated ${Int::to_string(same_second)}, a new second ${Int::to_string(next_second)}");
+    Shared::set(hands, 784111778000);
+    let before_next = khora_alloc_count();
+    let third = answer_one(connection, wire, Response::text(200, "a"));
+    let next_second = khora_alloc_count() - before_next;
+    assert_that(only_date(third) == "Sun, 06 Nov 1994 08:49:38 GMT", "the next second: ${only_date(third)}");
+    assert_that(same_second < next_second,
+      "an answer in a formatted second allocated ${Int::to_string(same_second)}, a new second ${Int::to_string(next_second)}");
 
-  // The clock going back is a new second too, not a stale cache.
-  Shared::set(hands, 784111777500);
-  let fourth = answer_one(connection, wire, Response::text(200, "a"));
-  assert_that(only_date(fourth) == "Sun, 06 Nov 1994 08:49:37 GMT", "back a second: ${only_date(fourth)}");
+    // The clock going back is a new second too, not a stale cache.
+    Shared::set(hands, 784111777500);
+    let fourth = answer_one(connection, wire, Response::text(200, "a"));
+    assert_that(only_date(fourth) == "Sun, 06 Nov 1994 08:49:37 GMT", "back a second: ${only_date(fourth)}");
+  }
 }
 
 /// **A handler's own `Date` is the one sent**, once, in whatever case it was

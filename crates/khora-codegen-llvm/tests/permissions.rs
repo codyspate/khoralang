@@ -679,8 +679,9 @@ const DIALING: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{SocketError, connect_by, connect_to, shut, start};
+import std::net::{Net};
 
-fn said(handle: Int) -> String {
+fn said(handle: Int) -> String with { net: Net } {
   shut(handle);
   if handle >= 0 { "connected" } else { "a negative handle" }
 }
@@ -693,11 +694,11 @@ fn why(e: SocketError) -> String {
   }
 }
 
-fn to() -> String raises SocketError { said(connect_to("127.0.0.1", PORT)!) }
+fn to() -> String with { net: Net } raises SocketError { said(connect_to("127.0.0.1", PORT)!) }
 
-fn by() -> String raises SocketError { said(connect_by("127.0.0.1", PORT, 0 - 1)!) }
+fn by() -> String with { net: Net } raises SocketError { said(connect_by("127.0.0.1", PORT, 0 - 1)!) }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   if start() {
     print("connect_to=" + (to()! catch { e => why(e) }));
     print("connect_by=" + (by()! catch { e => why(e) }));
@@ -705,7 +706,7 @@ pub fn main() -> Int {
     print("no socket layer");
   };
   0
-}
+} }
 "#;
 
 /// How many connections `listener` has waiting, without waiting for one.
@@ -761,8 +762,9 @@ const DIALING_V6: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{connect_to, shut, start};
+import std::net::{Net};
 
-fn said(handle: Int) -> String {
+fn said(handle: Int) -> String with { net: Net } {
   if handle >= 0 {
     shut(handle);
     "connected"
@@ -771,7 +773,7 @@ fn said(handle: Int) -> String {
   }
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   if start() {
     print("bare=" + said(connect_to("::1", PORT)! catch { _ => -1 }));
     print("bracketed=" + said(connect_to("[::1]", PORT)! catch { _ => -1 }));
@@ -779,7 +781,7 @@ pub fn main() -> Int {
     print("no socket layer");
   };
   0
-}
+} }
 "#;
 
 /// **An IPv6 literal can be granted.** A manifest writes it in brackets, as a
@@ -826,6 +828,7 @@ const TELLING: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{SocketError, connect_to, shut, start};
+import std::net::{Net};
 
 fn why(e: SocketError) -> String {
   match e {
@@ -835,18 +838,18 @@ fn why(e: SocketError) -> String {
   }
 }
 
-fn dialed(port: Int) -> String raises SocketError {
+fn dialed(port: Int) -> String with { net: Net } raises SocketError {
   let h = connect_to("127.0.0.1", port)!;
   shut(h);
   if h >= 0 { "connected" } else { "a negative handle" }
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   start();
   print(dialed(PORT)! catch { e => why(e) });
   print(dialed(CLOSED)! catch { e => why(e) });
   0
-}
+} }
 "#;
 
 #[test]
@@ -883,10 +886,12 @@ const SECURING: &str = r#"module demo::main;
 import std::core::{Raised, Result, Scope, attempt, print};
 import std::net::socket::{start};
 import std::net::tls::{TlsError, client, connect_by, shut};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 extern fn khora_monotonic_millis() -> Int;
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real(), net: Net::real() } {
   with { scope: Scope::root() } {
     start();
     let by = khora_monotonic_millis() + 2000;
@@ -902,7 +907,7 @@ pub fn main() -> () {
       },
     }
   }
-}
+} }
 "#;
 
 #[test]
@@ -1192,8 +1197,10 @@ const BRACKETED: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{SocketError, connect_to, shut, start};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
-fn said(host: String) -> String {
+fn said(host: String) -> String with { net: Net } {
   dialed(host)! catch {
     SocketError::Denied(_) => "denied",
     SocketError::Unreachable(_) => "failed",
@@ -1201,12 +1208,12 @@ fn said(host: String) -> String {
   }
 }
 
-fn dialed(host: String) -> String raises SocketError {
+fn dialed(host: String) -> String with { net: Net } raises SocketError {
   shut(connect_to(host, PORT)!);
   "connected"
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   start();
   print("junk=" + said("[127.0.0.1]:1"));
   print("half=" + said("[127.0.0.1"));
@@ -1214,7 +1221,7 @@ pub fn main() -> Int {
   print("empty=" + said("[]"));
   print("plain=" + said("127.0.0.1"));
   0
-}
+} }
 "#;
 
 /// **A host with a bracket that is not exactly `[addr]` is refused before
@@ -1242,13 +1249,14 @@ const EMPTY_PORT: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{connect_to, shut, start};
+import std::net::{Net};
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   start();
   let h = connect_to("::1", OTHER)! catch { _ => -1 };
   print(if h >= 0 { shut(h); "connected" } else { "refused" });
   0
-}
+} }
 "#;
 
 /// **A grant ending in `:` covers no port.** A manifest refuses the spelling
@@ -1282,18 +1290,19 @@ const NAMING: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{SocketError, connect_by, connect_to, shut, start};
+import std::net::{Net};
 
-fn to(host: String) -> String raises SocketError {
+fn to(host: String) -> String with { net: Net } raises SocketError {
   shut(connect_to(host, 5432)!);
   "connected"
 }
 
-fn by(host: String) -> String raises SocketError {
+fn by(host: String) -> String with { net: Net } raises SocketError {
   shut(connect_by(host, 5432, 0 - 1)!);
   "connected"
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   start();
   print(to("::1")! catch { e => "${e}" });
   print(by("::1")! catch { e => "${e}" });
@@ -1305,7 +1314,7 @@ pub fn main() -> Int {
   print(if SocketError::Unreachable("a:1") == SocketError::TimedOut("a:1") { "equal" } else { "different" });
   print(if SocketError::Unreachable("a:1") == SocketError::Unreachable("a:2") { "equal" } else { "different" });
   0
-}
+} }
 "#;
 
 /// **A `SocketError` names its host as a grant would, prints, and compares.**
@@ -1340,7 +1349,7 @@ fn a_socket_error_names_its_host_prints_and_compares() {
 /// Windows and an `Int` on it, and a `local_port` over it.
 #[cfg(not(windows))]
 const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: I32) -> Int;\n\
-                          fn local_port(socket: Int) -> Int { khora_net_local_port(I32::of(socket)) }";
+                          fn local_port(socket: Int) -> Int with { foreign: Foreign } { khora_net_local_port(I32::of(socket)) }";
 #[cfg(windows)]
 const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: Int) -> Int;\n\
                           fn local_port(socket: Int) -> Int { khora_net_local_port(socket) }";
@@ -1354,15 +1363,17 @@ const LISTENING: &str = r#"module demo::main;
 
 import std::core::{Array, List, print};
 import std::net::socket::{SocketError, connect_to, listen_on, receive, start};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 @LOCAL_PORT@
 
-fn bound(port: Int) -> String raises SocketError {
+fn bound(port: Int) -> String with { foreign: Foreign, net: Net } raises SocketError {
   let socket = listen_on("0.0.0.0", port)!;
   if socket < 0 { "failed" } else { "listening ${Int::to_string(local_port(socket))}" }
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real(), net: Net::real() } {
   start();
   let mut ports: List<Int> = @PORTS@;
   let mut going = true;
@@ -1379,7 +1390,7 @@ pub fn main() -> Int {
   let buffer: Array<U8> = Array::new(1, 0);
   let _ = receive(control, buffer);
   0
-}
+} }
 "#;
 
 /// A port nothing is listening on, found by binding port 0 on every
@@ -1669,10 +1680,12 @@ const OUT_OF_RANGE: &str = r#"module demo::main;
 
 import std::core::{print};
 import std::net::socket::{SocketError, listen_on, shut, start};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 @LOCAL_PORT@
 
-fn bound(port: Int) -> String raises SocketError {
+fn bound(port: Int) -> String with { foreign: Foreign, net: Net } raises SocketError {
   let socket = listen_on("0.0.0.0", port)!;
   if socket < 0 {
     "${Int::to_string(port)} failed"
@@ -1683,13 +1696,13 @@ fn bound(port: Int) -> String raises SocketError {
   }
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real(), net: Net::real() } {
   start();
   print(bound(70000)! catch { e => "${e}" });
   print(bound(65536)! catch { e => "${e}" });
   print(bound(-1)! catch { e => "${e}" });
   0
-}
+} }
 "#;
 
 /// **A port outside 0 to 65535 binds nothing, under any grant.** The port
@@ -1746,22 +1759,23 @@ const SERVING: &str = r#"module demo::main;
 import std::core::{ChildFailed, SharedFn, print, scoped};
 import std::net::http::{HttpError, Response, Router};
 import std::net::tls::{TlsError};
+import std::net::{Net};
 
-fn quietly() -> String raises HttpError + ChildFailed {
+fn quietly() -> String with { net: Net } raises HttpError + ChildFailed {
   Router::new()
     |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
     |> Router::listen_quietly("0.0.0.0", @PORT@)!;
   "quietly served"
 }
 
-fn loudly() -> String raises HttpError + ChildFailed {
+fn loudly() -> String with { net: Net } raises HttpError + ChildFailed {
   Router::new()
     |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
     |> Router::listen("0.0.0.0", @PORT@)!;
   "loudly served"
 }
 
-fn secured() -> String raises HttpError + TlsError + ChildFailed {
+fn secured() -> String with { net: Net } raises HttpError + TlsError + ChildFailed {
   scoped(fn () =>
     Router::new()
       |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -1769,12 +1783,12 @@ fn secured() -> String raises HttpError + TlsError + ChildFailed {
   "tls served"
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   print(quietly()! catch { HttpError::Denied(a) => "quietly denied ${a}", _ => "quietly something else" });
   print(loudly()! catch { HttpError::Denied(a) => "loudly denied ${a}", _ => "loudly something else" });
   print(secured()! catch { HttpError::Denied(a) => "tls denied ${a}", _ => "tls something else" });
   0
-}
+} }
 "#;
 
 /// A file in `tests/fixtures`, as a Khora string literal.

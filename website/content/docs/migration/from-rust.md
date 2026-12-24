@@ -121,7 +121,9 @@ extern fn monotonic_ticks() -> Int;
 What replaces `unsafe` is the manifest. `extern` in `[permissions]` names the
 **packages** that may declare `extern fn` at all — `std` always may — so the
 audit is one table rather than a search for a keyword, and a dependency that
-starts calling into C cannot do it quietly. [FFI](/docs/reference/ffi/) has the
+starts calling into C cannot do it quietly. A function that calls one says
+`with { foreign: Foreign }`, and so does everything that calls that function, up
+to `main`. [FFI](/docs/reference/ffi/) has the
 ABI-safe types, the rules for borrowing a buffer for the duration of one call,
 what a blocking foreign call costs a fiber, and what a trap does at an exported
 boundary. [Capabilities](/docs/reference/capabilities/) has the permission

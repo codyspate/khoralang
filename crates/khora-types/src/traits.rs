@@ -1520,7 +1520,50 @@ fn check_signatures(
                 range: imp.range,
             });
         }
+
+        let (promised, open) = row_entries(expect(&declared.requires));
+        let (needed, rest) = row_entries(normalizer.zonk(&written.requires));
+        let mut unpromised: Vec<String> = needed
+            .iter()
+            .filter(|entry| !promised.contains(entry))
+            .map(|(label, ty)| format!("{label}: {ty}"))
+            .collect();
+        if open.is_none() {
+            unpromised.extend(rest.map(|rest| rest.to_string()));
+        }
+        if !unpromised.is_empty() {
+            errors.push(HirError {
+                message: format!(
+                    "`{method}` needs `{}` here, but `{}` does not declare it, so a caller of \
+                     `{method}` would not be told. Put it in the `with` row of `{method}` in the \
+                     trait, or keep the capability in the value the method is called on",
+                    unpromised.join(", "),
+                    imp.trait_name
+                ),
+                range: imp.range,
+            });
+        }
     }
+}
+
+/// The labels of a capability row, and what is left open at its end.
+///
+/// **What this prevents: a capability needed by an impl and asked of nobody.**
+/// A call is checked against the trait's row, so `impl Show for T` whose
+/// `show` had `with { foreign: Foreign }` checked from a function with an
+/// empty row. Code generation, matching labels by name, then either refused
+/// it or took whatever was bound under that name.
+///
+/// An associated row, `with Self::Effects`, is a tail that normalizes to a
+/// row of its own, so tails are followed until one is not a row.
+fn row_entries(row: Type) -> (Vec<(String, Type)>, Option<Type>) {
+    let mut entries = Vec::new();
+    let mut next = Some(row);
+    while let Some(Type::Row { fields, tail }) = next {
+        entries.extend(fields);
+        next = tail.map(|tail| *tail);
+    }
+    (entries, next)
 }
 
 fn check_assoc_types(

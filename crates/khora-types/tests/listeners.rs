@@ -200,8 +200,9 @@ fn machine(module: &str) -> bool {
 /// Modules every import of which the lockfile counts as `network`.
 const NETWORK: [&str; 2] = ["std::net::socket", "std::net::tls"];
 
-/// Public functions that reach the machine with no capability and are not
-/// counted in a dependency's reach, each with why that is accepted.
+/// Public functions that reach the machine and are not counted in a
+/// dependency's reach, each with why that is accepted. The ones that take a
+/// socket need `net: Net`, which `silent_rows.rs` holds.
 const UNGUARDED: [(&str, &str); 9] = [
     // The `Date` header: the current second, from the real clock. The
     // capabilities page lists it as unguarded.

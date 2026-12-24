@@ -6,6 +6,7 @@ import std::env::{Env, EnvError, variable_or};
 import std::fs::{FsRead, FsWrite, IoError, read_text, write_text};
 import std::json::{Json, parse};
 import std::log::{eprint};
+import std::net::{Net};
 import std::net::http::{HttpError, Params, Request, Response, Router};
 import std::random::{Random};
 
@@ -429,7 +430,7 @@ fn not_granted(port: Int) -> Int {
 }
 
 pub fn main() -> Int raises HttpError + EnvError + ChildFailed {
-  with { env: Env::real(), clock: Clock::real(), reads: FsRead::real(), writes: FsWrite::real(), random: Random::real() } {
+  with { net: Net::real(), env: Env::real(), clock: Clock::real(), reads: FsRead::real(), writes: FsWrite::real(), random: Random::real() } {
     let store: Store = { links: Shared::of(load()!), started: clock.monotonic_millis() };
     print("restored ${Int::to_string(Dict::size(Shared::get(store.links)))} link(s)");
     let chosen = port()!;

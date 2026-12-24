@@ -10,9 +10,9 @@ The decision for D4: what in `[permissions]` is actually enforced, and when.
 time", below, says how narrowly and why.
 
 **It is not a sandbox, and should not be described as one.** The run-time
-checks are made by the program itself, and `extern fn` reaches the operating
-system without a capability row to be
-gated on. The `extern` key is the allow-list on which *packages* may declare
+checks are made by the program itself, and an `extern fn`'s caller needs
+`foreign: Foreign`, which says that C is reached and not what the C does. The
+`extern` key is the allow-list on which *packages* may declare
 one ("The hole this closes, as of 10.2", below), and `khora.lock` records each
 dependency's `extern` declarations as part of its reach, refusing growth until
 `khora approve`. What an allowed foreign function does is still unchecked, so
@@ -94,8 +94,8 @@ it. `crates/khora-cli/tests/denied_outright.rs` holds the behavior.
   first. `a_real_env_under_deny_builds_and_reads_its_arguments` holds this.
 - **`listen` and the raw sockets, by decision.** `listen_on`,
   `Router::listen*`, `std::net::socket::connect_to` and
-  `std::net::tls::connect` are functions rather than capability
-  constructors, and gating a call is a wider rule than the one decided; a
+  `std::net::tls::connect` need `net: Net` and are not themselves capability
+  constructors; gating a call is a wider rule than the one decided, and a
   call outside the `listen` or `network` grant is refused when it runs.
 - **The plugin target** (`--plugin`, `KHORA_TARGET=plugin`), where
   `FsRead::real()` asks the host, which grants from its own table; the
@@ -103,7 +103,9 @@ it. `crates/khora-cli/tests/denied_outright.rs` holds the behavior.
   `khora check` of a plugin package checks it as a native program, and does
   refuse.
 - **A capability no key governs**: `Clock`, `Random`, `SecureRandom`,
-  `PluginHost`.
+  `PluginHost`, and `Foreign`, whose declarations `extern` governs instead.
+- **`Net::real`**, which two keys govern. Refusing it when both are empty is
+  possible and not built: the constructor table names one grant.
 
 A test block is not exempt: it runs under the same grants. Each package of a
 workspace answers to its own manifest.

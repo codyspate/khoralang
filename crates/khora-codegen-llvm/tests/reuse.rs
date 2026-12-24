@@ -71,6 +71,7 @@ fn run(name: &str, main: &str) -> String {
 /// grounds that the result is unused.
 const WALK: &str = "module main;
 import std::core::{List, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 extern fn khora_reset_counters();
@@ -93,14 +94,14 @@ fn total(xs: List<Int>) -> Int {
   }
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let built = build(10);
   khora_reset_counters();
   let walked = increment(built);
   let allocations = khora_alloc_count();
   print(Int::to_string(total(walked)));
   print(Int::to_string(allocations))
-}
+} }
 ";
 
 /// **Phase 9's exit criterion.** `docs/design/reuse.md`.
@@ -134,6 +135,7 @@ fn a_uniquely_owned_walk_allocates_nothing() {
 /// `docs/design/reuse.md` §1 and not this.
 const RANGE_WALK: &str = "module main;
 import std::core::{Iterator, Range, Step, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 extern fn khora_reset_counters();
@@ -145,13 +147,13 @@ fn walk(r: Range) -> Int {
   }
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   khora_reset_counters();
   let total = walk(Range::Of(0, 10));
   let made = khora_alloc_count();
   print(Int::to_string(total));
   print(Int::to_string(made))
-}
+} }
 ";
 
 /// **A branch is one path to a constructor, not none.**
@@ -192,6 +194,7 @@ fn a_constructor_in_each_branch_still_reuses() {
 /// ran to completion with the wrong answer before it ever did.
 const BRANCHED_TO_A_CONSTANT: &str = "module main;
 import std::core::{Option, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -202,7 +205,7 @@ fn capped(o: Option<Int>, limit: Int) -> Option<Int> {
   }
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let mut i = 0;
   let mut kept = 0;
   while i < 200 {
@@ -214,7 +217,7 @@ pub fn main() -> () {
   };
   print(Int::to_string(kept));
   print(Int::to_string(khora_live_count()))
-}
+} }
 ";
 
 #[test]
@@ -239,6 +242,7 @@ fn a_branch_that_builds_a_constant_frees_the_token() {
 /// did not fault.
 const GROWN_FROM_A_LITERAL: &str = "module main;
 import std::core::{print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -260,7 +264,7 @@ fn show(w: Words) -> String {
   }
 }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut i = 0;
   while i < 100 {
@@ -271,7 +275,7 @@ pub fn main() -> () {
   let live = khora_live_count() - before;
   print(show(Words::Word(\"lit\", Words::Nil)));
   print(Int::to_string(live))
-}
+} }
 ";
 
 #[test]
@@ -304,6 +308,7 @@ fn a_reuse_arm_never_builds_in_a_static() {
 /// holds the payload there, the count is 2, and the rebuild allocates.
 const HANDED_ON: &str = "module main;
 import std::core::{Option, Result, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 extern fn khora_live_count() -> Int;
@@ -319,7 +324,7 @@ fn consume(c: Conn) -> Conn {
 }
 
 /// Allocations made consuming `c`: 0 when it arrived held once.
-fn rebuilt(c: Conn) -> Int {
+fn rebuilt(c: Conn) -> Int with { foreign: Foreign } {
   let before = khora_alloc_count();
   let kept = consume(c);
   let made = khora_alloc_count() - before;
@@ -339,14 +344,14 @@ fn is_some(o: Option<Conn>) -> Int {
   match o { Option::Some(_) => 1, Option::None => 0 }
 }
 
-fn straight(o: Option<Conn>) -> Int {
+fn straight(o: Option<Conn>) -> Int with { foreign: Foreign } {
   match o {
     Option::Some(c) => rebuilt(c),
     Option::None => 0,
   }
 }
 
-fn unwinds(o: Option<Conn>) -> Int raises Bad {
+fn unwinds(o: Option<Conn>) -> Int with { foreign: Foreign } raises Bad {
   let k = check(0)!;
   match o {
     Option::Some(c) => rebuilt(c) + k,
@@ -354,7 +359,7 @@ fn unwinds(o: Option<Conn>) -> Int raises Bad {
   }
 }
 
-fn nested(r: Result<Option<Conn>, String>) -> Int raises Bad {
+fn nested(r: Result<Option<Conn>, String>) -> Int with { foreign: Foreign } raises Bad {
   let k = check(0)!;
   match r {
     Result::Ok(Option::Some(c)) => rebuilt(c) + k,
@@ -363,7 +368,7 @@ fn nested(r: Result<Option<Conn>, String>) -> Int raises Bad {
   }
 }
 
-fn looped(n: Int) -> Int {
+fn looped(n: Int) -> Int with { foreign: Foreign } {
   let mut i = 0;
   let mut made = 0;
   while i < n {
@@ -376,7 +381,7 @@ fn looped(n: Int) -> Int {
   made
 }
 
-fn nested_looped(n: Int) -> Int {
+fn nested_looped(n: Int) -> Int with { foreign: Foreign } {
   let mut i = 0;
   let mut made = 0;
   while i < n {
@@ -391,7 +396,7 @@ fn nested_looped(n: Int) -> Int {
   made
 }
 
-fn again(o: Option<Conn>) -> Int raises Bad {
+fn again(o: Option<Conn>) -> Int with { foreign: Foreign } raises Bad {
   let k = check(0)!;
   match o {
     Option::Some(c) => rebuilt(c) + k + 0 * is_some(o),
@@ -399,7 +404,7 @@ fn again(o: Option<Conn>) -> Int raises Bad {
   }
 }
 
-fn again_looped(n: Int) -> Int {
+fn again_looped(n: Int) -> Int with { foreign: Foreign } {
   let mut i = 0;
   let mut made = 0;
   while i < n {
@@ -414,7 +419,7 @@ fn again_looped(n: Int) -> Int {
 }
 
 /// Raises before the arm hands `c` on, and after.
-fn raises_before(o: Option<Conn>) -> Int raises Bad {
+fn raises_before(o: Option<Conn>) -> Int with { foreign: Foreign } raises Bad {
   let k = check(0)!;
   match o {
     Option::Some(c) => {
@@ -425,7 +430,7 @@ fn raises_before(o: Option<Conn>) -> Int raises Bad {
   }
 }
 
-fn raises_after(o: Option<Conn>) -> Int raises Bad {
+fn raises_after(o: Option<Conn>) -> Int with { foreign: Foreign } raises Bad {
   let k = check(0)!;
   match o {
     Option::Some(c) => {
@@ -436,7 +441,7 @@ fn raises_after(o: Option<Conn>) -> Int raises Bad {
   }
 }
 
-pub fn main() -> () raises Bad {
+pub fn main() -> () raises Bad { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   print(\"straight ${straight(receive(1))}\");
   print(\"unwinds ${unwinds(receive(1))!}\");
@@ -449,7 +454,7 @@ pub fn main() -> () raises Bad {
   let a = raises_after(receive(1))! catch { Bad::Bad(_) => 8 };
   print(\"raised ${b} ${a}\");
   print(\"live ${khora_live_count() - before}\")
-}
+} }
 ";
 
 #[test]

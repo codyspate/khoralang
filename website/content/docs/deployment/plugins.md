@@ -95,7 +95,7 @@ What is different inside a plugin:
 - **Reading only.** `FsWrite::real()` refuses every write with `Denied`.
   Listing a directory and asking whether a path is a directory raise
   `Failed`. A plugin has no command-line arguments.
-- **No network and no processes.** `std::net::http`, `std::net::socket`,
+- **No network and no processes.** `std::net`, `std::net::http`, `std::net::socket`,
   `std::net::tls` and `std::process` do not exist on this target, so a plugin
   that imports them does not build. An `extern fn` of a plugin's own, such as
   `open`, does not link. Only the standard library declares the functions
@@ -194,6 +194,7 @@ Under `[permissions] default = "deny"`, list `plugin_host` under `extern`.
 module shop::main;
 
 import std::core::{Array, List, Raised, Result, Show, attempt, print, scoped};
+import std::foreign::{Foreign};
 import std::fs::{FsRead, IoError};
 import plugin_host::host::{Grant, PluginError, PluginHost, call, load};
 
@@ -207,7 +208,7 @@ fn priced(bytes: Array<U8>, units: Int) -> Int
 }
 
 pub fn main() -> Int raises IoError {
-  with { reads: FsRead::real(), plugins: PluginHost::real() } {
+  with { foreign: Foreign::real(), reads: FsRead::real(), plugins: PluginHost::real() } {
     let bytes = reads.read("plugins/price.wasm")!;
     match attempt(fn () => priced(bytes, 7)!) {
       Result::Ok(total) => print("price: ${Int::to_string(total)}"),
@@ -222,14 +223,15 @@ It prints `price: 21`.
 
 **`PluginHost` is a capability**, like `HttpClient` and `Clock`: loading a
 plugin runs somebody else's code in your process, so a function that does it
-says `with { plugins: PluginHost }`, and only the program being built may
-make the real one with `PluginHost::real()`. A library takes one from its
+says `with { plugins: PluginHost }`, and only `main` and the other places a
+program starts may make the real one with `PluginHost::real()`. A library takes one from its
 caller, and its tests hand it a `handler for PluginHost` that answers what
 the test needs without running any WebAssembly. The
 [package page](/docs/packages/plugin-host/) shows one.
 
-`PluginHost::real()` takes the `FsRead` in scope, so `main` above makes
-`reads` first, in the same `with`: the real host opens the directories a
+`PluginHost::real()` takes the `Foreign` and the `FsRead` in scope, so `main`
+above makes them first, in the same `with`. The host calls C, which is what
+`Foreign` says; `priced`, which uses the host, does not have to. And the real host opens the directories a
 grant names, and before it does it asks `std::fs::real_path` whether the
 manifest's `[permissions.fs] read` covers them.
 

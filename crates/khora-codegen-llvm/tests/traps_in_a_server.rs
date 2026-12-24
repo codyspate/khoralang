@@ -83,6 +83,7 @@ const SERVER: &str = "module demo::main;
 import std::core::{ChildFailed, Option, SharedFn};
 import std::clock::{Clock};
 import std::net::http::{HttpError, Request, Response, Router};
+import std::net::{Net};
 
 fn print(value: String);
 
@@ -93,8 +94,8 @@ fn fine(_req: Request) -> Response {
 }
 
 /// Answers after 300 ms, holding a fiber in a handler meanwhile.
-fn slow(_req: Request) -> Response {
-  with { clock: Clock::real() } { clock.sleep(300) };
+fn slow(_req: Request) -> Response with { clock: Clock } {
+  clock.sleep(300);
   Response::text(200, \"slow\")
 }
 
@@ -115,14 +116,14 @@ fn trapping(req: Request) -> Response {
   Response::text(200, Int::to_string(n))
 }
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { clock: Clock::real(), net: Net::real() } {
   @ROUTER@
     |> Router::get(\"/fine\", SharedFn::of(fine))
-    |> Router::get(\"/slow\", SharedFn::of(slow))
+    |> Router::get(\"/slow\", SharedFn::of(fn req => slow(req)))
     |> Router::get(\"/raise\", SharedFn::of(fn req => raising(req)! catch { _ => Response::text(500, \"raised\") }))
     |> Router::get(\"/trap\", SharedFn::of(trapping))
     |> Router::listen(\"0.0.0.0\", @PORT@)!
-}
+} }
 ";
 
 struct Server {

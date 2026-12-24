@@ -4554,10 +4554,10 @@ fn check_extern_allowlist(
     };
     anyhow::bail!(
         "these declare `extern fn`, and {why}:\n{}\n\n\
-         An `extern fn` reaches the operating system without appearing in \
-         anybody's capability row, so allowing one is a decision about trust \
-         rather than about types. Add the package to the list if that is what \
-         you mean:\n\n    [permissions]\n    extern = [{}]",
+         An `extern fn` can do anything this process can, and `foreign: \
+         Foreign` in a caller's row says only that C is called, so allowing \
+         one is a decision about trust rather than about types. Add the \
+         package to the list if that is what you mean:\n\n    [permissions]\n    extern = [{}]",
         refused.join("\n"),
         allow_list_suggestion(permissions, resolution, building, named)
     )

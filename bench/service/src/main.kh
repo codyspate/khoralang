@@ -1,6 +1,7 @@
 module service::main;
 
 import std::core::{ChildFailed, SharedFn};
+import std::net::{Net};
 import std::net::http::{HttpError, Response, Router};
 
 // The whole thing: accept, read, parse, route, render. Against `bench/floor`
@@ -8,7 +9,9 @@ import std::net::http::{HttpError, Response, Router};
 // `bench/render` it is what the parser and the router cost between them.
 
 pub fn main() raises HttpError + ChildFailed {
-  Router::new()
-    |> Router::get("/health", SharedFn::of(fn _request => Response::json(200, "{\"status\":\"ok\"}")))
-    |> Router::listen("0.0.0.0", 18952)!
+  with { net: Net::real() } {
+    Router::new()
+      |> Router::get("/health", SharedFn::of(fn _request => Response::json(200, "{\"status\":\"ok\"}")))
+      |> Router::listen("0.0.0.0", 18952)!
+  }
 }

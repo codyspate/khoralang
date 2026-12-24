@@ -41,6 +41,9 @@ const TIMEOUT_PROGRAM: &str = r#"module main;
 import std::core::{Array, Channel, ChildFailed, Fiber, Nursery, Option, Region, Result, Shared, attempt, nursery, print, timeout};
 import std::clock::{Clock};
 import std::net::socket::{start, connect_to, receive, shut};
+import std::net::{Net};
+import std::foreign::{Foreign};
+import std::fs::{FsRead};
 
 extern fn khora_live_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
@@ -64,9 +67,9 @@ fn crew(count: Shared<Int>, ready: Channel<Int>, all_in: Shared<Int>) -> () with
   // the deadline finds this fiber in the nursery's wait for its children,
   // which is not a cancellation point.
   nursery(fn () => {
-    nursery.spawn(fn () => with { clock: Clock::real() } { counted(count, ready) });
-    nursery.spawn(fn () => with { clock: Clock::real() } { counted(count, ready) });
-    nursery.spawn(fn () => with { clock: Clock::real() } { counted(count, ready) });
+    nursery.spawn(fn () => { counted(count, ready) });
+    nursery.spawn(fn () => { counted(count, ready) });
+    nursery.spawn(fn () => { counted(count, ready) });
     let _ = Channel::receive(ready);
     let _ = Channel::receive(ready);
     let _ = Channel::receive(ready);
@@ -74,7 +77,7 @@ fn crew(count: Shared<Int>, ready: Channel<Int>, all_in: Shared<Int>) -> () with
   })!
 }
 
-fn read_silent(port: Int, count: Shared<Int>) -> Int {
+fn read_silent(port: Int, count: Shared<Int>) -> Int with { net: Net } {
   let c = connect_to("127.0.0.1", port)! catch { _ => -1 };
   let region = Region::open();
   Region::defer(region, fn () => { shut(c); let _ = Shared::update(count, fn n => n + 1); });
@@ -84,13 +87,13 @@ fn read_silent(port: Int, count: Shared<Int>) -> Int {
 
 fn fails() -> Int raises Oops { raise Oops::Bad }
 
-fn say(name: String, got: Option<Int>, began: Int) -> () {
+fn say(name: String, got: Option<Int>, began: Int) -> () with { foreign: Foreign } {
   let took = khora_monotonic_millis() - began;
   let what = match got { Option::Some(v) => "Some(${v})", Option::None => "None" };
   print("${name} ${what} prompt ${took < 2000}");
 }
 
-fn run(port: Int) -> () with { clock: Clock } raises ChildFailed {
+fn run(port: Int) -> () with { clock: Clock, foreign: Foreign, net: Net } raises ChildFailed {
   let t = khora_monotonic_millis();
   say("in time", timeout(5000, fn () => 42), t);
 
@@ -140,7 +143,7 @@ fn run(port: Int) -> () with { clock: Clock } raises ChildFailed {
 
   let saw = Shared::of(0);
   let ready: Channel<Int> = Channel::bounded(1);
-  let child = Fiber::spawn(fn () => with { clock: Clock::real() } {
+  let child = Fiber::spawn(fn () => {
     let r: Option<Int> = timeout(60000, fn () => { Channel::send(ready, 1); forever() });
     match r { Option::None => Shared::set(saw, 1), Option::Some(_) => Shared::set(saw, 2) };
   });
@@ -169,11 +172,11 @@ fn run(port: Int) -> () with { clock: Clock } raises ChildFailed {
   print("leak ${khora_live_count() - before}");
 }
 
-pub fn main() -> Int raises ChildFailed {
+pub fn main() -> Int raises ChildFailed { with { net: Net::real(), reads: FsRead::real(), foreign: Foreign::real() } {
   if start() {} else { print("no sockets") };
   with { clock: Clock::real() } { run(PORT)! };
   0
-}
+} }
 "#;
 
 /// **`timeout` answers in time, and cuts a body short wherever it waits.**
@@ -223,6 +226,9 @@ const RACE_PROGRAM: &str = r#"module main;
 import std::core::{Array, Channel, List, Option, Region, Result, Shared, SharedFn, attempt, print, race};
 import std::clock::{Clock};
 import std::net::socket::{start, connect_to, connect_by, receive, shut};
+import std::foreign::{Foreign};
+import std::net::{Net};
+import std::fs::{FsRead};
 
 extern fn khora_live_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
@@ -237,9 +243,9 @@ fn enter(count: Shared<Int>, ready: Channel<Int>) -> Region {
   region
 }
 
-fn sleeper(count: Shared<Int>, ready: Channel<Int>) -> Int {
+fn sleeper(count: Shared<Int>, ready: Channel<Int>) -> Int with { clock: Clock } {
   let _held = enter(count, ready);
-  with { clock: Clock::real() } { clock.sleep(60000) };
+  clock.sleep(60000);
   -1
 }
 
@@ -249,7 +255,7 @@ fn receiver(count: Shared<Int>, ready: Channel<Int>) -> Int {
   match Channel::receive(never) { Option::Some(v) => v, Option::None => -2 }
 }
 
-fn reader(port: Int, count: Shared<Int>, ready: Channel<Int>) -> Int {
+fn reader(port: Int, count: Shared<Int>, ready: Channel<Int>) -> Int with { net: Net } {
   let c = connect_to("127.0.0.1", port)! catch { _ => -1 };
   let _held = enter(count, ready);
   let buffer: Array<U8> = Array::new(16, U8::of(0));
@@ -258,7 +264,7 @@ fn reader(port: Int, count: Shared<Int>, ready: Channel<Int>) -> Int {
   got
 }
 
-fn connector(port: Int, count: Shared<Int>, ready: Channel<Int>) -> Int {
+fn connector(port: Int, count: Shared<Int>, ready: Channel<Int>) -> Int with { foreign: Foreign, net: Net } {
   let _held = enter(count, ready);
   connect_by("127.0.0.1", port, khora_monotonic_millis() + 60000)! catch { _ => -1 }
 }
@@ -276,13 +282,13 @@ fn winner(losers: Int, ready: Channel<Int>, answer: Int) -> Int {
 
 fn fails() -> Int raises Oops { raise Oops::Bad }
 
-fn report(name: String, got: Int, count: Shared<Int>, began: Int) -> () {
+fn report(name: String, got: Int, count: Shared<Int>, began: Int) -> () with { foreign: Foreign } {
   let took = khora_monotonic_millis() - began;
   print("${name} winner ${got} finalizers ${Shared::get(count)} prompt ${took < 2000}");
   print("MEASURE ${name} ${took}");
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { clock: Clock::real(), reads: FsRead::real(), net: Net::real(), foreign: Foreign::real() } {
   if start() {} else { print("no sockets") };
 
   let count = Shared::of(0);
@@ -333,7 +339,7 @@ pub fn main() -> Int {
   };
   print("leak ${khora_live_count() - before}");
   0
-}
+} }
 "#;
 
 /// **`race` answers with the first branch, stops the others mid-wait, runs
@@ -442,6 +448,7 @@ pub fn main() -> () {
 const SELECT_PROGRAM: &str = r#"module main;
 import std::core::{Channel, Fiber, Option, Select, Selected, Shared, print};
 import std::clock::{Clock};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 extern fn khora_monotonic_millis() -> Int;
@@ -495,7 +502,7 @@ fn plain(c: Channel<Int>, got: Shared<Int>, sum: Shared<Int>) -> () {
   }
 }
 
-fn run() -> () with { clock: Clock } {
+fn run() -> () with { clock: Clock, foreign: Foreign } {
   let a: Channel<Int> = Channel::bounded(4);
   let b: Channel<Int> = Channel::bounded(4);
   Channel::send(b, 5);
@@ -526,7 +533,7 @@ fn run() -> () with { clock: Clock } {
   print("deadline: ${show(r)} waited ${took >= 50} prompt ${took < 2000}");
 
   // A send from another fiber wakes a waiting select.
-  let sender_fiber = Fiber::spawn(fn () => with { clock: Clock::real() } {
+  let sender_fiber = Fiber::spawn(fn () => {
     clock.sleep(20);
     Channel::send(b, 77);
   });
@@ -535,7 +542,7 @@ fn run() -> () with { clock: Clock } {
 
   // One closed, then all.
   Channel::close(a);
-  let late = Fiber::spawn(fn () => with { clock: Clock::real() } {
+  let late = Fiber::spawn(fn () => {
     clock.sleep(20);
     Channel::send(b, 88);
   });
@@ -604,9 +611,9 @@ fn run() -> () with { clock: Clock } {
   print("leak ${khora_live_count() - before}");
 }
 
-pub fn main() {
+pub fn main() { with { foreign: Foreign::real() } {
   with { clock: Clock::real() } { run() }
-}
+} }
 "#;
 
 /// **A `timeout` inside cleanup bounds its own body, and the rest of the
@@ -626,6 +633,7 @@ fn a_timeout_inside_cleanup_bounds_its_own_body() {
     const SOURCE: &str = r#"module main;
 import std::core::{Channel, Claim, Fiber, Option, Region, Shared, print, timeout};
 import std::clock::{Clock};
+import std::foreign::{Foreign};
 
 extern fn khora_monotonic_millis() -> Int;
 
@@ -645,13 +653,13 @@ fn sleepy() -> Option<Int> with { clock: Clock } {
   timeout(50, fn () => { clock.sleep(2000); 7 })
 }
 
-fn later(ch: Channel<Int>) -> Fiber<(), {}> {
-  Fiber::spawn(fn () => with { clock: Clock::real() } { clock.sleep(2000); Channel::offer(ch, 1); })
+fn later(ch: Channel<Int>) -> Fiber<(), {}> with { clock: Clock } {
+  Fiber::spawn(fn () => { clock.sleep(2000); Channel::offer(ch, 1); })
 }
 
 fn fast(ms: Int) -> String { if ms < 1000 { "fast" } else { "slow ${ms}" } }
 
-fn run() -> () with { clock: Clock } {
+fn run() -> () with { clock: Clock, foreign: Foreign } {
   let ch: Channel<Int> = Channel::bounded(1);
   let h = later(ch);
   let seen = Shared::of("unset");
@@ -719,9 +727,9 @@ fn run() -> () with { clock: Clock } {
   print("after");
 }
 
-pub fn main() {
+pub fn main() { with { foreign: Foreign::real() } {
   with { clock: Clock::real() } { run() };
-}
+} }
 "#;
     let want = "finalizer None fast\nabandon job 5 None fast\nupdate None fast cell 1\n\
                 canceled None fast rest 1 still canceled true\nafter\n";

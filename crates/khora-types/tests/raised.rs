@@ -141,7 +141,7 @@ fn a_late_typed_reraise_charges_the_rows_tail() {
                match attempt(k) {{ Result::Ok(n) => n, Result::Err(e) => re(e)! }}\n\
              }}\n"
         ),
-        "add `raises 'er` to this function",
+        "add `raises 'er` to `swallow`",
     );
 }
 

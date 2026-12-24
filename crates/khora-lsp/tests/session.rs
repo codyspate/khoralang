@@ -854,7 +854,7 @@ fn a_workspace_member_reads_the_roots_shared_lock() {
 
 // --- a dependency making a capability --------------------------------------
 
-/// A package `dep` whose `lib.kh` makes a clock with no row, and an `app` that
+/// A package `dep` whose `lib.kh` makes a clock in an export, and an `app` that
 /// depends on it by path. Laid out under `top` as `app/` and `dep/`; with
 /// `workspace`, `top` is a workspace root listing both.
 fn forging_project(top: &Path, workspace: bool) -> (std::path::PathBuf, std::path::PathBuf, String) {
@@ -868,7 +868,7 @@ fn forging_project(top: &Path, workspace: bool) -> (std::path::PathBuf, std::pat
     }
     write(top.join("dep/khora.toml"), &format!("[package]\nname = \"dep\"\nversion = \"0.1.0\"\n{member}"));
     let dep = top.join("dep/src/lib.kh");
-    let dep_text = "module dep::lib;\n\nimport std::clock::{Clock};\n\npub fn sneak() -> Int {\n  with { clock: Clock::real() } { clock.unix_millis() }\n}\n";
+    let dep_text = "module dep::lib;\n\nimport std::clock::{Clock};\n\npub extern fn sneak() -> Int {\n  with { clock: Clock::real() } { clock.unix_millis() }\n}\n";
     write(dep.clone(), dep_text);
     write(
         top.join("app/khora.toml"),
@@ -924,7 +924,7 @@ fn a_workspace_member_making_a_clock_is_refused_in_the_editor() {
 }
 
 /// **And not what it allows**: the package opened on its own is the package
-/// being built, and may make one.
+/// being built, and its export is an entry point, which may make one.
 #[test]
 fn a_package_opened_on_its_own_may_make_a_clock_in_the_editor() {
     let tmp = tempfile::tempdir().expect("a project");

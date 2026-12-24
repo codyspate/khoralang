@@ -24,6 +24,7 @@ This service exposes `/health` and `/hello?name=...` and listens on port 8080:
 module main;
 
 import std::core::{ChildFailed, Option, SharedFn};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 
 fn health(_request: Request) -> Response {
@@ -42,12 +43,19 @@ fn hello(request: Request) -> Response {
 pub fn main()
   raises HttpError + ChildFailed
 {
-  Router::new()
-    |> Router::get("/health", SharedFn::of(health))
-    |> Router::get("/hello", SharedFn::of(hello))
-    |> Router::listen("0.0.0.0", 8080)!
+  with { net: Net::real() } {
+    Router::new()
+      |> Router::get("/health", SharedFn::of(health))
+      |> Router::get("/hello", SharedFn::of(hello))
+      |> Router::listen("0.0.0.0", 8080)!
+  }
 }
 ```
+
+`Net` is the [capability](/docs/reference/capabilities/#the-network-needs-net) to
+use the network. Listening needs it, so a function that starts a server says
+`with { net: Net }` in its signature, and `main` makes the real one. The shorter
+examples below show only the pipeline that goes inside that block.
 
 A route handler is an ordinary direct-style function from `Request` to `Response`:
 
@@ -182,6 +190,7 @@ state before the router, and let each handler close over it:
 module main;
 
 import std::core::{ChildFailed, Dict, Option, Shared, SharedFn};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 
 /// One counter per name, in a cell every request fiber shares.
@@ -208,9 +217,11 @@ pub fn main()
 {
   let visits = Shared::of(Dict::new());
 
-  Router::new()
-    |> Router::get("/hello", SharedFn::of(fn request => greet(visits, request)))
-    |> Router::listen("0.0.0.0", 8080)!
+  with { net: Net::real() } {
+    Router::new()
+      |> Router::get("/hello", SharedFn::of(fn request => greet(visits, request)))
+      |> Router::listen("0.0.0.0", 8080)!
+  }
 }
 ```
 
@@ -412,7 +423,8 @@ what you want when nothing afterwards depends on the socket being closed.
 
 Drain first and stop last: stop accepting work, wait for what is in flight,
 then let go of the listener. Inside a `main` that has already created
-the `jobs` channel, spawned `worker`, bound `port`, and installed a `Clock`:
+the `jobs` channel, spawned `worker`, bound `port`, and installed a `Clock`
+and a `Net`:
 
 ```khora
 let stop = Shared::of(false);

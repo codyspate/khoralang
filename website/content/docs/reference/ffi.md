@@ -15,11 +15,36 @@ extern fn monotonic_ticks() -> Int;
 extern fn read_into(handle: Ptr, into: Ptr, capacity: Int) -> Int;
 ```
 
-It is called like an ordinary Khora function:
+### Calling C needs `Foreign`
+
+It is called like an ordinary Khora function, by a function whose row says that it
+calls C:
 
 ```khora
-let now = monotonic_ticks();
+import std::foreign::{Foreign};
+
+extern fn monotonic_ticks() -> Int;
+
+fn elapsed(since: Int) -> Int with { foreign: Foreign } { monotonic_ticks() - since }
+
+pub fn main() -> Int {
+  with { foreign: Foreign::real() } { if elapsed(0) > 0 { 0 } else { 1 } }
+}
 ```
+
+Every bodiless `extern fn` has `foreign: Foreign` in its row without writing it.
+That is a check made while compiling: the C function receives the arguments it was
+declared with and nothing else. `Foreign::real()` is made [where the program
+starts](/docs/reference/capabilities/#real-capabilities-are-made-where-the-program-starts),
+so a library never makes one. A function value or a closure over a C function keeps
+the requirement, and a `with` row written on the declaration is needed as well.
+
+**A package that wraps a library can give its users a better name.** `Foreign`
+says that C is called and nothing about why. Declare an effect of the package's
+own, call the C functions in its real handler, and let the function that makes the
+handler ask for `foreign: Foreign`; code that uses the effect then says, for
+instance, `images: ImageCodec`. The [plugin host](/docs/packages/plugin-host/)
+does this.
 
 Foreign declarations are subject to the package's extern permissions. That permission controls whether the package may declare the boundary; it is not process sandboxing.
 
@@ -225,7 +250,7 @@ Potentially blocking native work must run on a fiber of its own rather than on t
 ```khora
 extern fn slow_native_thing(handle: Ptr) -> Int;
 
-fn measure(handle: Ptr) -> Int {
+fn measure(handle: Ptr) -> Int with { foreign: Foreign } {
   Fiber::join(Fiber::spawn(fn () => slow_native_thing(handle)))!
 }
 ```

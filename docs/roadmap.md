@@ -150,7 +150,8 @@ below.
   The hole it names and does not close: an `extern fn` with no capability row
   reaches the OS with nothing in anybody's signature. The answer is an
   allow-list on `extern` itself, which needs package identity and so belongs
-  to 10.2.
+  to 10.2. The row came later: a bodiless `extern fn` needs
+  `foreign: Foreign` (`crates/khora-types/src/foreign_calls.rs`).
 
 - **D8** (the FFI contract) is decided in `docs/design/ffi.md`: **a foreign
   function takes and returns scalars and pointers, requires capabilities

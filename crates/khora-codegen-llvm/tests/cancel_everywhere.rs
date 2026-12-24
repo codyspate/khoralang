@@ -275,6 +275,7 @@ pub fn main() -> Int {
 fn three_infallible_frames_unwind_and_leak_nothing() {
     const SOURCE: &str = "module main;
 import std::core::{print, List, Fiber};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -300,7 +301,7 @@ fn middle() -> Int {
   got + String::byte_length(s)
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut round = 0;
   while round < 20 {
@@ -311,7 +312,7 @@ pub fn main() -> Int {
   };
   print(\"live delta ${khora_live_count() - before}\");
   0
-}
+} }
 ";
     for (backend, ran) in on_both("cancel_everywhere_leak", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stdout);
@@ -587,33 +588,29 @@ fn spin(n: Int) -> Int {
   t
 }
 
-fn worker(cell: Shared<String>, log: Shared<Int>, ready: Channel<Int>) -> () {
-  with { clock: Clock::real() } {
-    let r = Region::open();
-    Region::defer(r, fn () => {
-      let other = Fiber::spawn(fn () => spin(30000000));
-      Shared::update(cell, fn s => { let got = Fiber::join(other); s + \"+fin${got}\" });
-      Shared::set(log, 1);
-    });
-    Channel::send(ready, 1);
-    clock.sleep(5000);
-    print(\"TAIL worker body\");
-  }
+fn worker(cell: Shared<String>, log: Shared<Int>, ready: Channel<Int>) -> () with { clock: Clock } {
+  let r = Region::open();
+  Region::defer(r, fn () => {
+    let other = Fiber::spawn(fn () => spin(30000000));
+    Shared::update(cell, fn s => { let got = Fiber::join(other); s + \"+fin${got}\" });
+    Shared::set(log, 1);
+  });
+  Channel::send(ready, 1);
+  clock.sleep(5000);
+  print(\"TAIL worker body\");
 }
 
-fn control(cell: Shared<String>, log: Shared<Int>, ready: Channel<Int>) -> () {
-  with { clock: Clock::real() } {
-    let r = Region::open();
-    Region::defer(r, fn () => {
-      let other = Fiber::spawn(fn () => spin(30000000));
-      let got = Fiber::join(other);
-      Shared::update(cell, fn s => s + \"+fin${got}\");
-      Shared::set(log, 1);
-    });
-    Channel::send(ready, 1);
-    clock.sleep(5000);
-    print(\"TAIL control body\");
-  }
+fn control(cell: Shared<String>, log: Shared<Int>, ready: Channel<Int>) -> () with { clock: Clock } {
+  let r = Region::open();
+  Region::defer(r, fn () => {
+    let other = Fiber::spawn(fn () => spin(30000000));
+    let got = Fiber::join(other);
+    Shared::update(cell, fn s => s + \"+fin${got}\");
+    Shared::set(log, 1);
+  });
+  Channel::send(ready, 1);
+  clock.sleep(5000);
+  print(\"TAIL control body\");
 }
 
 pub fn main() -> Int {
@@ -667,17 +664,15 @@ fn spin() -> Int {
   t
 }
 
-fn worker(cell: Shared<Int>, log: Shared<Int>, ready: Channel<Int>) -> () {
-  with { clock: Clock::real() } {
-    let r = Region::open();
-    Region::defer(r, fn () => {
-      let other = Fiber::spawn(fn () => spin());
-      Shared::update(cell, fn n => n + Fiber::join(other));
-      Shared::set(log, 1);
-    });
-    Channel::send(ready, 1);
-    clock.sleep(5000);
-  }
+fn worker(cell: Shared<Int>, log: Shared<Int>, ready: Channel<Int>) -> () with { clock: Clock } {
+  let r = Region::open();
+  Region::defer(r, fn () => {
+    let other = Fiber::spawn(fn () => spin());
+    Shared::update(cell, fn n => n + Fiber::join(other));
+    Shared::set(log, 1);
+  });
+  Channel::send(ready, 1);
+  clock.sleep(5000);
 }
 
 pub fn main() -> Int {
@@ -736,6 +731,7 @@ fn a_string_comparison_canceled_leaks_nothing() {
     const SOURCE: &str = "module main;
 import std::core::{Fiber, Channel, print};
 import std::clock::{Clock};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -759,7 +755,7 @@ fn until_canceled(round: Int, a: String, b: String, ready: Channel<Int>) -> Int 
   }
 }
 
-fn rounds(a: String, b: String, n: Int) -> Int with { clock: Clock } {
+fn rounds(a: String, b: String, n: Int) -> Int with { clock: Clock, foreign: Foreign } {
   let ready: Channel<Int> = Channel::bounded(1);
   let before = khora_live_count();
   let mut round = 0;
@@ -778,7 +774,7 @@ fn rounds(a: String, b: String, n: Int) -> Int with { clock: Clock } {
   delta
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { clock: Clock::real(), foreign: Foreign::real() } {
   with { clock: Clock::real() } {
     let a = big(\"ab\");
     let b = big(\"ab\");
@@ -787,7 +783,7 @@ pub fn main() -> Int {
     print(\"live delta: once ${once}, twenty ${many}\");
     0
   }
-}
+} }
 ";
     for (backend, ran) in on_both("cancel_everywhere_strcmp", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stdout);
@@ -828,6 +824,8 @@ fn a_binding_moved_after_a_call_that_stops_leaks_nothing() {
     const SOURCE: &str = "module main;
 import std::core::{Fiber, Option, print};
 import std::clock::{Clock};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_live_count() -> Int;
 
@@ -892,7 +890,7 @@ fn overwritten(tag: String) -> Int {
   consume(s)
 }
 
-fn rounds(which: Int, n: Int) -> Int with { clock: Clock } {
+fn rounds(which: Int, n: Int) -> Int with { clock: Clock, foreign: Foreign } {
   let before = khora_live_count();
   let mut round = 0;
   let mut stopped = 0;
@@ -924,7 +922,7 @@ fn rounds(which: Int, n: Int) -> Int with { clock: Clock } {
   grew
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { clock: Clock::real(), foreign: Foreign::real() } {
   with { clock: Clock::real() } {
     let mut which = 0;
     while which < 7 {
@@ -935,7 +933,7 @@ pub fn main() -> Int {
     };
     0
   }
-}
+} }
 ";
     let mut expected = String::new();
     for shape in 0..7 {
@@ -1286,8 +1284,9 @@ fn a_socket_call_that_gave_up_is_not_taken_for_a_failure() {
 import std::core::{print, Fiber, Array, Shared, Channel};
 import std::clock::{Clock};
 import std::net::socket::{start, listen_on, accept_on, connect_to, receive, invalid_handle};
+import std::net::{Net};
 
-fn reader(conn: Int, errors: Shared<Int>, ready: Channel<Int>) -> () {
+fn reader(conn: Int, errors: Shared<Int>, ready: Channel<Int>) -> () with { net: Net } {
   let buf: Array<U8> = Array::new(64, 0);
   Channel::send(ready, 1);
   let n = receive(conn, buf);
@@ -1295,7 +1294,7 @@ fn reader(conn: Int, errors: Shared<Int>, ready: Channel<Int>) -> () {
   else { print(\"TAIL recv got bytes\"); }
 }
 
-fn acceptor(server: Int, errors: Shared<Int>, ready: Channel<Int>) -> () {
+fn acceptor(server: Int, errors: Shared<Int>, ready: Channel<Int>) -> () with { net: Net } {
   Channel::send(ready, 1);
   let c = accept_on(server);
   if c == invalid_handle() { Shared::set(errors, Shared::get(errors) + 1); print(\"TAIL accept\"); }
@@ -1308,7 +1307,7 @@ fn chan(ch: Channel<Int>, ready: Channel<Int>) -> () {
   print(\"TAIL channel\");
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { net: Net::real() } {
   with { clock: Clock::real() } {
     let errors = Shared::of(0);
     if start() {} else { print(\"no sockets\") };
@@ -1333,7 +1332,7 @@ pub fn main() -> Int {
     print(\"I/O errors counted: ${Shared::get(errors)}\");
     0
   }
-}
+} }
 ";
     for backend in BACKENDS {
         // A port the operating system says is free, released for the program
@@ -1730,6 +1729,7 @@ pub fn main() -> Int {
 fn a_blocked_finalizer_does_not_swallow_the_next_fibers_finalizer() {
     const SOURCE: &str = "module main;
 import std::core::{print, Fiber, Channel, Region, Shared};
+import std::foreign::{Foreign};
 import std::clock::{Clock};
 
 fn sticky(ch: Channel<Int>) -> () {
@@ -1747,30 +1747,28 @@ fn target(ch: Channel<Int>, flag: Shared<Int>, ready: Channel<Int>) -> () {
   ()
 }
 
-fn trial(n: Int) -> Int {
-  with { clock: Clock::real() } {
-    let ch: Channel<Int> = Channel::bounded(1);
-    let other: Channel<Int> = Channel::bounded(1);
-    let flag = Shared::of(0);
-    let mut j = 0;
-    while j < n {
-      let g = Fiber::spawn(fn () => sticky(other));
-      Fiber::detach(g);
-      j = j + 1;
-    };
-    clock.sleep(20);
-    let ready: Channel<Int> = Channel::bounded(1);
-    let h = Fiber::spawn(fn () => target(ch, flag, ready));
-    let _ = Channel::receive(ready);
-    Fiber::cancel(h);
-    Fiber::wait(h);
-    let ran = Shared::get(flag);
-    Fiber::detach(h);
-    ran
-  }
+fn trial(n: Int) -> Int with { clock: Clock } {
+  let ch: Channel<Int> = Channel::bounded(1);
+  let other: Channel<Int> = Channel::bounded(1);
+  let flag = Shared::of(0);
+  let mut j = 0;
+  while j < n {
+    let g = Fiber::spawn(fn () => sticky(other));
+    Fiber::detach(g);
+    j = j + 1;
+  };
+  clock.sleep(20);
+  let ready: Channel<Int> = Channel::bounded(1);
+  let h = Fiber::spawn(fn () => target(ch, flag, ready));
+  let _ = Channel::receive(ready);
+  Fiber::cancel(h);
+  Fiber::wait(h);
+  let ran = Shared::get(flag);
+  Fiber::detach(h);
+  ran
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { clock: Clock::real() } {
   let mut missed = 0;
   let mut round = 0;
   while round < 3 {
@@ -1779,7 +1777,7 @@ pub fn main() -> Int {
   };
   print(\"finalizers missed: ${missed}\");
   0
-}
+} }
 ";
     for (backend, ran) in on_both("cancel_everywhere_blocked_finalizer", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stdout);
@@ -1794,6 +1792,7 @@ pub fn main() -> Int {
 fn a_pure_nursery_child_uses_a_compatible_trampoline() {
     const SOURCE: &str = "module main;
 import std::core::{ChildFailed, Nursery, nursery, print};
+import std::foreign::{Foreign};
 extern fn khora_live_count() -> Int;
 fn run_rounds(rounds: Int) -> Int {
   let mut n = 0;
@@ -1805,14 +1804,14 @@ fn run_rounds(rounds: Int) -> Int {
   };
   n
 }
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let _ = run_rounds(1);
   let before = khora_live_count();
   let n = run_rounds(20);
   let delta = khora_live_count() - before;
   print(\"finished ${n}; live delta ${delta}\");
   0
-}
+} }
 ";
     for (backend, ran) in on_both("conc_pure_nursery", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stderr);
@@ -1831,11 +1830,12 @@ fn a_younger_nursery_failure_promptly_stops_an_older_sibling() {
     const SOURCE: &str = "module main;
 import std::clock::{Clock};
 import std::core::{Channel, ChildFailed, Nursery, Region, Shared, nursery, print};
+import std::foreign::{Foreign};
 
 type Broken = | Boom;
 extern fn khora_live_count() -> Int;
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   with { clock: Clock::real() } {
     let finished = Shared::of(0);
     let finalized = Shared::of(0);
@@ -1865,7 +1865,7 @@ pub fn main() -> Int {
     print(\"caught ${caught}; prompt ${prompt}; finished ${Shared::get(finished)}; finalized ${Shared::get(finalized)}; live delta ${delta}\");
     0
   }
-}
+} }
 ";
     for (backend, ran) in on_both("conc_younger_failure", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stderr);
@@ -1973,31 +1973,29 @@ fn by_for(n: Int) -> Int {
   total
 }
 
-fn timed(which: Int) -> Bool {
-  with { clock: Clock::real() } {
-    let ready: Channel<Int> = Channel::bounded(1);
-    let f = Fiber::spawn(fn () => {
-      Channel::send(ready, 1);
-      match which {
-        0 => by_while(300000000000),
-        1 => by_loop(300000000000),
-        _ => by_for(300000000000),
-      }
-    });
-    let _ = Channel::receive(ready);
-    clock.sleep(50);
-    let t0 = clock.monotonic_millis();
-    Fiber::cancel(f);
-    Fiber::wait(f);
-    let waited = clock.monotonic_millis() - t0;
-    Fiber::canceled(f) && waited < 2000
-  }
+fn timed(which: Int) -> Bool with { clock: Clock } {
+  let ready: Channel<Int> = Channel::bounded(1);
+  let f = Fiber::spawn(fn () => {
+    Channel::send(ready, 1);
+    match which {
+      0 => by_while(300000000000),
+      1 => by_loop(300000000000),
+      _ => by_for(300000000000),
+    }
+  });
+  let _ = Channel::receive(ready);
+  clock.sleep(50);
+  let t0 = clock.monotonic_millis();
+  Fiber::cancel(f);
+  Fiber::wait(f);
+  let waited = clock.monotonic_millis() - t0;
+  Fiber::canceled(f) && waited < 2000
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { clock: Clock::real() } {
   print(\"while ${timed(0)}; loop ${timed(1)}; for ${timed(2)}\");
   0
-}
+} }
 ";
     for (backend, ran) in on_both("cancel_everywhere_continue", SOURCE) {
         assert!(!ran.hung, "`{backend}`: a loop never stopped: {}", ran.stdout);
@@ -2020,6 +2018,7 @@ pub fn main() -> Int {
 /// out and always lands after the registration.
 const ABORTED_NEXT_TO_A_CALL: &str = "module main;
 import std::core::{print, Fiber, Channel, Region, Shared};
+import std::foreign::{Foreign};
 extern fn khora_live_count() -> Int;
 
 fn guarded(ran: Shared<Int>, started: Channel<Int>, body: () -> ()) -> () {
@@ -2034,7 +2033,7 @@ fn spin() -> () {
   loop { n = n + 1; }
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let ran = Shared::of(0);
   let before = khora_live_count();
   let mut trial = 0;
@@ -2049,7 +2048,7 @@ pub fn main() -> Int {
   let delta = khora_live_count() - before;
   print(\"finalizer ran ${Shared::get(ran)} of 20; live delta ${delta}\");
   0
-}
+} }
 ";
 
 /// **`abort` does not skip a finalizer that has not started.** The finalizer
@@ -2735,6 +2734,7 @@ fn abort_in_a_nested_transaction_undoes_inner_then_outer() {
 fn a_cancel_inside_a_field_writes_value_releases_the_record_once() {
     const SOURCE: &str = "module main;
 import std::core::{print, Fiber, Channel, String};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -2753,7 +2753,7 @@ fn write(i: Int, ready: Channel<Int>, go: Channel<Int>) -> Int {
   String::byte_length(r.name) + r.id
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut round = 0;
   let mut stopped = 0;
@@ -2770,7 +2770,7 @@ pub fn main() -> Int {
   let delta = khora_live_count() - before;
   print(\"stopped ${stopped}; live delta ${delta}\");
   0
-}
+} }
 ";
     for (backend, ran) in on_both("cancel_everywhere_field_write", SOURCE) {
         assert!(!ran.hung, "`{backend}`: {}", ran.stdout);

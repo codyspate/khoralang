@@ -364,6 +364,7 @@ test "c may finish" { assert(2 == 2); }
 const FATAL: &str = r#"module app::main;
 
 import std::core::{assert, print, Array, Fiber, Region};
+import std::foreign::{Foreign};
 
 @SERIAL@
 
@@ -373,7 +374,7 @@ fn zero(n: Int) -> Int { n - n }
 fn big() -> Int { 9223372036854775807 }
 fn down(n: Int) -> Int { if n <= 0 { 0 } else { 1 + down(n - 1) } }
 
-test "finalizer: a passes" { print("a printed {"); assert(counted() >= 0); }
+test "finalizer: a passes" { print("a printed {"); assert(with { foreign: Foreign::real() } { counted() } >= 0); }
 test "finalizer: b ends the run" {
   print("b printed this before the end");
   let region = Region::open();
@@ -382,7 +383,7 @@ test "finalizer: b ends the run" {
 }
 test "finalizer: c" { print("c printed"); assert(2 == 2); }
 
-test "child: a passes" { print("a printed {"); assert(counted() >= 0); }
+test "child: a passes" { print("a printed {"); assert(with { foreign: Foreign::real() } { counted() } >= 0); }
 test "child: b ends the run" {
   print("b printed this before the end");
   let child = Fiber::spawn(fn () => { print("the child printed"); 7 / zero(3) });
@@ -390,7 +391,7 @@ test "child: b ends the run" {
 }
 test "child: c" { print("c printed"); assert(2 == 2); }
 
-test "runtime: a passes" { print("a printed {"); assert(counted() >= 0); }
+test "runtime: a passes" { print("a printed {"); assert(with { foreign: Foreign::real() } { counted() } >= 0); }
 test "runtime: b ends the run" {
   print("b printed this before the end");
   let n = 0 - big();
@@ -399,7 +400,7 @@ test "runtime: b ends the run" {
 }
 test "runtime: c" { print("c printed"); assert(2 == 2); }
 
-test "stack: a passes" { print("a printed {"); assert(counted() >= 0); }
+test "stack: a passes" { print("a printed {"); assert(with { foreign: Foreign::real() } { counted() } >= 0); }
 test "stack: b ends the run" {
   print("b printed this before the end");
   assert(down(1000000000) == 0);
@@ -409,10 +410,10 @@ test "stack: c" { print("c printed"); assert(2 == 2); }
 
 /// What `@SERIAL@` becomes for a run one test at a time: a package that reads
 /// the live-object count runs its tests serially.
-const SERIAL: &str = "extern fn khora_live_count() -> Int;\nfn counted() -> Int { khora_live_count() }";
+const SERIAL: &str = "extern fn khora_live_count() -> Int;\nfn counted() -> Int with { foreign: Foreign } { khora_live_count() }";
 
 /// What `@SERIAL@` becomes for a concurrent run.
-const PARALLEL: &str = "fn counted() -> Int { 0 }";
+const PARALLEL: &str = "fn counted() -> Int with { foreign: Foreign } { 0 }";
 
 /// Each way to end the run, with the sentence its `run_ended` event carries.
 const ENDINGS: [(&str, &str); 4] = [
@@ -562,13 +563,14 @@ fn a_run_killed_from_outside_says_how_it_ended() {
         r#"module app::main;
 
 import std::core::{assert, print};
+import std::foreign::{Foreign};
 
 extern fn getpid() -> Int;
 extern fn kill(pid: Int, signal: Int) -> Int;
 
 pub fn main() {}
 
-test "a is killed" { print("a printed"); assert(kill(getpid(), 9) == 0); }
+test "a is killed" { print("a printed"); with { foreign: Foreign::real() } { assert(kill(getpid(), 9) == 0) }; }
 "#,
     );
     for format in ["human", "json", "junit"] {

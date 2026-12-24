@@ -136,12 +136,13 @@ fn a_khora_server_speaks_tls_to_an_openssl_client() {
 import std::core::{{Array, Scope, print}};
 import std::net::socket::{{accept_on, invalid_handle, listen_on, start}};
 import std::net::tls::{{TlsError, TlsServer, receive, secure, server, shut, transmit}};
+import std::net::{{Net}};
 
 const certificate = {:?};
 const key = {:?};
 
 /// One connection, secured, echoed back, closed.
-fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {{
+fn answer(settings: TlsServer, socket: Int) -> () with {{ net: Net }} raises TlsError {{
   let connection = secure(settings, socket)!;
   let buffer: Array<U8> = Array::new(4096, 0);
   let read = receive(connection, buffer);
@@ -153,7 +154,7 @@ fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {{
   shut(connection)
 }}
 
-pub fn main() -> () raises TlsError {{
+pub fn main() -> () raises TlsError {{ with {{ net: Net::real() }} {{
   with {{ scope: Scope::root() }} {{
     start();
     let settings = server(certificate, key)!;
@@ -162,7 +163,7 @@ pub fn main() -> () raises TlsError {{
     let taken = accept_on(listener);
     if taken == invalid_handle() {{ }} else {{ answer(settings, taken)! }}
   }}
-}}
+}} }}
 ",
         fixture("localhost.cert.pem"),
         fixture("localhost.key.pem"),
@@ -246,11 +247,12 @@ fn plain_bytes_on_a_tls_port_are_a_handshake_failure() {
 import std::core::{{Array, Raised, Result, Scope, attempt, print}};
 import std::net::socket::{{accept_on, invalid_handle, listen_on, start}};
 import std::net::tls::{{TlsError, secure, server, shut}};
+import std::net::{{Net}};
 
 const certificate = {:?};
 const key = {:?};
 
-pub fn main() -> () raises TlsError {{
+pub fn main() -> () raises TlsError {{ with {{ net: Net::real() }} {{
   with {{ scope: Scope::root() }} {{
     start();
     let settings = server(certificate, key)!;
@@ -269,7 +271,7 @@ pub fn main() -> () raises TlsError {{
       }},
     }}
   }}
-}}
+}} }}
 ",
         fixture("localhost.cert.pem"),
         fixture("localhost.key.pem"),
@@ -381,6 +383,7 @@ const BOTH_ENDS: &str = r#"module main;
 
 import std::core::{Array, Fiber, Raised, Result, Scope, attempt, print};
 import std::net::socket::{accept_on, invalid_handle, listen_on, start};
+import std::net::{Net};
 import std::net::tls::{
   TlsClient, TlsError, TlsServer, connect, receive, secure, server, shut, transmit, trusting,
 };
@@ -398,7 +401,7 @@ const authority = CA_PEM;
 ///
 /// Answers for itself, because a fiber's body cannot raise — whatever went
 /// wrong has nobody left to tell.
-fn call(caller: TlsClient) -> () {
+fn call(caller: TlsClient) -> () with { net: Net } {
   match attempt(fn () => connect(caller, "localhost", PORT)!) {
     Result::Err(_) => print("the client could not connect"),
     Result::Ok(connection) => {
@@ -415,7 +418,7 @@ fn call(caller: TlsClient) -> () {
   }
 }
 
-fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {
+fn answer(settings: TlsServer, socket: Int) -> () with { net: Net } raises TlsError {
   let connection = secure(settings, socket)!;
   let buffer: Array<U8> = Array::new(4096, 0);
   let read = receive(connection, buffer);
@@ -426,7 +429,7 @@ fn answer(settings: TlsServer, socket: Int) -> () raises TlsError {
   shut(connection)
 }
 
-pub fn main() -> () raises TlsError {
+pub fn main() -> () raises TlsError { with { net: Net::real() } {
   with { scope: Scope::root() } {
     start();
     let settings = server(certificate, key)!;
@@ -442,13 +445,14 @@ pub fn main() -> () raises TlsError {
     if taken == invalid_handle() { } else { answer(settings, taken)! };
     Fiber::join(calling)!
   }
-}
+} }
 "#;
 
 const WRONG_NAME: &str = r#"module main;
 
 import std::core::{Array, Fiber, Raised, Result, Scope, attempt, print};
 import std::net::socket::{accept_on, invalid_handle, listen_on, start};
+import std::net::{Net};
 import std::net::tls::{
   TlsClient, TlsError, TlsServer, connect, secure, server, shut, trusting,
 };
@@ -458,7 +462,7 @@ const key = KEY_PEM;
 const authority = CA_PEM;
 
 /// Reaches the same server by an address the certificate does not name.
-fn call(caller: TlsClient) -> () {
+fn call(caller: TlsClient) -> () with { net: Net } {
   match attempt(fn () => connect(caller, "127.0.0.1", PORT)!) {
     Result::Ok(connection) => { print("connected, which is wrong"); shut(connection) },
     Result::Err(why) => match Raised::only(why) {
@@ -472,7 +476,7 @@ fn call(caller: TlsClient) -> () {
   }
 }
 
-pub fn main() -> () raises TlsError {
+pub fn main() -> () raises TlsError { with { net: Net::real() } {
   with { scope: Scope::root() } {
     start();
     let settings = server(certificate, key)!;
@@ -486,5 +490,5 @@ pub fn main() -> () raises TlsError {
     if taken == invalid_handle() { } else { let _ = attempt(fn () => secure(settings, taken)!); };
     Fiber::join(calling)!
   }
-}
+} }
 "#;

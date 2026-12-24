@@ -221,6 +221,8 @@ import postgres::conn::{{Answer, PgError, close, open, run}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 fn show_cell(c: Cell) -> String {{
   match c {{
@@ -243,10 +245,10 @@ fn show_row(cells: List<Cell>) -> String {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   match open(\"127.0.0.1\", {port}, \"bob\", \"shop\", \"{secret}\") {{
     Result::Err(why) => {{
       match why {{
@@ -422,6 +424,8 @@ import postgres::conn::{Answer, PgError, close, open, run};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 fn show_cell(c: Cell) -> String {
   match c {
@@ -444,10 +448,10 @@ fn show_row(cells: List<Cell>) -> String {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   match open(\"127.0.0.1\", 5433, \"khora\", \"khora\", \"khora\") {
     Result::Err(why) => {
       match why {
@@ -543,6 +547,8 @@ import postgres::conn::{Answer, Connection, PgError, ask, close, open};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 fn show_cell(c: Cell) -> String {
   match c {
@@ -586,10 +592,10 @@ fn say(c: Connection, sql: String, values: List<Cell>) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   match open(\"127.0.0.1\", 5433, \"khora\", \"khora\", \"khora\") {
     Result::Err(_) => 1,
     Result::Ok(c) => {
@@ -666,6 +672,8 @@ import postgres::db::{Request, Settings, over, serve};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 fn one(c: Cell) -> List<Cell> { List::Cons(c, List::Nil) }
 
@@ -753,10 +761,10 @@ fn work(requests: Channel<Request>) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = {
     host: \"127.0.0.1\",
     port: 5433,
@@ -811,6 +819,8 @@ import postgres::pool::{Pool, close, open, with_db, idle_count};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_sleep(millis: Int) -> ();
 extern fn khora_monotonic_millis() -> Int;
@@ -873,10 +883,10 @@ fn catch_bad(pool: Pool) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = {
     host: \"127.0.0.1\",
     port: 5433,
@@ -929,6 +939,8 @@ import postgres::pool::{Pool, close as close_pool, open as open_pool, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_cancel();
 
@@ -949,7 +961,7 @@ fn settings() -> Settings {
 fn one(c: Cell) -> List<Cell> { List::Cons(c, List::Nil) }
 
 fn interrupted_transaction() -> Result<Int, DbError>
-  with { db: Db }
+  with { db: Db, foreign: Foreign }
   raises Oops
 {
   transaction(fn () => {
@@ -961,7 +973,7 @@ fn interrupted_transaction() -> Result<Int, DbError>
   })!
 }
 
-fn interrupted(pool: Pool) -> () raises Oops {
+fn interrupted(pool: Pool) -> () with { foreign: Foreign } raises Oops {
   with_db(pool, interrupted_transaction)!;
   print("the fiber carried on, which is wrong");
 }
@@ -1023,10 +1035,10 @@ fn schema(pool: Pool) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let crew = Fibers::open();
   let pool = open_pool(crew, settings(), 2);
   schema(pool);
@@ -1154,6 +1166,8 @@ import postgres::pool::{{Pool, close, open, with_db, idle_count}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 extern fn khora_sleep(millis: Int) -> ();
 
@@ -1166,7 +1180,7 @@ fn leased() -> Int
 /// How many connections are idle once the pool has settled at `want`, or
 /// what it settled at after five seconds. A lease ends when its give-back
 /// runs, which is as `with_db` returns.
-fn settled(pool: Pool, want: Int) -> Int {{
+fn settled(pool: Pool, want: Int) -> Int with {{ foreign: Foreign }} {{
   let mut left = 5000;
   while idle_count(pool) != want && left > 0 {{
     khora_sleep(1);
@@ -1194,10 +1208,10 @@ fn hold(pool: Pool, holding: Channel<Int>, go: Channel<Int>) -> () {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {settings};
   let crew = Fibers::open();
   let pool = open(crew, settings, 1);
@@ -1313,6 +1327,8 @@ import postgres::pool::{{Pool, close, open, with_db, idle_count}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_sleep(millis: Int) -> ();
 
@@ -1338,7 +1354,7 @@ fn stuck(entered: Channel<Int>, never: Channel<Int>) -> Int with {{ db: Db }} {{
 /// How many slots are idle once the pool has settled at `want`, or what it
 /// settled at after five seconds. A lease ends when its serving fiber reads
 /// the give-back, which is after `with_db` has returned.
-fn settled(pool: Pool, want: Int) -> Int {{
+fn settled(pool: Pool, want: Int) -> Int with {{ foreign: Foreign }} {{
   let mut left = 5000;
   while idle_count(pool) != want && left > 0 {{
     khora_sleep(1);
@@ -1347,7 +1363,7 @@ fn settled(pool: Pool, want: Int) -> Int {{
   idle_count(pool)
 }}
 
-fn idle(pool: Pool) -> String {{ \"idle \" + Int::to_string(settled(pool, 2)) }}
+fn idle(pool: Pool) -> String with {{ foreign: Foreign }} {{ \"idle \" + Int::to_string(settled(pool, 2)) }}
 
 fn succeed(pool: Pool) -> Int {{
   match with_db(pool, seven) {{
@@ -1360,11 +1376,11 @@ fn raising(pool: Pool) -> () raises Oops {{
   with_db(pool, fail)!;
 }}
 
-fn caught(pool: Pool) -> () {{
+fn caught(pool: Pool) -> () with {{ foreign: Foreign }} {{
   raising(pool)! catch {{ Oops::Failed => print(\"raised: \" + idle(pool)) }};
 }}
 
-fn canceled_inside(pool: Pool) -> () {{
+fn canceled_inside(pool: Pool) -> () with {{ foreign: Foreign }} {{
   let entered: Channel<Int> = Channel::bounded(1);
   let never: Channel<Int> = Channel::bounded(1);
   let f = Fiber::spawn(fn () => {{
@@ -1390,7 +1406,7 @@ fn hold(pool: Pool, holding: Channel<Int>, go: Channel<Int>) -> () {{
   ()
 }}
 
-fn canceled_waiting(pool: Pool) -> () {{
+fn canceled_waiting(pool: Pool) -> () with {{ foreign: Foreign }} {{
   let holding: Channel<Int> = Channel::bounded(2);
   let go: Channel<Int> = Channel::bounded(2);
   let a = Fiber::spawn(fn () => hold(pool, holding, go));
@@ -1422,7 +1438,7 @@ fn worker(pool: Pool, done: Channel<Int>) -> () {{
   ()
 }}
 
-fn shared_out(pool: Pool) -> () {{
+fn shared_out(pool: Pool) -> () with {{ foreign: Foreign }} {{
   let done: Channel<Int> = Channel::bounded(8);
   let mut spawned = 0;
   while spawned < 8 {{
@@ -1442,10 +1458,10 @@ fn shared_out(pool: Pool) -> () {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {quiet};
   let crew = Fibers::open();
   let pool = open(crew, settings, 2);
@@ -1499,10 +1515,12 @@ import postgres::pool::{{Pool, close, open, idle_count, with_db}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 extern fn khora_sleep(millis: Int) -> ();
 
-fn settled(pool: Pool, want: Int) -> Int {{
+fn settled(pool: Pool, want: Int) -> Int with {{ foreign: Foreign }} {{
   let mut left = 5000;
   while idle_count(pool) != want && left > 0 {{
     khora_sleep(1);
@@ -1524,10 +1542,10 @@ fn hold(pool: Pool, holding: Channel<Int>, go: Channel<Int>) -> () {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {quiet};
   let a = open(Fibers::open(), settings, 1);
   print(\"before: \" + Int::to_string(settled(a, 1)));
@@ -1783,6 +1801,8 @@ import postgres::pool::{{Health, Pool, Reconnect, close, health, open_with, with
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_net_set_timeout(handle: I32, millis: Int) -> I32;
 extern fn khora_sleep(millis: Int) -> ();
@@ -1812,10 +1832,10 @@ fn ask(pool: Pool, n: Int) -> () {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {{
     host: \"127.0.0.1\", port: PORT, user: \"khora\", database: \"khora\", secret: \"\",
   }};
@@ -2013,6 +2033,8 @@ import postgres::pool::{Pool, close, open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 fn said(r: Result<Result<List<Row>, DbError>, DbError>) -> String {
   match r {
@@ -2041,10 +2063,10 @@ fn big(n: Int) -> String {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = {
     host: \"127.0.0.1\", port: PORT, user: \"khora\", database: \"khora\", secret: \"\",
   };
@@ -2294,16 +2316,18 @@ import postgres::pool::{{Pool, close, open, with_db}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 fn empty() -> Result<Int, DbError> with {{ db: Db }} {{
   transaction(fn () => Result::Ok(1))
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {{ host: \"127.0.0.1\", port: {port}, user: \"khora\", database: \"khora\", secret: \"\" }};
   if start() {{}} else {{ print(\"no sockets\") }};
   let crew = Fibers::open();
@@ -2347,6 +2371,8 @@ import postgres::pool::{Pool, close, open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_sleep(millis: Int) -> ();
 
@@ -2362,7 +2388,7 @@ fn churn(pool: Pool) -> () {
   }
 }
 
-fn canceled_churn(pool: Pool, trial: Int) -> () {
+fn canceled_churn(pool: Pool, trial: Int) -> () with { foreign: Foreign } {
   let f = Fiber::spawn(fn () => churn(pool));
   khora_sleep(1 + trial % 4);
   Fiber::cancel(f);
@@ -2403,10 +2429,10 @@ fn counted() -> Int with { db: Db } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: "127.0.0.1", port: 5433, user: "khora", database: "khora", secret: "khora" };
   let crew = Fibers::open();
   let pool = open(crew, settings, 1);
@@ -2506,6 +2532,8 @@ import postgres::pool::{{close, open, with_db}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 fn said(answer: Result<(), DbError>) -> String {{
   match answer {{
@@ -2524,10 +2552,10 @@ fn stray() -> () with {{ db: Db }} {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {REAL};
   let crew = Fibers::open();
   let pool = open(crew, settings, 1);
@@ -2944,11 +2972,13 @@ import postgres::pool::{Health, Pool, Reconnect, close, health, open, open_with,
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 extern fn khora_sleep(millis: Int) -> ();
 extern fn khora_monotonic_millis() -> Int;
 
-fn now() -> Int { khora_monotonic_millis() }
+fn now() -> Int with { foreign: Foreign } { khora_monotonic_millis() }
 
 fn shown(rows: List<Row>) -> String {
   match rows {
@@ -2979,7 +3009,7 @@ fn said(h: Health) -> String {
 
 /// Waits up to `within` ms for the pool to reach a state; answers what it
 /// reached.
-fn until(pool: Pool, live: Int, reconnecting: Int, down: Int, within: Int) -> String {
+fn until(pool: Pool, live: Int, reconnecting: Int, down: Int, within: Int) -> String with { foreign: Foreign } {
   let deadline = now() + within;
   while !is(health(pool), live, reconnecting, down) && now() < deadline {
     khora_sleep(5)
@@ -2990,13 +3020,13 @@ fn until(pool: Pool, live: Int, reconnecting: Int, down: Int, within: Int) -> St
 /// Waits `ms` by the clock. Used only after the server has been told to hang
 /// up, as a margin for its `FIN` to cross loopback, so the next statement
 /// finds the connection closed rather than racing the hang-up.
-fn hold(ms: Int) -> () {
+fn hold(ms: Int) -> () with { foreign: Foreign } {
   let deadline = now() + ms;
   while now() < deadline { khora_sleep(5) }
 }
 
 /// Waits up to five seconds for `want` connections to be idle.
-fn settled(pool: Pool, want: Int) -> Int {
+fn settled(pool: Pool, want: Int) -> Int with { foreign: Foreign } {
   let deadline = now() + 5000;
   while idle_count(pool) != want && now() < deadline {
     khora_sleep(5)
@@ -3098,7 +3128,7 @@ fn parent(pool: Pool) -> () {
 /// 200 parents whose children hold or wait for leases, each stopped
 /// 30-49 ms in; the trial the slot was lost at or the next caller went
 /// unanswered, or -1.
-fn children(pool: Pool, abort: Bool) -> Int {
+fn children(pool: Pool, abort: Bool) -> Int with { foreign: Foreign } {
   let mut trial = 0;
   let mut lost = 0 - 1;
   while trial < 200 && lost < 0 {
@@ -3115,7 +3145,7 @@ fn children(pool: Pool, abort: Bool) -> Int {
   lost
 }
 
-fn whole(pool: Pool) -> Bool {
+fn whole(pool: Pool) -> Bool with { foreign: Foreign } {
   let deadline = now() + 3000;
   let mut ok = false;
   while !ok && now() < deadline {
@@ -3126,7 +3156,7 @@ fn whole(pool: Pool) -> Bool {
 }
 
 /// 200 aborts at one point; the trial the slot was lost at, or -1.
-fn storm(pool: Pool, handover: Bool) -> Int {
+fn storm(pool: Pool, handover: Bool) -> Int with { foreign: Foreign } {
   let mut seed = 12345;
   let mut trial = 0;
   let mut lost = 0 - 1;
@@ -3161,10 +3191,10 @@ fn report(point: String, lost: Int, pool: Pool) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 60), 2000), slow: Option::Some(100), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
@@ -3217,10 +3247,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn an_idle_connection_closed_by_the_server_is_retried_on_the_fast_phase() {
     let body = r#"fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = {
     fast: Schedule::UpTo(Schedule::backoff(50, 5000), 2000), slow: Option::Some(30000), handshake: 10000, statement: Option::None,
@@ -3281,10 +3311,10 @@ fn a_connection_that_fails_its_first_check_is_backed_off() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 1);
   print("start: " + until(pool, 1, 0, 0, 5000));
@@ -3359,10 +3389,10 @@ fn a_half_arrived_error_fails_the_check() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 2);
   print("start: " + until(pool, 2, 0, 0, 5000));
@@ -3410,10 +3440,10 @@ fn a_caller_outlasts_any_number_of_failed_checks() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 1);
   print("start: " + until(pool, 1, 0, 0, 5000));
@@ -3466,7 +3496,7 @@ fn answer_to(pool: Pool, told: Channel<Int>) -> () {
 }
 
 /// Asks in a fiber of its own and waits at most `within` ms for the answer.
-fn answered_within(pool: Pool, within: Int) -> Bool {
+fn answered_within(pool: Pool, within: Int) -> Bool with { foreign: Foreign } {
   let told: Channel<Int> = Channel::bounded(1);
   let f = Fiber::spawn(fn () => answer_to(pool, told));
   let deadline = now() + within;
@@ -3477,7 +3507,7 @@ fn answered_within(pool: Pool, within: Int) -> Bool {
 }
 
 /// 200 stopped callers; the trial after which a fresh caller hung, or -1.
-fn storm(pool: Pool, abort: Bool) -> Int {
+fn storm(pool: Pool, abort: Bool) -> Int with { foreign: Foreign } {
   let mut trial = 0;
   let mut hung = 0 - 1;
   while trial < 200 && hung < 0 {
@@ -3498,10 +3528,10 @@ fn report(how: String, hung: Int) -> () {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(10, 20), 60), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
@@ -3561,10 +3591,10 @@ fn an_idle_connection_that_was_sent_a_notification_is_lent() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 2);
   print("start: " + until(pool, 2, 0, 0, 5000));
@@ -3608,10 +3638,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn a_connection_reset_while_idle_is_not_lent() {
     let body = r#"fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 2);
   print("start: " + until(pool, 2, 0, 0, 5000));
@@ -3663,10 +3693,10 @@ fn a_server_that_never_answers_the_handshake_is_given_up_on() {
         }
     });
     let body = r#"fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = {
     fast: Schedule::UpTo(Schedule::backoff(20, 40), 1000), slow: Option::Some(60000), handshake: 300, statement: Option::None,
@@ -3721,10 +3751,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn a_pool_of_two_that_loses_one_answers_every_caller() {
     let body = "fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 2);
   print(\"start: \" + until(pool, 2, 0, 0, 5000));
@@ -3766,7 +3796,7 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 /// three wait for ever.
 #[test]
 fn a_pool_that_cannot_reconnect_fails_its_waiters_with_the_reason() {
-    let body = "fn waiter(pool: Pool, done: Channel<String>) -> () {
+    let body = "fn waiter(pool: Pool, done: Channel<String>) -> () with { foreign: Foreign } {
   let began = now();
   let got = ask(pool, \"select 1\");
   let when = if now() - began < 2500 { \"in time\" } else { \"late\" };
@@ -3775,10 +3805,10 @@ fn a_pool_that_cannot_reconnect_fails_its_waiters_with_the_reason() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 500), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
@@ -3834,10 +3864,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn reconnect_attempts_back_off_up_to_the_cap() {
     let body = "fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(40, 320), 20000), slow: Option::None, handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
@@ -3889,10 +3919,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn close_during_a_reconnect_wait_returns_promptly() {
     let body = "fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(3000, 3000), 60000), slow: Option::Some(30000), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 1, plan);
@@ -3943,10 +3973,10 @@ fn canceled_borrowers_never_lose_a_slot_while_reconnecting() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(5, 50), 10000), slow: Option::Some(200), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 2, plan);
@@ -3994,10 +4024,10 @@ fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRando
 #[test]
 fn a_pool_shrunk_to_nothing_grows_back_when_the_server_returns() {
     let body = "fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let plan: Reconnect = { fast: Schedule::UpTo(Schedule::backoff(20, 100), 300), slow: Option::Some(500), handshake: 10000, statement: Option::None };
   let pool = open_with(Fibers::open(), settings, 2, plan);
@@ -4045,6 +4075,8 @@ import postgres::pool::{Pool, close, open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 extern fn khora_sleep(millis: Int) -> ();
 
@@ -4061,10 +4093,10 @@ fn empty() -> Result<Int, DbError> with { db: Db } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: \"127.0.0.1\", port: PORT, user: \"khora\", database: \"khora\", secret: \"\" };
   let pool = open(Fibers::open(), settings, 1);
   let f = Fiber::spawn(fn () => { let _ = with_db(pool, spinning); () });
@@ -4122,7 +4154,7 @@ fn a_pool_rides_out_a_real_server_restart() {
         eprintln!("skipping: set KHORA_POSTGRES=1 and KHORA_POSTGRES_RESTART to a restart command");
         return;
     };
-    let body = "fn load(pool: Pool, me: Int, until_ms: Int, done: Channel<String>) -> () {
+    let body = "fn load(pool: Pool, me: Int, until_ms: Int, done: Channel<String>) -> () with { foreign: Foreign } {
   let mut ok = 0;
   let mut failed = 0;
   let mut wrong = 0;
@@ -4139,10 +4171,10 @@ fn a_pool_rides_out_a_real_server_restart() {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 4);
   print(\"start: \" + until(pool, 4, 0, 0, 10000));
@@ -4249,6 +4281,7 @@ import postgres::pool::{Pool, close as close_pool, open as open_pool, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
 
 fn settings() -> Settings {
   { host: "127.0.0.1", port: 5433, user: "khora", database: "khora", secret: "khora" }
@@ -4413,10 +4446,10 @@ fn two_connections(pool: Pool) -> () {
 }
 
 fn main() -> () {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { nested() }
+  with { clock: Clock::real(), net: Net::real(), random: Random::real(), nonces: SecureRandom::real() } { nested() }
 }
 
-fn nested() -> () with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn nested() -> () with { clock: Clock, net: Net, random: Random, nonces: SecureRandom } {
   let crew = Fibers::open();
   let pool = open_pool(crew, settings(), 2);
   run(pool, "inner Ok, outer Ok", fn () => inner_ok(pool));
@@ -4486,6 +4519,8 @@ import postgres::pool::{Pool, close, open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_monotonic_millis() -> Int;
 extern fn khora_sleep(millis: Int) -> ();
@@ -4527,7 +4562,7 @@ fn nested(trial: Int, inside: Shared<Int>) -> Result<Int, DbError> with { db: Db
   })
 }
 
-fn trial_run(pool: Pool, trial: Int) -> () {
+fn trial_run(pool: Pool, trial: Int) -> () with { foreign: Foreign } {
   let inside = Shared::of(0);
   let f = Fiber::spawn(fn () => { let _ = with_db(pool, fn () => nested(trial, inside)); () });
   if trial % 4 != 0 {
@@ -4566,10 +4601,10 @@ fn one_number(sql: String) -> Int with { db: Db } {
 }
 
 fn main() -> () {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { storm() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), random: Random::real(), nonces: SecureRandom::real() } { storm() }
 }
 
-fn storm() -> () with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn storm() -> () with { clock: Clock, foreign: Foreign, net: Net, random: Random, nonces: SecureRandom } {
   let crew = Fibers::open();
   let pool = open(crew, settings(), 1);
   let _ = with_db(pool, fresh);
@@ -4692,10 +4727,10 @@ fn fanout() -> Int with { db: Db } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = SETTINGS;
   let pool = open(Fibers::open(), settings, 1);
   let _ = with_db(pool, fanout);
@@ -4786,6 +4821,7 @@ import postgres::pool::{Pool, close as close_pool, open as open_pool, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
 
 fn settings() -> Settings {
   { host: "127.0.0.1", port: 5433, user: "khora", database: "khora", secret: "khora" }
@@ -4984,7 +5020,7 @@ fn case_c(pool: Pool) -> () {
 }
 
 fn main() -> () {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } {
+  with { clock: Clock::real(), net: Net::real(), random: Random::real(), nonces: SecureRandom::real() } {
     let crew = Fibers::open();
     let pool = open_pool(crew, settings(), 1);
     case_a(pool);
@@ -5287,6 +5323,7 @@ import postgres::db::{Request, Settings, over, serve};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
 
 fn settings() -> Settings {
   { host: "127.0.0.1", port: 5433, user: "khora", database: "khora", secret: "khora" }
@@ -5472,7 +5509,7 @@ fn case_c(requests: Channel<Request>) -> () {
   verdict(requests, true, Shared::get(b_ok), Shared::get(c_ok), List::Nil);
 }
 
-fn main() -> () {
+fn main() -> () { with { net: Net::real() } {
   let requests: Channel<Request> = Channel::bounded(8);
   let server = with { nonces: SecureRandom::real() } { Fiber::spawn(fn () => serve(settings(), requests)) };
   case_a(requests);
@@ -5480,7 +5517,7 @@ fn main() -> () {
   case_c(requests);
   Channel::close(requests);
   Fiber::wait(server);
-}
+} }
 "##;
 
 // --- a pipelined batch whose borrower is canceled ------------------------------
@@ -5618,6 +5655,8 @@ import postgres::pool::{{close, open, with_db}};
 import std::clock::{{Clock}};
 import std::random::{{Random}};
 import std::crypto::{{SecureRandom}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 fn sets(from: Int, count: Int) -> List<List<Cell>> {{
   let mut out: List<List<Cell>> = List::Nil;
@@ -5654,10 +5693,10 @@ fn after() -> String with {{ db: Db }} {{
 }}
 
 fn main() -> Int {{
-  with {{ clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }} {{ pooled_main() }}
+  with {{ clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }} {{ pooled_main() }}
 }}
 
-fn pooled_main() -> Int with {{ clock: Clock, random: Random, nonces: SecureRandom }} {{
+fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random }} {{
   let settings: Settings = {{ host: \"127.0.0.1\", port: {port}, user: \"khora\", database: \"khora\", secret: \"\" }};
   if start() {{}} else {{ print(\"no sockets\") }};
   let crew = Fibers::open();
@@ -5737,6 +5776,8 @@ import postgres::pool::{close, open, with_db};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 fn sets(values: List<Int>) -> List<List<Cell>> {
   List::map(values, fn n => List::Cons(Cell::Number(n), List::Nil))
@@ -5789,10 +5830,10 @@ fn batches() -> () with { db: Db } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: "127.0.0.1", port: 5433, user: "khora", database: "khora", secret: "khora" };
   let crew = Fibers::open();
   let pool = open(crew, settings, 1);
@@ -5872,6 +5913,8 @@ import postgres::conn::{Answer, PgError, Tls, close, open_tls, run};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 const authority = CA_PEM;
 
@@ -5895,10 +5938,10 @@ fn failed(why: PgError) -> String {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   match open_tls(HOST, PORT, "khora", "khora", "khora", TLS_EXPR, 10000) {
     Result::Err(why) => { print(failed(why)); 1 },
     Result::Ok(c) => {
@@ -6071,14 +6114,16 @@ import postgres::conn::{Tls};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_monotonic_millis() -> Int;
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: "127.0.0.1", port: PORT, user: "khora", database: "khora", secret: "khora" };
   let pool = open_tls(Fibers::open(), settings, Tls::Verify(""), 1, Reconnect::default());
   let began = khora_monotonic_millis();
@@ -6143,6 +6188,8 @@ fn a_pool_refused_tls_answers_its_callers_at_once() {
 const TLS_POOL: &str = r#"module demo::main;
 import std::core::{Fibers, Iterator, List, Map, Option, Result, Shared, Step, print};
 import std::db::{Cell, Db, DbError, Row};
+import std::foreign::{Foreign};
+import std::net::{Net};
 import postgres::conn::{Answer, Tls, close as hang_up, open_tls as dial, run};
 import postgres::db::{Settings};
 import postgres::pool::{Pool, Reconnect, close, idle_count, open_tls, with_db};
@@ -6178,7 +6225,7 @@ fn worker(pool: Pool, seen: Shared<List<Int>>) -> () {
 
 /// How many client backends the server has for `khora`, asked on a
 /// connection of its own: 1 once every pooled session has been closed.
-fn backends() -> Int with { nonces: SecureRandom } {
+fn backends() -> Int with { net: Net, nonces: SecureRandom } {
   match dial("localhost", PORT, "khora", "khora", "khora", Tls::Verify(authority), 10000) {
     Result::Err(_) => 0 - 1,
     Result::Ok(c) => {
@@ -6196,10 +6243,10 @@ fn backends() -> Int with { nonces: SecureRandom } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let settings: Settings = { host: "localhost", port: PORT, user: "khora", database: "khora", secret: "khora" };
   let crew = Fibers::open();
   let pool = open_tls(crew, settings, Tls::Verify(authority), 4, Reconnect::default());
@@ -6299,12 +6346,14 @@ import postgres::conn::{PgError, Tls, close, open_tls};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 extern fn khora_monotonic_millis() -> Int;
 
 const authority = CA_PEM;
 
-fn dial() -> () with { nonces: SecureRandom } {
+fn dial() -> () with { net: Net, nonces: SecureRandom } {
   match open_tls("localhost", SERVER, "khora", "khora", "khora", Tls::Verify(authority), 0) {
     Result::Ok(c) => { print("connected, which is wrong"); close(c) },
     Result::Err(_) => (),
@@ -6312,10 +6361,10 @@ fn dial() -> () with { nonces: SecureRandom } {
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   let _ = start();
   let line = connect_to("127.0.0.1", LINE)! catch { _ => -1 };
   if line < 0 { print("no line to the test"); 1 } else {
@@ -6374,21 +6423,23 @@ import postgres::conn::{Answer, Connection, PgError, Tls, close, open_tls, run, 
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::foreign::{Foreign};
+import std::net::{Net};
 
 extern fn khora_sleep(millis: Int) -> ();
 extern fn khora_monotonic_millis() -> Int;
 
 const authority = CA_PEM;
 
-fn connect() -> Result<Connection, PgError> with { nonces: SecureRandom } {
+fn connect() -> Result<Connection, PgError> with { net: Net, nonces: SecureRandom } {
   open_tls("localhost", PORT, "khora", "khora", "khora", Tls::Verify(authority), 10000)
 }
 
 fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   match connect() {
     Result::Err(_) => { print("no listener"); 1 },
     Result::Ok(listener) => match connect() {
@@ -6453,8 +6504,10 @@ import postgres::conn::{Failed, PgError, Tls, dial_tls};
 import std::clock::{Clock};
 import std::random::{Random};
 import std::crypto::{SecureRandom};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
-fn said(host: String, port: Int) -> () with { nonces: SecureRandom } {
+fn said(host: String, port: Int) -> () with { net: Net, nonces: SecureRandom } {
   match dial_tls(host, port, "u", "d", "s", Tls::Off, 2000) {
     Result::Ok(_) => print("connected"),
     Result::Err(f) => match f.why {
@@ -6465,10 +6518,10 @@ fn said(host: String, port: Int) -> () with { nonces: SecureRandom } {
 }
 
 pub fn main() -> Int {
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { pooled_main() }
+  with { clock: Clock::real(), foreign: Foreign::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { pooled_main() }
 }
 
-fn pooled_main() -> Int with { clock: Clock, random: Random, nonces: SecureRandom } {
+fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces: SecureRandom, random: Random } {
   said("::1", 5432);
   said("[::1]", 5432);
   said("db.example.com", 6543);

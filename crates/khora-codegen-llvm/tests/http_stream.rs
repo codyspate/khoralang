@@ -44,6 +44,7 @@ import std::core::{Channel, ChildFailed, Option, Shared, SharedFn, timeout};
 import std::env::{Env, EnvError};
 import std::net::http::{HttpError, Response, Router};
 import std::net::socket::{start};
+import std::net::{Net};
 
 fn inside(live: Shared<Int>, peak: Shared<Int>, gate: Channel<Int>) -> Response {
   let now = Shared::modify(live, fn n => { state: n + 1, result: n + 1 });
@@ -54,7 +55,7 @@ fn inside(live: Shared<Int>, peak: Shared<Int>, gate: Channel<Int>) -> Response 
   Response::text(200, Int::to_string(Shared::get(peak)))
 }
 
-pub fn main() raises HttpError + ChildFailed + EnvError {
+pub fn main() raises HttpError + ChildFailed + EnvError { with { net: Net::real() } {
   start();
   let live = Shared::of(0);
   let peak = Shared::of(0);
@@ -69,7 +70,7 @@ pub fn main() raises HttpError + ChildFailed + EnvError {
     },
   };
   Router::listen(router, "127.0.0.1", 0)!
-}
+} }
 "#;
 
 /// Four streamed routes and a status route.
@@ -98,12 +99,14 @@ import std::env::{Env, EnvError};
 import std::fs::{FsRead};
 import std::net::http::{BodyWriter, HttpError, Response, Router, Sse, StreamError};
 import std::net::socket::{accepted_open, start};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
-fn pause(millis: Int) -> () { with { clock: Clock::real() } { clock.sleep(millis) } }
+fn pause(millis: Int) -> () with { clock: Clock } { clock.sleep(millis) }
 
-fn chunks(body: BodyWriter) -> () raises StreamError {
+fn chunks(body: BodyWriter) -> () with { clock: Clock } raises StreamError {
   body.write("one\n")!;
   pause(50);
   body.write("two\n")!;
@@ -111,7 +114,7 @@ fn chunks(body: BodyWriter) -> () raises StreamError {
   body.write("three\n")!;
 }
 
-fn events(body: BodyWriter) -> () raises StreamError {
+fn events(body: BodyWriter) -> () with { clock: Clock } raises StreamError {
   Sse::event(body, "tick", "one")!;
   pause(50);
   Sse::event_with_id(body, "2", "tick", "two\nlines")!;
@@ -119,7 +122,7 @@ fn events(body: BodyWriter) -> () raises StreamError {
   Sse::event(body, "", "three")!;
 }
 
-fn forever(body: BodyWriter, released: Shared<Int>) -> () raises StreamError {
+fn forever(body: BodyWriter, released: Shared<Int>) -> () with { clock: Clock } raises StreamError {
   let region = Region::open();
   Region::defer(region, fn () => { let _ = Shared::update(released, fn n => n + 1); });
   let mut going = true;
@@ -129,14 +132,14 @@ fn forever(body: BodyWriter, released: Shared<Int>) -> () raises StreamError {
   }
 }
 
-pub fn main() raises HttpError + ChildFailed + EnvError {
+pub fn main() raises HttpError + ChildFailed + EnvError { with { reads: FsRead::real(), clock: Clock::real(), foreign: Foreign::real(), net: Net::real() } {
   start();
   let released = Shared::of(0);
   let stopping = with { env: Env::real() } { env.variable("STOP_WHEN_ASKED")! };
   let asked = Shared::of(false);
   let router = Router::new()
-    |> Router::get("/chunks", SharedFn::of(fn _request => Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], SharedFn::of(chunks))))
-    |> Router::get("/events", SharedFn::of(fn _request => Sse::response(SharedFn::of(events))))
+    |> Router::get("/chunks", SharedFn::of(fn _request => Response::streamed(200, [{ name: "Content-Type", value: "text/plain" }], SharedFn::of(fn body => chunks(body)!))))
+    |> Router::get("/events", SharedFn::of(fn _request => Sse::response(SharedFn::of(fn body => events(body)!))))
     |> Router::get("/forever", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn body => forever(body, released)!))))
     |> Router::get("/status", SharedFn::of(fn _request => {
          let accepted = accepted_open();
@@ -154,7 +157,7 @@ pub fn main() raises HttpError + ChildFailed + EnvError {
       print("stopped ${Fiber::canceled(server)}, released ${Int::to_string(Shared::get(released))}")
     },
   }
-}
+} }
 "#;
 
 /// [`STREAM_SERVER`] with the `fds()` its `/status` reports.
@@ -171,10 +174,11 @@ import std::clock::{Clock};
 import std::env::{Env, EnvError};
 import std::net::http::{BodyWriter, HttpError, Response, Router, StreamError};
 import std::net::socket::{start};
+import std::net::{Net};
 
-fn pause(millis: Int) -> () { with { clock: Clock::real() } { clock.sleep(millis) } }
+fn pause(millis: Int) -> () with { clock: Clock } { clock.sleep(millis) }
 
-fn forever(body: BodyWriter) -> () raises StreamError {
+fn forever(body: BodyWriter) -> () with { clock: Clock } raises StreamError {
   let mut going = true;
   while going {
     body.write("tick\n")!;
@@ -182,7 +186,7 @@ fn forever(body: BodyWriter) -> () raises StreamError {
   }
 }
 
-pub fn main() raises HttpError + ChildFailed + EnvError {
+pub fn main() raises HttpError + ChildFailed + EnvError { with { clock: Clock::real(), net: Net::real() } {
   start();
   let asked = with { env: Env::real() } { env.variable("LIMIT")! };
   let limit = match asked {
@@ -190,12 +194,12 @@ pub fn main() raises HttpError + ChildFailed + EnvError {
     Option::None => 256,
   };
   let router = Router::new()
-    |> Router::get("/forever", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(forever))))
+    |> Router::get("/forever", SharedFn::of(fn _request => Response::streamed(200, [], SharedFn::of(fn body => forever(body)!))))
     |> Router::get("/slow", SharedFn::of(fn _request => { pause(200); Response::text(200, "slow") }))
     |> Router::get("/plain", SharedFn::of(fn _request => Response::text(200, "plain")))
     |> Router::serving_at_most(limit);
   Router::listen(router, "127.0.0.1", 0)!
-}
+} }
 "#;
 
 /// Every `.kh` file of `std`, plus the server.

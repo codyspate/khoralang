@@ -999,6 +999,7 @@ fn covers(declared: &[String], written: &[&str]) -> bool {
 mod check;
 mod constants;
 mod exports;
+mod foreign_calls;
 mod forging;
 mod imports;
 mod lending;

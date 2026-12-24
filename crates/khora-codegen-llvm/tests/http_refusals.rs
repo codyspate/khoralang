@@ -38,17 +38,18 @@ import std::clock::{Clock};
 import std::env::{Env, EnvError};
 import std::net::http::{HttpError, Request, Response, Router};
 import std::net::tls::{TlsError};
+import std::net::{Net};
 
 fn note(request: Request) -> Response {
   Response::text(200, "stored ${String::byte_length(request.body)}: ${request.body}")
 }
 
-fn late() -> Response {
-  with { clock: Clock::real() } { clock.sleep(2000) };
+fn late() -> Response with { clock: Clock } {
+  clock.sleep(2000);
   Response::text(200, String::repeat("x", 16000000))
 }
 
-pub fn main() raises HttpError + TlsError + ChildFailed + EnvError {
+pub fn main() raises HttpError + TlsError + ChildFailed + EnvError { with { clock: Clock::real(), net: Net::real() } {
   let ran = Shared::of(0);
   let secured = with { env: Env::real() } { env.variable("SECURED")! };
   let router = Router::new()
@@ -64,7 +65,7 @@ pub fn main() raises HttpError + TlsError + ChildFailed + EnvError {
     Option::None => Router::listen(router, "127.0.0.1", 0)!,
     Option::Some(_) => with { scope: Scope::root() } { Router::listen_tls(router, "127.0.0.1", 0, @CERT@, @KEY@)! },
   }
-}
+} }
 "#;
 
 /// Short enough to wait for, in the test that waits for them.

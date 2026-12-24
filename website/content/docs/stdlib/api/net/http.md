@@ -1891,7 +1891,7 @@ responsible for the `Allow` header the default would have sent.
 #### listen
 
 ```khora
-pub fn listen<'er>(router: Router<'er>, address: String, port: Int) ->() raises 'er + HttpError + ChildFailed
+pub fn listen<'er>(router: Router<'er>, address: String, port: Int) ->() with { net: Net } raises 'er + HttpError + ChildFailed
 ```
 
 Serves until the process stops, on a fiber per connection.
@@ -1923,10 +1923,18 @@ not grant is `HttpError::Denied`, raised before anything is bound. A
 port outside 0 to 65535, or an address that is not one, is
 `HttpError::BindFailed`.
 
+```khora
+with { net: Net::real() } {
+  Router::new()
+    |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+    |> Router::listen("127.0.0.1", 8080)!
+}
+```
+
 #### listen_quietly
 
 ```khora
-pub fn listen_quietly<'er>(router: Router<'er>, address: String, port: Int) ->() raises 'er + HttpError + ChildFailed
+pub fn listen_quietly<'er>(router: Router<'er>, address: String, port: Int) ->() with { net: Net } raises 'er + HttpError + ChildFailed
 ```
 
 `listen`, without the line on standard output.
@@ -1939,10 +1947,18 @@ better anyway.
 
 `address` and `[permissions] listen` are as for [`Router::listen`](#listen).
 
+```khora
+with { net: Net::real() } {
+  Router::new()
+    |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+    |> Router::listen_quietly("127.0.0.1", 8080)!
+}
+```
+
 #### listen_tls
 
 ```khora
-pub fn listen_tls<'er>(router: Router<'er>, address: String, port: Int, certificate: String, key: String) ->() with { scope: Scope } raises 'er + HttpError + TlsError + ChildFailed
+pub fn listen_tls<'er>(router: Router<'er>, address: String, port: Int, certificate: String, key: String) ->() with { net: Net, scope: Scope } raises 'er + HttpError + TlsError + ChildFailed
 ```
 
 The same, over TLS.
@@ -1960,11 +1976,12 @@ a raise or by a cancel.
 ```khora
 import std::core::{ChildFailed, SharedFn, scoped};
 import std::fs::{FsRead, IoError, read_text};
+import std::net::{Net};
 import std::net::http::{HttpError, Response, Router};
 import std::net::tls::{TlsError};
 
 pub fn main() -> Int raises IoError + HttpError + TlsError + ChildFailed {
-  with { reads: FsRead::real() } {
+  with { net: Net::real(), reads: FsRead::real() } {
     scoped(fn () =>
       Router::new()
         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -1982,7 +1999,7 @@ secret store or an ACME client, and only one of those is a path.
 #### bound
 
 ```khora
-pub fn bound<'ef>(address: String, port: Int) -> Int with { scope: Scope } raises HttpError
+pub fn bound<'ef>(address: String, port: Int) -> Int with { net: Net, scope: Scope } raises HttpError
 ```
 
 A socket listening on `port` at `address`, closed when the caller's
@@ -2009,16 +2026,19 @@ for the life of the process.
 
 ```khora
 import std::core::{ChildFailed, SharedFn, nursery, scoped};
+import std::net::{Net};
 import std::net::http::{HttpError, Response, Router};
 
 pub fn main() -> Int raises HttpError + ChildFailed {
-  scoped(fn () => {
-    let server = Router::bound("0.0.0.0", 8080)!;
-    nursery(fn () =>
-      Router::new()
-        |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-        |> Router::serve_forever(server)!)!
-  })!;
+  with { net: Net::real() } {
+    scoped(fn () => {
+      let server = Router::bound("0.0.0.0", 8080)!;
+      nursery(fn () =>
+        Router::new()
+          |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+          |> Router::serve_forever(server)!)!
+    })!
+  };
   0
 }
 ```
@@ -2026,7 +2046,7 @@ pub fn main() -> Int raises HttpError + ChildFailed {
 #### serve_secured
 
 ```khora
-pub fn serve_secured<'er>(router: Router<'er>, server: Int, settings: TlsServer) ->() with { nursery: Nursery } raises 'er + HttpError
+pub fn serve_secured<'er>(router: Router<'er>, server: Int, settings: TlsServer) ->() with { net: Net, nursery: Nursery } raises 'er + HttpError
 ```
 
 `serve_forever` over TLS: accepts, handshakes, and serves on a fiber
@@ -2036,10 +2056,11 @@ A failed handshake ends that fiber quietly rather than the loop — on a
 public port it is the ordinary case, not an incident.
 
 ```khora
+import std::net::{Net};
 import std::net::tls::{server};
 
 fn serve<'er>(router: Router<'er>, certificate: String, key: String) -> ()
-  with { scope: Scope, nursery: Nursery }
+  with { net: Net, nursery: Nursery, scope: Scope }
   raises 'er + TlsError + HttpError
 {
   let settings = server(certificate, key)!;
@@ -2059,7 +2080,7 @@ anything that can stop.
 #### serve_forever
 
 ```khora
-pub fn serve_forever<'er>(router: Router<'er>, server: Int) ->() with { nursery: Nursery } raises 'er + HttpError
+pub fn serve_forever<'er>(router: Router<'er>, server: Int) ->() with { net: Net, nursery: Nursery } raises 'er + HttpError
 ```
 
 Accepts connections on `server` until the process stops.
@@ -2070,14 +2091,17 @@ a test on port zero, a socket inherited from a supervisor.
 
 ```khora
 import std::core::{ChildFailed, SharedFn, nursery};
+import std::net::{Net};
 import std::net::http::{HttpError, Response, Router};
 import std::net::socket::{SocketError, listen_on};
 
 pub fn main() -> Int raises HttpError + SocketError + ChildFailed {
-  nursery(fn () =>
-    Router::new()
-      |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-      |> Router::serve_forever(listen_on("0.0.0.0", 8080)!)!)!;
+  with { net: Net::real() } {
+    nursery(fn () =>
+      Router::new()
+        |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+        |> Router::serve_forever(listen_on("0.0.0.0", 8080)!)!)!
+  };
   0
 }
 ```
@@ -2285,12 +2309,16 @@ last millisecond -- is reported as what it was.
 ```khora
 import std::net::http::{Call, HttpClient};
 
-fn health(url: String) -> Bool {
+fn health(url: String) -> Bool with { client: HttpClient } {
+  match client.send(Call::get(url)) {
+    Result::Ok(answer) => answer.ok(),
+    Result::Err(_) => false,
+  }
+}
+
+pub fn main() -> Int {
   with { client: HttpClient::within(2000) } {
-    match client.send(Call::get(url)) {
-      Result::Ok(answer) => answer.ok(),
-      Result::Err(_) => false,
-    }
+    if health("http://127.0.0.1:8080/health") { 0 } else { 1 }
   }
 }
 ```
@@ -2469,10 +2497,21 @@ which gives ninety.
 ### over_socket
 
 ```khora
-pub fn over_socket(connection: Int) -> Transport
+pub fn over_socket(connection: Int) -> Transport with { net: Net }
 ```
 
 A transport over a plain socket.
+
+Takes `net` because a socket number is only a number (`std::net::Net`);
+the transport it answers is evidence of its own, and reading and writing
+through that needs nothing.
+
+```khora
+fn told(connection: Int) -> Int with { net: Net } {
+  let transport = over_socket(connection);
+  (transport.transmit)("hello\n")
+}
+```
 
 ### over_tls
 

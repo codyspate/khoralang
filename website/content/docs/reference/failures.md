@@ -411,7 +411,7 @@ Leaving the outer one off is an error naming both halves:
 
 ```text
 error: `List::map` can leave this function, so the call needs `!`: write `List::map(..)!`
-error: `List::map` needs `Bad`, which this function does not raise
+error: `List::map` needs `Bad`, which this function does not raise. Declare `raises Bad` on `loaded`, or handle it here with `catch { .. }`
 ```
 
 Every combinator on `List` that takes a function is written that way — `fold`,

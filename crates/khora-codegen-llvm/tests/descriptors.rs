@@ -31,7 +31,7 @@ pub(crate) const FDS: &str = r#"extern fn khora_sleep(millis: Int) -> ();
 /// The descriptors this process keeps: the least of five listings of
 /// `/dev/fd` 5 ms apart, so one another thread holds for a moment is not
 /// counted. -1 where the system has no `/dev/fd`.
-fn fds() -> Int {
+fn fds() -> Int with { foreign: Foreign, reads: FsRead } {
   let mut least = listed();
   let mut k = 1;
   while k < 5 {
@@ -44,11 +44,9 @@ fn fds() -> Int {
 }
 
 /// One listing of `/dev/fd`, or -1 where the system has none.
-fn listed() -> Int {
-  with { reads: FsRead::real() } {
-    match attempt(fn () => reads.read_dir("/dev/fd")!) {
-      Result::Ok(names) => List::length(names),
-      Result::Err(_) => -1,
-    }
+fn listed() -> Int with { reads: FsRead } {
+  match attempt(fn () => reads.read_dir("/dev/fd")!) {
+    Result::Ok(names) => List::length(names),
+    Result::Err(_) => -1,
   }
 }"#;

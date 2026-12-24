@@ -226,7 +226,9 @@ pub fn findings(db: &dyn Db, file: SourceFile) -> Vec<Finding> {
         unreachable_code(body, &mut out);
         unused_bindings(body, &mut out);
         if let Some((_, types)) = checked.bodies.iter().find(|(n, _)| n == name) {
-            unused_capabilities(body, types, &mut out);
+            if !calls_c(db, file, body) {
+                unused_capabilities(body, types, &mut out);
+            }
             reference_cycles(body, types, &mut out);
             discarded_results(body, types, &mut out);
             nested_verdicts(body, types, &mut out);
@@ -384,20 +386,11 @@ fn line_of(starts: &[u32], offset: u32) -> usize {
 /// `src/bin` is its own compilation, with the package's modules and not with the
 /// other programs.
 fn misplaced_main(db: &dyn Db, file: SourceFile, out: &mut Vec<Finding>) {
-    let path = file.path(db);
-    let parts: Vec<String> =
-        path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     // **Only where there is a layout to disagree with.** A `.kh` file run
     // directly is a script, and telling somebody their one-file program is in
-    // the wrong place would be worse than saying nothing.
-    let Some(src) = parts.iter().rposition(|part| part == "src") else { return };
-    let after: &[String] = &parts[src + 1..];
-    let allowed = match after {
-        [only] => only == "main.kh",
-        [folder, _file] => folder == "bin",
-        _ => false,
-    };
-    if allowed {
+    // the wrong place would be worse than saying nothing. The checker's own
+    // rule for which `main` may make a real capability, so the two agree.
+    if khora_types::could_be_entry_point(db, file) {
         return;
     }
 
@@ -873,6 +866,8 @@ fn leaves(expr: &Expr) -> Option<&'static str> {
 /// need. Quiet is the right direction to be wrong in here: this lint costs a
 /// caller nothing when it misses and costs them a signature change when it is
 /// wrong.
+///
+/// Not asked at all of a body that calls C; see [`calls_c`].
 fn unused_capabilities(body: &Body, types: &BodyTypes, out: &mut Vec<Finding>) {
     if body.evidence.is_empty() {
         return;
@@ -918,6 +913,22 @@ fn unused_capabilities(body: &Body, types: &BodyTypes, out: &mut Vec<Finding>) {
             fix: None,
         });
     }
+}
+
+/// Whether `body` names an `extern fn` this file declares.
+///
+/// **What this prevents: a guard reported as waste.** A capability in front
+/// of a C call is there because the C call does the work and cannot ask for
+/// it: `std::net::socket::receive` requires `net` and its body reads no
+/// `net`, which looked exactly like a parameter nobody uses. What it costs:
+/// a function that calls C and also asks for something it does not need is
+/// not told.
+fn calls_c(db: &dyn Db, file: SourceFile, body: &Body) -> bool {
+    let signatures = &khora_types::type_map(db, file).signatures;
+    body.exprs().any(|(_, expr)| match expr {
+        Expr::Path(khora_hir::Resolution::Item { name, .. }) => signatures.get(name).is_some_and(|s| s.is_extern),
+        _ => false,
+    })
 }
 
 /// A statement that computes a value and throws it away.

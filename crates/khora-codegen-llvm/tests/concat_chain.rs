@@ -157,10 +157,11 @@ fn a_five_piece_interpolation_allocates_one_string() {
         "concat_chain_count",
         r#"module main;
 import std::core::{print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let n = 7;
   let a = "a${n}";
   let b = "b";
@@ -172,7 +173,7 @@ pub fn main() -> Int {
   print("${c1 - c0} ${five}");
   print("${c2 - c1} ${ten}");
   0
-}
+} }
 "#,
     );
     expect(&exe, "1 <a7|b>\n1 a7ba7ba7ba7ba7b\n");
@@ -190,6 +191,7 @@ fn a_raise_in_the_middle_of_a_chain_releases_the_pieces_before_it() {
         "concat_chain_raise",
         r#"module main;
 import std::core::{print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -200,7 +202,7 @@ fn interp(n: Int, at: Int) -> Int raises Bad { let s = "s${n}"; String::byte_len
 fn plus(n: Int, at: Int) -> Int raises Bad { let s = "s${n}"; String::byte_length("a" + "${n}" + s + fails(n, at)! + "z") }
 fn ret(n: Int, stop: Bool) -> Int { let s = "s${n}"; String::byte_length("<${n}" + s + (if stop { return 0 } else { "z" }) + "y") }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let mut j = 0;
   let mut sink = 0;
   let mut b = khora_live_count();
@@ -219,7 +221,7 @@ pub fn main() -> Int {
   let v2 = plus(3, 9)! catch { Bad::Bad(_) => 0 - 1 };
   print("sink ${sink} values ${v1} ${v2} ${ret(3, false)}");
   0
-}
+} }
 "#,
     );
     expect(&exe, "interp 0\nplus 0\nreturn 0\nsink 0 values 11 7 6\n");

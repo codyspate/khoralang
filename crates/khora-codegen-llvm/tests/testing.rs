@@ -327,6 +327,7 @@ fn a_trapping_test_runs_its_finalizers_and_leaks_nothing() {
         "suite_trap_clean",
         r#"module t;
 import std::core::{assert, print, List, Region};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -334,7 +335,7 @@ type Held = { name: String, items: List<String> };
 
 fn zero(n: Int) -> Int { n - n }
 
-test "a before" { print("before ${Int::to_string(khora_live_count())}"); }
+test "a before" { with { foreign: Foreign::real() } { print("before ${Int::to_string(khora_live_count())}") } }
 
 test "b traps holding values" {
   let held: Held = { name: "held ${Int::to_string(3)}", items: List::Cons("x", List::Nil) };
@@ -345,7 +346,7 @@ test "b traps holding values" {
   print("not reached ${Int::to_string(n)}");
 }
 
-test "c after" { print("after ${Int::to_string(khora_live_count())}"); }
+test "c after" { with { foreign: Foreign::real() } { print("after ${Int::to_string(khora_live_count())}") } }
 "#,
     );
     for ran in run_on_both(&exe, &[]) {

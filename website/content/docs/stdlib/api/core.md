@@ -7835,14 +7835,18 @@ and the error passes straight through.
 
 ```khora
 import std::core::{Scope, acquire, scoped};
+import std::net::{Net};
 import std::net::socket::{SocketError, listen_on, shut};
 
-fn serve() -> () with { scope: Scope } raises SocketError {
+fn serve() -> () with { net: Net, scope: Scope } raises SocketError {
   let server = acquire(listen_on("0.0.0.0", 8080)!, fn s => shut(s));
   answer(server)
 }
 
-pub fn main() -> Int raises SocketError { scoped(fn () => serve()!)!; 0 }
+pub fn main() -> Int raises SocketError {
+  with { net: Net::real() } { scoped(fn () => serve()!)! };
+  0
+}
 ```
 
 `scoped` is where the releases run, and they run on **every** way out --
@@ -7871,9 +7875,10 @@ stay a plain closure. `release` is called with `value` when the region ends.
 
 ```khora
 import std::core::{Scope, acquire};
+import std::net::{Net};
 import std::net::socket::{SocketError, connect_to, shut, transmit};
 
-fn ask(host: String) -> Int with { scope: Scope } raises SocketError {
+fn ask(host: String) -> Int with { net: Net, scope: Scope } raises SocketError {
   let connection = acquire(connect_to(host, 80)!, fn c => shut(c));
   transmit(connection, "GET / HTTP/1.0\r\n\r\n")
 }

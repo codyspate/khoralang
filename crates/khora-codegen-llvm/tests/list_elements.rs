@@ -211,6 +211,7 @@ fn a_raise_mid_literal_stops_in_order_and_frees_what_was_built() {
         "list_elements_raise",
         r#"module main;
 import std::core::{Iterator, Step, List, Range, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -241,7 +242,7 @@ fn tail_return(xs: List<Int>, stop: Bool) -> List<Int> {
   [0, ..xs, 4, ..(if stop { return [] } else { xs })]
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let ok = all([1, 2], [7])! catch { Bad::Bad(n) => [0 - n] };
   print("ok ${ok}");
   let bad = all([1, 2, 3, 4], [7])! catch { Bad::Bad(n) => [0 - n] };
@@ -276,7 +277,7 @@ pub fn main() -> Int {
   print("tail_return delta ${a2 - b2}");
   print("${tail_raise(ys, 9)! catch { Bad::Bad(_) => [] }} ${tail_return(ys, false)}");
   0
-}
+} }
 "#,
     );
     for backend in BACKENDS {
@@ -342,10 +343,11 @@ fn a_trailing_spread_is_shared_and_a_middle_one_is_walked() {
         "list_elements_spread_cost",
         r#"module main;
 import std::core::{Iterator, Step, List, Range, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let xs = [for i in Range::Of(0, 1000) => i];
   let a0 = khora_alloc_count();
   let front = [1, 2, ..xs];
@@ -355,7 +357,7 @@ pub fn main() -> Int {
   print("${a1 - a0} ${List::length(front)} ${List::length(middle)}");
   print("${a2 - a1 >= 1000}");
   0
-}
+} }
 "#,
     );
     assert_eq!(run(&exe, "threads"), "4 1002 1002\ntrue\n");
@@ -374,6 +376,7 @@ fn a_for_element_allocates_no_more_than_push_and_reverse() {
         "list_elements_allocations",
         r#"module main;
 import std::core::{Iterator, Step, List, Range, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -385,7 +388,7 @@ fn hand(n: Int) -> List<Int> {
   acc.reverse()
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let a0 = khora_alloc_count();
   let c = comp(10000);
   let a1 = khora_alloc_count();
@@ -393,7 +396,7 @@ pub fn main() -> Int {
   let a2 = khora_alloc_count();
   print("${a1 - a0} ${a2 - a1} ${List::length(c)} ${List::length(h)}");
   0
-}
+} }
 "#,
     );
     let out = run(&exe, "threads");

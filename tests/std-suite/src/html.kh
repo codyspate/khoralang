@@ -10,6 +10,7 @@ module std_suite::html;
 //! is checked to come back without a copy.
 
 import std::core::{Iterator, List, Step, assert_that};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -64,15 +65,17 @@ test "escape_html of a long mixed string" {
 /// **Nothing to escape is nothing to copy.** Most text in a page is plain,
 /// and a copy of each piece would be an allocation per interpolation.
 test "escape_html of plain text allocates no new string" {
-  let plain = "Additional fortune added at request time.";
-  let before = khora_alloc_count();
-  let same = String::escape_html(plain);
-  let spent = khora_alloc_count() - before;
-  assert_that(same == plain, same);
-  assert_that(spent <= 2, "escaping plain text allocated ${Int::to_string(spent)}");
-  let before_mixed = khora_alloc_count();
-  let escaped = String::escape_html("a < b");
-  let spent_mixed = khora_alloc_count() - before_mixed;
-  assert_that(escaped == "a &lt; b", escaped);
-  assert_that(spent_mixed <= 5, "escaping one character allocated ${Int::to_string(spent_mixed)}");
+  with { foreign: Foreign::real() } {
+    let plain = "Additional fortune added at request time.";
+    let before = khora_alloc_count();
+    let same = String::escape_html(plain);
+    let spent = khora_alloc_count() - before;
+    assert_that(same == plain, same);
+    assert_that(spent <= 2, "escaping plain text allocated ${Int::to_string(spent)}");
+    let before_mixed = khora_alloc_count();
+    let escaped = String::escape_html("a < b");
+    let spent_mixed = khora_alloc_count() - before_mixed;
+    assert_that(escaped == "a &lt; b", escaped);
+    assert_that(spent_mixed <= 5, "escaping one character allocated ${Int::to_string(spent_mixed)}");
+  }
 }

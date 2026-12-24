@@ -3,15 +3,16 @@ module plugin_host::host;
 import std::core::{Array, Channel, Eq, List, Option, Ptr, Raised, Region, Result, Scope, Show, attempt};
 import std::env::{Env, EnvError};
 import std::fs::{FsRead, IoError, join, real_path};
+import std::foreign::{Foreign};
 
 //! Hosting sandboxed plugins: WebAssembly modules built with
 //! `khora build --plugin`, each given only what its grant names.
 //!
 //! **A capability, like `HttpClient` or `Clock`.** Loading a plugin runs
 //! somebody else's code in this process, so a function that does it says so
-//! in its signature, `with { plugins: PluginHost }`, and only the program
-//! being built may make the real one, `PluginHost::real()`; a dependency
-//! that wants to host plugins takes one from its caller. A test hands in a
+//! in its signature, `with { plugins: PluginHost }`, and only `main` and the
+//! other places a program starts may make the real one, `PluginHost::real()`;
+//! any other function that hosts plugins takes one from its caller. A test hands in a
 //! `handler for PluginHost` of its own instead, and runs no WebAssembly at
 //! all.
 //!
@@ -383,8 +384,7 @@ impl Plugin {
 /// **An effect, so a test replaces it.** A library that hosts plugins takes
 /// a `PluginHost` from its caller and is tested with a handler that answers
 /// what the test needs, with no WebAssembly in the test at all. The program
-/// makes the real one, `PluginHost::real()`, which only the package being
-/// built may name.
+/// makes the real one, `PluginHost::real()`, where it starts.
 pub effect PluginHost {
   /// Compiles `bytes` and instantiates it under `grant`, registering its
   /// close with `held`: whatever ends `held` closes the instance.
@@ -404,8 +404,8 @@ pub effect PluginHost {
 impl PluginHost {
   /// The real host: plugins run in this process, under wasmtime.
   ///
-  /// **Only the package being built may make one**, as with every
-  /// capability that reaches the machine: a dependency's signature then has
+  /// **Only `main` and the other places a program starts may make one**, as
+  /// with every capability that reaches the machine: any other function has
   /// to say `with { plugins: PluginHost }` to host anything.
   ///
   /// **Takes the `FsRead` in scope**, because the real host opens the
@@ -414,25 +414,34 @@ impl PluginHost {
   /// `[permissions.fs] read` covers them, whatever `FsRead` handler a
   /// grant's `read` was built under.
   ///
+  /// **And the `Foreign`**, because it is C underneath: a program that makes
+  /// a host says so once, here, and everything that uses the host asks for
+  /// `plugins: PluginHost` and never for `Foreign`.
+  ///
+  /// ```khora
+  /// with { foreign: Foreign::real(), reads: FsRead::real(), plugins: PluginHost::real() } { .. }
+  /// ```
+  ///
   /// Needs `libkhora_plugin_host` linked into the program; a program built
   /// without it fails at the link, naming the first symbol it could not
   /// find.
-  pub fn real() -> PluginHost with { reads: FsRead } {
-    hosting(reads)
+  pub fn real() -> PluginHost with { foreign: Foreign, reads: FsRead } {
+    hosting(reads, foreign)
   }
 }
 
-/// The real host's handler, holding `files` for the manifest check.
+/// The real host's handler, holding `files` for the manifest check and
+/// `foreign` for its C calls.
 ///
 /// **A value, not a requirement**, as `std::log`'s `json_using` holds its
 /// clock: an operation runs wherever the effect is performed, so the
-/// handler keeps the `FsRead` `PluginHost::real` was given.
-fn hosting(files: FsRead) -> PluginHost {
+/// handler keeps the `FsRead` and the `Foreign` `PluginHost::real` was given.
+fn hosting(files: FsRead, foreign: Foreign) -> PluginHost {
   handler for PluginHost {
-    load: fn (bytes, grant, held) => loaded(bytes, grant, held, files)!,
-    call: fn (plugin, name, args) => called(plugin, name, args)!,
-    output: fn plugin => printed(plugin, 1),
-    errors: fn plugin => printed(plugin, 2),
+    load: fn (bytes, grant, held) => with { foreign: foreign } { loaded(bytes, grant, held, files)! },
+    call: fn (plugin, name, args) => with { foreign: foreign } { called(plugin, name, args)! },
+    output: fn plugin => with { foreign: foreign } { printed(plugin, 1) },
+    errors: fn plugin => with { foreign: foreign } { printed(plugin, 2) },
   }
 }
 
@@ -508,7 +517,7 @@ pub fn errors(plugin: Plugin) -> String with { plugins: PluginHost } {
 ///
 /// For a test that a program releases what it loads, cancellations
 /// included. Counts instances of the real host only.
-pub fn instances() -> Int {
+pub fn instances() -> Int with { foreign: Foreign } {
   kplugin_instances()
 }
 
@@ -525,24 +534,24 @@ fn keeping(region: Region) -> () -> () {
 /// The close of the instance numbered `number`, built in a function that
 /// calls no function value, so the closure has no entry check for a
 /// cancellation to stop it at.
-fn closing(number: Int) -> () -> () {
+fn closing(number: Int) -> (() -> ()) with { foreign: Foreign } {
   fn () => { let _ = kplugin_close(number); () }
 }
 
 /// The release of the grant numbered `grant`: a load uses a grant up, and
 /// this is for the ways out that never reach one.
-fn dropping(grant: Int) -> () -> () {
+fn dropping(grant: Int) -> (() -> ()) with { foreign: Foreign } {
   fn () => { let _ = kplugin_grant_drop(grant); () }
 }
 
 /// The release of the compiled module numbered `code`, as `dropping` is
 /// for a grant.
-fn dropping_module(code: Int) -> () -> () {
+fn dropping_module(code: Int) -> (() -> ()) with { foreign: Foreign } {
   fn () => { let _ = kplugin_module_drop(code); () }
 }
 
 /// The message a failed native call left under `ticket`, or `""`.
-fn message(ticket: Int) -> String {
+fn message(ticket: Int) -> String with { foreign: Foreign } {
   let length = kplugin_message_length(ticket);
   if ticket <= 0 || length < 0 {
     ""
@@ -555,7 +564,7 @@ fn message(ticket: Int) -> String {
 
 /// `code`, with the message under `ticket`, as the error to raise. A job
 /// the runtime let this fiber leave, because it was canceled, is `Stopped`.
-fn failure(code: Int, ticket: Int) -> PluginError {
+fn failure(code: Int, ticket: Int) -> PluginError with { foreign: Foreign } {
   if code == abandoned() {
     PluginError::Stopped
   } else {
@@ -595,7 +604,7 @@ fn calling() -> String { "khora-plugin-call" }
 ///
 /// The next load waits for that thread, so the cost of an abandoned
 /// compile is still paid -- once, by the pool, not by the canceled fiber.
-fn loaded(bytes: Array<U8>, grant: Grant, held: Region, files: FsRead) -> Plugin raises PluginError {
+fn loaded(bytes: Array<U8>, grant: Grant, held: Region, files: FsRead) -> Plugin with { foreign: Foreign } raises PluginError {
   let size = Array::length(bytes);
   if grant.most_bytes < 1 || grant.most_bytes > 256 * 1024 * 1024 {
     raise PluginError::BadGrant("a module cap of ${Int::to_string(grant.most_bytes)} bytes is not between 1 byte and 256 MiB")
@@ -682,7 +691,7 @@ fn held_here(wanted: List<Read>, files: FsRead) -> () raises PluginError {
 
 /// Grants `reads` to the grant numbered `numbered`, or raises the first
 /// refusal.
-fn granting_reads(numbered: Int, reads: List<Read>, out: Array<Int>) -> () raises PluginError {
+fn granting_reads(numbered: Int, reads: List<Read>, out: Array<Int>) -> () with { foreign: Foreign } raises PluginError {
   let mut rest = reads;
   let mut going = true;
   while going {
@@ -705,7 +714,7 @@ fn granting_reads(numbered: Int, reads: List<Read>, out: Array<Int>) -> () raise
 
 /// Shows `variables` to the grant numbered `numbered`, or raises the first
 /// refusal.
-fn granting_variables(numbered: Int, variables: List<Variable>) -> () raises PluginError {
+fn granting_variables(numbered: Int, variables: List<Variable>) -> () with { foreign: Foreign } raises PluginError {
   let mut rest = variables;
   let mut going = true;
   while going {
@@ -748,7 +757,7 @@ fn packed(args: List<Int>) -> Array<Int> {
 ///
 /// The turn is given back however this ends -- an answer, a raise, a
 /// cancel -- by the claim's abandon handler when the claim is let go.
-fn called(plugin: Plugin, export: String, args: List<Int>) -> Int raises PluginError {
+fn called(plugin: Plugin, export: String, args: List<Int>) -> Int with { foreign: Foreign } raises PluginError {
   if !plugin.real {
     raise PluginError::NotLoaded
   };
@@ -764,7 +773,7 @@ fn called(plugin: Plugin, export: String, args: List<Int>) -> Int raises PluginE
 }
 
 /// One call of `export` on the plugin numbered `number`, on the call pool.
-fn calling_now(number: Int, export: String, args: List<Int>) -> Int raises PluginError {
+fn calling_now(number: Int, export: String, args: List<Int>) -> Int with { foreign: Foreign } raises PluginError {
   let given = packed(args);
   let out: Array<Int> = Array::new(2, 0);
   let call_pool = calling();
@@ -783,7 +792,7 @@ fn calling_now(number: Int, export: String, args: List<Int>) -> Int raises Plugi
 }
 
 /// What the plugin printed to `stream`, taken.
-fn printed(plugin: Plugin, stream: Int) -> String {
+fn printed(plugin: Plugin, stream: Int) -> String with { foreign: Foreign } {
   let length = if plugin.real { kplugin_printed_length(plugin.number, stream) } else { 0 };
   if length <= 0 {
     ""

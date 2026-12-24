@@ -9,6 +9,7 @@ import std::env::{Env, EnvError, variable_or};
 import std::fs::{FsRead, IoError, read_text};
 import std::json::{Json, JsonError, parse};
 import std::log::{eprint};
+import std::net::{Net};
 import std::net::http::{HttpError, Params, Request, Response, Router};
 import std::random::{Random};
 import std::trace::{Tracer, around_result, text};
@@ -449,6 +450,7 @@ pub fn main() -> Int raises HttpError + EnvError + IoError + Unusable + ChildFai
     reads: FsRead::real(),
     random: Random::real(),
     nonces: SecureRandom::real(),
+    net: Net::real(),
   } {
     let settings: Settings = {
       host: setting("PGHOST", "127.0.0.1")!,

@@ -101,6 +101,14 @@ function distance(a, b,    i, j, n, m, row, prev, cost, best) {
     return prev[m]
 }
 
+# A missing row's message up to its remedy, which quotes the function and the
+# row to write. Those are names the checker chose, not ones the block wrote.
+function without_remedy(message) {
+    if (match(message, /, which this function does not (raise|require)\. /))
+        return substr(message, 1, RSTART + RLENGTH - 3)
+    return message
+}
+
 # Rule 1: the message is about such a name. Where the message says a name is
 # missing, the name is the first one it quotes. Where it says two types do not
 # match, either side may be such a type -- `expected `String`, found `Id`` is
@@ -108,6 +116,7 @@ function distance(a, b,    i, j, n, m, row, prev, cost, best) {
 # else counts: `has no case `Timeout`` quotes a case, which is a fact about a
 # real type.
 function about_outside(message,    rest, piece, name) {
+    message = without_remedy(message)
     if (message ~ /^cannot find module `std::/) return 0
     # In a block checked against packages, every module it can import is
     # `std`'s or one of theirs, and the project loads them all: not finding
@@ -155,11 +164,17 @@ function inferred_std_record(message,    name) {
 # Rule 3: what the function a statement was cut from would have said. Only for
 # an error inside the statements -- from line `statements` of the program on.
 function the_surroundings(message, line) {
+    message = without_remedy(message)
     if (statements == 0 || line < statements) return 0
     # A capability the statements use is one the function they were cut from
     # had in its `with` clause. The checker names it as a capability rather
     # than as a missing name, and this matches that message, not the old one.
+    # So is one a closure in them needs, and a real one made in them: the
+    # statements may be from `main`, and `example` is the function they are
+    # checked in here. One made in a function the block declares is not.
     return message ~ /needs `[^`]+`, which this function does not (raise|require)$/ \
+        || message ~ /^this argument: `[a-z_]+: [^`]+` is required here but not provided/ \
+        || message ~ /makes a real `[^`]+`, and `example` is not where the program starts/ \
         || message ~ /^`[a-z_]+` is a capability, and nothing here provides it/ \
         || message ~ /^`(break|continue)` outside a loop/ \
         || message ~ /^this `return`: expected / \

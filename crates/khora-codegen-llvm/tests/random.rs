@@ -218,6 +218,7 @@ fn a_random_source_leaves_nothing_behind() {
         "module main;
 import std::core::{Array, print};
 import std::random::{Random};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -234,19 +235,19 @@ fn spin() -> Int with { rng: Random } {
   total + U8::to_int(Array::get(buffer, 63)) - U8::to_int(Array::get(buffer, 63))
 }
 
-fn work() -> Int {
+fn work() -> Int with { rng: Random } {
   let mut sum = 0;
   with { rng: Random::seeded(5) } { sum = sum + spin(); };
-  with { rng: Random::real() } { spin(); };
+  spin();
   sum
 }
 
-pub fn main() -> () {
-  let total = work();
+pub fn main() -> () { with { foreign: Foreign::real() } {
+  let total = with { rng: Random::real() } { work() };
   let live = khora_live_count();
   print(if total >= 0 { if total < 900 { \"in range\" } else { \"too big\" } } else { \"negative\" });
   print(Int::to_string(live))
-}
+} }
 ",
     );
     assert_eq!(out, "in range\n0\n", "the trailing 0 is the live-object count");

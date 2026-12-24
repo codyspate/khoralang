@@ -195,6 +195,7 @@ import std::core::{Array, Channel, Claim, Fiber, List, Option, Raised, Region, R
 Selected, Shared, SharedFn, Trapped, acquire, attempt, contain, print, race, scoped, timeout, todo};
 import std::decimal::{Decimal};
 import std::env::{Env};
+import std::foreign::{Foreign};
 ";
 
 /// The program: [`KINDS`], and a `main` that runs the case named by its first
@@ -202,12 +203,10 @@ import std::env::{Env};
 fn program(cases: &str) -> String {
     format!(
         "{IMPORTS}{KINDS}{cases}
-fn which() -> String {{
-  with {{ env: Env::real() }} {{
-    match env.arguments() {{
-      List::Cons(_, List::Cons(w, _)) => w,
-      _ => \"\",
-    }}
+fn which() -> String with {{ env: Env }} {{
+  match env.arguments() {{
+    List::Cons(_, List::Cons(w, _)) => w,
+    _ => \"\",
   }}
 }}
 "
@@ -275,7 +274,7 @@ ok 42
 fn contained_traps_leak_nothing() {
     let main = program(
         r#"
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let cell = Shared::of(5);
   let mut i = 0;
   while i < 20 {
@@ -305,7 +304,7 @@ pub fn main() -> Int {
   let after = khora_live_count();
   print("contained ${Int::to_string(trapped)}; live ${Int::to_string(after - before)}");
   0
-}
+} }
 "#,
     );
     let exe = build("containment_leaks", &main);
@@ -499,7 +498,7 @@ fn canceled() -> Int raises {} {
   0
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { env: Env::real() } {
   let w = which();
   if w == "bare" { overflow() }
   else if w == "finalizer" { in_finalizer() }
@@ -511,7 +510,7 @@ pub fn main() -> Int {
   else if w == "budget" { budget() }
   else if w == "cancel" { canceled() catch { _ => 0 } }
   else { 0 }
-}
+} }
 "#;
 
 /// **What `contain` leaves fatal stays fatal**, with the status it always
@@ -664,7 +663,7 @@ fn in_race_bare() -> Int raises {} {
   0
 }
 
-fn in_select() -> Int {
+fn in_select() -> Int with { foreign: Foreign } {
   let mut before = 0;
   let mut i = 0;
   while i < 200 {
@@ -716,7 +715,7 @@ fn in_acquire() -> Int raises {} {
   0
 }
 
-fn in_flight() -> Int {
+fn in_flight() -> Int with { foreign: Foreign } {
   let mut before = 0;
   let mut i = 0;
   while i < 200 {
@@ -734,7 +733,7 @@ fn in_flight() -> Int {
   0
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { env: Env::real(), foreign: Foreign::real() } {
   let w = which();
   if w == "timeout" { in_timeout() catch { _ => 0 } }
   else if w == "race" { in_race() catch { _ => 0 } }
@@ -744,7 +743,7 @@ pub fn main() -> Int {
   else if w == "claim" { in_claim() }
   else if w == "raised" { in_flight() }
   else { 0 }
-}
+} }
 "#,
     );
     let exe = build("containment_interplay", &main);

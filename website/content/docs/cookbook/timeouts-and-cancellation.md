@@ -23,7 +23,7 @@ fn worker() -> () with { clock: Clock } {
 }
 
 fn fan_out() -> () with { nursery: Nursery, clock: Clock } {
-  nursery.spawn(fn () => with { clock: Clock::real() } { worker() });
+  nursery.spawn(fn () => worker());
   print("  worker spawned");
 }
 

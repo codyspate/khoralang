@@ -1,0 +1,55 @@
+module std::net;
+
+//! The network, as something a function is given.
+//!
+//! **What this prevents: a function that dials a host and does not say so.**
+//! Every function in the standard library that opens a socket, binds a port
+//! or serves on one has `net: Net` in its row: `std::net::socket`,
+//! `std::net::tls`, and `Router::listen` and the others in `std::net::http`
+//! that serve. A function that calls one carries it too, up to `main`, which
+//! makes it with `Net::real()`.
+//!
+//! ```khora
+//! import std::net::{Net};
+//! import std::net::socket::{SocketError, connect_to, shut};
+//!
+//! fn answers(host: String, port: Int) -> Bool with { net: Net } {
+//!   let socket = connect_to(host, port)! catch { _ => -1 };
+//!   if socket < 0 { false } else { shut(socket); true }
+//! }
+//!
+//! pub fn main() -> Int {
+//!   with { net: Net::real() } { if answers("127.0.0.1", 5432) { 0 } else { 1 } }
+//! }
+//! ```
+//!
+//! `HttpClient` is a capability of its own, and a function that sends
+//! requests asks for that instead: `client: HttpClient` says more than
+//! `net: Net`, and a test can stand in for it.
+
+/// Permission to use the network: to dial, to listen, and to use a socket by
+/// its number.
+///
+/// **A socket number is not evidence that anybody opened one.** It is an
+/// `Int`, and `transmit(4, "..")` writes to whatever connection happens to be
+/// 4, so every function that takes one needs this too. A `TlsConnection` or a
+/// `Transport` cannot be made up that way: it was handed over by a function
+/// that had `Net`, so reading and writing through one needs nothing more.
+///
+/// **One capability for dialing and listening.** The manifest tells them
+/// apart, `[permissions] network` for the hosts a program may dial and
+/// `listen` for the ports it may bind, and checks each address when it is
+/// used. `net: Net` in a row says that a function may do either.
+///
+/// No operations, so there is nothing for a test to stand in for, and no
+/// `handler for Net` either: a test that listens on a loopback port makes
+/// the real one.
+pub effect Net {}
+
+impl Net {
+  /// The capability itself. Made where the program starts: in `main`, a
+  /// `test` or `bench`, or a `pub extern fn` with a body.
+  pub fn real() -> Net {
+    handler for Net {}
+  }
+}

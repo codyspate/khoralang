@@ -14,6 +14,7 @@ import std::core::{Iterator, List, Map, Option, Result, Step, String, assert_tha
 import std::json::{JsonError, encode, parse};
 import std::net::http::{Response};
 import std::schema::{Encode};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -143,11 +144,13 @@ test "a Map encodes sorted by key" {
 /// object, and the `Response`. Going through a `Raw`, a `Json` object's hash
 /// table and a sorted list of its fields cost 51 on the same record.
 test "a two-field record encodes in a handful of allocations" {
-  let world: World = { id: 3, randomNumber: 42 };
-  let warm = body(world);
-  let before = khora_alloc_count();
-  let response = Response::json(200, world);
-  let spent = khora_alloc_count() - before;
-  assert_that(response.body == warm, response.body);
-  assert_that(spent <= 9, "encoding a two-field record allocated ${Int::to_string(spent)}");
+  with { foreign: Foreign::real() } {
+    let world: World = { id: 3, randomNumber: 42 };
+    let warm = body(world);
+    let before = khora_alloc_count();
+    let response = Response::json(200, world);
+    let spent = khora_alloc_count() - before;
+    assert_that(response.body == warm, response.body);
+    assert_that(spent <= 9, "encoding a two-field record allocated ${Int::to_string(spent)}");
+  }
 }

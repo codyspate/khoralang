@@ -504,6 +504,8 @@ fn the_client_and_the_server_understand_each_other() {
     let main = format!(
         r#"module demo::main;
 import std::core::{{Eq, Fiber, Fibers, List, Map, Option, Result, SharedFn, Show, attempt, print}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 import std::net::http::{{
   Answer, Call, CallError, HttpClient, HttpError, Params, Request, Response, Router
 }};
@@ -524,7 +526,7 @@ fn echo(request: Request) -> Response {{
   )
 }}
 
-fn serve() -> () {{
+fn serve() -> () with {{ net: Net }} {{
   let router = Router::new()
     |> Router::get("/greet/:name", SharedFn::of(fn r => greet(r)))
     |> Router::post("/echo", SharedFn::of(fn r => echo(r)));
@@ -546,7 +548,7 @@ fn ask(client: HttpClient, call: Call) -> () {{
   }}
 }}
 
-fn main() -> () {{
+fn main() -> () {{ with {{ net: Net::real(), foreign: Foreign::real() }} {{
   let crew = Fibers::open();
   Fibers::spawn(crew, fn () => serve());
 
@@ -576,7 +578,7 @@ fn main() -> () {{
 
   ask(client, Call::json("http://127.0.0.1:{port}/echo", "rent"));
   ask(client, Call::get("http://127.0.0.1:{port}/nowhere"));
-}}
+}} }}
 "#
     );
 

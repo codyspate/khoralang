@@ -1450,6 +1450,7 @@ fn main() -> Int {{ work(); print(khora_live_count()); 0 }}
 /// code generation builds its answer to `std::core`'s type.
 const ATTEMPTING: &str = "module t;
 import std::core::{Fiber, Raised, Region, Result, attempt};
+import std::foreign::{Foreign};
 fn print(value: Int);
 extern fn khora_cancel();
 
@@ -1480,7 +1481,7 @@ fn attempt_does_not_turn_a_cancellation_into_an_error() {
         "fiber_attempt_canceled",
         &format!(
             "{ATTEMPTING}
-fn worker() -> () raises Oops {{
+fn worker() -> () with {{ foreign: Foreign }} raises Oops {{
   let region = Region::open();
   Region::defer(region, fn () => print(99));
   print(1);
@@ -1492,7 +1493,7 @@ fn worker() -> () raises Oops {{
   print(2);
 }}
 
-fn run_it() -> () raises Oops {{
+fn run_it() -> () with {{ foreign: Foreign }} raises Oops {{
   let f = Fiber::spawn(fn () => worker()!);
   // `wait`, not `join`: this needs the ordering and not the answer, and a
   // canceled fiber has no answer to give -- a join would have nothing to
@@ -1500,11 +1501,11 @@ fn run_it() -> () raises Oops {{
   Fiber::wait(f)!;
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   run_it()! catch {{ Oops::Bad => () }};
   print(3);
   0
-}}
+}} }}
 "
         ),
         "threads",
@@ -2490,6 +2491,7 @@ pub fn main() -> () {
 /// inline, and one with two carrying variants, which is boxed.
 const FAILING: &str = r#"module main;
 import std::core::{Fiber, Outcome, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -2500,11 +2502,11 @@ type Rec = { name: String, n: Int };
 fn fail() -> Int raises Oops { raise Oops::Bad("m${1}", 1) }
 fn fail2() -> Int raises Two { raise Two::Bad2("m${1}", 1) }
 
-pub fn main() -> () {
+pub fn main() -> () { with { foreign: Foreign::real() } {
   let t = work();
   let live = khora_live_count();
   print("${t} ${live}")
-}
+} }
 "#;
 
 /// Runs one `work` on both backends and checks it ran clean with nothing live.
@@ -2697,13 +2699,13 @@ fn a_wait_on_a_canceled_child_returns() {
         "fiber_wait_canceled",
         "extern fn khora_cancel();
 fn fine() -> Int raises Oops { 1 }
-fn stopped() -> Int raises Oops {
+fn stopped() -> Int with { foreign: Foreign } raises Oops {
   khora_cancel();
   fine()!;
   2
 }
 
-fn work() -> Int {
+fn work() -> Int with { foreign: Foreign } {
   let f = Fiber::spawn(fn () => stopped()!);
   Fiber::wait(f)! catch { Oops::Bad(m, n) => () };
   if Fiber::canceled(f) { 7 } else { 0 }
@@ -2746,12 +2748,12 @@ fn a_cancel_after_the_child_failed_leaves_the_failure_to_wait() {
         "fiber_wait_cancel_after_failure",
         "extern fn khora_sleep(millis: Int) -> ();
 
-fn until_finished(f: Fiber<Int, { Oops: Oops }>) -> () {
+fn until_finished(f: Fiber<Int, { Oops: Oops }>) -> () with { foreign: Foreign } {
   let mut tries = 0;
   while !Fiber::finished(f) && tries < 2000 { khora_sleep(5); tries = tries + 1 };
 }
 
-fn cancel_then_wait() -> Int raises Oops {
+fn cancel_then_wait() -> Int with { foreign: Foreign } raises Oops {
   let child = Fiber::spawn(fn () => fail()!);
   until_finished(child);
   Fiber::cancel(child);
@@ -2760,7 +2762,7 @@ fn cancel_then_wait() -> Int raises Oops {
   k + 1
 }
 
-fn cancel_then_go_on() -> Int {
+fn cancel_then_go_on() -> Int with { foreign: Foreign } {
   let child = Fiber::spawn(fn () => fail()!);
   until_finished(child);
   Fiber::cancel(child);
@@ -2768,7 +2770,7 @@ fn cancel_then_go_on() -> Int {
   20
 }
 
-fn work() -> Int {
+fn work() -> Int with { foreign: Foreign } {
   let raised = cancel_then_wait()! catch { Oops::Bad(m, n) => 100 };
   raised + cancel_then_go_on()
 }",
@@ -2784,12 +2786,12 @@ fn work() -> Int {
 #[test]
 fn a_failure_only_waited_on_by_a_canceled_waiter_is_still_reported() {
     let work = "extern fn khora_sleep(millis: Int) -> ();
-fn late() -> Int raises Oops {
+fn late() -> Int with { foreign: Foreign } raises Oops {
   khora_sleep(300);
   fail()!
 }
 
-fn work() -> Int {
+fn work() -> Int with { foreign: Foreign } {
   {
     let c = Fiber::spawn(fn () => late()!);
     let w = Fiber::spawn(fn () => Fiber::wait(c)!);
@@ -2824,6 +2826,7 @@ fn work() -> Int {
 /// layouts (`Gx<Int>` held inline, `Gx<Big>` boxed).
 const GENERIC_ERRORS: &str = r#"
 import std::core::{attempt, Raised, Result, Share};
+import std::foreign::{Foreign};
 
 type Ge<A> = | GBad(v: A, n: Int);
 type Gb<A> = | B1(v: A, n: Int) | B2(w: A, m: Int);

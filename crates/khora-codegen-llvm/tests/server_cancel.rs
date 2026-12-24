@@ -69,7 +69,7 @@ fn free_port() -> u16 {
 /// that port.
 fn rounds(rounds: i64, before: i64, after: i64, spread: i64, room: i64) -> String {
     let serve = format!(
-        r#"fn serve(server: Int) -> () {{
+        r#"fn serve(server: Int) -> () with {{ net: Net }} {{
   let _ = attempt(fn () => bounded_nursery({room}, fn () =>
     Router::new()
       |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -79,7 +79,7 @@ fn rounds(rounds: i64, before: i64, after: i64, spread: i64, room: i64) -> Strin
 
 /// The clients that connect once the server has started; `then` is the
 /// cancel. Answers how many of them completed a TLS handshake: none here.
-fn late(port: Int, n: Int, then: () -> ()) -> Int {{
+fn late(port: Int, n: Int, then: () -> ()) -> Int with {{ foreign: Foreign, net: Net }} {{
   let plain = clients(port, {after}, n);
   then();
   shut_all(plain);
@@ -101,6 +101,8 @@ import std::fs::{{FsRead}};
 import std::net::http::{{Response, Router}};
 import std::net::socket::{{connect_to, invalid_handle, listen_on, shut, start, transmit}};
 import std::net::tls::{{server as tls_server, shut as tls_shut, transmit as tls_transmit, trusting, upgrade as tls_upgrade}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 extern fn khora_net_accepted_open() -> Int;
 extern fn khora_net_failed_closes() -> Int;
@@ -120,7 +122,7 @@ fn spin(k: Int) -> Int {{
 
 /// Connects `count` clients, sending a request on every other one, and
 /// answers the list of their sockets.
-fn clients(port: Int, count: Int, n: Int) -> List<Int> {{
+fn clients(port: Int, count: Int, n: Int) -> List<Int> with {{ net: Net }} {{
   let mut out = List::Nil;
   let mut k = 0;
   while k < count {{
@@ -132,7 +134,7 @@ fn clients(port: Int, count: Int, n: Int) -> List<Int> {{
   out
 }}
 
-fn shut_all(sockets: List<Int>) -> () {{
+fn shut_all(sockets: List<Int>) -> () with {{ net: Net }} {{
   match sockets {{
     List::Nil => (),
     List::Cons(c, rest) => {{
@@ -142,7 +144,7 @@ fn shut_all(sockets: List<Int>) -> () {{
   }}
 }}
 
-fn round(n: Int, before: Int, spread: Int) -> Int raises ChildFailed {{
+fn round(n: Int, before: Int, spread: Int) -> Int with {{ foreign: Foreign, net: Net }} raises ChildFailed {{
   at(n, "listen");
   let server = (listen_on("0.0.0.0", 0)! catch {{ _ => -1 }});
   if server == invalid_handle() {{ return -1 }} else {{}};
@@ -169,11 +171,11 @@ fn round(n: Int, before: Int, spread: Int) -> Int raises ChildFailed {{
 /// One progress line, flushed by its newline, so a run killed for hanging
 /// says which round and which step it was in, and the milliseconds since
 /// the program started say whether it was stuck or only slow.
-fn at(n: Int, what: String) -> () {{
+fn at(n: Int, what: String) -> () with {{ foreign: Foreign }} {{
   print("at ${{Int::to_string(n)}} ${{what}} (${{Int::to_string(khora_monotonic_millis())}} ms)")
 }}
 
-pub fn main() -> Int raises ChildFailed {{
+pub fn main() -> Int raises ChildFailed {{ with {{ net: Net::real(), reads: FsRead::real(), foreign: Foreign::real() }} {{
   // Winsock: every socket call on Windows fails until this has run.
   if start() {{}} else {{ print("could not start sockets"); return 1 }};
   let mut k = 0;
@@ -197,7 +199,7 @@ pub fn main() -> Int raises ChildFailed {{
   let fd_delta = if base < 0 {{ 0 }} else {{ fds() - base }};
   print("rounds ${{Int::to_string(n)}} accepted ${{Int::to_string(khora_net_accepted_open() - open)}} fds ${{Int::to_string(fd_delta)}} secured ${{Int::to_string(secured)}} reclosed ${{Int::to_string(khora_net_failed_closes() - refused)}}");
   0
-}}
+}} }}
 "#,
         local_port = LOCAL_PORT,
         fds = crate::descriptors::FDS,
@@ -209,9 +211,9 @@ pub fn main() -> Int raises ChildFailed {{
 /// Windows): a C symbol has no module, so a program's declaration must agree
 /// with std's, and a wrapper gives the rounds one `Int -> Int` to call.
 #[cfg(not(windows))]
-const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: I32) -> Int;\nfn local_port(socket: Int) -> Int { khora_net_local_port(I32::of(socket)) }";
+const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: I32) -> Int;\nfn local_port(socket: Int) -> Int with { foreign: Foreign } { khora_net_local_port(I32::of(socket)) }";
 #[cfg(windows)]
-const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: Int) -> Int;\nfn local_port(socket: Int) -> Int { khora_net_local_port(socket) }";
+const LOCAL_PORT: &str = "extern fn khora_net_local_port(handle: Int) -> Int;\nfn local_port(socket: Int) -> Int with { foreign: Foreign } { khora_net_local_port(socket) }";
 
 /// The last lines a run printed: its progress lines say which round and step
 /// it reached, and the tally, and a run of a thousand rounds prints thousands.
@@ -310,7 +312,7 @@ fn fixture(name: &str) -> String {
 #[test]
 fn a_canceled_tls_server_leaks_no_accepted_connection() {
     let serve = format!(
-        r#"fn serve(server: Int) -> () {{
+        r#"fn serve(server: Int) -> () with {{ net: Net }} {{
   let _ = attempt(fn () => scoped(fn () => {{
     let settings = tls_server("{cert}", "{key}")!;
     bounded_nursery(256, fn () =>
@@ -333,7 +335,7 @@ fn a_canceled_tls_server_leaks_no_accepted_connection() {
 /// Linux, three hundred rounds ran past the test's patience and it was
 /// killed as hung, exactly the Windows CI failure. The dial is not what this
 /// test is about, so it does not depend on one.
-fn late(port: Int, n: Int, then: () -> ()) -> Int {{
+fn late(port: Int, n: Int, then: () -> ()) -> Int with {{ foreign: Foreign, net: Net }} {{
   at(n, "connect a plain client");
   let plain = clients(port, 1, 1);
   at(n, "tls connect and handshake");
@@ -438,6 +440,7 @@ fn canceled_listen_tls(port: u16) -> String {
 import std::core::{{ChildFailed, Fiber, SharedFn, attempt, print, scoped}};
 import std::net::http::{{Response, Router}};
 import std::net::socket::{{connect_to, invalid_handle, listen_on, shut}};
+import std::net::{{Net}};
 
 fn spin(k: Int) -> Int {{
   let mut i = 0;
@@ -446,7 +449,7 @@ fn spin(k: Int) -> Int {{
   s
 }}
 
-fn serve(port: Int) -> () {{
+fn serve(port: Int) -> () with {{ net: Net }} {{
   let _ = attempt(fn () => scoped(fn () =>
     Router::new()
       |> Router::get("/x", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -454,7 +457,7 @@ fn serve(port: Int) -> () {{
   ()
 }}
 
-pub fn main() -> Int raises ChildFailed {{
+pub fn main() -> Int raises ChildFailed {{ with {{ net: Net::real() }} {{
   let port = {port};
   let f = Fiber::spawn(fn () => serve(port));
   let mut c = connect_to("127.0.0.1", port)! catch {{ _ => -1 }};
@@ -470,7 +473,7 @@ pub fn main() -> Int raises ChildFailed {{
   let again = (listen_on("0.0.0.0", port)! catch {{ _ => -1 }});
   if again == invalid_handle() {{ print("rebinding refused") }} else {{ print("rebinding ok"); shut(again) }};
   0
-}}
+}} }}
 "#,
         cert = fixture("localhost.cert.pem"),
         key = fixture("localhost.key.pem"),

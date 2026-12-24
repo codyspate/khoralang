@@ -1012,13 +1012,13 @@ fn a_program_does_not_inherit_the_hand_over() {
     std::fs::write(
         w.project.join("src").join("main.kh"),
         "module app::main;\n\nimport std::core::{print};\nimport std::env::{Env, EnvError, variable_or};\n\n\
-         fn seen() -> () raises EnvError {\n  with { env: Env::real() } {\n    \
+         fn seen() -> () with { env: Env } raises EnvError {\n    \
          let first = variable_or(\"KHORA_TOOLCHAIN\", \"unset\")!;\n    \
          let second = variable_or(\"KHORA_TOOLCHAIN_FINAL\", \"unset\")!;\n    \
-         print(\"first ${first}, second ${second}\");\n  }\n}\n\n\
-         pub fn main() -> Int {\n  seen()! catch { _ => print(\"denied\") };\n  0\n}\n\n\
-         test \"seen\" {\n  seen()! catch { _ => print(\"denied\") };\n}\n\n\
-         bench \"seen\" {\n  seen()! catch { _ => print(\"denied\") };\n}\n",
+         print(\"first ${first}, second ${second}\");\n}\n\n\
+         pub fn main() -> Int {\n  with { env: Env::real() } { seen()! } catch { _ => print(\"denied\") };\n  0\n}\n\n\
+         test \"seen\" {\n  with { env: Env::real() } { seen()! } catch { _ => print(\"denied\") };\n}\n\n\
+         bench \"seen\" {\n  with { env: Env::real() } { seen()! } catch { _ => print(\"denied\") };\n}\n",
     )
     .expect("the source");
     for command in ["run", "test", "bench"] {

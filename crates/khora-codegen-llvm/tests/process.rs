@@ -81,6 +81,7 @@ fn failing(code: &str) -> String {
 const HEAD: &str = "module demo::main;
 import std::core::{List, Raised, Result, attempt, print};
 import std::process::{Completed, Process, ProcessError, checked_output};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -234,12 +235,12 @@ fn work() -> Int with {{ process: Process }} {{
   String::byte_length(captured) + String::byte_length(refused)
 }}
 
-pub fn main() -> () {{
+pub fn main() -> () {{ with {{ foreign: Foreign::real() }} {{
   let total = with {{ process: Process::real() }} {{ work() }};
   let live = khora_live_count();
   print(Int::to_string(total));
   print(Int::to_string(live))
-}}
+}} }}
 "
         ),
     );

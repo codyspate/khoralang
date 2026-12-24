@@ -19,10 +19,11 @@ source = "path"
 path = "packages/postgres"
 reach = [
     "capability Clock",
+    "capability Foreign",
+    "capability Net",
     "capability Random",
     "capability SecureRandom",
     "extern khora_alloc_count",
-    "extern khora_monotonic_millis",
     "listen",
     "network std::net::socket",
     "network std::net::tls",

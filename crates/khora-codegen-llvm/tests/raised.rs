@@ -183,6 +183,7 @@ fn main() -> () {
 fn context_forget_and_only_round_trip() {
     let main = r#"module demo::main;
 import std::core::{Opaque, Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -205,7 +206,7 @@ fn stored(n: Int) -> Result<Int, Raised<Opaque>> {
   }
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   match stored(1) {
     Result::Ok(_) => (),
@@ -228,7 +229,7 @@ fn main() -> () {
     Result::Err(f) => match Raised::only(f) { Pay::Declined(w) => print("only ${w}"), Pay::Timeout => () },
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect(
         "raised_context_forget_only",
@@ -245,6 +246,7 @@ fn main() -> () {
 fn context_survives_raise() {
     let main = r#"module demo::main;
 import std::core::{Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -277,7 +279,7 @@ fn round(n: Int) -> String {
   }
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   print(round(0));
   print(round(1));
   let before = khora_live_count();
@@ -287,7 +289,7 @@ fn main() -> () {
     i = i + 1;
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect(
         "raised_context_raise",
@@ -341,6 +343,7 @@ fn main() -> () {
 fn a_noted_failure_falls_through_named_arms_whole() {
     let main = r#"module demo::main;
 import std::core::{Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -367,7 +370,7 @@ fn round(n: Int) -> String {
   }
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   print(round(0));
   print(round(1));
   print(round(2));
@@ -378,7 +381,7 @@ fn main() -> () {
     i = i + 1;
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect(
         "raised_noted_fallthrough",
@@ -395,6 +398,7 @@ fn main() -> () {
 fn a_guarded_binding_hands_the_failure_on() {
     let main = r#"module demo::main;
 import std::core::{Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -419,7 +423,7 @@ fn round(n: Int) -> String {
   }
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   print(round(0));
   print(round(1));
   print(round(2));
@@ -431,7 +435,7 @@ fn main() -> () {
     i = i + 1;
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect(
         "raised_guarded_binding",
@@ -447,6 +451,7 @@ fn main() -> () {
 fn with_note_holds_the_failure_while_the_note_runs() {
     let main = r#"module demo::main;
 import std::core::{Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -462,7 +467,7 @@ fn checkout(n: Int) -> String raises Inv + Pay {
 
 fn failing_note(n: Int) -> String raises Pay { raise Pay::Declined("note-${n}") }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut i = 0;
   while i < 1000 {
@@ -475,7 +480,7 @@ fn main() -> () {
     i = i + 1;
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect("raised_with_note_operands", main, "live delta 0\n");
 }
@@ -519,6 +524,7 @@ fn main() -> () {
 fn every_path_of_a_noted_failure_releases_it() {
     let main = r#"module demo::main;
 import std::core::{Opaque, Raised, Result, Show, String, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -561,7 +567,7 @@ fn round(n: Int) -> Int {
   a + b + c + d
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut i = 0;
   let mut total = 0;
@@ -570,7 +576,7 @@ fn main() -> () {
     i = i + 1;
   };
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     expect("raised_noted_paths", main, "live delta 0\n");
 }
@@ -589,6 +595,7 @@ fn main() -> () {
 fn only_on_a_failure_joined_twice_copies() {
     let main = r#"module demo::main;
 import std::core::{Fiber, Raised, Result, Show, String, attempt, nursery, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -611,7 +618,7 @@ fn read(f: Fiber<Int, { Pay: Pay }>) -> Int {
   }
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   let before = khora_live_count();
   let mut i = 0;
   let mut total = 0;
@@ -627,7 +634,7 @@ fn main() -> () {
   };
   print("total ${total}");
   print("live delta ${khora_live_count() - before}");
-}
+} }
 "#;
     // "card-N" is 6, 7 or 8 bytes for N < 300, read twice per round.
     let expected_total: usize = (0..300).map(|n| 2 * format!("card-{n}").len()).sum();
@@ -674,6 +681,7 @@ fn main() -> () raises Inv + Pay {
 fn a_guard_that_leaves_the_catch_releases_the_failure() {
     let main = r#"module demo::main;
 import std::core::{Raised, Result, attempt, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -730,7 +738,7 @@ fn rounds(which: Int) -> Int {
   acc
 }
 
-fn main() -> () {
+fn main() -> () { with { foreign: Foreign::real() } {
   let mut w = 0;
   while w < 4 {
     let _warm = rounds(w);
@@ -740,7 +748,7 @@ fn main() -> () {
     print("shape ${w} total ${total} delta ${delta}");
     w = w + 1;
   };
-}
+} }
 "#;
     expect(
         "raised_guard_leaves",

@@ -129,6 +129,8 @@ fn a_canceled_fiber_gives_back_the_socket_it_was_holding() {
             "module demo::main;
 import std::core::{{Fiber, Scope, acquire, scoped}};
 import std::net::socket::{{accept_on, invalid_handle, listen_on, shut, start}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 fn print(value: String);
 extern fn khora_cancel();
@@ -140,7 +142,7 @@ fn mark() -> Int raises Oops {{ 1 }}
 
 /// What `Router::held_open` does, written out: take the port, register the
 /// close, then never reach a line that mentions it again.
-fn hold() -> () with {{ scope: Scope }} raises Oops {{
+fn hold() -> () with {{ foreign: Foreign, net: Net, scope: Scope }} raises Oops {{
   let server = acquire((listen_on(\"0.0.0.0\", {LISTENER_PORT})! catch {{ _ => -1 }}), fn s => shut(s));
   if server == invalid_handle() {{
     print(\"the fiber could not bind, so this proves nothing\")
@@ -157,7 +159,7 @@ fn hold() -> () with {{ scope: Scope }} raises Oops {{
 ///
 /// Canceled with the connection open and nothing written, which a `catch`
 /// cannot reach and only the region covers.
-fn serve(server: Int) -> () with {{ scope: Scope }} raises Oops {{
+fn serve(server: Int) -> () with {{ foreign: Foreign, net: Net, scope: Scope }} raises Oops {{
   let connection = acquire(accept_on(server), fn c => shut(c));
   if connection == invalid_handle() {{
     print(\"nothing connected, so this proves nothing\")
@@ -169,7 +171,7 @@ fn serve(server: Int) -> () with {{ scope: Scope }} raises Oops {{
 }}
 
 /// Canceled holding a listening socket, then the port asked for again.
-fn the_port() -> () {{
+fn the_port() -> () with {{ foreign: Foreign, net: Net }} {{
   let f = Fiber::spawn(fn () => scoped(fn () => hold()!)!);
   Fiber::wait(f)! catch {{ Oops::Bad => () }};
   let again = (listen_on(\"0.0.0.0\", {LISTENER_PORT})! catch {{ _ => -1 }});
@@ -182,7 +184,7 @@ fn the_port() -> () {{
 }}
 
 /// Left holding an accepted connection, with a peer watching.
-fn the_connection() -> () {{
+fn the_connection() -> () with {{ foreign: Foreign, net: Net }} {{
   let server = (listen_on(\"0.0.0.0\", {CONNECTION_PORT})! catch {{ _ => -1 }});
   if server == invalid_handle() {{
     print(\"could not bind, so this proves nothing\")
@@ -195,12 +197,12 @@ fn the_connection() -> () {{
   }}
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real(), net: Net::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   the_port();
   the_connection();
   0
-}}
+}} }}
 "
         ),
     );
@@ -308,6 +310,8 @@ fn a_handler_that_cancels_itself_stops_its_connection_and_not_the_server() {
             "module demo::main;
 import std::core::{{SharedFn, print}};
 import std::net::http::{{Request, Response, Router}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 extern fn khora_cancel();
 
@@ -317,7 +321,7 @@ pub type Oops = | Bad;
 fn mark() -> Int raises Oops {{ 1 }}
 
 /// Runs on the connection's own fiber, under `Router::served`.
-fn stopping(_request: Request) -> Response raises Oops {{
+fn stopping(_request: Request) -> Response with {{ foreign: Foreign }} raises Oops {{
   khora_cancel();
   let _ = mark()!;
   Response::text(200, \"the cancellation was not seen\")
@@ -327,7 +331,7 @@ fn healthy(_request: Request) -> Response raises Oops {{
   Response::text(200, \"ok\")
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real(), net: Net::real() }} {{
   Router::listen(
     Router::get(
       Router::get(Router::new(), \"/health\", SharedFn::of(fn r => healthy(r)!)),
@@ -340,7 +344,7 @@ pub fn main() -> Int {{
     _ => print(\"the listener stopped\"),
   }};
   0
-}}
+}} }}
 "
         ),
     );

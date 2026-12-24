@@ -1,6 +1,7 @@
 module risk_analyzer::main;
 
 import std::core::{ChildFailed, Eq, List, Option, Scope, SharedFn, Show, assert, print};
+import std::net::{Net};
 import std::net::http::{HttpError, Params, Request, Response, Router, matches};
 import ai::llm::{LLMService, ModelError, Prompt, extract};
 import std::schema::{Decode, Encode};
@@ -171,7 +172,7 @@ pub context Mock {
 /// those captures are on the screen — is what lets the whole router cross into
 /// a fiber later. `docs/design/sharing.md`.
 pub fn main() raises DbError + HttpError + ChildFailed {
-  with Mock {
+  with Mock { net: Net::real() } {
     Router::new()
       |> Router::post("/analyze/:account_id", SharedFn::of(fn request => handle(request)!))
       |> Router::listen("0.0.0.0", 47821)!

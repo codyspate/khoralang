@@ -351,7 +351,7 @@ fn a_named_type_missing_beside_a_rigid_tail_says_what_to_add() {
         &format!(
             "{TYPES}fn named<'er>(f: () -> String raises 'er) -> String raises 'er {{ pay(1)! }}\n"
         ),
-        &["`Pay`", "add `+ Pay` to this function's `raises`"],
+        &["`Pay`", "add `+ Pay` to the `raises` of `named`"],
     );
 }
 

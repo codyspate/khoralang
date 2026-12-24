@@ -15,6 +15,7 @@ module std_suite::http_framing;
 
 import std::core::{Array, Iterator, List, Option, Step, assert_that};
 import std::net::http::{Connection, Incoming, Request, RequestLength, request_length};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -166,15 +167,17 @@ fn header_of(text: String) -> String {
 /// **Reading one header allocates nothing per header**, however many there
 /// are.
 test "request_length does not build the headers to read one" {
-  let many = "GET /json HTTP/1.1\r\nHost: localhost\r\nUser-Agent: wrk\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\nX-One: 1\r\nX-Two: 2\r\nContent-Length: 0\r\n\r\n";
-  let bytes = String::bytes(many);
-  let filled = Array::length(bytes);
-  let before = khora_alloc_count();
-  let got = match request_length(bytes, filled) {
-    RequestLength::Counted(length) => length,
-    _ => -1,
-  };
-  let spent = khora_alloc_count() - before;
-  assert_that(got == filled, "length ${Int::to_string(got)} of ${Int::to_string(filled)}");
-  assert_that(spent <= 4, "reading the length of a request with 8 headers allocated ${Int::to_string(spent)}");
+  with { foreign: Foreign::real() } {
+    let many = "GET /json HTTP/1.1\r\nHost: localhost\r\nUser-Agent: wrk\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\nX-One: 1\r\nX-Two: 2\r\nContent-Length: 0\r\n\r\n";
+    let bytes = String::bytes(many);
+    let filled = Array::length(bytes);
+    let before = khora_alloc_count();
+    let got = match request_length(bytes, filled) {
+      RequestLength::Counted(length) => length,
+      _ => -1,
+    };
+    let spent = khora_alloc_count() - before;
+    assert_that(got == filled, "length ${Int::to_string(got)} of ${Int::to_string(filled)}");
+    assert_that(spent <= 4, "reading the length of a request with 8 headers allocated ${Int::to_string(spent)}");
+  }
 }

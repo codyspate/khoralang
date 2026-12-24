@@ -152,6 +152,7 @@ import std::random::{Random};
 import std::resilience::{Schedule};
 import postgres::conn::{CancelRequest, Connection, Failed, PgError, Tls, cancel_request, forsake, in_transaction, mid_reply, send_cancel, set_statement_limit, still_open, stop_statement, usable};
 import postgres::db::{Settings, connect, direct, hang_up};
+import std::net::{Net};
 
 /// A set of connections, each with a slot that opens and reopens it.
 pub type Pool = {
@@ -382,12 +383,12 @@ type Tried<A> =
 /// `Reconnect::default()`, secured as `Tls::for_host(settings.host)` says.
 ///
 /// **The pool's fibers use the capabilities this call is given, for the
-/// pool's whole life**: `clock` times the reconnect schedule, `random`
-/// jitters the slow interval, and `nonces` makes each connection's SCRAM
-/// nonce. A program passes the real ones:
-/// `with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } { .. }`.
+/// pool's whole life**: `clock` times the reconnect schedule, `net` dials,
+/// `random` jitters the slow interval, and `nonces` makes each connection's
+/// SCRAM nonce. A program passes the real ones:
+/// `with { clock: Clock::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } { .. }`.
 pub fn open(crew: Fibers, settings: Settings, count: Int) -> Pool
-  with { clock: Clock, random: Random, nonces: SecureRandom }
+  with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
   open_with(crew, settings, count, Reconnect::default())
 }
@@ -395,7 +396,7 @@ pub fn open(crew: Fibers, settings: Settings, count: Int) -> Pool
 /// `open_with`, secured as `Tls::for_host(settings.host)` says: plain to a
 /// loopback address, TLS with full verification to any other host.
 pub fn open_with(crew: Fibers, settings: Settings, count: Int, plan: Reconnect) -> Pool
-  with { clock: Clock, random: Random, nonces: SecureRandom }
+  with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
   open_tls(crew, settings, Tls::for_host(settings.host), count, plan)
 }
@@ -419,7 +420,7 @@ pub fn open_with(crew: Fibers, settings: Settings, count: Int, plan: Reconnect) 
 ///
 /// Below one connection is one.
 pub fn open_tls(crew: Fibers, settings: Settings, tls: Tls, count: Int, plan: Reconnect) -> Pool
-  with { clock: Clock, random: Random, nonces: SecureRandom }
+  with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
   let wanted = if count < 1 { 1 } else { count };
   // One more than the slots, for the down token: there is never more than
@@ -837,7 +838,7 @@ fn slot(
   here: Shared<Bool>,
   tally: Shared<Tally>,
 ) -> ()
-  with { clock: Clock, random: Random, nonces: SecureRandom }
+  with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
   // Room for the one connection this slot owns.
   let home: Handoff<Lendable> = Handoff::bounded(1);
@@ -1026,7 +1027,7 @@ fn reconnect(
   tally: Shared<Tally>,
   tries: Tries,
 ) -> Option<Connection>
-  with { clock: Clock, random: Random, nonces: SecureRandom }
+  with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
   let mut outcome: Option<Connection> = Option::None;
   let mut going = true;

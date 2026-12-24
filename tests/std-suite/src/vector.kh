@@ -1,6 +1,7 @@
 module std_suite::vector;
 
 import std::core::{Array, List, Map, Option, Ordering, Pair, Vector, assert_that};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -9,7 +10,7 @@ fn at(v: Vector<String>, index: Int) -> String {
 }
 
 /// How many objects are live while a vector of `n` numbers is.
-fn live_with(n: Int) -> Int {
+fn live_with(n: Int) -> Int with { foreign: Foreign } {
   let v: Vector<Int> = Vector::new();
   let mut i = 0;
   while i < n {
@@ -20,7 +21,7 @@ fn live_with(n: Int) -> Int {
 }
 
 /// The same, where the elements are themselves objects.
-fn live_with_strings(n: Int) -> Int {
+fn live_with_strings(n: Int) -> Int with { foreign: Foreign } {
   let v: Vector<String> = Vector::new();
   let mut i = 0;
   while i < n {
@@ -30,7 +31,7 @@ fn live_with_strings(n: Int) -> Int {
   khora_live_count()
 }
 
-fn live_after_popping(n: Int, dropped: Int) -> Int {
+fn live_after_popping(n: Int, dropped: Int) -> Int with { foreign: Foreign } {
   let v: Vector<String> = Vector::new();
   let mut i = 0;
   while i < n {
@@ -164,27 +165,29 @@ test "a vector grows past its first allocation" {
 /// in this file, and made a hundred integers into a hundred and three live
 /// objects.
 test "a vector of numbers allocates a constant number of objects" {
-  // **Differences rather than totals.** Each `test` block runs on a fiber of
-  // its own with the harness's own objects live around it, so the absolute
-  // count is the harness's business and not this test's. What the vector
-  // promises is that the count does not move with the length, and a difference
-  // says exactly that while staying true wherever the baseline sits.
-  let none = live_with(0);
-  let one = live_with(1);
-  let hundred = live_with(100);
-  let thousand = live_with(1000);
-  assert_that(one == none, "one element added ${one - none} objects");
-  assert_that(hundred == none, "a hundred elements added ${hundred - none} objects");
-  assert_that(thousand == none, "a thousand elements added ${thousand - none} objects");
+  with { foreign: Foreign::real() } {
+    // **Differences rather than totals.** Each `test` block runs on a fiber of
+    // its own with the harness's own objects live around it, so the absolute
+    // count is the harness's business and not this test's. What the vector
+    // promises is that the count does not move with the length, and a difference
+    // says exactly that while staying true wherever the baseline sits.
+    let none = live_with(0);
+    let one = live_with(1);
+    let hundred = live_with(100);
+    let thousand = live_with(1000);
+    assert_that(one == none, "one element added ${one - none} objects");
+    assert_that(hundred == none, "a hundred elements added ${hundred - none} objects");
+    assert_that(thousand == none, "a thousand elements added ${thousand - none} objects");
 
-  // Boxed elements are objects themselves, so a hundred of them cost a hundred
-  // -- minus the one `Int::to_string(0)` gives back as a literal, which is a
-  // static rather than an allocation.
-  let strings = live_with_strings(100);
-  assert_that(
-    strings - none == 99,
-    "a hundred strings added ${strings - none} objects, not ninety-nine",
-  );
+    // Boxed elements are objects themselves, so a hundred of them cost a hundred
+    // -- minus the one `Int::to_string(0)` gives back as a literal, which is a
+    // static rather than an allocation.
+    let strings = live_with_strings(100);
+    assert_that(
+      strings - none == 99,
+      "a hundred strings added ${strings - none} objects, not ninety-nine",
+    );
+  }
 }
 
 /// A popped element dies at the `pop`, not whenever the cell it vacated is next
@@ -196,15 +199,17 @@ test "a vector of numbers allocates a constant number of objects" {
 /// again or goes. It is one object however long the vector is, because every
 /// one of those cells holds the same one.
 test "a popped element is released at the pop" {
-  let empty = live_with(0);
-  let half = live_after_popping(100, 50);
-  let drained = live_after_popping(100, 100);
-  // Fifty left of a hundred is fifty *and one*: the cells past the length still
-  // hold the fill the last `grow` used, and that one string stays alive until
-  // the array grows again or goes. One object however long the vector is,
-  // because every one of those cells holds the same one.
-  assert_that(half - empty == 50, "fifty left of a hundred held ${half - empty} strings");
-  assert_that(drained - empty == 0, "a drained vector held ${drained - empty} strings");
+  with { foreign: Foreign::real() } {
+    let empty = live_with(0);
+    let half = live_after_popping(100, 50);
+    let drained = live_after_popping(100, 100);
+    // Fifty left of a hundred is fifty *and one*: the cells past the length still
+    // hold the fill the last `grow` used, and that one string stays alive until
+    // the array grows again or goes. One object however long the vector is,
+    // because every one of those cells holds the same one.
+    assert_that(half - empty == 50, "fifty left of a hundred held ${half - empty} strings");
+    assert_that(drained - empty == 0, "a drained vector held ${drained - empty} strings");
+  }
 }
 
 /// Both conversions, and that neither loses an element or its order.
@@ -257,21 +262,23 @@ test "a map's keys and values line up" {
 
 /// Filled, walked and dropped: nothing outlives the scope that made it.
 test "a vector and a walked map leave nothing behind" {
-  let before = khora_live_count();
-  let after = {
-    let v: Vector<Int> = Vector::new();
-    let mut i = 0;
-    while i < 50 {
-      Vector::push(v, i);
-      i = i + 1;
+  with { foreign: Foreign::real() } {
+    let before = khora_live_count();
+    let after = {
+      let v: Vector<Int> = Vector::new();
+      let mut i = 0;
+      while i < 50 {
+        Vector::push(v, i);
+        i = i + 1;
+      };
+      let m: Map<String, Int> = Map::new();
+      Map::insert(m, "k", 1);
+      let _walked = Map::entries(m);
+      0
     };
-    let m: Map<String, Int> = Map::new();
-    Map::insert(m, "k", 1);
-    let _walked = Map::entries(m);
-    0
-  };
-  let now = khora_live_count();
-  assert_that(now == before, "${now} objects live where ${before} were, after ${after}");
+    let now = khora_live_count();
+    assert_that(now == before, "${now} objects live where ${before} were, after ${after}");
+  }
 }
 
 /// Indexing answers the element, not an `Option` wrapping one, when the caller
@@ -282,7 +289,7 @@ test "a vector and a walked map leave nothing behind" {
 /// temporaries of whatever assertion ran last -- an interpolated message is
 /// itself a live object -- and the difference then measures the harness rather
 /// than the index.
-fn cost_of_indexing() -> Int {
+fn cost_of_indexing() -> Int with { foreign: Foreign } {
   let v: Vector<Int> = Vector::new();
   Vector::push(v, 7);
   let before = khora_live_count();
@@ -297,8 +304,10 @@ fn cost_of_indexing() -> Int {
 }
 
 test "a vector indexes without building an option" {
-  let cost = cost_of_indexing();
-  assert_that(cost == 0, "indexing allocated ${cost} objects");
+  with { foreign: Foreign::real() } {
+    let cost = cost_of_indexing();
+    assert_that(cost == 0, "indexing allocated ${cost} objects");
+  }
 }
 
 /// A sort that keeps equal elements in the order they arrived, which is what

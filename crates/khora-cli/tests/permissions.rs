@@ -49,10 +49,11 @@ fn reaching_package(at: &Path) -> String {
     write(
         &at.join("src").join("reaching.kh"),
         "module reaching;\n\n\
-         import std::core::{Ptr};\n\n\
-         // Nothing in this signature says it touches a filesystem.\n\
+         import std::core::{Ptr};\n\
+         import std::foreign::{Foreign};\n\n\
+         // `Foreign` says that C is called, and not that a file is opened.\n\
          extern fn fopen(path: Ptr, mode: Ptr) -> Ptr;\n\n\
-         pub fn open_anything(path: Ptr, mode: Ptr) -> Ptr {\n  \
+         pub fn open_anything(path: Ptr, mode: Ptr) -> Ptr with { foreign: Foreign } {\n  \
          fopen(path, mode)\n\
          }\n",
     );
@@ -472,8 +473,8 @@ fn build_alone(permissions: &str) -> (bool, String) {
     );
     write(
         &app.join("src").join("main.kh"),
-        "module app::main;\n\nextern fn khora_live_count() -> Int;\n\n\
-         pub fn main() -> Int { khora_live_count() }\n",
+        "module app::main;\n\nimport std::foreign::{Foreign};\n\nextern fn khora_live_count() -> Int;\n\n\
+         pub fn main() -> Int { with { foreign: Foreign::real() } { khora_live_count() } }\n",
     );
 
     let out = Command::new(env!("CARGO_BIN_EXE_khora"))
@@ -547,7 +548,7 @@ fn deny_without_an_extern_key_refuses_the_package_s_own_extern() {
 fn the_deny_refusal_points_at_the_declaration_and_names_the_key() {
     let (_, output) = build_alone("[permissions]\ndefault = \"deny\"\n");
     assert!(
-        output.contains("main.kh:3:1"),
+        output.contains("main.kh:5:1"),
         "the message should give the declaration's line and column:\n{output}"
     );
     assert!(
@@ -587,7 +588,7 @@ fn bin_package(tmp: &Path) -> PathBuf {
     write(&app.join("src").join("main.kh"), "module app::main;\n\npub fn main() -> Int { 0 }\n");
     write(
         &app.join("src").join("bin").join("tool.kh"),
-        "module app::tool;\n\nextern fn getpid() -> I32;\n\npub fn main() -> Int { I32::to_int(getpid()) }\n",
+        "module app::tool;\n\nimport std::foreign::{Foreign};\n\nextern fn getpid() -> I32;\n\npub fn main() -> Int { with { foreign: Foreign::real() } { I32::to_int(getpid()) } }\n",
     );
     app
 }
@@ -613,7 +614,7 @@ fn deny_refuses_an_extern_in_a_src_bin_program_at_check() {
         let (ok, output) = khora_in(&app, &home, args);
         assert!(!ok, "`khora {}` should refuse the `src/bin` extern:\n{output}", args.join(" "));
         assert!(output.contains("getpid"), "`khora {}` should name it:\n{output}", args.join(" "));
-        assert!(output.contains("tool.kh:3:1"), "`khora {}` should point at it:\n{output}", args.join(" "));
+        assert!(output.contains("tool.kh:5:1"), "`khora {}` should point at it:\n{output}", args.join(" "));
     }
 }
 
@@ -641,11 +642,11 @@ fn deny_refuses_an_extern_in_a_named_file_the_walk_skips() {
     std::fs::remove_file(app.join("src").join("bin").join("tool.kh")).expect("no bin program");
     write(
         &app.join("target").join("scratch.kh"),
-        "module app::scratch;\n\nextern fn getpid() -> I32;\n\npub fn main() -> Int { I32::to_int(getpid()) }\n",
+        "module app::scratch;\n\nimport std::foreign::{Foreign};\n\nextern fn getpid() -> I32;\n\npub fn main() -> Int { with { foreign: Foreign::real() } { I32::to_int(getpid()) } }\n",
     );
     let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check", "target/scratch.kh"]);
     assert!(!ok, "a named file should be scanned:\n{output}");
-    assert!(output.contains("scratch.kh:3:1"), "and pointed at:\n{output}");
+    assert!(output.contains("scratch.kh:5:1"), "and pointed at:\n{output}");
 }
 
 /// **`khora check` refuses a `network` grant ending in `:`** and says which
@@ -701,16 +702,19 @@ fn check_accepts_a_listen_entry_that_names_an_address_and_refuses_a_name() {
 #[cfg(feature = "llvm")]
 const LISTENS: &str = "module main;\n\n\
      import std::core::{print};\n\
+     import std::net::{Net};\n\
      import std::net::socket::{SocketError, listen_on, shut, start};\n\n\
-     fn tried(port: Int) -> String raises SocketError {\n\
+     fn tried(port: Int) -> String with { net: Net } raises SocketError {\n\
      \x20 let socket = listen_on(\"0.0.0.0\", port)!;\n\
      \x20 shut(socket);\n\
      \x20 if socket < 0 { \"failed\" } else { \"bound\" }\n\
      }\n\n\
      pub fn main() -> Int {\n\
      \x20 start();\n\
-     \x20 print(\"zero \" + (tried(0)! catch { e => \"${e}\" }));\n\
-     \x20 print(\"one \" + (tried(1)! catch { e => \"${e}\" }));\n\
+     \x20 with { net: Net::real() } {\n\
+     \x20   print(\"zero \" + (tried(0)! catch { e => \"${e}\" }));\n\
+     \x20   print(\"one \" + (tried(1)! catch { e => \"${e}\" }))\n\
+     \x20 };\n\
      \x20 0\n\
      }\n";
 
@@ -771,14 +775,17 @@ fn an_address_grant_lets_the_program_bind_exactly_that_address() {
         format!(
             "module main;\n\n\
              import std::core::{{print}};\n\
+             import std::net::{{Net}};\n\
              import std::net::socket::{{SocketError, invalid_handle, listen_on, shut, start}};\n\n\
-             fn tried(address: String, port: Int) -> String raises SocketError {{\n\
+             fn tried(address: String, port: Int) -> String with {{ net: Net }} raises SocketError {{\n\
              \x20 let socket = listen_on(address, port)!;\n\
              \x20 if socket == invalid_handle() {{ \"failed\" }} else {{ shut(socket); \"bound\" }}\n\
              }}\n\n\
              pub fn main() -> Int {{\n\
              \x20 start();\n\
+             \x20 with {{ net: Net::real() }} {{\n\
              {calls}\
+             \x20 }};\n\
              \x20 0\n\
              }}\n"
         )
@@ -864,19 +871,21 @@ fn the_ipv6_wildcard_takes_ipv4_only_under_an_ipv4_wildcard_grant() {
     let program = format!(
         "module main;\n\n\
          import std::core::{{print}};\n\
+         import std::net::{{Net}};\n\
          import std::net::socket::{{SocketError, connect_to, invalid_handle, listen_on, shut, start}};\n\n\
-         fn dialed(host: String) -> String {{\n\
+         fn dialed(host: String) -> String with {{ net: Net }} {{\n\
          \x20 let c = connect_to(host, {port})! catch {{ _ => -1 }};\n\
          \x20 if c < 0 {{ \"refused\" }} else {{ shut(c); \"connected\" }}\n\
          }}\n\n\
          pub fn main() -> Int {{\n\
          \x20 start();\n\
+         \x20 with {{ net: Net::real() }} {{\n\
          \x20 let server = listen_on(\"::\", {port})! catch {{ e => {{ print(\"${{e}}\"); -1 }} }};\n\
          \x20 if server == invalid_handle() || server < 0 {{ print(\"not bound\") }} else {{\n\
          \x20   print(\"v4 \" + dialed(\"127.0.0.1\"));\n\
          \x20   print(\"v6 \" + dialed(\"::1\"));\n\
          \x20   shut(server)\n\
-         \x20 }};\n\
+         \x20 }} }};\n\
          \x20 0\n\
          }}\n"
     );
@@ -1007,6 +1016,7 @@ fn a_thousand_grants_in_every_list_build_and_the_last_one_holds() {
     );
     let source = "module main;\n\n\
         import std::core::{List, print};\n\
+        import std::foreign::{Foreign};\n\
         import std::permissions::{granted, granted_host, granted_listen, granted_name};\n\
         import std::permissions::grants::{env, fs_read, fs_write, listen, network, process};\n\n\
         extern fn khora_live_count() -> Int;\n\n\
@@ -1024,7 +1034,7 @@ fn a_thousand_grants_in_every_list_build_and_the_last_one_holds() {
           line(\"process\", process(), granted_name(process(), \"tool999\"), granted_name(process(), \"tool1000\"));\n  \
           line(\"read\", fs_read(), granted(fs_read(), \"data999/x\"), granted(fs_read(), \"data1000/x\"));\n  \
           line(\"write\", fs_write(), granted(fs_write(), \"out999/x\"), granted(fs_write(), \"out1000/x\"));\n  \
-          let live = khora_live_count();\n  \
+          let live = with { foreign: Foreign::real() } { khora_live_count() };\n  \
           print(\"extern ${live >= 0}\");\n  \
           0\n\
         }\n";

@@ -550,6 +550,7 @@ fn a_server_under_more_load_than_it_can_serve_answers_everybody() {
 import std::core::{{ChildFailed, Nursery, Option, Result, Share, Shared, SharedFn, Show, attempt, bounded_nursery, print}};
 import std::net::http::{{HttpError, Request, Response, Router}};
 import std::net::socket::{{invalid_handle, listen_on, start}};
+import std::net::{{Net}};
 
 pub type Gauge = {{ live: Int, peak: Int }};
 
@@ -584,7 +585,7 @@ fn work(gauge: Shared<Gauge>, request: Request) -> Response {{
 }}
 
 fn serve<'e>(gauge: Shared<Gauge>, server: Int) -> ()
-  with {{ 'e | nursery: Nursery }}
+  with {{ 'e | net: Net, nursery: Nursery }}
   raises HttpError
 {{
   let router = Router::new()
@@ -592,7 +593,7 @@ fn serve<'e>(gauge: Shared<Gauge>, server: Int) -> ()
   Router::serve_forever(router, server)!
 }}
 
-fn main() -> () raises ChildFailed {{
+fn main() -> () raises ChildFailed {{ with {{ net: Net::real() }} {{
   let gauge = Shared::of({{ live: 0, peak: 0 }});
   if start() {{ }} else {{ print("no sockets") }};
   let server = (listen_on("0.0.0.0", {port})! catch {{ _ => -1 }});
@@ -604,7 +605,7 @@ fn main() -> () raises ChildFailed {{
       _ => print("the server stopped"),
     }}
   }}
-}}
+}} }}
 "#
     );
 

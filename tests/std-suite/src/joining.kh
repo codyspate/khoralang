@@ -13,6 +13,7 @@ module std_suite::joining;
 //! went back to building them would still give the right answer.
 
 import std::core::{Iterator, List, Step, assert_that};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -68,12 +69,14 @@ test "join of many pieces is a loop, not a stack" {
 /// makes the buffer, the string and one closure per piece; building a string
 /// per separator or per pair, as a join of `+` does, is several per piece.
 test "join does not build a string per piece" {
-  for separator in ["", ", "] {
-    let many = pieces(64);
-    let before = khora_alloc_count();
-    let joined = String::join(many, separator);
-    let spent = khora_alloc_count() - before;
-    assert_that(String::byte_length(joined) > 0, "joined nothing");
-    assert_that(spent <= 64 + 8, "joining 64 pieces with [${separator}] allocated ${Int::to_string(spent)}");
-  };
+  with { foreign: Foreign::real() } {
+    for separator in ["", ", "] {
+      let many = pieces(64);
+      let before = khora_alloc_count();
+      let joined = String::join(many, separator);
+      let spent = khora_alloc_count() - before;
+      assert_that(String::byte_length(joined) > 0, "joined nothing");
+      assert_that(spent <= 64 + 8, "joining 64 pieces with [${separator}] allocated ${Int::to_string(spent)}");
+    };
+  }
 }

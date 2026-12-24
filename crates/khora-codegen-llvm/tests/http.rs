@@ -51,6 +51,7 @@ fn sources(db: &KhoraDatabase, dir: &std::path::Path, main: &str) -> Vec<SourceF
 const SERVER: &str = "module demo::main;
 import std::core::{ChildFailed, Option, SharedFn};
 import std::net::http::{HttpError, Method, Params, Request, Response, Router};
+import std::net::{Net};
 
 fn print(value: String);
 
@@ -99,7 +100,7 @@ fn method_of(req: Request) -> String {
   else { \"other\" } } }
 }
 
-pub fn main() raises HttpError + ChildFailed {
+pub fn main() raises HttpError + ChildFailed { with { net: Net::real() } {
   // No `with` block: `listen` opens the nursery it needs itself, and these
   // handlers want no capabilities. `SharedFn::of` is what each mount says
   // instead — the certificate that lets the whole router cross into the fiber
@@ -118,7 +119,7 @@ pub fn main() raises HttpError + ChildFailed {
     |> Router::get(\"/cors\", SharedFn::of(tagged))
     |> Router::options(\"/cors\", SharedFn::of(cors))
     |> Router::listen(\"0.0.0.0\", @PORT@)!
-}
+} }
 ";
 
 /// Killed on every path out, including a panicking one — a server left holding

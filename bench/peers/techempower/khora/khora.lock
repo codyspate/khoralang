@@ -5,7 +5,7 @@
 # by hand is not useful: the next resolution rewrites what it disagrees with,
 # and a checksum you change yourself only makes the build refuse to start.
 
-version = 1
+version = 2
 
 [[package]]
 name = "postgres"
@@ -13,10 +13,11 @@ source = "path"
 path = "../../../../packages/postgres"
 reach = [
     "capability Clock",
+    "capability Foreign",
+    "capability Net",
     "capability Random",
     "capability SecureRandom",
     "extern khora_alloc_count",
-    "extern khora_monotonic_millis",
     "listen",
     "network std::net::socket",
     "network std::net::tls",

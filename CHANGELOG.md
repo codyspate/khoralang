@@ -12,6 +12,127 @@ it will behave differently now.
 
 ## Unreleased
 
+**If a function's signature names no capability, it and everything it calls
+reach nothing outside the program, except what [a short published
+list](https://khoralang.com/docs/next/reference/capabilities/#what-a-signature-does-not-tell-you)
+names.** The first three entries under Breaking are what makes that true. Most
+programs change only in `main`. Each error names the function and shows the row to
+write.
+
+### Breaking
+
+- **A real capability is made only where the program starts**: in `main`, in a
+  `test` or `bench` block, or in a `pub extern fn` with a body. Any function of
+  the package being built could make one, so `fn load() -> Config` could read a
+  file with nothing in its signature. This covers every constructor that was
+  already refused in a dependency: `Clock::real`, `FsRead::real`,
+  `HttpClient::within` and the rest. A `main` counts in `src/main.kh`, in
+  `src/bin/`, and in a script. A helper that only tests call does not count.
+
+  Before:
+
+      fn elapsed(since: Int) -> Int {
+        with { clock: Clock::real() } { clock.unix_seconds() - since }
+      }
+      pub fn main() { print("${elapsed(0)}") }
+
+  After:
+
+      fn elapsed(since: Int) -> Int with { clock: Clock } {
+        clock.unix_seconds() - since
+      }
+      pub fn main() { with { clock: Clock::real() } { print("${elapsed(0)}") } }
+
+  A `main` or an export that makes a capability can no longer be called from
+  inside the program. Move what both need into a function that takes the
+  capability.
+
+- **Using the network needs `net: Net`**, a new capability in `std::net`. Every
+  function in `std::net::socket` that opens, binds or uses a socket has it in its
+  row, and so do the ones in `std::net::tls` that dial or accept, and
+  `Router::listen`, `listen_quietly`, `listen_tls`, `bound`, `serve_forever` and
+  `serve_secured`. `HttpClient` stays a capability of its own and needs no `Net`
+  from its caller. A `TlsConnection` or a `Transport` you already hold needs none
+  either.
+
+  Before:
+
+      pub fn main() raises HttpError + ChildFailed {
+        Router::new() |> Router::listen("0.0.0.0", 8080)!
+      }
+
+  After:
+
+      import std::net::{Net};
+
+      pub fn main() raises HttpError + ChildFailed {
+        with { net: Net::real() } { Router::new() |> Router::listen("0.0.0.0", 8080)! }
+      }
+
+  With `postgres`, whatever opens a pool or a connection needs `net: Net` beside
+  the capabilities it took already. A function that only runs queries still says
+  `db: Db` and nothing else.
+
+- **Calling C needs `foreign: Foreign`**, a new capability in `std::foreign`. It
+  is in the row of every `extern fn` with no body, without being written there,
+  so a function value or a closure over one needs it too. The C function is passed
+  nothing new.
+
+  Before:
+
+      extern fn getppid() -> I32;
+      fn parent() -> Int { I32::to_int(getppid()) }
+
+  After:
+
+      import std::foreign::{Foreign};
+
+      extern fn getppid() -> I32;
+      fn parent() -> Int with { foreign: Foreign } { I32::to_int(getppid()) }
+
+  `main` makes it with `Foreign::real()`. A program that uses `plugin_host` makes
+  it beside the host: `with { foreign: Foreign::real(), reads: FsRead::real(),
+  plugins: PluginHost::real() }`. Functions that use the host still ask only for
+  `plugins: PluginHost`.
+
+- **A build asks for `khora approve` where a dependency has come to name `Net` or
+  `Foreign`.** `khora.lock` records both as part of what a dependency reaches, and
+  updating `postgres` to a version that uses them is growth like any other.
+
+- **`with { reads: x }` is refused where `x` is not the capability the call
+  needs.** In generic code, or in a closure whose parameter had no type yet, a
+  value of any type was accepted, and the program died of a segmentation fault
+  when it used an `Int` as a file system. That includes a type with a parameter
+  inside it: a `Source<A>` no longer answers for `Source<String>`.
+
+- **A method of an `impl` may not need a capability its trait does not declare.**
+  A call is checked against the trait, so nothing told the caller, and the
+  method used whatever was bound under that label.
+
+  Before:
+
+      trait Stamp { fn stamp(self) -> Int; }
+      impl Stamp for Event {
+        fn stamp(self) -> Int with { clock: Clock } { clock.unix_seconds() }
+      }
+
+  After:
+
+      trait Stamp { fn stamp(self) -> Int with { clock: Clock }; }
+      impl Stamp for Event {
+        fn stamp(self) -> Int with { clock: Clock } { clock.unix_seconds() }
+      }
+
+  For a trait you do not own, such as `Show`, keep the capability in the value.
+
+### Diagnostics
+
+- **A missing capability names the function and shows its whole row**, with the
+  import if the file lacks it: ``Give `load` the row `with { reads: FsRead }` ``.
+  In `main`, a test and an export it says to make the real one, since nothing
+  could pass a row to those. A missing `raises` names the function too, and
+  offers `catch`.
+
 ## 0.5.0-rc.4 — 2026-12-23
 
 **rc.4 fixes a security problem that is in rc.3, in rc.2 and in 0.4.0.** A

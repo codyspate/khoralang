@@ -40,6 +40,7 @@ use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 const HEAD: &str = "module main;
 
 import std::core::{print, Array, Fiber, Handoff, Channel, Map, List, Option, Result, Shared};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -207,12 +208,12 @@ fn lend() -> Int {
   total + lent.c.uses
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let n = lend();
   let live = khora_live_count();
   print(\"total ${n} live ${live}\");
   0
-}
+} }
 ";
 
 /// **The connection's shape moves and comes back, on both backends, with the
@@ -441,12 +442,12 @@ fn relayed() -> Int {
   Fiber::join(f)
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let n = relayed();
   let live = khora_live_count();
   print(\"relayed ${n} live ${live}\");
   0
-}
+} }
 ";
 
 /// **Sending a `match` arm's binding passes when the value matched on is not
@@ -507,14 +508,14 @@ fn a_value_read_again_after_its_part_is_sent_traps() {
 /// binding's reference (the handle is gone) or looked at it (the binding
 /// still holds it, and its block releases it on the way out).
 const LAST_USE: &str = "
-fn sends() -> Int {
+fn sends() -> Int with { foreign: Foreign } {
   let base = khora_live_count();
   let h: Handoff<Int> = Handoff::bounded(1);
   Handoff::send(h, 7);
   khora_live_count() - base
 }
 
-fn receives() -> Int {
+fn receives() -> Int with { foreign: Foreign } {
   let base = khora_live_count();
   let h: Handoff<Int> = Handoff::bounded(1);
   Handoff::send(h, 7);
@@ -523,21 +524,21 @@ fn receives() -> Int {
   match got { Option::Some(_) => n, Option::None => 0 - 1 }
 }
 
-fn closes() -> Int {
+fn closes() -> Int with { foreign: Foreign } {
   let base = khora_live_count();
   let h: Handoff<Int> = Handoff::bounded(1);
   Handoff::close(h);
   khora_live_count() - base
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let s = sends();
   let r = receives();
   let c = closes();
   let live = khora_live_count();
   print(\"send ${s} receive ${r} close ${c} live ${live}\");
   0
-}
+} }
 ";
 
 /// **A hand-off's handle is lent to `send`, `receive` and `close`, as a
@@ -562,6 +563,7 @@ fn a_handoffs_handle_is_lent_to_its_operations() {
 const HIDDEN_REGION: &str = "module main;
 
 import std::core::{print, Fiber, Handoff, Option, Region};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
@@ -611,13 +613,13 @@ fn trait_case() -> Bool {
   sent
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let base = khora_live_count();
   let a = param_case();
   let b = trait_case();
   print(\"param ${a} trait ${b} live ${khora_live_count() - base}\");
   0
-}
+} }
 ";
 
 /// [`build`] for a program with no [`HEAD`].

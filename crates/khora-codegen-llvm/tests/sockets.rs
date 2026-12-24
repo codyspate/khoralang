@@ -62,11 +62,13 @@ fn khora_can_accept_a_connection_and_answer() {
         "module demo::main;
 import std::core::{Array, Option};
 import std::net::socket::{start, listen_on, accept_on, receive, transmit, shut, invalid_handle};
+import std::net::{Net};
+import std::foreign::{Foreign};
 
 fn print(value: String);
 extern fn khora_print_int(value: Int);
 
-fn main() -> Int {
+fn main() -> Int { with { foreign: Foreign::real(), net: Net::real() } {
   if start() {
     let server = (listen_on(\"0.0.0.0\", 18711)! catch { _ => -1 });
     if server == invalid_handle() {
@@ -93,7 +95,7 @@ fn main() -> Int {
     print(\"no winsock\");
     1
   }
-}
+} }
 ",
     );
 
@@ -195,11 +197,13 @@ fn khora_can_dial_out_and_send_bytes() {
             "module demo::main;
 import std::core::{{Array, Option}};
 import std::net::socket::{{start, connect_to, transmit_bytes, receive, shut}};
+import std::foreign::{{Foreign}};
+import std::net::{{Net}};
 
 fn print(value: String);
 extern fn khora_print_int(value: Int);
 
-fn main() -> Int {{
+fn main() -> Int {{ with {{ foreign: Foreign::real(), net: Net::real() }} {{
   if start() {{
     let connection = connect_to(\"127.0.0.1\", {port})! catch {{ _ => -1 }};
     if connection < 0 {{
@@ -227,7 +231,7 @@ fn main() -> Int {{
     print(\"no winsock\");
     1
   }}
-}}
+}} }}
 "
         ),
     );
@@ -272,6 +276,8 @@ fn a_client_that_resets_mid_response_does_not_stop_the_server() {
 import std::core::{{Array, Fiber, print}};
 import std::clock::{{Clock}};
 import std::net::socket::{{start, listen_on, accept_on, receive, transmit, shut, invalid_handle}};
+import std::net::{{Net}};
+import std::foreign::{{Foreign}};
 
 /// Writes to `connection` until two writes have failed, at most `tries` times.
 ///
@@ -279,20 +285,18 @@ import std::net::socket::{{start, listen_on, accept_on, receive, transmit, shut,
 /// `ECONNRESET`, and the next one is the write that raised `SIGPIPE`. A
 /// handler that writes its answer in several pieces and checks at the end
 /// makes that second write as a matter of course.
-fn answer(connection: Int, tries: Int) -> Bool {{
-  with {{ clock: Clock::real() }} {{
-    let mut i = 0;
-    let mut failures = 0;
-    while i < tries && failures < 2 {{
-      if transmit(connection, \"part of a long answer\\n\") < 0 {{ failures = failures + 1 }};
-      clock.sleep(5);
-      i = i + 1;
-    }};
-    failures == 2
-  }}
+fn answer(connection: Int, tries: Int) -> Bool with {{ clock: Clock, net: Net }} {{
+  let mut i = 0;
+  let mut failures = 0;
+  while i < tries && failures < 2 {{
+    if transmit(connection, \"part of a long answer\\n\") < 0 {{ failures = failures + 1 }};
+    clock.sleep(5);
+    i = i + 1;
+  }};
+  failures == 2
 }}
 
-fn serve(connection: Int, n: Int) -> () {{
+fn serve(connection: Int, n: Int) -> () with {{ clock: Clock, net: Net }} {{
   let buffer: Array<U8> = Array::new(64, 0);
   let read = receive(connection, buffer);
   if n == 1 {{
@@ -304,7 +308,7 @@ fn serve(connection: Int, n: Int) -> () {{
   shut(connection)
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ clock: Clock::real(), net: Net::real() }} {{
   if start() {{}} else {{ print(\"no sockets\") }};
   let server = (listen_on(\"0.0.0.0\", {PORT})! catch {{ _ => -1 }});
   if server == invalid_handle() {{
@@ -322,7 +326,7 @@ pub fn main() -> Int {{
     shut(server);
     0
   }}
-}}
+}} }}
 "
         ),
     );

@@ -23,6 +23,12 @@ PEM and secures accepted sockets. A *client* trusts the machine's own root
 certificates and connects by name, verifying that the certificate says so.
 Reads and writes look like the plain ones on either side.
 
+**Making a session needs `net: Net`; using one does not.** A
+[`TlsConnection`](#tlsconnection) holds a pointer only this module has, so holding one is
+evidence that somebody with the network handed it over. The functions that
+take a socket by its number ([`secure`](#secure), [`upgrade`](#upgrade)) need `Net`, because
+a number is evidence of nothing.
+
 What it does not: client certificates, ALPN, session resumption, and choosing
 a cipher suite. Deliberate, all of them — `rustls` picks safe defaults, and a
 knob that lets somebody pick worse ones is not a feature.
@@ -262,7 +268,7 @@ back on every way out including a cancellation.
 ### secure
 
 ```khora
-pub fn secure(server: TlsServer, socket: Int) -> TlsConnection raises TlsError
+pub fn secure(server: TlsServer, socket: Int) -> TlsConnection with { net: Net } raises TlsError
 ```
 
 Completes a handshake over an accepted socket.
@@ -275,10 +281,18 @@ another's bytes. This is why there is no `TlsConnection::socket`.
 A failed handshake has already closed the socket, so a caller that raises
 and moves on has leaked nothing.
 
+```khora
+fn greet(identity: TlsServer, connection: Int) -> () with { net: Net } raises TlsError {
+  let session = secure(identity, connection)!;
+  transmit(session, "hello\n");
+  shut(session)
+}
+```
+
 ### secured
 
 ```khora
-pub fn secured(server: TlsServer, socket: Int) -> Option<TlsConnection>
+pub fn secured(server: TlsServer, socket: Int) -> Option<TlsConnection> with { net: Net }
 ```
 
 [`secure`](#secure), answering `None` for a failed handshake instead of raising.
@@ -291,6 +305,15 @@ give it that: the `!` its raise needs is a cancellation check, and a
 fiber canceled there has the socket in neither hand. This has no check
 but the one the handshake makes when a cancel cuts it short, and that
 one answers with no session and the socket already closed.
+
+```khora
+fn greet(identity: TlsServer, connection: Int) -> () with { net: Net } {
+  match secured(identity, connection) {
+    Option::Some(session) => { transmit(session, "hello\n"); shut(session) },
+    Option::None => (),
+  }
+}
+```
 
 ### receive
 
@@ -409,7 +432,7 @@ having an end-of-stream that is signed.
 ### client
 
 ```khora
-pub fn client() -> TlsClient with { scope: Scope } raises TlsError
+pub fn client() -> TlsClient with { net: Net, scope: Scope } raises TlsError
 ```
 
 A client trusting the certificates this machine trusts.
@@ -421,11 +444,16 @@ stale between releases without telling anybody.
 
 Released when the enclosing scope ends, like a server.
 
+`net` is in the row though nothing is dialed yet: making a client reads
+the machine's trust store, which is files outside the program, and a
+client is for nothing but connecting.
+
 ```khora
 import std::core::{Scope};
+import std::net::{Net};
 import std::net::tls::{client, connect, transmit};
 
-fn ask(host: String) -> Int with { scope: Scope } raises TlsError {
+fn ask(host: String) -> Int with { net: Net, scope: Scope } raises TlsError {
   let caller = client()!;
   let session = connect(caller, host, 443)!;
   transmit(session, "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
@@ -439,7 +467,7 @@ certificate authority.
 ### trusting
 
 ```khora
-pub fn trusting(extra: String) -> TlsClient with { scope: Scope } raises TlsError
+pub fn trusting(extra: String) -> TlsClient with { net: Net, scope: Scope } raises TlsError
 ```
 
 The same, trusting one more certificate chain as a root.
@@ -452,10 +480,11 @@ the same amount of typing and leaves a reviewer something to look at.
 
 ```khora
 import std::fs::{FsRead, read_text};
+import std::net::{Net};
 import std::net::tls::{trusting};
 
 fn internal() -> TlsClient
-  with { scope: Scope, reads: FsRead }
+  with { net: Net, reads: FsRead, scope: Scope }
   raises TlsError + IoError
 {
   trusting(read_text("internal-ca.pem")!)!
@@ -469,7 +498,7 @@ the public internet mutually exclusive.
 ### connect
 
 ```khora
-pub fn connect(client: TlsClient, host: String, port: Int) -> TlsConnection raises TlsError
+pub fn connect(client: TlsClient, host: String, port: Int) -> TlsConnection with { net: Net } raises TlsError
 ```
 
 Connects to `host` on `port` and completes a handshake.
@@ -486,10 +515,18 @@ runtime already has a resolver worth using.
 A cancellation point, from the lookup to the end of the handshake, as
 `std::net::socket::connect_to` is.
 
+```khora
+fn reachable(trust: TlsClient) -> Bool with { net: Net } raises TlsError {
+  let session = connect(trust, "example.com", 443)!;
+  shut(session);
+  true
+}
+```
+
 ### connect_by
 
 ```khora
-pub fn connect_by(client: TlsClient, host: String, port: Int, deadline: Int) -> TlsConnection raises TlsError
+pub fn connect_by(client: TlsClient, host: String, port: Int, deadline: Int) -> TlsConnection with { net: Net } raises TlsError
 ```
 
 [`connect`](#connect), giving up once `clock.monotonic_millis()` reaches
@@ -505,10 +542,18 @@ it, so a refusal that arrives in its last millisecond is still
 `std::net::socket::connect_to` checks it: a host it does not grant is
 `TlsError::Denied`, and is neither looked up nor dialed.
 
+```khora
+fn reachable(trust: TlsClient, by: Int) -> Bool with { net: Net } raises TlsError {
+  let session = connect_by(trust, "example.com", 443, by)!;
+  shut(session);
+  true
+}
+```
+
 ### upgrade
 
 ```khora
-pub fn upgrade(client: TlsClient, socket: Int, host: String) -> TlsConnection raises TlsError
+pub fn upgrade(client: TlsClient, socket: Int, host: String) -> TlsConnection with { net: Net } raises TlsError
 ```
 
 Completes a client handshake over `socket`, a connection already open,
@@ -531,10 +576,16 @@ A cancellation point, for the whole of the handshake. Raises
 `Unreachable(host)` when the certificate does not verify or the peer does
 not complete a handshake.
 
+```khora
+fn over(trust: TlsClient, connection: Int) -> TlsConnection with { net: Net } raises TlsError {
+  upgrade(trust, connection, "db.example.com")!
+}
+```
+
 ### upgrade_by
 
 ```khora
-pub fn upgrade_by(client: TlsClient, socket: Int, host: String, deadline: Int) -> TlsConnection raises TlsError
+pub fn upgrade_by(client: TlsClient, socket: Int, host: String, deadline: Int) -> TlsConnection with { net: Net } raises TlsError
 ```
 
 [`upgrade`](#upgrade), giving up once `clock.monotonic_millis()` reaches
@@ -544,10 +595,16 @@ Expiring is `TlsError::TimedOut`, and only when the deadline is what
 ended the handshake, as for [`connect_by`](#connect_by). The session that comes back
 carries no deadline; [`set_deadline`](#set_deadline) puts one on it.
 
+```khora
+fn over(trust: TlsClient, connection: Int, by: Int) -> TlsConnection with { net: Net } raises TlsError {
+  upgrade_by(trust, connection, "db.example.com", by)!
+}
+```
+
 ### upgrade_saying
 
 ```khora
-pub fn upgrade_saying(client: TlsClient, socket: Int, host: String, deadline: Int, why: Array<Int>) -> Option<TlsConnection>
+pub fn upgrade_saying(client: TlsClient, socket: Int, host: String, deadline: Int, why: Array<Int>) -> Option<TlsConnection> with { net: Net }
 ```
 
 [`upgrade_by`](#upgrade_by), answering `None` rather than raising, with the cause left
@@ -555,4 +612,14 @@ in `why`'s one element for [`Refusal::of`](#of).
 
 The same handshake and the same rule about who closes the socket. A
 cancellation point for the whole of the handshake.
+
+```khora
+fn why_not(trust: TlsClient, connection: Int) -> Option<Refusal> with { net: Net } {
+  let why = Array::new(1, 0);
+  match upgrade_saying(trust, connection, "db.example.com", -1, why) {
+    Option::Some(session) => { shut(session); Option::None },
+    Option::None => Option::Some(Refusal::of(why)),
+  }
+}
+```
 

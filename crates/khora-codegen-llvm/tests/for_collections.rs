@@ -370,6 +370,7 @@ fn a_loop_allocates_the_same_at_any_length() {
         "for_collections_allocations",
         r#"module main;
 import std::core::{Iterator, Step, Range, Vector, Array, Map, Dict, Pair, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 
@@ -396,7 +397,7 @@ fn sum_arr(a: Array<Int>) -> Int { let mut t = 0; for x in a { t = t + x; }; t }
 fn sum_map(m: Map<Int, Int>) -> Int { let mut t = 0; for e in m { t = t + e.value; }; t }
 fn sum_dict(d: Dict<Int, Int>) -> Int { let mut t = 0; for e in d { t = t + e.value; }; t }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let v1 = vec_of(10000);
   let v2 = vec_of(20000);
   let a1: Array<Int> = Array::from_fn(10000, fn i => i);
@@ -429,7 +430,7 @@ pub fn main() -> Int {
   print("${x1 - x0} ${x2 - x1} ${y2 - y1} ${y3 - y2} ${z2 - z1} ${z3 - z2} ${w2 - w1} ${w3 - w2}");
   print("${r1 + q1 + p1 + o1} ${r2 + q2 + p2 + o2}");
   0
-}
+} }
 "#,
     );
     assert_eq!(run(&exe, "threads"), "1 1 1 1 1 1 3 3\n199980000 799960000\n");
@@ -610,10 +611,11 @@ fn leaving_a_loop_early_frees_the_cursor() {
         "for_collections_leaks",
         r#"module main;
 import std::core::{Iterator, Step, List, Range, Vector, Array, Map, Dict, Pair, print};
+import std::foreign::{Foreign};
 
 extern fn khora_live_count() -> Int;
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let v: Vector<Int> = Vector::from_list([1, 2, 3, 4, 5, 6, 7, 8]);
   let a: Array<Int> = Array::from_fn(8, fn i => i);
   let m: Map<Int, Int> = Map::new();
@@ -631,7 +633,7 @@ pub fn main() -> Int {
   let after = khora_live_count();
   print("delta ${after - before}");
   0
-}
+} }
 "#,
     );
     for backend in BACKENDS {

@@ -65,9 +65,9 @@ fn main() -> Int {
   };
 
   // What the pool's fibers use for as long as the pool lives: the clock for
-  // the reconnect schedule, randomness for its jitter, and a secure source
-  // for each connection's SCRAM nonce.
-  with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() } {
+  // the reconnect schedule, the network to dial, randomness for the
+  // schedule's jitter, and a secure source for each connection's SCRAM nonce.
+  with { clock: Clock::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() } {
     let crew = Fibers::open();
     let pool = open(crew, settings, 4);
 
@@ -91,12 +91,14 @@ is part of their type via `with { db: Db }`. `with_db` is the composition
 boundary that satisfies that requirement for the duration of a connection
 lease.
 
-**The pool takes its clock and randomness from the program.** `open`,
-`open_with` and `open_tls` require `clock: Clock`, `random: Random` and
-`nonces: SecureRandom`, and `close` requires `clock: Clock`, so a function that
-opens a pool says so in its signature. A library cannot make these for itself:
-only the package being built may call `Clock::real()` and the other
-constructors of real capabilities.
+**The pool takes its clock, its network and its randomness from the program.**
+`open`, `open_with` and `open_tls` require `clock: Clock`, `net: Net`,
+`random: Random` and `nonces: SecureRandom`, and `close` requires `clock: Clock`,
+so a function that opens a pool says so in its signature. A library cannot make
+these for itself: only a program's `main` and the other places it starts may call
+`Clock::real()` and the other constructors of real capabilities. A query needs
+none of them: its function says `db: Db`, and the connection behind the `Db` keeps
+the `Net` it was opened with.
 
 **A lease hands you the connection itself.** Your fiber writes the socket and
 reads the reply; no other fiber sits between you and the server. The `db` a
@@ -152,11 +154,12 @@ infrastructure or when the portable `Db` contract is not enough:
 import std::core::{List, Result, print};
 import std::crypto::{SecureRandom};
 import std::db::{Cell, Row};
+import std::net::{Net};
 import postgres::conn::{Answer, Connection, PgError, ask, close, open};
 
 fn main() -> Int {
-  // `open` takes the source of its SCRAM nonce from the caller.
-  match with { nonces: SecureRandom::real() } { open("127.0.0.1", 5432, "user", "database", "secret") } {
+  // `open` takes the network and the source of its SCRAM nonce from the caller.
+  match with { net: Net::real(), nonces: SecureRandom::real() } { open("127.0.0.1", 5432, "user", "database", "secret") } {
     Result::Err(_) => 1,
     Result::Ok(c) => {
       let values = List::Cons(Cell::Number(42), List::Nil);

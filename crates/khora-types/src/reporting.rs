@@ -169,6 +169,7 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     all.extend(crate::exports::export_errors(db, file));
     all.extend(crate::imports::foreign_import_errors(db, file));
     all.extend(crate::forging::forged_capability_errors(db, file));
+    all.extend(crate::forging::marker_literal_errors(db, file));
     all.extend(crate::forging::denied_capability_errors(db, file));
     all.extend(crate::forging::internal_module_errors(db, file));
     all.extend(crate::preview::marker_errors(db, file));
@@ -380,18 +381,35 @@ fn is_the_builtin(db: &dyn Db, file: SourceFile, module: &khora_hir::ModulePath,
 /// `src/bin/`, or a file outside any `src` -- a script, run directly. The
 /// same layout rule `misplaced-main` applies, so the warning and this agree
 /// about which `main` is the program.
-fn could_be_entry_point(db: &dyn Db, file: SourceFile) -> bool {
+///
+/// **A `src` that is only a directory's name is not a package's.** A script
+/// in `~/src/notes/` has a `src` above it and no manifest beside that `src`,
+/// and its `main` is a program like any script's. Asked of the disk, and only
+/// for a file the layout does not already answer yes for.
+pub fn could_be_entry_point(db: &dyn Db, file: SourceFile) -> bool {
     let parts: Vec<String> = file
         .path(db)
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     let Some(src) = parts.iter().rposition(|part| part == "src") else { return true };
-    match &parts[src + 1..] {
+    let by_layout = match &parts[src + 1..] {
         [only] => only == "main.kh",
         [folder, _file] => folder == "bin",
         _ => false,
-    }
+    };
+    // By the real path, so that `src/notes/x.kh` run from the home directory
+    // is asked about the same `src` as when it is named in full.
+    let beside_a_manifest = || match file.path(db).canonicalize() {
+        Ok(real) => real
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "src"))
+            .and_then(|src| src.parent())
+            .is_some_and(|package| package.join("khora.toml").is_file()),
+        // Not on disk, so nothing says it is a script.
+        Err(_) => true,
+    };
+    by_layout || !beside_a_manifest()
 }
 
 /// What a `main` may not be.

@@ -141,6 +141,35 @@ pub(crate) fn foreign_import_errors(db: &dyn Db, file: SourceFile) -> Vec<HirErr
             }
         }
 
+        // `foreign` is the label every C call already has, for one capability.
+        // Written for another, `with_foreign` replaces it, and the row the
+        // reader sees is not the row they wrote.
+        if f.body().is_none() {
+            let written = f.with_clause().map(|c| c.syntax().descendants().filter_map(ast::Field::cast).collect());
+            let homes = crate::type_homes(db, file);
+            for field in written.unwrap_or_else(Vec::new) {
+                if field.name().and_then(|n| n.ident()).as_deref() != Some(crate::foreign_calls::LABEL) {
+                    continue;
+                }
+                let is_foreign = match field.ty() {
+                    Some(ast::Type::Path(path)) => path
+                        .path()
+                        .and_then(|p| homes.of(&p.text_path()))
+                        .is_some_and(|(home, effect)| home.segments().join("::") == "std::foreign" && effect == "Foreign"),
+                    _ => false,
+                };
+                if !is_foreign {
+                    found.push(HirError {
+                        message: format!(
+                            "`{name}` is a C function, and `foreign` in the row of every C function is \
+                             `std::foreign::Foreign`; give this capability another label"
+                        ),
+                        range: field.syntax().text_range(),
+                    });
+                }
+            }
+        }
+
         // An export's own shape is `exports.rs`'s, which says it in the
         // export's terms; this is the import's.
         if f.body().is_none() {

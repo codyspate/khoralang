@@ -34,6 +34,7 @@ module shop::main;
 
 import std::core::{ChildFailed, List, SharedFn};
 import std::clock::{Clock};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 import prometheus::metrics::{Counter, Histogram, MetricError, Registry, default_buckets};
 import prometheus::serve::{MountError, mount};
@@ -75,7 +76,7 @@ pub fn main() -> () raises HttpError + ChildFailed + MetricError + MountError {
     requests: registry.counter("http_requests_total", "Requests answered, by route and status.", ["route", "status"])!,
     seconds: registry.histogram("http_request_duration_seconds", "Time to answer, by route.", ["route"], default_buckets())!,
   };
-  with { clock: Clock::real() } {
+  with { clock: Clock::real(), net: Net::real() } {
     Router::new()
       |> Router::get("/orders", SharedFn::of(fn request => orders(meters, request)!))
       |> Router::post("/refunds", SharedFn::of(fn request => refunds(meters, request)!))

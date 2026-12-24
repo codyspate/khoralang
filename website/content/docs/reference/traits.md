@@ -49,6 +49,12 @@ pub trait Named {
 
 A semicolon declares a required signature. A block supplies a default implementation.
 
+An implementation's method takes the parameters and returns the type the trait
+declares, and needs no capability the trait's `with` row does not name. A caller
+sees the trait's signature, so a capability only the implementation needed would
+reach nobody. When the trait is not yours to change, as with `Show`, keep the
+capability in the value the method is called on.
+
 ## Supertraits
 
 ```khora

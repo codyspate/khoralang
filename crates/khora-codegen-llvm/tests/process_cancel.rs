@@ -129,26 +129,27 @@ fn canceling(name: &str, cancel: bool) -> (String, Duration, Ran) {
 
 import std::core::{{Fiber, Result, Scope, attempt, scoped}};
 import std::process::{{Process, ProcessError}};
+import std::foreign::{{Foreign}};
 
 fn print(value: String);
 extern fn khora_cancel();
 
 pub type Oops = | Bad;
 
-fn held() -> () with {{ process: Process }} raises Oops {{
+fn held() -> () with {{ foreign: Foreign, process: Process }} raises Oops {{
   print(\"the child is starting\");
   {first}
   let _ = attempt(fn () => process.shell(\"{command}\")!);
   print(\"the fiber reached the end\")
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ foreign: Foreign::real() }} {{
   let f = Fiber::spawn(fn () =>
     with {{ process: Process::real() }} {{ scoped(fn () => held()!)! }});
   Fiber::wait(f)! catch {{ Oops::Bad => () }};
   print(\"the fiber was joined\");
   0
-}}
+}} }}
 ",
         command = slow_child(&started, &finished)
     );
@@ -252,10 +253,8 @@ fn mark() -> Int raises Oops {{ 1 }}
 ///
 /// The `!` afterwards is what proves the cancellation arrived: if the nursery
 /// had not canceled this fiber, the last line would print.
-fn slow() -> () raises Oops {{
-  with {{ process: Process::real() }} {{
-    let _ = attempt(fn () => process.shell(\"{command}\")!);
-  }};
+fn slow() -> () with {{ process: Process }} raises Oops {{
+  let _ = attempt(fn () => process.shell(\"{command}\")!);
   let _ = mark()!;
   print(\"the slow child ran on, which is wrong\")
 }}
@@ -269,12 +268,10 @@ fn slow() -> () raises Oops {{
 /// failed, and the test failed on `started: false`. The file the child writes
 /// first is the proof it is running; the half second after it is then margin
 /// for the parent to reach the wait, against a child that runs for {SLEEP}s.
-fn doomed() -> () raises Oops {{
-  with {{ clock: Clock::real(), reads: FsRead::real() }} {{
-    let mut waited = 0;
-    while !started() && waited < 60000 {{ clock.sleep(10); waited = waited + 10 }};
-    clock.sleep(500)
-  }};
+fn doomed() -> () with {{ clock: Clock, reads: FsRead }} raises Oops {{
+  let mut waited = 0;
+  while !started() && waited < 60000 {{ clock.sleep(10); waited = waited + 10 }};
+  clock.sleep(500);
   raise Oops::Bad
 }}
 
@@ -291,16 +288,16 @@ fn started() -> Bool with {{ reads: FsRead }} {{
 /// is not looked at until the slow one has already finished -- and nothing is
 /// ever canceled. Written that way round first, and the `ran on` assertion
 /// below is what caught it.
-fn both() -> () with {{ nursery: Nursery }} {{
+fn both() -> () with {{ clock: Clock, nursery: Nursery, process: Process, reads: FsRead }} {{
   nursery.spawn(fn () => doomed()!);
   nursery.spawn(fn () => slow()!);
 }}
 
-pub fn main() -> Int {{
+pub fn main() -> Int {{ with {{ clock: Clock::real(), reads: FsRead::real(), process: Process::real() }} {{
   let _ = attempt(fn () => nursery(fn () => both())!);
   print(\"the nursery closed\");
   0
-}}
+}} }}
 ",
         command = slow_child(&started, &finished),
         began = started.display().to_string().replace('\\', "/")

@@ -3,6 +3,7 @@ module std::net::http;
 import std::core::{Array, Channel, ChildFailed, Eq, List, Map, Nursery, Option, Ptr, Raised, Region, Result, Scope, SharedFn, Show, Split, acquire, attempt, bounded_nursery, contain_with, scoped};
 import std::permissions::{may_dial};
 import std::permissions::grants::{network};
+import std::net::{Net};
 import std::net::socket::{SocketError, accept_on, connect_by, invalid_handle, listen_on, local_port, receive, set_deadline, set_receive_timeout, shut, start, timed_out, transmit};
 import std::net::tls::{TlsClient, TlsConnection, TlsError, TlsServer, client as tls_client, connect_by as tls_connect_by, receive as tls_receive, secured, server as tls_server, set_deadline as tls_set_deadline, set_receive_timeout as tls_set_receive_timeout, shut as tls_shut, timed_out as tls_timed_out, transmit as tls_transmit};
 import std::clock::{Clock};
@@ -1271,7 +1272,18 @@ pub type Transport = {
 };
 
 /// A transport over a plain socket.
-pub fn over_socket(connection: Int) -> Transport {
+///
+/// Takes `net` because a socket number is only a number (`std::net::Net`);
+/// the transport it answers is evidence of its own, and reading and writing
+/// through that needs nothing.
+///
+/// ```khora
+/// fn told(connection: Int) -> Int with { net: Net } {
+///   let transport = over_socket(connection);
+///   (transport.transmit)("hello\n")
+/// }
+/// ```
+pub fn over_socket(connection: Int) -> Transport with { net: Net } {
   {
     receive: fn buffer => receive(connection, buffer),
     transmit: fn text => transmit(connection, text),
@@ -3014,7 +3026,16 @@ impl Router {
   /// not grant is `HttpError::Denied`, raised before anything is bound. A
   /// port outside 0 to 65535, or an address that is not one, is
   /// `HttpError::BindFailed`.
+  ///
+  /// ```khora
+  /// with { net: Net::real() } {
+  ///   Router::new()
+  ///     |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+  ///     |> Router::listen("127.0.0.1", 8080)!
+  /// }
+  /// ```
   pub fn listen<'er>(router: Router<'er>, address: String, port: Int) -> ()
+    with { net: Net }
     raises 'er + HttpError + ChildFailed
   {
     Router::serving(router, address, port, announce: true)!
@@ -3029,7 +3050,16 @@ impl Router {
   /// better anyway.
   ///
   /// `address` and `[permissions] listen` are as for [`Router::listen`].
+  ///
+  /// ```khora
+  /// with { net: Net::real() } {
+  ///   Router::new()
+  ///     |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+  ///     |> Router::listen_quietly("127.0.0.1", 8080)!
+  /// }
+  /// ```
   pub fn listen_quietly<'er>(router: Router<'er>, address: String, port: Int) -> ()
+    with { net: Net }
     raises 'er + HttpError + ChildFailed
   {
     Router::serving(router, address, port, announce: false)!
@@ -3046,6 +3076,7 @@ impl Router {
   /// bound for the life of the process: 121 listeners in 1,000 canceled
   /// `listen_quietly` loops on the thread backend.
   fn serving<'er>(router: Router<'er>, address: String, port: Int, announce: Bool) -> ()
+    with { net: Net }
     raises 'er + HttpError + ChildFailed
   {
     // The nursery is opened here rather than asked of the caller: that a
@@ -3108,7 +3139,7 @@ impl Router {
   /// [`Router::bound`], so nothing that can stop runs between the bind and
   /// the registration.
   fn held_open<'er>(router: Router<'er>, address: String, port: Int, announce: Bool) -> ()
-    with { scope: Scope }
+    with { net: Net, scope: Scope }
     raises 'er + HttpError + ChildFailed
   {
     let held = Router::bound(address, port)!;
@@ -3133,11 +3164,12 @@ impl Router {
   /// ```khora
   /// import std::core::{ChildFailed, SharedFn, scoped};
   /// import std::fs::{FsRead, IoError, read_text};
+  /// import std::net::{Net};
   /// import std::net::http::{HttpError, Response, Router};
   /// import std::net::tls::{TlsError};
   ///
   /// pub fn main() -> Int raises IoError + HttpError + TlsError + ChildFailed {
-  ///   with { reads: FsRead::real() } {
+  ///   with { net: Net::real(), reads: FsRead::real() } {
   ///     scoped(fn () =>
   ///       Router::new()
   ///         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
@@ -3152,7 +3184,7 @@ impl Router {
   ///
   /// `address` and `[permissions] listen` are as for [`Router::listen`].
   pub fn listen_tls<'er>(router: Router<'er>, address: String, port: Int, certificate: String, key: String) -> ()
-    with { scope: Scope }
+    with { net: Net, scope: Scope }
     raises 'er + HttpError + TlsError + ChildFailed
   {
     let settings = tls_server(certificate, key)!;
@@ -3185,21 +3217,24 @@ impl Router {
   ///
   /// ```khora
   /// import std::core::{ChildFailed, SharedFn, nursery, scoped};
+  /// import std::net::{Net};
   /// import std::net::http::{HttpError, Response, Router};
   ///
   /// pub fn main() -> Int raises HttpError + ChildFailed {
-  ///   scoped(fn () => {
-  ///     let server = Router::bound("0.0.0.0", 8080)!;
-  ///     nursery(fn () =>
-  ///       Router::new()
-  ///         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-  ///         |> Router::serve_forever(server)!)!
-  ///   })!;
+  ///   with { net: Net::real() } {
+  ///     scoped(fn () => {
+  ///       let server = Router::bound("0.0.0.0", 8080)!;
+  ///       nursery(fn () =>
+  ///         Router::new()
+  ///           |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+  ///           |> Router::serve_forever(server)!)!
+  ///     })!
+  ///   };
   ///   0
   /// }
   /// ```
   pub fn bound<'ef>(address: String, port: Int) -> Int
-    with { scope: Scope }
+    with { net: Net, scope: Scope }
     raises HttpError
   {
     if start() {
@@ -3218,7 +3253,7 @@ impl Router {
   /// `acquire`. `listen_on` raises only `Denied`, and before it makes a
   /// socket; the other two cases cannot reach here, and are a failed bind
   /// if they ever do.
-  fn granted_socket(address: String, port: Int) -> Int raises HttpError {
+  fn granted_socket(address: String, port: Int) -> Int with { net: Net } raises HttpError {
     listen_on(address, port)! catch {
       SocketError::Denied(address) => raise HttpError::Denied(address),
       SocketError::Unreachable(_) => invalid_handle(),
@@ -3233,10 +3268,11 @@ impl Router {
   /// public port it is the ordinary case, not an incident.
   ///
   /// ```khora
+  /// import std::net::{Net};
   /// import std::net::tls::{server};
   ///
   /// fn serve<'er>(router: Router<'er>, certificate: String, key: String) -> ()
-  ///   with { scope: Scope, nursery: Nursery }
+  ///   with { net: Net, nursery: Nursery, scope: Scope }
   ///   raises 'er + TlsError + HttpError
   /// {
   ///   let settings = server(certificate, key)!;
@@ -3253,7 +3289,7 @@ impl Router {
   /// accepted by the fiber that serves it, which registers its close before
   /// anything that can stop.
   pub fn serve_secured<'er>(router: Router<'er>, server: Int, settings: TlsServer) -> ()
-    with { nursery: Nursery }
+    with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
     // As in `serve_forever`: `acceptors()` waiting, and room for every one
@@ -3294,7 +3330,7 @@ impl Router {
   /// browser sent to `http://` -- and ends this fiber quietly.
   fn accepting_secured<'er>(
     router: Router<'er>, server: Int, settings: TlsServer, taken: Channel<Int>, enrolled: Int,
-  ) -> () {
+  ) -> () with { net: Net } {
     let closes = Region::open();
     Region::defer(closes, leaving(enrolled));
     idling(enrolled, on: true);
@@ -3331,14 +3367,17 @@ impl Router {
   ///
   /// ```khora
   /// import std::core::{ChildFailed, SharedFn, nursery};
+  /// import std::net::{Net};
   /// import std::net::http::{HttpError, Response, Router};
   /// import std::net::socket::{SocketError, listen_on};
   ///
   /// pub fn main() -> Int raises HttpError + SocketError + ChildFailed {
-  ///   nursery(fn () =>
-  ///     Router::new()
-  ///       |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
-  ///       |> Router::serve_forever(listen_on("0.0.0.0", 8080)!)!)!;
+  ///   with { net: Net::real() } {
+  ///     nursery(fn () =>
+  ///       Router::new()
+  ///         |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+  ///         |> Router::serve_forever(listen_on("0.0.0.0", 8080)!)!)!
+  ///   };
   ///   0
   /// }
   /// ```
@@ -3368,7 +3407,7 @@ impl Router {
   /// zero. Failures a handler is meant to survive belong in its failure row,
   /// where `catch` can reach them.
   pub fn serve_forever<'er>(router: Router<'er>, server: Int) -> ()
-    with { nursery: Nursery }
+    with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
     // At least as many places as acceptors, so no acceptor's `offer` can
@@ -3460,7 +3499,7 @@ impl Router {
   /// Answers whether to go on: false once the server has been asked to stop
   /// and has taken every connection it is going to.
   fn serve_once<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> Bool
-    with { nursery: Nursery }
+    with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
     Router::one_more(enrolled);
@@ -3516,7 +3555,7 @@ impl Router {
   /// What it costs: the accept moves from the loop to the child, and the
   /// child says on `taken` that it has taken a connection, which is a
   /// channel hand-off per connection.
-  fn accepting<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> () {
+  fn accepting<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> () with { net: Net } {
     let closes = Region::open();
     // Registered first and so run last, once the connection is closed: the
     // program may end the moment the last of these has run.
@@ -4068,12 +4107,16 @@ impl HttpClient {
   /// ```khora
   /// import std::net::http::{Call, HttpClient};
   ///
-  /// fn health(url: String) -> Bool {
+  /// fn health(url: String) -> Bool with { client: HttpClient } {
+  ///   match client.send(Call::get(url)) {
+  ///     Result::Ok(answer) => answer.ok(),
+  ///     Result::Err(_) => false,
+  ///   }
+  /// }
+  ///
+  /// pub fn main() -> Int {
   ///   with { client: HttpClient::within(2000) } {
-  ///     match client.send(Call::get(url)) {
-  ///       Result::Ok(answer) => answer.ok(),
-  ///       Result::Err(_) => false,
-  ///     }
+  ///     if health("http://127.0.0.1:8080/health") { 0 } else { 1 }
   ///   }
   /// }
   /// ```
@@ -4084,8 +4127,12 @@ impl HttpClient {
   /// A client holding up to `limit` bytes of answer and giving each call
   /// `millis` milliseconds, as `HttpClient::within` does.
   pub fn bounded_within(limit: Int, millis: Int) -> HttpClient {
+    // The client's own, so that a function sending a request asks for the
+    // client and nothing under it: having one is having been given the
+    // network, for requests.
+    let net = Net::real();
     handler for HttpClient {
-      send: fn call => perform(call, limit, millis),
+      send: fn call => with { net: net } { perform(call, limit, millis) },
     }
   }
 }
@@ -4115,7 +4162,7 @@ fn deadline_after(millis: Int) -> Int {
 /// Connect, write, read until the answer is whole, close. **No connection is
 /// kept**, which is why every request carries `Connection: close` — see the
 /// note on `render` for what that costs and what it buys.
-fn perform(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> {
+fn perform(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> with { net: Net } {
   match unsendable(call.headers) {
     Option::Some(why) => Result::Err(CallError::BadHeader(why)),
     Option::None => dialing(call, limit, millis),
@@ -4123,7 +4170,7 @@ fn perform(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> {
 }
 
 /// `perform`, for a call whose headers can be sent.
-fn dialing(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> {
+fn dialing(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> with { net: Net } {
   // From the moment the call is made, so the budget is what the caller sees.
   let deadline = deadline_after(millis);
   // The limit a `TimedOut` names: the deadline, or with none, the limit on
@@ -4163,7 +4210,7 @@ fn authority_of(url: Url) -> String {
 
 /// One call, with a scope to hold the trust store.
 fn attempted(url: Url, call: Call, limit: Int, deadline: Int, millis: Int) -> Result<Answer, CallError>
-  with { scope: Scope }
+  with { net: Net, scope: Scope }
 {
   match dial(url, deadline, millis) {
     Result::Err(why) => Result::Err(why),
@@ -4207,7 +4254,7 @@ type Dialed = { transport: Transport, ran_out: () -> Bool, closes: Region };
 /// or the per-read one, so a call with no deadline that a server held to
 /// that limit is `TimedOut` rather than `Closed`.
 fn dial(url: Url, deadline: Int, millis: Int) -> Result<Dialed, CallError>
-  with { scope: Scope }
+  with { net: Net, scope: Scope }
 {
   let connect_by_at = if deadline < 0 { deadline_after(default_answer_timeout()) } else { deadline };
   if url.secure {
@@ -4242,7 +4289,7 @@ fn dial(url: Url, deadline: Int, millis: Int) -> Result<Dialed, CallError>
 ///
 /// Calls no function value, so it has no entry poll: what can stop here is
 /// the connect itself, and a fiber canceled there gets no socket.
-fn dialed_plain(url: Url, deadline: Int) -> Result<Int, SocketError> {
+fn dialed_plain(url: Url, deadline: Int) -> Result<Int, SocketError> with { net: Net } {
   Result::Ok(connect_by(url.host, url.port, deadline)!) catch { why => Result::Err(why) }
 }
 
@@ -4270,7 +4317,7 @@ fn read_limit(deadline: Int) -> Int {
 /// it returns has no entry poll.** A closure built inside `dial`, which calls
 /// one, polls when it is run, and an `abort` landing in cleanup would stop it
 /// before the close.
-fn closing(socket: Int) -> () -> () {
+fn closing(socket: Int) -> (() -> ()) with { net: Net } {
   fn () => shut(socket)
 }
 
@@ -4288,7 +4335,7 @@ type Hand = { mut raw: Bool };
 /// [`invalid_handle`], the answer of an accept that gave up.
 ///
 /// Built here for the reason [`closing`] is.
-fn closing_raw(hand: Hand, socket: Int) -> () -> () {
+fn closing_raw(hand: Hand, socket: Int) -> (() -> ()) with { net: Net } {
   fn () => if hand.raw && socket != invalid_handle() { shut(socket) } else {}
 }
 

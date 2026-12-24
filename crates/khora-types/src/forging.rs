@@ -10,34 +10,41 @@
 //! `read = ["**"]` refuses none of it.
 //!
 //! **The rule:** a [`CONSTRUCTORS`] function -- `real()`, and `HttpClient`'s
-//! other ways to build a real client -- may be named only in the package being
-//! built, in any of its modules, and in `std`, which defines them. A
-//! dependency gets a capability from whoever calls it, through a `with` row or
-//! a parameter, and so its signature says what it reaches. The name is refused
-//! wherever it is written, not only where it is called: `let f = Clock::real`
-//! is the same door.
+//! other ways to build a real client -- may be named only where a program
+//! starts, in the package being built: the body of a program's `main`, a
+//! `test` or `bench` block, and a `pub extern fn` with a body, which a plugin
+//! host or a C program calls. A closure written there is there. Every other
+//! function, the package's own helpers included, gets a capability from
+//! whoever calls it, through a `with` row or a parameter, and so its
+//! signature says what it reaches. The name is refused wherever it is
+//! written, not only where it is called: `let f = Clock::real` is the same
+//! door. `std`, which defines the constructors, is exempt.
 //!
-//! **Not tests or benches.** A `test` or `bench` block has no caller and runs
-//! only when its own package is the one being tested, so a dependency's test
-//! is code the build in hand never runs -- and refusing it would make a package
-//! that forges a clock in its own tests impossible to depend on. **Only the
+//! **An entry point is entered from outside.** Called from inside, `main` is
+//! an ordinary function whose row says nothing, so naming an entry point that
+//! makes a capability is refused too ([`forging_entries`]).
+//!
+//! **A dependency may make one nowhere but its tests.** Its `main` and its
+//! exports are not this program's entry points. A `test` or `bench` block has
+//! no caller and runs only when its own package is the one being tested, so
+//! a dependency's test is code the build in hand never runs. **Only the
 //! block**: a helper function the tests call, in the same file or in a
 //! `_test.kh` module, is a function like any other. Nothing stops the
 //! package's own code calling it, and a `_test.kh` module is a naming habit,
 //! not a rule the build enforces, so exempting either would be a door. The
 //! helper takes the capability, and the test makes it.
 //!
-//! **What it does not deliver:** this is about capability constructors.
-//! A dependency that may declare `extern fn` (`[permissions] extern`, which
-//! under the default `allow` is every package) can call `getrandom` with no
-//! row, and `std::net::socket` and `std::net::tls` dial out with no row;
-//! `[permissions] network` is what limits those, at run time. The capability
-//! types that are not machine authority -- `Random::seeded`, `Log::plain`,
-//! `Tracer::none`, `Scope::root` -- stay open to everyone.
+//! **Two capabilities have no operations**, `Net` and `Foreign`: holding one
+//! is the whole of it, so a `handler for Foreign {}` would be as good as the
+//! real one. [`marker_literal_errors`] refuses writing one down.
 //!
-//! **What it costs:** one walk of each body's expressions, in a file that is
-//! a dependency's, looking for a two-segment path; the root's files and `std`
-//! return before the walk.
+//! **What it does not deliver:** a sandbox. What is left for a signature not
+//! to say is listed on the capabilities page, "What a signature does not tell
+//! you". The capability types that are not machine authority --
+//! `Random::seeded`, `Log::plain`, `Tracer::none`, `Scope::root` -- stay open
+//! to everyone.
+//!
+//! **What it costs:** one walk of each body's expressions, looking for a two-segment path; `std` returns before the walk.
 //!
 //! **And one rule for the package being built**, beside it because it reads
 //! the same table: making a real capability whose grant the manifest leaves
@@ -77,7 +84,7 @@ pub struct Constructor {
 /// (`khora-types/tests/forging.rs`, `every_constructor_in_std_is_decided`),
 /// which makes the author decide which side it is on rather than leaving it
 /// open by default.
-pub const CONSTRUCTORS: [Constructor; 9] = [
+pub const CONSTRUCTORS: [Constructor; 11] = [
     // `clock`, `random` and `nonces` are not manifest keys: there is nothing
     // to list about knowing the time, so no grant governs them.
     Constructor { module: "std::clock", effect: "Clock", label: "clock", functions: &["real"], grant: None },
@@ -123,6 +130,12 @@ pub const CONSTRUCTORS: [Constructor; 9] = [
         functions: &["real", "within", "bounded", "bounded_within"],
         grant: Some("network"),
     },
+    // **No grant, though two govern it.** `network` and `listen` are separate
+    // lists, and a program that may only listen still needs the capability.
+    Constructor { module: "std::net", effect: "Net", label: "net", functions: &["real"], grant: None },
+    // `[permissions] extern` refuses the declaration rather than a use, so
+    // there is no run-time refusal for this to be ahead of.
+    Constructor { module: "std::foreign", effect: "Foreign", label: "foreign", functions: &["real"], grant: None },
     // **Not `std`'s: the first package capability on the list.** Hosting a
     // plugin runs somebody else's code in this process, and a library that
     // does it says so in its row like one that dials out. The rule is by the
@@ -136,6 +149,10 @@ pub const CONSTRUCTORS: [Constructor; 9] = [
         grant: None,
     },
 ];
+
+/// The capabilities with no operations: a value of one is permission and
+/// nothing else, so [`marker_literal_errors`] refuses writing one down.
+const MARKERS: [(&str, &str); 2] = [("std::net", "Net"), ("std::foreign", "Foreign")];
 
 /// A `std` item a program imports to bind a port, and the functions of it
 /// that do.
@@ -152,12 +169,11 @@ pub struct Listener {
 
 /// Every way a program can bind a port.
 ///
-/// **What this prevents: a dependency that starts listening and shows
-/// nothing for it.** Binding takes no capability -- `[permissions] listen`
-/// is checked when it happens, and under the default `allow` grants every
-/// port -- and `Router::listen` needs no import of `std::net::socket`, so the
-/// lockfile's record of what a dependency reaches counts an import of any of
-/// these as `listen`.
+/// **What this prevents: a dependency that starts listening and is recorded
+/// only as reaching the network.** Dialing and listening take one capability,
+/// `Net`, so the capability does not say which; and `Router::listen` needs no
+/// import of `std::net::socket`. The lockfile's record of what a dependency
+/// reaches therefore counts an import of any of these as `listen`.
 ///
 /// Matched by name, not signature, so a change to a binding function's
 /// parameters does not take it off the list. `khora-types/tests/forging.rs`
@@ -315,12 +331,12 @@ pub fn constructor(module: &ModulePath, effect: &str, function: &str) -> Option<
         .find(|c| c.module == written && c.effect == effect && c.functions.contains(&function))
 }
 
-/// Whether code in `file` may build a real capability.
+/// Whether an entry point in `file` may build a real capability.
 ///
-/// **The answer for a file, and on the plugin target not the whole answer.**
-/// There the package being built may make one only in its `pub extern fn`s,
-/// which is a question about a function rather than a file;
-/// [`forged_capability_errors`] asks it, for the files this says yes to.
+/// **The answer for a file, and not the whole answer.** The package being
+/// built may make one only in its entry points ([`Entry`]), which is a
+/// question about a function rather than a file; [`forged_capability_errors`]
+/// asks it, for the files this says yes to.
 ///
 /// The answer for a file: everything but a dependency's files. Which
 /// files are a dependency's is the package resolver's to say, through
@@ -362,24 +378,55 @@ fn makes_a_capability(db: &dyn Db, file: SourceFile, body: &khora_hir::body::Bod
     })
 }
 
-/// The exports of the package being built that make a capability, by the
-/// module that declares each: what a call from inside the plugin may not
+/// A function something outside the program calls, so nobody could hand it a
+/// capability and it makes its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// A program's `main`.
+    Main,
+    /// A `test` or a `bench` block.
+    Test,
+    /// A `pub extern fn` with a body: a plugin host or a C program calls it.
+    Export,
+}
+
+/// Which entry point the body `name` of `file` is, if it is one.
+///
+/// **By name only for a function declared at the top of the file**: a method
+/// is keyed by its type, and a constant called `main` is not a function.
+///
+/// Not asked whose package `file` is: a dependency's `main` answers `Main`,
+/// and [`may_construct_capabilities`] is what refuses it.
+pub(crate) fn entry_of(db: &dyn Db, file: SourceFile, name: &str) -> Option<Entry> {
+    if khora_hir::is_test(name) {
+        return Some(Entry::Test);
+    }
+    if crate::mono::is_main(db, file, name) && !khora_db::is_plugin_target() {
+        return crate::reporting::could_be_entry_point(db, file).then_some(Entry::Main);
+    }
+    plugin_exports(db, file).iter().any(|export| export == name).then_some(Entry::Export)
+}
+
+/// The entry points of the package being built that make a capability, by the
+/// module that declares each: what a call from inside the program may not
 /// name.
 ///
-/// Not a tracked query: it is asked only on the plugin target, of a plugin's
-/// own files, and walks the plugin's own files once per file checked. A
-/// plugin is one package, so that is a few files.
-fn forging_exports(db: &dyn Db) -> Vec<(ModulePath, String)> {
-    let Some(root) = khora_db::source_root(db) else { return Vec::new() };
+/// Tests are not here, because nothing can name one. One walk of the
+/// package's own files, once per root.
+#[salsa::tracked(returns(ref))]
+fn forging_entries(db: &dyn Db, root: khora_db::SourceRoot) -> Vec<(ModulePath, String)> {
     let mut found = Vec::new();
     for file in root.files(db) {
         if !may_construct_capabilities(db, *file) || is_standard_library(db, *file) {
             continue;
         }
         let Some(module) = khora_hir::item_map(db, *file).module.clone() else { continue };
-        let exports = plugin_exports(db, *file);
         for (name, body) in khora_hir::body::bodies(db, *file) {
-            if exports.contains(name) && makes_a_capability(db, *file, body) {
+            let callable = match entry_of(db, *file, name) {
+                Some(Entry::Main | Entry::Export) => true,
+                Some(Entry::Test) | None => false,
+            };
+            if callable && makes_a_capability(db, *file, body) {
                 found.push((module.clone(), name.clone()));
             }
         }
@@ -408,42 +455,31 @@ fn declared_as(scope: &khora_hir::FileScope, module: &ModulePath, called: &str) 
 
 /// Each place in `file` that names a capability's constructor it may not.
 ///
-/// **On the plugin target, the package being built is not exempt as a
-/// whole.** A plugin has no `main`: a host calls its `pub extern fn`s, so
-/// those are its entry points and may make a capability, which there means
-/// "whatever this host granted this instance". Every other function in the
-/// plugin is held to the rule a dependency is, so that a plugin helper's
-/// signature says what it reaches. `std` stays exempt, and a dependency of a
-/// plugin is refused everywhere, its own exports included: a host calls the
-/// plugin, never the dependency, and only the plugin's own exports are
-/// published from the module.
+/// **An entry point is one only when something outside calls it.** Called
+/// from inside the program it is an ordinary function, so naming one that
+/// makes a capability -- from a helper or from another entry -- is refused
+/// too: otherwise `fn innocent() -> Int { main() }` reads a file with no row
+/// saying so. An entry that makes nothing may be called from anywhere.
 ///
-/// **An export is an entry only when the host calls it.** Called from
-/// inside the plugin it is an ordinary function, so naming an export that
-/// makes a capability -- from a helper or from another export -- is refused
-/// too: otherwise `fn innocent() -> Int { reader() }` reads a file with no
-/// row saying so. An export that makes nothing may be called from anywhere.
-///
-/// What it costs on that target: a parse of each of the plugin's own files
-/// for its exports, which the parse cache already holds, and a walk of the
-/// plugin's export bodies per file checked.
+/// **On the plugin target `main` is not an entry**, since a host never calls
+/// it, and an export makes "whatever this host granted this instance". A
+/// dependency is refused everywhere on both targets, its own exports and
+/// `main` included.
 pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
-    let entries = if may_construct_capabilities(db, file) {
-        if !khora_db::is_plugin_target() || is_standard_library(db, file) {
-            return Vec::new();
-        }
-        Some(plugin_exports(db, file))
-    } else {
-        None
-    };
+    let own = may_construct_capabilities(db, file);
     let homes = crate::type_homes(db, file);
     let package = crate::imports::package_of(db, file);
     let mut found = Vec::new();
-    let forging = if entries.is_some() { forging_exports(db) } else { Vec::new() };
+    let forging: &[(ModulePath, String)] = match khora_db::source_root(db) {
+        Some(root) if own => forging_entries(db, root),
+        Some(_) | None => &[],
+    };
     let scope = khora_hir::file_scope(db, file);
-    let every = khora_hir::body::bodies(db, file).iter().chain(khora_hir::body::const_bodies(db, file));
-    for (name, body) in every {
-        if khora_hir::is_test(name) {
+    let functions = khora_hir::body::bodies(db, file).iter().map(|b| (b, false));
+    let constants = khora_hir::body::const_bodies(db, file).iter().map(|b| (b, true));
+    for ((name, body), constant) in functions.chain(constants) {
+        let entry = if constant { None } else { entry_of(db, file, name) };
+        if entry == Some(Entry::Test) {
             continue;
         }
         for (id, expr) in body.exprs() {
@@ -457,10 +493,17 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
                 } else {
                     format!("`{called}`, imported as another name for `{}::{declared}`,", home.segments().join("::"))
                 };
+                let (what, whose) = if declared == "main" {
+                    ("the program's `main`", "the operating system's to call, not the program's")
+                } else if khora_db::is_plugin_target() {
+                    ("a `pub extern fn` that makes a capability", "the host's to call, not the plugin's")
+                } else {
+                    ("a `pub extern fn` that makes a capability", "a C caller's to call, not the program's")
+                };
                 found.push(HirError {
                     message: format!(
-                        "{named} is an entry point -- a `pub extern fn` that makes a capability -- \
-                         and an entry point is the host's to call, not the plugin's. Called from here \
+                        "{named} is an entry point -- {what} -- \
+                         and an entry point is {whose}. Called from here \
                          it reaches that capability with no row saying so. Move what both need into \
                          a function that takes the capability as a parameter or in its `with` row, \
                          and call that from each"
@@ -469,7 +512,7 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
                 });
             }
         }
-        if entries.as_ref().is_some_and(|exports| exports.contains(name)) {
+        if own && entry.is_some() {
             continue;
         }
         for (id, expr) in body.exprs() {
@@ -480,34 +523,113 @@ pub(crate) fn forged_capability_errors(db: &dyn Db, file: SourceFile) -> Vec<Hir
             let Expr::Path(Resolution::TraitItem { owner, name: function }) = expr else { continue };
             let Some((module, effect)) = homes.of(owner) else { continue };
             let Some(made) = constructor(&module, &effect, function) else { continue };
-            if entries.is_some() {
-                found.push(HirError {
-                    message: format!(
-                        "`{owner}::{function}` makes a real `{effect}`, and in a plugin only its \
-                         entry points -- each `pub extern fn` a host calls -- may make one. Take \
-                         it from the caller instead, so this function's signature says it uses \
-                         it: `with {{ {label}: {effect} }}` after the return type, or `{label}: \
-                         {effect}` among the parameters, and make it in the export that calls \
-                         this",
-                        label = made.label,
-                    ),
-                    range: body.range(id),
-                });
-                continue;
-            }
-            found.push(HirError {
-                message: format!(
+            let label = made.label;
+            // What the reader would write there: `real` takes nothing, and the
+            // `HttpClient` ones take a number that is theirs to choose.
+            let made_in_main = match function.as_str() {
+                "real" => format!("with {{ {label}: {owner}::real() }}"),
+                other => format!("with {{ {label}: {owner}::{other}(..) }}"),
+            };
+            let message = if !own {
+                format!(
                     "`{owner}::{function}` makes a real `{effect}`, and only the package being built \
                      may make one; `{package}` is a dependency here. Take it from the caller \
                      instead, so this function's signature says it uses it: `with {{ {label}: \
                      {effect} }}` after the return type, or `{label}: {effect}` among the \
                      parameters. Only code inside a `test` block is exempt; a helper the tests \
-                     call takes it the same way",
-                    label = made.label,
+                     call takes it the same way"
+                )
+            } else if khora_db::is_plugin_target() {
+                format!(
+                    "`{owner}::{function}` makes a real `{effect}`, and in a plugin only its \
+                     entry points -- each `pub extern fn` a host calls -- may make one. Take \
+                     it from the caller instead, so this function's signature says it uses \
+                     it: `with {{ {label}: {effect} }}` after the return type, or `{label}: \
+                     {effect}` among the parameters, and make it in the export that calls \
+                     this"
+                )
+            } else if constant {
+                format!(
+                    "`{owner}::{function}` makes a real `{effect}`, and the constant `{name}` is not \
+                     where a program starts. A constant has no signature to say so in: make it in \
+                     `main` or a `test`, `{made_in_main} {{ .. }}`"
+                )
+            } else if name == "main" {
+                format!(
+                    "`{owner}::{function}` makes a real `{effect}`, and this `main` is not a \
+                     program's: a package's programs are `src/main.kh` and each file in \
+                     `src/bin`. Move `main` to one of those, or take the capability from the \
+                     caller"
+                )
+            } else {
+                format!(
+                    "`{owner}::{function}` makes a real `{effect}`, and `{}` is not where the program \
+                     starts: only `main`, a `test` or `bench` block, and a `pub extern fn` with a \
+                     body may make one. Take it from the caller instead, so the signature says \
+                     it: `with {{ {label}: {effect} }}` after the return type, or `{label}: \
+                     {effect}` among the parameters. Then make it in `main`: `{made_in_main} \
+                     {{ .. }}`",
+                    crate::map::as_written(name),
+                )
+            };
+            found.push(HirError { message, range: body.range(id) });
+        }
+    }
+    // Asked last, and only when there is something to excuse: it touches the
+    // file system.
+    if found.is_empty() || (own && is_standard_library(db, file)) {
+        return Vec::new();
+    }
+    found
+}
+
+/// Each place in `file` that writes down a [`MARKERS`] value: a `handler for
+/// Foreign {}`, or a `{}` read as one because of where it stands.
+///
+/// **What this prevents: the capability made from nothing.** Every other
+/// guarded effect does its work in its operations, so a handler written by a
+/// program is a double that reaches only what the program gave it, and
+/// writing one is what testing is. These two have no operations: `std`'s
+/// sockets and the checker ask only whether one is held, and any value of
+/// the type answers yes.
+///
+/// Asked of the checked type rather than the syntax, because `{}` names
+/// nothing. Refused in `main` and in tests as well: `real()` is as short.
+pub(crate) fn marker_literal_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
+    let checked = crate::queries::checked(db, file);
+    let homes = crate::type_homes(db, file);
+    let marker = |module: &ModulePath, name: &str| {
+        let written = module.segments().join("::");
+        MARKERS.iter().find(|(home, effect)| *home == written && *effect == name).map(|(_, effect)| *effect)
+    };
+    let mut found = Vec::new();
+    // A constant's initializer has types only where it is mentioned, in the
+    // mentioning function's body, or as the function another module calls,
+    // which `emitted_bodies` adds. The syntax is asked of the declaration.
+    let emitted = khora_hir::body::emitted_bodies(db, file).map(|b| (b, true));
+    let declared = khora_hir::body::const_bodies(db, file).iter().map(|b| (b, false));
+    for ((name, body), has_types) in emitted.chain(declared) {
+        let types = checked.bodies.iter().find(|(n, _)| has_types && n == name).map(|(_, types)| types);
+        for (id, expr) in body.exprs() {
+            let Expr::Record { owner, .. } = expr else { continue };
+            let named = owner.as_ref().and_then(|o| homes.of(o)).and_then(|(m, e)| marker(&m, &e));
+            let typed = types.and_then(|types| match types.of(id) {
+                crate::Type::Adt { name, home: Some(home), .. } => marker(home, name),
+                _ => None,
+            });
+            let Some(effect) = named.or(typed) else { continue };
+            found.push(HirError {
+                message: format!(
+                    "a `{effect}` cannot be written down: it has no operations to stand in for, so a \
+                     handler for it would be the real one. `{effect}::real()` makes it, in `main` or \
+                     a `test`, and every other function takes it in its `with` row"
                 ),
                 range: body.range(id),
             });
         }
+    }
+    if found.is_empty() || is_standard_library(db, file) {
+        return Vec::new();
     }
     found
 }

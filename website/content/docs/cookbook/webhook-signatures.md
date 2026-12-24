@@ -31,6 +31,7 @@ import std::core::{Array, ChildFailed, List, Option, Redacted, SharedFn, print};
 import std::crypto::{Base64, Hex, Hmac, SecureRandom};
 import std::env::{Env, EnvError};
 import std::log::{eprint};
+import std::net::{Net};
 import std::net::http::{Call, HttpError, Request, Response, Router};
 
 /// The header a signature travels in: `t=<unix seconds>,v1=<hex>`.
@@ -152,10 +153,11 @@ pub fn main() -> Int raises HttpError + ChildFailed + EnvError {
         2
       },
       Option::Some(keys) => {
-        Router::new()
-          |> Router::post("/webhook", SharedFn::of(fn request =>
-            with { clock: Clock::real() } { receive(keys, request) }))
-          |> Router::listen("0.0.0.0", 8080)!;
+        with { clock: Clock::real(), net: Net::real() } {
+          Router::new()
+            |> Router::post("/webhook", SharedFn::of(fn request => receive(keys, request)))
+            |> Router::listen("0.0.0.0", 8080)!
+        };
         0
       },
     }

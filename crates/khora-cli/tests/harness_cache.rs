@@ -372,11 +372,11 @@ fn c_archive(scratch: &Path, name: &str, source: &str) {
 fn a_c_library_can_call_back_into_a_program_by_name() {
     let (tmp, project) = native_package(
         "module app::main;\n\n\
-         import std::core::{print};\n\n\
+         import std::core::{print};\nimport std::foreign::{Foreign};\n\n\
          extern fn twice_through_c(n: Int) -> Int;\n\n\
          /// Doubles `n`. The C library calls this, and nothing in Khora does.\n\
          pub extern fn price(n: Int) -> Int {\n  n * 2\n}\n\n\
-         pub fn main() -> Int {\n  print(\"${twice_through_c(21)}\");\n  0\n}\n",
+         pub fn main() -> Int {\n  print(\"${with { foreign: Foreign::real() } { twice_through_c(21) }}\");\n  0\n}\n",
         Some("callback"),
     );
     c_archive(
@@ -585,11 +585,11 @@ fn an_edited_dependency_is_rebuilt() {
 fn a_permissions_change_is_rebuilt() {
     let w = world(
         "module app::main;\n\nimport std::core::{assert_that, print};\nimport std::env::{Env, EnvError};\n\n\
-         fn read_home() -> Bool raises EnvError {\n\
-         \x20 let got = with { env: Env::real() } { env.variable(\"HOME\")! };\n\
+         fn read_home() -> Bool with { env: Env } raises EnvError {\n\
+         \x20 let got = env.variable(\"HOME\")!;\n\
          \x20 got.is_some()\n}\n\n\
          test \"env read\" {\n\
-         \x20 let ok = read_home()! catch { _ => false };\n\
+         \x20 let ok = with { env: Env::real() } { read_home()! } catch { _ => false };\n\
          \x20 print(\"TEST env ${ok}\");\n\
          \x20 assert_that(true, \"ok\");\n}\n",
     );

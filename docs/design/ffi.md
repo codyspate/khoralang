@@ -219,6 +219,15 @@ row wrong in a binding and the binding is lying — which is why bindings to the
 operating system belong in the standard library, reviewed once, rather than
 being written afresh in every package.
 
+**A row nobody wrote is the case that trust could not cover**: `extern fn
+getppid() -> I32;` in any package, called from a function whose signature said
+nothing. So a bodiless `extern fn` outside `std` has `foreign: Foreign` in its
+row whatever is written on it (`crates/khora-types/src/foreign_calls.rs`), and
+`Foreign::real()` is made where the program starts. It is a permission like any
+other here: nothing is appended to the call. It says C is reached and not what
+the C does, so a package that knows better puts its C calls behind an effect of
+its own, as `packages/plugin-host` does.
+
 ## 3a. Lending a buffer: the lifetime is the call
 
 `Array::with_data(self, body)` and `String::with_data(self, body)` hand the
@@ -344,8 +353,8 @@ check the other target's version at all.
 
   The cheap answer does not work. "A callback must have an empty `with` row"
   sounds sufficient and is not: `std::net::socket`'s `receive` and `connect_to`
-  declare no capability at all and suspend, because they take raw handles
-  rather than a capability. **Suspension is not in the effect row**, so no
+  require `net: Net` and nothing about suspending, and a function that waits on
+  a channel requires nothing at all. **Suspension is not in the effect row**, so no
   signature can be read to mean "this cannot suspend".
 
   So the mechanism has to be dynamic: a per-thread depth the code generator

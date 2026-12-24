@@ -7,6 +7,7 @@ import std::db::{Cell, Db, DbError, Row};
 import std::env::{Env, EnvError, variable_or};
 import std::fs::{FsRead, IoError, read_text};
 import std::log::{eprint};
+import std::net::{Net};
 import std::net::http::{HttpError, Request, Response, Router};
 import std::random::{Random};
 import std::schema::{Encode};
@@ -334,6 +335,7 @@ pub fn main() -> Int raises HttpError + EnvError + IoError + Unusable + ChildFai
     clock: Clock::real(),
     random: Random::real(),
     nonces: SecureRandom::real(),
+    net: Net::real(),
   } {
     let settings: Settings = {
       host: setting("PGHOST", "127.0.0.1")!,

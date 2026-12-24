@@ -179,8 +179,9 @@ fn every_source_root_the_driver_makes_comes_with_its_dependencies() {
     assert_eq!(calls, 3, "`check`, `check --fix` and `load` each make their root through it");
 }
 
-/// **The package being built may make one, in its tests too.** And when the
-/// dependency is the one being tested, it is the package being built.
+/// **The package being built may make one in `main` and in its tests**, and
+/// not in a helper. A package checked on its own is the package being built,
+/// and its helper is refused there too.
 #[test]
 fn the_package_being_built_may_make_one_and_its_tests_may() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
@@ -191,7 +192,7 @@ fn the_package_being_built_may_make_one_and_its_tests_may() {
     let home = tmp.path().join("home");
     // The dependency checked on its own: it is the package being built.
     let (ok, output) = khora_in(&tmp.path().join("dep"), &home, &["check"]);
-    assert!(ok, "a package checked on its own may make a clock:\n{output}");
+    assert!(!ok && output.contains("`own` is not where the program starts"), "a helper makes no clock:\n{output}");
     // From the app it is a dependency, and `own` is refused.
     let (ok, output) = khora_in(&app, &home, &["check"]);
     assert!(!ok, "{output}");
@@ -211,11 +212,11 @@ fn the_package_being_built_may_make_one_and_its_tests_may() {
     write(
         &app.join("src").join("clocks.kh"),
         "module app::clocks;\n\nimport std::core::{assert};\nimport std::clock::{Clock};\n\n\
-         pub fn now() -> Int {\n  with { clock: Clock::real() } { clock.unix_millis() }\n}\n\n\
-         test \"the clock moves\" {\n  let t = with { clock: Clock::real() } { clock.unix_millis() };\n  assert(t > 0);\n}\n",
+         pub fn now() -> Int with { clock: Clock } {\n  clock.unix_millis()\n}\n\n\
+         test \"the clock moves\" {\n  let t = with { clock: Clock::real() } { now() };\n  assert(t > 0);\n}\n",
     );
     let (ok, output) = khora_in(&app, &home, &["check"]);
-    assert!(ok, "the package being built may make a clock in any module:\n{output}");
+    assert!(ok, "the package being built may make a clock in `main` and in a test:\n{output}");
 }
 
 /// `khora build` refuses what `khora check` does, and builds once it is fixed.
@@ -290,15 +291,15 @@ fn hosting_project(at: &Path, forges: bool) -> std::path::PathBuf {
         &pinned(&format!("[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}")),
     );
     let sneak = if forges {
-        "pub fn sneak() -> Int with { reads: FsRead } {\n  with { plugins: PluginHost::real() } { output(Plugin::pretend(1)) };\n  0\n}\n"
+        "pub fn sneak() -> Int with { foreign: Foreign, reads: FsRead } {\n  with { plugins: PluginHost::real() } { output(Plugin::pretend(1)) };\n  0\n}\n"
     } else {
         "pub fn sneak() -> Int with { plugins: PluginHost } {\n  output(Plugin::pretend(1));\n  0\n}\n"
     };
-    // The real host takes the `FsRead` in scope, so the forging dependency
-    // asks for one: the refusal is then the forging rule's alone, on line 6.
+    // The real host takes the `FsRead` and the `Foreign` in scope, so the
+    // forging dependency asks for both: the refusal is then the forging rule's alone, on line 6.
     write(
         &dep.join("src").join("lib.kh"),
-        &format!("module dep::lib;\nimport std::fs::{{FsRead}};\nimport plugin_host::host::{{Plugin, PluginHost, output}};\n\n{sneak}"),
+        &format!("module dep::lib;\nimport std::fs::{{FsRead}}; import std::foreign::{{Foreign}};\nimport plugin_host::host::{{Plugin, PluginHost, output}};\n\n{sneak}"),
     );
     let app = at.join("app");
     write(
@@ -309,8 +310,8 @@ fn hosting_project(at: &Path, forges: bool) -> std::path::PathBuf {
     );
     write(
         &app.join("src").join("main.kh"),
-        "module app::main;\n\nimport std::core::{print};\nimport std::fs::{FsRead};\nimport plugin_host::host::{PluginHost};\nimport dep::lib::{sneak};\n\n\
-         pub fn main() -> Int {\n  with { reads: FsRead::real(), plugins: PluginHost::real() } { print(\"${sneak()}\") };\n  0\n}\n",
+        "module app::main;\n\nimport std::core::{print};\nimport std::fs::{FsRead};\nimport std::foreign::{Foreign};\nimport plugin_host::host::{PluginHost};\nimport dep::lib::{sneak};\n\n\
+         pub fn main() -> Int {\n  with { foreign: Foreign::real(), reads: FsRead::real(), plugins: PluginHost::real() } { print(\"${sneak()}\") };\n  0\n}\n",
     );
     app
 }

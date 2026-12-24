@@ -48,16 +48,18 @@ fn storm(imports: &str, decls: &str, work: &str, count: &str) -> String {
         "module main;
 
 import std::core::{{ChildFailed, Fiber, List, Result, attempt, print}};
+import std::foreign::{{Foreign}};
 import std::fs::{{FsRead}};
+import std::net::{{Net}};
 {imports}
 
 {decls}
 
-fn work() -> () {{
+fn work() -> () with {{ net: Net, reads: FsRead }} {{
 {work}
 }}
 
-fn loops() -> () {{
+fn loops() -> () with {{ net: Net, reads: FsRead }} {{
   let mut i = 0;
   while i < 1000000 {{ work(); i = i + 1 }}
 }}
@@ -71,7 +73,7 @@ fn spin(k: Int) -> Int {{
 
 {fds}
 
-pub fn main() -> Int raises ChildFailed {{
+pub fn main() -> Int raises ChildFailed {{ with {{ reads: FsRead::real(), net: Net::real(), foreign: Foreign::real() }} {{
   let mut k = 0;
   while k < 20 {{
     let g = Fiber::spawn(fn () => loops());
@@ -95,7 +97,7 @@ pub fn main() -> Int raises ChildFailed {{
   let fd_delta = if base < 0 {{ 0 }} else {{ fds() - base }};
   print(\"canceled ${{Int::to_string(canceled)}} open ${{Int::to_string({count} - open)}} fds ${{Int::to_string(fd_delta)}}\");
   0
-}}
+}} }}
 ",
         fds = crate::descriptors::FDS,
     )
@@ -129,7 +131,7 @@ fn a_canceled_read_text_leaves_no_file_open() {
     let program = storm(
         "import std::fs::{read_text};",
         "extern fn khora_fs_handles_open() -> Int;",
-        "  with { reads: FsRead::real() } {
+        "  {
     let _ = attempt(fn () => read_text(\"HOSTFILE\")!);
   }",
         "khora_fs_handles_open()",
@@ -202,7 +204,7 @@ fn a_canceled_acquire_of_a_connect_leaves_no_socket_open() {
     let listener = Accepting::start();
     let program = storm(
         "import std::core::{Scope, acquire, scoped};\nimport std::net::socket::{SocketError, connect_to, shut};",
-        "fn ask(port: Int) -> Int with { scope: Scope } raises SocketError {
+        "fn ask(port: Int) -> Int with { net: Net, scope: Scope } raises SocketError {
   acquire(connect_to(\"127.0.0.1\", port)!, fn c => shut(c))
 }",
         &format!("  let _ = attempt(fn () => scoped(fn () => ask({})!)!);", listener.port),
@@ -247,6 +249,7 @@ fn a_canceled_listen_leaves_no_listener_open() {
 fn an_unwound_acquire_does_not_hold_the_next_entry_poll() {
     let program = r#"module main;
 import std::core::{ChildFailed, Fiber, Option, Region, Scope, Shared, acquire, print, timeout};
+import std::foreign::{Foreign};
 
 extern fn khora_cancel() -> ();
 
@@ -273,7 +276,7 @@ fn holder(r: Region) -> Scope {
   }
 }
 
-fn case(use_acquire: Bool, flag: Shared<Int>, fired: Shared<Int>) -> () {
+fn case(use_acquire: Bool, flag: Shared<Int>, fired: Shared<Int>) -> () with { foreign: Foreign } {
   let r = Region::open();
   let h = holder(r);
   let answered = timeout(30, fn () => {
@@ -286,7 +289,7 @@ fn case(use_acquire: Bool, flag: Shared<Int>, fired: Shared<Int>) -> () {
   probe(flag, fn x => x);
 }
 
-pub fn main() -> Int raises ChildFailed {
+pub fn main() -> Int raises ChildFailed { with { foreign: Foreign::real() } {
   let fa = Shared::of(0);
   let ta = Shared::of(0);
   let fb = Shared::of(0);
@@ -298,7 +301,7 @@ pub fn main() -> Int raises ChildFailed {
   print("acquire fired ${Shared::get(ta)} ran ${Shared::get(fa)}");
   print("control fired ${Shared::get(tb)} ran ${Shared::get(fb)}");
   0
-}
+} }
 "#;
     for (backend, ran) in on_both("acquire_unwound", program, Duration::from_secs(120)) {
         assert!(!ran.hung, "{backend}: the program hung: {}", ran.stdout);

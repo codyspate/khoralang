@@ -101,6 +101,7 @@ fn check(name: &str, body: &str, expected: &str) {
 
 const PRELUDE: &str = r#"module main;
 import std::core::{Array, Channel, Fiber, List, print};
+import std::foreign::{Foreign};
 
 extern fn khora_alloc_count() -> Int;
 extern fn khora_live_count() -> Int;
@@ -120,7 +121,7 @@ fn a_literal_body_allocates_no_closure() {
     check(
         "with_data_literal",
         r#"
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let s = "khora";
   let buf: Array<U8> = Array::new(3, 0);
   let mut total = 0;
@@ -139,7 +140,7 @@ pub fn main() -> Int {
   let leaked = khora_live_count() - live;
   print("total ${total} plain ${plain} nested ${nested} leaked ${leaked}");
   0
-}
+} }
 "#,
         "total 2000 plain 0 nested 0 leaked 0\n",
     );
@@ -156,7 +157,7 @@ fn a_captured_value_is_released_after_the_call() {
     check(
         "with_data_capture",
         r#"
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let s = "khora";
   let tail = "ab" + "cd";
   let mut total = 0;
@@ -174,7 +175,7 @@ pub fn main() -> Int {
   let spent = khora_alloc_count() - before;
   print("total ${total} spent ${spent} leaked ${leaked} tail ${tail}");
   0
-}
+} }
 "#,
         "total 1690 spent 0 leaked 0 tail abcd\n",
     );
@@ -209,7 +210,7 @@ fn spin(s: String, tail: String, ready: Channel<Int>) -> Int {
   })
 }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let tail = "ab" + "cd";
   let mut sink = 0;
   let mut j = 0;
@@ -240,7 +241,7 @@ pub fn main() -> Int {
   print("sink ${sink} raised ${raised} spent ${spent} quiet ${quiet} returned ${returned}");
   print("stopped ${stopped} canceled ${canceled} tail ${tail}");
   0
-}
+} }
 "#,
         "sink 110 raised 0 spent 0 quiet 0 returned 0\nstopped 10 canceled 0 tail abcd\n",
     );
@@ -261,7 +262,7 @@ fn a_body_that_is_not_a_literal_still_allocates_and_still_works() {
         r#"
 fn measure(_p: Ptr, n: Int) -> Int { n }
 
-pub fn main() -> Int {
+pub fn main() -> Int { with { foreign: Foreign::real() } {
   let s = "khora";
   let tail = "ab" + "cd";
   let mut total = 0;
@@ -281,7 +282,7 @@ pub fn main() -> Int {
   let leaked = khora_live_count() - live;
   print("total ${total} named ${named} bound ${bound} leaked ${leaked} tail ${tail}");
   0
-}
+} }
 "#,
         "total 1400 named 100 bound 100 leaked 0 tail abcd\n",
     );

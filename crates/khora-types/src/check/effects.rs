@@ -135,13 +135,76 @@ impl<'a> Checker<'a> {
                             &self.unifier.zonk(expected),
                             &self.unifier.zonk(found),
                         );
-                        format!("{context}: {other}{note}")
+                        let remedy = self.closure_remedy(&other, expected, found, range);
+                        format!("{context}: {other}{note}{remedy}")
                     }
                 };
                 self.error(message, range);
                 false
             }
         }
+    }
+
+    /// What to change when a closure written here needs a capability that
+    /// neither its callee hands it nor this function has.
+    ///
+    /// **Said as the enclosing function's row**, because that is what answers
+    /// it: a closure uses a capability in scope where it is written, so once
+    /// the function has it the closure does.
+    ///
+    /// **A function passed by its name is told to be called from a closure.**
+    /// It brings its row with it, so no row on the enclosing function answers
+    /// that one, and one shown would send the reader to a second refusal.
+    pub(super) fn closure_remedy(&self, why: &Mismatch, expected: &Type, found: &Type, range: TextRange) -> String {
+        let is_closure = self
+            .body
+            .exprs()
+            // Inside the span as well as at it: a function's result is told at
+            // its whole last expression.
+            .any(|(id, expr)| matches!(expr, Expr::Lambda { .. }) && range.contains_range(self.body.range(id)));
+        let Mismatch::Missing { label, .. } = why else { return String::new() };
+        let (Type::Fn { requires: offered, .. }, Type::Fn { params, requires: wanted, raises, .. }) =
+            (self.unifier.zonk(expected), self.unifier.zonk(found))
+        else {
+            return String::new();
+        };
+        let (Type::Row { fields: offered, .. }, Type::Row { fields: wanted, .. }) = (*offered, *wanted) else {
+            return String::new();
+        };
+        let requires: Vec<(String, Type)> =
+            wanted.into_iter().filter(|(l, _)| !offered.iter().any(|(o, _)| o == l)).collect();
+        if !requires.iter().any(|(l, _)| l == label) {
+            return String::new();
+        }
+        if !is_closure {
+            let named = self
+                .body
+                .exprs()
+                .find(|(id, expr)| matches!(expr, Expr::Path(_)) && self.body.range(*id) == range);
+            let text = self.file.text(self.db);
+            let (Some((site, _)), Some(name)) = (named, text.get(range.start().into()..range.end().into())) else {
+                return String::new();
+            };
+            let names: Vec<String> = match params.len() {
+                1 => vec!["x".to_string()],
+                n => (1..=n).map(|i| format!("x{i}")).collect(),
+            };
+            let taken = names.join(", ");
+            let given = if names.len() == 1 { taken.clone() } else { format!("({taken})") };
+            let mark = if matches!(&*raises, Type::Row { fields, tail: None } if fields.is_empty()) { "" } else { "!" };
+            // The closure alone would be refused where nothing is in scope.
+            let absent: Vec<(String, Type)> =
+                requires.into_iter().filter(|(l, _)| self.body.capability_at(site, l).is_none()).collect();
+            let row = match absent.is_empty() {
+                true => String::new(),
+                false => self.remedy(Clause::Requires, &Owed { requires: absent, raises: Vec::new() }),
+            };
+            return format!(
+                ". `{name}` passed by its name keeps its row; call it from a closure, which uses the `{label}` in \
+                 scope where it is written: `fn {given} => {name}({taken}){mark}`{row}"
+            );
+        }
+        self.remedy(Clause::Requires, &Owed { requires, raises: Vec::new() })
     }
 
     /// Records what a call requires of the enclosing function.
@@ -1171,17 +1234,18 @@ impl<'a> Checker<'a> {
 
     /// Reports a binding that has the right name and the wrong type.
     ///
-    /// **Only when both sides are settled all the way down.** Comparing for
-    /// equality is right for two concrete capabilities -- `Clock` is not
-    /// `Ledger`, whatever else is true -- and wrong the moment either side
-    /// still holds a variable, because equality is not the question then:
-    /// `Source<Int>` does satisfy a requirement for `Source<H>`, and a
-    /// generic effect is exactly where that arises.
+    /// **What this prevents: a label matched by name and never compared.**
+    /// `with { ledger: a_clock() }` against `ledger: Ledger` once dispatched
+    /// `ledger.note(5)` to `Clock::now` (errata 54). Nothing later compares
+    /// the two, so this is where they are.
     ///
-    /// So anything undecided is left to unification, which knows how to answer
-    /// it. This check exists to catch the case unification never saw at all --
-    /// a label matched by name and never compared -- and that case is two
-    /// concrete types. Errata 54.
+    /// **Unified, not compared for equality**, because either side may still
+    /// have something to learn: `Source<Int>` does answer a requirement for
+    /// `Source<_>`, and decides it. A type parameter has nothing to learn. It
+    /// is the caller's choice, so `x: T`, `(x, x)` and `Source<T>` answer no
+    /// requirement for `FsRead` or `Source<String>`. Each of those was once
+    /// left alone as undecided, and the program that resulted read an `Int`
+    /// as a file system, or called C from a function whose row was empty.
     fn check_capability_type(
         &mut self,
         label: &str,
@@ -1190,11 +1254,17 @@ impl<'a> Checker<'a> {
         range: TextRange,
     ) {
         let Some(have) = self.locals.get(&local).cloned() else { return };
-        let have = self.unifier.zonk(&have);
-        let wanted = self.unifier.zonk(wanted);
-        if !settled(&have) || !settled(&wanted) || have == wanted {
+        if self.unifier.unify(wanted, &have).is_ok() {
             return;
         }
+        let have = self.unifier.zonk(&have);
+        let wanted = self.unifier.zonk(wanted);
+        // Two effects of one name are told apart by their modules: a program's
+        // own `Foreign` against `std`'s read as a type refused as itself.
+        let (have, wanted) = match have.to_string() == wanted.to_string() {
+            true => (have.qualified(), wanted.qualified()),
+            false => (have.to_string(), wanted.to_string()),
+        };
         self.error(
             format!("`{label}` here is `{have}`, but this call needs `{label}: {wanted}`"),
             range,
@@ -1202,8 +1272,6 @@ impl<'a> Checker<'a> {
     }
 
     /// The binding installed by type at `site` whose type is `wanted`.
-    ///
-    /// See [`settled`] for why this compares rather than unifies.
     ///
     /// Innermost first, so an inner `with` shadows an outer one exactly as it
     /// does for a named binding.
@@ -1366,6 +1434,7 @@ impl<'a> Checker<'a> {
     /// or it is an error, and reporting it at the call that raised it is what
     /// makes the message actionable.
     pub(crate) fn check_effects(&mut self) {
+        let owed = self.owed();
         for Demand { fallible, clause, row, range, callee, site } in
             std::mem::take(&mut self.demanded)
         {
@@ -1496,9 +1565,10 @@ impl<'a> Checker<'a> {
                             )
                         }
                         unify::Mismatch::Missing { label, ty } => format!(
-                            "`{callee}` needs `{}`, which this function does not {}",
+                            "`{callee}` needs `{}`, which this function does not {}{}",
                             clause.describe(&label, &ty),
-                            clause.verb()
+                            clause.verb(),
+                            self.remedy(clause, &owed)
                         ),
                         other => format!("`{callee}` cannot be called here: {other}"),
                     },
@@ -1506,6 +1576,199 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+    }
+
+    /// Every entry the body demands and the signature does not promise, by
+    /// clause, each once.
+    ///
+    /// **So that the row a message shows is the whole one.** A function that
+    /// reads a file and takes the time is told twice, once per call; were each
+    /// message to show the row with its own entry alone, pasting either would
+    /// leave the other's error standing.
+    fn owed(&self) -> Owed {
+        let mut owed = Owed::default();
+        for demand in &self.demanded {
+            let (promise, into) = match demand.clause {
+                Clause::Requires => (&self.signature.requires, &mut owed.requires),
+                Clause::Raises => (&self.signature.raises, &mut owed.raises),
+            };
+            let held = match self.unifier.zonk(promise) {
+                Type::Row { fields, .. } => fields,
+                _ => Vec::new(),
+            };
+            let Type::Row { fields, .. } = self.unifier.zonk(&demand.row) else { continue };
+            for (label, ty) in fields {
+                let known = held.iter().chain(into.iter()).any(|(l, _)| *l == label);
+                if !known && demand.clause.label_is_well_formed(&label) {
+                    into.push((label, ty));
+                }
+            }
+        }
+        owed.requires.sort_by(|a, b| a.0.cmp(&b.0));
+        owed.raises.sort_by(|a, b| a.0.cmp(&b.0));
+        owed
+    }
+
+    /// What to change, after "which this function does not require" or
+    /// "raise": the function's name, and the clause as it would be written.
+    ///
+    /// **Which advice compiles depends on who calls the function.** A row on
+    /// `main` is a second error, because nothing calls `main` to supply it,
+    /// so an entry point is shown the `with` that makes the real capability.
+    /// Nothing for a constant, which has no clause to change.
+    fn remedy(&self, clause: Clause, owed: &Owed) -> String {
+        if khora_hir::item_map(self.db, self.file).item(self.name).is_some_and(|i| i.kind == khora_hir::ItemKind::Const)
+        {
+            return String::new();
+        }
+        let entry = crate::forging::entry_of(self.db, self.file, self.name);
+        let name = as_written(self.name);
+        match clause {
+            Clause::Requires => match entry {
+                Some(entry) => self.install(entry, &name, &owed.requires),
+                None => match self.name.split_once('#') {
+                    Some((of, _)) if !of.is_empty() => format!(
+                        ". `{of}` declares the row of `{name}`, so it cannot ask for more here: put it in \
+                         the trait's row, or keep the capability in the value `{name}` is called on"
+                    ),
+                    _ => self.widen_with(&name, &owed.requires),
+                },
+            },
+            Clause::Raises => self.widen_raises(entry, &name, &owed.raises),
+        }
+    }
+
+    /// The `with` row `name` should have.
+    fn widen_with(&self, name: &str, owed: &[(String, Type)]) -> String {
+        let (mut fields, tail) = match self.unifier.zonk(&self.signature.requires) {
+            Type::Row { fields, tail } => (fields, tail),
+            other => (Vec::new(), Some(Box::new(other))),
+        };
+        let had_a_row = !fields.is_empty() || tail.is_some();
+        fields.extend(owed.iter().cloned());
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries: Vec<String> = fields.iter().map(|(label, ty)| format!("{label}: {ty}")).collect();
+        let row = match tail {
+            Some(tail) => format!("{{ {tail} | {} }}", entries.join(", ")),
+            None => format!("{{ {} }}", entries.join(", ")),
+        };
+        let import = self.imports_for(owed);
+        if had_a_row {
+            format!(". Make `{name}`'s row `with {row}`{import}")
+        } else if let ret @ Type::Fn { .. } = &self.signature.ret {
+            // Unbracketed, the row is read as the returned function's own.
+            format!(". Give `{name}` the row `with {row}`, after its return type in brackets, `-> ({ret})`{import}")
+        } else {
+            format!(". Give `{name}` the row `with {row}`, after its return type{import}")
+        }
+    }
+
+    /// The `with` block that makes what an entry point's body needs.
+    ///
+    /// **A `Scope` or a `Nursery` has no real one to make.** `scoped` and
+    /// `nursery` lend it to the function they are given, so those are what the
+    /// message shows; `with { scope: .. }` left the reader nothing to write.
+    fn install(&self, entry: crate::forging::Entry, name: &str, owed: &[(String, Type)]) -> String {
+        let lender = |ty: &Type| match ty {
+            Type::Adt { name, home: Some(home), .. } if home.segments().join("::") == "std::core" => {
+                [("Scope", "scoped"), ("Nursery", "nursery")].iter().find(|(effect, _)| effect == name).map(|(_, f)| *f)
+            }
+            _ => None,
+        };
+        let lent: Vec<&str> = owed.iter().filter_map(|(_, ty)| lender(ty)).collect();
+        let owed: Vec<(String, Type)> = owed.iter().filter(|(_, ty)| lender(ty).is_none()).cloned().collect();
+        let owed = owed.as_slice();
+        let mut lending = String::new();
+        for function in &lent {
+            let import = match self.scope.names.iter().any(|(n, _)| n == function) {
+                true => String::new(),
+                false => format!(" (`import std::core::{{{function}}};`)"),
+            };
+            lending.push_str(&format!(". `{function}(fn () => ..)`{import} around the call lends it a `{}`", match *function {
+                "scoped" => "Scope",
+                _ => "Nursery",
+            }));
+        }
+        if owed.is_empty() {
+            let place = match entry {
+                crate::forging::Entry::Main => format!("`{name}` is where the program starts"),
+                crate::forging::Entry::Test => "A `test` or `bench` has no caller".to_string(),
+                crate::forging::Entry::Export => format!("`{name}` is called from outside the program"),
+            };
+            return format!(". {place}, so no row can supply it{lending}");
+        }
+        let mut bindings: Vec<(bool, String)> = owed
+            .iter()
+            .map(|(label, ty)| {
+                let home = match ty {
+                    Type::Adt { name, home: Some(home), .. } => Some((home, name)),
+                    _ => None,
+                };
+                let real = home.is_some_and(|(home, effect)| {
+                    khora_hir::has_real(self.db, self.file, &Some(home.clone()), effect)
+                });
+                // `std`'s first: a package's constructor may take one of
+                // them, and a `with` binds in the order written.
+                let of_std = home.is_some_and(|(h, _)| h.segments().first().is_some_and(|s| s == "std"));
+                (!of_std, if real { format!("{label}: {ty}::real()") } else { format!("{label}: ..") })
+            })
+            .collect();
+        bindings.sort();
+        let bindings: Vec<String> = bindings.into_iter().map(|(_, b)| b).collect();
+        let block = format!("with {{ {} }}", bindings.join(", "));
+        let import = self.imports_for(owed);
+        match entry {
+            crate::forging::Entry::Main => {
+                format!(". `{name}` is where the program starts, so it makes the real one: `{block}`, around the call{import}{lending}")
+            }
+            crate::forging::Entry::Test => {
+                format!(". A `test` or `bench` has no caller, so it makes its own: `{block}`, around the call{import}{lending}")
+            }
+            crate::forging::Entry::Export => {
+                format!(". `{name}` is called from outside the program, so it makes the real one: `{block}`, around the call{import}{lending}")
+            }
+        }
+    }
+
+    /// The `raises` clause `name` should have, and the other way out.
+    fn widen_raises(&self, entry: Option<crate::forging::Entry>, name: &str, owed: &[(String, Type)]) -> String {
+        if entry == Some(crate::forging::Entry::Export) {
+            return format!(". `{name}` is called from C, which cannot receive a failure: handle it here with `catch {{ .. }}`");
+        }
+        let (mut fields, tail) = match self.unifier.zonk(&self.signature.raises) {
+            Type::Row { fields, tail } => (fields, tail),
+            other => (Vec::new(), Some(Box::new(other))),
+        };
+        fields.extend(owed.iter().cloned());
+        let mut terms: Vec<String> = tail.iter().map(|t| t.to_string()).collect();
+        for (_, ty) in &fields {
+            let term = ty.to_string();
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        let import = self.imports_for(owed);
+        format!(
+            ". Declare `raises {}` on `{name}`{import}, or handle it here with `catch {{ .. }}`",
+            terms.join(" + ")
+        )
+    }
+
+    /// The imports the types of `owed` need in this file, for a clause that
+    /// names them to resolve.
+    fn imports_for(&self, owed: &[(String, Type)]) -> String {
+        let mut wanted: Vec<String> = Vec::new();
+        for (_, ty) in owed {
+            let Type::Adt { name, home: Some(home), .. } = ty else { continue };
+            let items = khora_hir::item_map(self.db, self.file);
+            let here = items.module.as_ref() == Some(home) || items.item(name).is_some();
+            let imported = self.scope.names.iter().any(|(n, _)| n == name);
+            let line = format!("`import {}::{{{name}}};`", home.segments().join("::"));
+            if !here && !imported && !wanted.contains(&line) {
+                wanted.push(line);
+            }
+        }
+        if wanted.is_empty() { String::new() } else { format!(", with {} at the top of the file", wanted.join(" and ")) }
     }
 
     /// What to say about a `raises` demand the function's row does not
@@ -1579,10 +1842,11 @@ impl<'a> Checker<'a> {
             add.push(w.clone());
         }
         let clause = add.join(" + ");
+        let name = as_written(self.name);
         let fix = if held_fields.is_empty() && held.is_none() {
-            format!("add `raises {clause}` to this function")
+            format!("add `raises {clause}` to `{name}`")
         } else {
-            format!("add `+ {clause}` to this function's `raises`")
+            format!("add `+ {clause}` to the `raises` of `{name}`")
         };
         Some(format!(
             "`{callee}` raises {}, which this function does not declare: {fix}, or catch \
@@ -1621,28 +1885,11 @@ impl<'a> Checker<'a> {
 
 
 
-/// Whether a type is decided all the way down.
-///
-/// A type with a variable anywhere inside it is one inference has not finished
-/// with, and comparing two of those for equality answers a question nobody
-/// asked. `Source<_>` against `Source<Int>` is the shape that matters: equal
-/// they are not, compatible they are, and only unification can say so.
-fn settled(ty: &Type) -> bool {
-    match ty {
-        Type::Var(_) | Type::Unknown | Type::Never | Type::Param(_) | Type::Assoc { .. } => false,
-        Type::Adt { args, .. } | Type::Applied { args, .. } => args.iter().all(settled),
-        Type::Tuple(items) => items.iter().all(settled),
-        Type::Fn { params, ret, requires, raises } => {
-            params.iter().all(settled)
-                && settled(ret)
-                && settled(requires)
-                && settled(raises)
-        }
-        Type::Row { fields, tail } => {
-            fields.iter().all(|(_, t)| settled(t)) && tail.is_none()
-        }
-        _ => true,
-    }
+/// What [`Checker::owed`] found missing from each clause.
+#[derive(Default)]
+struct Owed {
+    requires: Vec<(String, Type)>,
+    raises: Vec<(String, Type)>,
 }
 
 /// The note for a callee that takes one error type being handed a row of two.

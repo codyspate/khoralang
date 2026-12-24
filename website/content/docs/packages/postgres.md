@@ -53,12 +53,14 @@ with_db(pool, fn () =>
 ```
 
 `open` runs inside the program's
-`with { clock: Clock::real(), random: Random::real(), nonces: SecureRandom::real() }`,
-or in a function whose `with` row passes those three along. The pool's fibers
-use them for as long as it lives: the clock for the reconnect schedule, the
-randomness for its jitter, and the secure source for each connection's SCRAM
-nonce. `close` takes the clock. A library cannot make them itself; see
-[Capabilities](/docs/reference/capabilities/#only-the-program-makes-a-real-capability).
+`with { clock: Clock::real(), net: Net::real(), nonces: SecureRandom::real(), random: Random::real() }`,
+or in a function whose `with` row passes those four along. The pool's fibers
+use them for as long as it lives: the clock for the reconnect schedule, `Net` to
+dial, the randomness for the schedule's jitter, and the secure source for each
+connection's SCRAM nonce. `close` takes the clock. A library cannot make them
+itself; see
+[Capabilities](/docs/reference/capabilities/#real-capabilities-are-made-where-the-program-starts).
+A function that only runs queries needs `with { db: Db }` and none of the four.
 
 A server on this machine is reached over plain TCP. **Any other host gets TLS
 with its certificate checked, or no connection**: a server that does not offer
