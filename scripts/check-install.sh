@@ -23,7 +23,8 @@
 #
 #   - on a system new enough, the install succeeds *and* `khora --version`
 #     runs, and says a real version rather than one assembled from the tag;
-#   - on a system too old, the installer says so and exits non-zero;
+#   - on a system too old for the glibc build, the installer takes the static
+#     musl one, or, for a release that has none, says so and exits non-zero;
 #   - never, on any image, does the installer report success over a binary that
 #     cannot start.
 #
@@ -72,8 +73,8 @@ if ! docker info > /dev/null 2>&1; then
     exit 0
 fi
 
-# Two that are older than the released build and one that is newer, which is
-# the smallest matrix that can tell a refusal from a failure to install at all.
+# Two that are older than the released glibc build and one that is newer, which
+# is the smallest matrix that sees both builds chosen.
 # Debian 12 is the current Debian stable and Ubuntu 22.04 is an LTS supported
 # into 2027, so both are machines a stranger plausibly has.
 IMAGES=${KHORA_INSTALL_IMAGES:-"debian:bookworm-slim ubuntu:22.04 ubuntu:24.04"}
@@ -175,13 +176,24 @@ for image in $IMAGES; do
     esac
 
     if older "$glibc" "$MIN_GLIBC"; then
-        if [ "$installer" -eq 0 ]; then
-            echo "  FAIL  glibc $glibc is below the $MIN_GLIBC floor and the installer accepted it."
-            sed 's/^/    /' "$log"
-            failed=1
-        else
-            echo "  ok    glibc $glibc is below $MIN_GLIBC, and the installer refused (exit $installer)"
-        fi
+        # The binary runs, or the invariant above would have failed. What is
+        # left to ask is which one it is. A refusal is right only for a
+        # release with no musl build, whose message says so.
+        case "$installer $said" in
+            "0 "*unknown-linux-musl*)
+                echo "  ok    glibc $glibc is below $MIN_GLIBC: installed, and it says \"$said\"" ;;
+            "0 "*)
+                echo "  FAIL  glibc $glibc is below $MIN_GLIBC and what was installed is not the musl build: $said"
+                failed=1 ;;
+            *)
+                if grep -q "Khora 0\.[0-4]\..* has none" "$log"; then
+                    echo "  ok    glibc $glibc is below $MIN_GLIBC, and the release has no musl build (exit $installer)"
+                else
+                    echo "  FAIL  glibc $glibc is below $MIN_GLIBC and the musl build was not installed."
+                    sed 's/^/    /' "$log"
+                    failed=1
+                fi ;;
+        esac
     else
         if [ "$installer" -ne 0 ] || [ "$khora" -ne 0 ]; then
             echo "  FAIL  glibc $glibc is at or above the $MIN_GLIBC floor, and this did not work."
@@ -208,4 +220,4 @@ if [ "$failed" -ne 0 ]; then
     echo "check-install: the published release and install.sh do not agree." >&2
     exit 1
 fi
-echo "check-install: every image agrees with the $MIN_GLIBC floor in install.sh."
+echo "check-install: no image was left with a build that cannot run, by the $MIN_GLIBC floor in install.sh."

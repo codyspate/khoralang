@@ -15,7 +15,8 @@
 # --print-target` what it would download. The answers are copied from the real
 # tools -- musl's `ldd` writes to stderr and exits 1, which is part of what is
 # being checked. Then the override (`--target`, `KHORA_INSTALL_TARGET`), and a
-# glibc older than the release, whose refusal must offer the musl build.
+# glibc older than the release, which takes the musl build where the release
+# has one and is refused where it has none.
 #
 #     INSTALL_SH=/path/to/install.sh   check another copy
 set -eu
@@ -72,6 +73,9 @@ expect alpine-aarch64 aarch64 "musl libc (aarch64)"                err 1 aarch64
 expect debian-x86_64  x86_64  "ldd (Debian GLIBC 2.41-12) 2.41"    out 0 x86_64-unknown-linux-gnu
 expect ubuntu-aarch64 aarch64 "ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39" out 0 aarch64-unknown-linux-gnu
 expect fedora-x86_64  x86_64  "ldd (GNU libc) 2.40"                out 0 x86_64-unknown-linux-gnu
+expect debian12-x86_64  x86_64  "ldd (Debian GLIBC 2.36-9+deb12u10) 2.36"  out 0 x86_64-unknown-linux-musl
+expect ubuntu22-aarch64 aarch64 "ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35" out 0 aarch64-unknown-linux-musl
+expect rhel9-x86_64     x86_64  "ldd (GNU libc) 2.34"                     out 0 x86_64-unknown-linux-musl
 
 # A machine with no `ldd` falls to which loaders are installed, and those are
 # this machine's own -- so the answer is whatever this machine is.
@@ -109,10 +113,10 @@ named override-bad  flag x86_64-unknown-linux-uclibc "install: --target x86_64-u
 
 # --- a glibc too old for the glibc build -------------------------------------
 
-# Debian 12's glibc is refused before the download, and the refusal offers the
-# build that runs there: the static musl one, by the flag that installs it.
-# `--from` an empty directory, so a case that wrongly gets past the refusal
-# fails on a missing archive rather than downloading anything.
+# Debian 12's glibc goes for the musl archive, and is refused before the
+# download for a release that has none. `--from` an empty directory, so a case
+# that gets past the refusal fails on a missing archive rather than
+# downloading anything.
 old="$work/debian12"
 mkdir -p "$old" "$work/empty"
 printf '#!/bin/sh\nprintf "%%s\\n" "ldd (Debian GLIBC 2.36-9+deb12u10) 2.36"\n' > "$old/ldd"
@@ -121,23 +125,38 @@ cat > "$old/uname" <<'EOF'
 case "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac
 EOF
 chmod +x "$old"/*
-refused=$(PATH="$old:$PATH" sh "$script" --version 0.5.0 --from "$work/empty" --to "$work/home" --no-modify-path 2>&1) && {
-    echo "FAIL  debian12: installed, where it should have refused"
-    failed=1
+# on_old <version> [arguments]: what the installer says there.
+on_old() {
+    version=$1
+    shift
+    PATH="$old:$PATH" sh "$script" --version "$version" --from "$work/empty" --to "$work/home" --no-modify-path "$@" 2>&1 || true
 }
-case "$refused" in
-    *"--target x86_64-unknown-linux-musl"*"glibc 2.36 is older than"*)
-        echo "ok    debian12: refused, and offered the musl build" ;;
+taken=$(on_old 0.5.0)
+case "$taken" in
+    *"Khora 0.5.0 for x86_64-unknown-linux-musl"*"glibc is 2.36"*"no build for x86_64-unknown-linux-musl in v0.5.0"*)
+        echo "ok    debian12: went for the musl archive, and said why" ;;
     *)
-        echo "FAIL  debian12: the refusal does not offer --target x86_64-unknown-linux-musl: $refused"
+        echo "FAIL  debian12: wanted the musl archive of 0.5.0, got: $taken"
+        failed=1 ;;
+esac
+refused=$(on_old 0.4.0)
+case "$refused" in
+    *downloading*|*--target*)
+        echo "FAIL  debian12, 0.4.0: went for or named a build that release does not have: $refused"
+        failed=1 ;;
+    *"glibc 2.36 is older than"*)
+        echo "ok    debian12, 0.4.0: refused, having no musl build" ;;
+    *)
+        echo "FAIL  debian12, 0.4.0: $refused"
         failed=1 ;;
 esac
 # **The page it sends the reader to is the version's own.** An unversioned
 # `/docs/` link is the newest stable release's, so a candidate's installer
 # sent somebody already stuck to instructions for another compiler.
+# The glibc build is named, because that is what is still refused.
 # linked <version> <page's path>
 linked() {
-    said=$(PATH="$old:$PATH" sh "$script" --version "$1" --from "$work/empty" --to "$work/home" --no-modify-path 2>&1) || true
+    said=$(on_old "$1" --target x86_64-unknown-linux-gnu)
     case "$said" in
         *"https://khoralang.com/docs/$2/getting-started/installation/"*)
             echo "ok    $1 links to /docs/$2/" ;;
@@ -149,19 +168,6 @@ linked() {
 linked 0.5.0-rc.3 v0.5
 linked v0.4.0     v0.4
 linked 1.2.0      v1
-# And taking the offer gets past the refusal: what stops it now is the archive
-# that is not in the empty directory, not the glibc.
-taken=$(PATH="$old:$PATH" sh "$script" --version 0.5.0 --from "$work/empty" --to "$work/home" --no-modify-path --target x86_64-unknown-linux-musl 2>&1) || true
-case "$taken" in
-    *"older than"*)
-        echo "FAIL  debian12 --target musl: still refused for glibc: $taken"
-        failed=1 ;;
-    *"khora-v0.5.0-x86_64-unknown-linux-musl"*|*"khora-0.5.0-x86_64-unknown-linux-musl"*)
-        echo "ok    debian12 --target musl: went for the musl archive" ;;
-    *)
-        echo "FAIL  debian12 --target musl: $taken"
-        failed=1 ;;
-esac
 
 if [ "$failed" -ne 0 ]; then
     echo "check-install-target: install.sh chooses the wrong build for at least one C library" >&2

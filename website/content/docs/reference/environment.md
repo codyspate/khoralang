@@ -169,6 +169,14 @@ Where `khora toolchain install` looks for releases.
 
 For an organization publishing its own toolchain builds. Checksums are verified against the release regardless of where it came from.
 
+### `KHORA_INSTALL_TARGET`
+
+Which Linux build `khora toolchain install` and `khora toolchain update` fetch, and which one `install.sh` installs.
+
+**Default:** unset — the one that [runs on this machine's C library](/docs/getting-started/installation/#linux-system-requirements).
+
+**Value:** one of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Any other value is refused with that list, and so is a glibc build on a glibc older than it needs. `khora` reads it on Linux only.
+
 ## The build cache
 
 ### `KHORA_CACHE_BUDGET`

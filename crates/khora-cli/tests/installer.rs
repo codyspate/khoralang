@@ -90,7 +90,12 @@ mod sh {
         /// An archive of `version` as `package.sh` lays one out, holding
         /// `std/only-in-<version>.kh`, whose `khora` runs `script`.
         fn publish_running(&self, version: &str, script: &str) {
-            let name = format!("khora-{version}-{TRIPLE}");
+            self.publish_for(TRIPLE, version, script);
+        }
+
+        /// The same, for another of the builds a release has.
+        fn publish_for(&self, triple: &str, version: &str, script: &str) {
+            let name = format!("khora-{version}-{triple}");
             let staging = self.tmp.path().join("staging");
             let top = staging.join(&name);
             write(&top.join("bin/khora"), script);
@@ -99,7 +104,7 @@ mod sh {
             write(&top.join("targets/t/lib.a"), version);
             write(&top.join("licenses/L"), version);
             write(&top.join("LICENSE-MIT"), version);
-            write(&top.join("README"), &format!("Khora {version} — {TRIPLE}\n\n  bin/khora build .\n"));
+            write(&top.join("README"), &format!("Khora {version} — {triple}\n\n  bin/khora build .\n"));
             let archive = self.tmp.path().join(format!("{name}.tar.gz"));
             let status =
                 Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&staging).arg(&name).status().expect("tar");
@@ -171,6 +176,167 @@ mod sh {
         let out = command.output().expect("running it");
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         (out.status.success(), text)
+    }
+
+    /// What a machine other than this one answers: its processor, what its
+    /// `ldd --version` prints, its `/etc/os-release`, and whether it has a C
+    /// compiler. Each is a stand-in on a `PATH` holding only the tools
+    /// `install.sh` uses, so this machine's own compiler is not found.
+    struct Other<'a> {
+        machine: &'a str,
+        ldd: &'a str,
+        os_release: &'a str,
+        compiler: bool,
+    }
+
+    const DEBIAN_12: Other<'static> = Other {
+        machine: "x86_64",
+        ldd: "ldd (Debian GLIBC 2.36-9+deb12u10) 2.36",
+        os_release: "ID=debian\n",
+        compiler: true,
+    };
+
+    impl Machine {
+        fn install_on(&self, other: &Other<'_>, version: &str, args: &[&str]) -> (bool, String) {
+            let tools = self.tmp.path().join("other");
+            let _ = std::fs::remove_dir_all(&tools);
+            std::fs::create_dir_all(&tools).expect("a directory");
+            for tool in [
+                "sh", "tar", "gzip", "awk", "grep", "head", "cut", "mktemp", "mkdir", "mv", "rm", "rmdir", "cp",
+                "sha256sum", "shasum", "sed", "tr", "sleep", "id",
+            ] {
+                let real = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
+                    .map(|dir| dir.join(tool))
+                    .find(|at| at.is_file());
+                if let Some(real) = real {
+                    std::os::unix::fs::symlink(real, tools.join(tool)).expect("a link");
+                }
+            }
+            write(&tools.join("os-release"), other.os_release);
+            let stand_in = |name: &str, script: &str| {
+                write(&tools.join(name), &format!("#!/bin/sh\n{script}\n"));
+                executable(&tools.join(name));
+            };
+            stand_in("uname", &format!("case \"$1\" in -m) echo {} ;; *) echo Linux ;; esac", other.machine));
+            stand_in("ldd", &format!("echo '{}'", other.ldd));
+            // By its path: found by name, it could be this stand-in again.
+            let cat = std::env::split_paths(&std::env::var_os("PATH").expect("a PATH"))
+                .map(|dir| dir.join("cat"))
+                .find(|at| at.is_file())
+                .expect("cat");
+            stand_in(
+                "cat",
+                &format!(
+                    "case \"${{1:-}}\" in\n*/os-release) set -- '{}' ;;\nesac\nexec '{}' \"$@\"",
+                    tools.join("os-release").display(),
+                    cat.display()
+                ),
+            );
+            if other.compiler {
+                stand_in("gcc", "exit 0");
+                stand_in("ld", "exit 0");
+            }
+            finished(
+                Command::new(tools.join("sh"))
+                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh"))
+                    .args(["--version", version, "--from"])
+                    .arg(self.tmp.path())
+                    .args(args)
+                    .current_dir(self.tmp.path())
+                    .env("HOME", self.user())
+                    .env("PATH", &tools)
+                    .env_remove("KHORA_HOME")
+                    .env_remove("KHORA_TOOLCHAIN")
+                    .env_remove("KHORA_INSTALL_TARGET"),
+            )
+        }
+    }
+
+    /// **A glibc older than the release's takes the musl build**, on both
+    /// processors, and one line says so. Debian 12 and Ubuntu 22.04 were
+    /// refused, with the flag that installs a build that runs there somewhere
+    /// in thirty lines.
+    #[test]
+    fn a_glibc_too_old_for_the_glibc_build_takes_the_musl_one() {
+        for machine in ["x86_64", "aarch64"] {
+            let m = Machine::new();
+            for libc in ["gnu", "musl"] {
+                m.publish_for(&format!("{machine}-unknown-linux-{libc}"), "9.0.0", &format!("#!/bin/sh\necho 'khora 9.0.0 {libc}'\n"));
+            }
+            let (ok, said) = m.install_on(&Other { machine, ..DEBIAN_12 }, "9.0.0", &[]);
+            assert!(ok, "{said}");
+            assert!(said.contains("Installed. khora 9.0.0 musl"), "{said}");
+            let why: Vec<&str> = said.lines().filter(|l| l.contains("glibc")).collect();
+            assert_eq!(why.len(), 1, "one line: {said}");
+            assert!(why[0].contains("2.36") && why[0].contains("2.39") && why[0].contains("musl"), "{said}");
+
+            let new = Other { machine, ldd: "ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39", ..DEBIAN_12 };
+            let (ok, said) = m.install_on(&new, "9.0.0", &[]);
+            assert!(ok && said.contains("Installed. khora 9.0.0 gnu"), "{said}");
+        }
+    }
+
+    /// A build named with `--target` is not swapped for another: the glibc one
+    /// is refused where it cannot start, and the musl one is taken where the
+    /// glibc one would have been.
+    #[test]
+    fn a_named_build_is_not_swapped_for_the_glibc_version() {
+        let m = Machine::new();
+        for libc in ["gnu", "musl"] {
+            m.publish_for(&format!("x86_64-unknown-linux-{libc}"), "9.0.0", &format!("#!/bin/sh\necho 'khora 9.0.0 {libc}'\n"));
+        }
+        let (ok, said) = m.install_on(&DEBIAN_12, "9.0.0", &["--target", "x86_64-unknown-linux-gnu"]);
+        assert!(!ok && said.contains("glibc 2.36 is older than the 2.39 this release needs"), "{said}");
+        assert!(!m.home().exists(), "{said}");
+        let new = Other { ldd: "ldd (Debian GLIBC 2.41-12) 2.41", ..DEBIAN_12 };
+        let (ok, said) = m.install_on(&new, "9.0.0", &["--target", "x86_64-unknown-linux-musl"]);
+        assert!(ok && said.contains("Installed. khora 9.0.0 musl"), "{said}");
+    }
+
+    /// **A release with no musl build is refused as it always was**, before a
+    /// download, and is not offered a `--target` that the release has nothing
+    /// for.
+    #[test]
+    fn an_old_glibc_is_still_refused_a_release_with_no_musl_build() {
+        let m = Machine::new();
+        let (ok, said) = m.install_on(&DEBIAN_12, "0.4.0", &[]);
+        assert!(!ok && said.contains("glibc 2.36 is older than the 2.39 this release needs"), "{said}");
+        assert!(!said.contains("downloading"), "{said}");
+        assert!(!said.contains("--target"), "0.4.0 has no musl build to name: {said}");
+        assert!(said.contains("sh -s -- --pre"), "{said}");
+    }
+
+    /// **The installer and the compiler name the same command for a missing
+    /// linker**, and the installer's is the last thing it prints, so it is
+    /// read before the first build fails. The two are separate programs in
+    /// separate languages, which is how they would come to differ.
+    #[test]
+    fn a_missing_linker_is_named_last_and_as_the_compiler_names_it() {
+        use std::os::unix::fs::MetadataExt;
+        let m = Machine::new();
+        m.publish("9.0.0");
+        let root = std::fs::metadata(m.tmp.path()).expect("the directory").uid() == 0;
+        for os_release in [
+            "NAME=\"Debian\"\nVERSION_ID=\"12\"\nID=debian\n",
+            "ID=ubuntu\nID_LIKE=debian\n",
+            "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+            "ID=fedora\n",
+            "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+            "ID=arch\n",
+            "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n",
+            "ID=alpine\n",
+        ] {
+            let other = Other { os_release, compiler: false, ..DEBIAN_12 };
+            let (ok, said) = m.install_on(&other, "9.0.0", &[]);
+            assert!(ok, "{said}");
+            let command = khora_codegen_llvm::toolchain::linux_linker_command(os_release, root).expect(os_release);
+            assert_eq!(said.trim_end().lines().last().map(str::trim), Some(command.as_str()), "{os_release}: {said}");
+        }
+        let unknown = Other { os_release: "ID=nixos\n", compiler: false, ..DEBIAN_12 };
+        let (ok, said) = m.install_on(&unknown, "9.0.0", &[]);
+        assert!(ok && said.contains("install `clang` or `gcc` from your package manager"), "{said}");
+        let (ok, said) = m.install_on(&DEBIAN_12, "9.0.0", &[]);
+        assert!(ok && !said.contains("linker"), "there is a linker: {said}");
     }
 
     /// **An upgrade keeps every toolchain, the replaced one included**, and

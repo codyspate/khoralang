@@ -1741,9 +1741,13 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
             if version == khora_toolchain::RUNNING {
                 println!("Khora {version} is already what is running.");
             }
-            println!("Khora {version} for {}", khora_toolchain::install::TARGET);
+            let build = khora_toolchain::install::build_for(&version)?;
+            println!("Khora {version} for {}", build.target);
+            if let Some(why) = &build.why {
+                println!("  {why}");
+            }
             println!("  downloading and verifying");
-            let at = khora_toolchain::install::install(&version)?;
+            let at = khora_toolchain::install::install(&version, &build.target)?;
             println!("  installed at {}", at.display());
 
             // The first toolchain installed becomes the default, because
@@ -1931,8 +1935,12 @@ fn toolchain_update(pre: bool) -> Result<bool> {
     }
 
     println!("Khora {current} → {version}");
+    let build = khora_toolchain::install::build_for(&version)?;
+    if let Some(why) = &build.why {
+        println!("  {why}");
+    }
     println!("  downloading and verifying");
-    khora_toolchain::install::install(&version)?;
+    khora_toolchain::install::install(&version, &build.target)?;
     khora_toolchain::install::set_default(&version)?;
     println!("  installed, and now the default");
     println!("\nGo back with:  khora toolchain default {current}");
@@ -3133,6 +3141,18 @@ fn cache_sources(inputs: &[(PathBuf, String, SourceFile)]) -> Vec<(PathBuf, Stri
     inputs.iter().map(|(path, text, _)| (path.clone(), text.clone())).collect()
 }
 
+/// Whether to say that a build with no cache key is not cached: always, but for
+/// one about to stop for want of a linker. That error names the command to run,
+/// and a line about the cache in front of it was the first thing somebody read
+/// after installing.
+///
+/// A WebAssembly build does not stop there. `wasm-ld` links it, so with no C
+/// driver on the machine it succeeds, uncached, and nothing else says so.
+#[cfg(feature = "llvm")]
+fn uncached_is_news(triple: Option<&str>, has_c_driver: bool) -> bool {
+    has_c_driver || triple.is_some_and(|triple| triple.contains("wasm"))
+}
+
 /// Puts the cached artifact for `wanted` at `target`, if there is one.
 ///
 /// True when it did, and the build has nothing left to do. Shared by `build`,
@@ -3148,10 +3168,11 @@ fn cache_lookup(wanted: &cache::Inputs<'_>, target: &Path, no_cache: bool) -> (C
     // **A build that is not cached says so.** The key needs the compiler, the
     // linker and the runtime archive to be identifiable, and if one of them is
     // not this build silently becomes uncacheable -- and so does the next one,
-    // and nobody ever finds out why the cache is not working. The no-linker
-    // case is about to fail loudly anyway, so the extra line costs nothing
-    // where it is not wanted.
-    if store.is_some() && key.is_none() {
+    // and nobody ever finds out why the cache is not working.
+    if store.is_some()
+        && key.is_none()
+        && uncached_is_news(khora_db::code_triple().as_deref(), khora_codegen_llvm::toolchain::linker().is_some())
+    {
         eprintln!(
             "khora: the toolchain could not be identified, so this build is not cached"
         );
@@ -5459,6 +5480,24 @@ fn name_and_version(argument: &str) -> Option<(&str, &str)> {
             Some(pre) => parts.len() == 3 && pre.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)),
         };
     (named && numbered).then_some((name, version))
+}
+
+#[cfg(all(test, feature = "llvm"))]
+mod uncached {
+    use super::uncached_is_news;
+
+    /// A missing linker is one error, not an aside about the cache and then an
+    /// error; every other build without a key still says so.
+    ///
+    /// A function rather than a run of `khora build`, because a compiler built
+    /// from this tree finds the LLVM it was built with whatever `PATH` says.
+    #[test]
+    fn a_build_with_no_linker_says_nothing_about_the_cache() {
+        assert!(!uncached_is_news(None, false));
+        assert!(!uncached_is_news(Some("x86_64-unknown-linux-musl"), false));
+        assert!(uncached_is_news(Some("wasm32-unknown-unknown"), false), "that build succeeds");
+        assert!(uncached_is_news(None, true));
+    }
 }
 
 #[cfg(test)]

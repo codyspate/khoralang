@@ -475,7 +475,11 @@ impl Releases {
             ),
         );
         std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("executable");
-        Releases { tmp }
+        let releases = Releases { tmp };
+        // No answer, so that which build is fetched is this `khora`'s own kind
+        // and not a matter of the glibc of whoever runs the tests.
+        releases.ldd("");
+        releases
     }
 
     /// `/releases`, one release per `(tag, prerelease)`, in the order given.
@@ -486,9 +490,14 @@ impl Releases {
     /// A release archive laid out the way `package.sh` lays one out, and its
     /// checksum, so `toolchain install <version>` succeeds.
     fn publish(&self, version: &str) {
+        self.publish_for(khora_toolchain::install::TARGET, version);
+    }
+
+    /// The same, for another of the builds a release has.
+    fn publish_for(&self, target: &str, version: &str) {
         use sha2::Digest;
-        let archive = khora_toolchain::install::archive_name(version);
-        let top = format!("khora-{version}-{}", khora_toolchain::install::TARGET);
+        let archive = khora_toolchain::install::archive_name(version, target);
+        let top = format!("khora-{version}-{target}");
         let staging = self.tmp.path().join("staging");
         write(&staging.join(&top).join("bin").join("khora"), "#!/bin/sh\n");
         let served = self.tmp.path().join("served");
@@ -522,12 +531,22 @@ impl Releases {
         std::fs::read_to_string(self.tmp.path().join("asked")).unwrap_or_default()
     }
 
+    /// Makes this machine's `ldd --version` answer `says`, which is how the
+    /// toolchain learns the C library's version, as `install.sh` does.
+    fn ldd(&self, says: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let ldd = self.tmp.path().join("tools").join("ldd");
+        write(&ldd, &format!("#!/bin/sh\necho '{says}'\n"));
+        std::fs::set_permissions(&ldd, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+
     fn khora(&self, args: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_khora"))
             .args(args)
             .current_dir(self.tmp.path())
             .env("KHORA_HOME", self.home())
             .env("PATH", self.path())
+            .env_remove("KHORA_INSTALL_TARGET")
             .output()
             .expect("running khora");
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
@@ -535,8 +554,8 @@ impl Releases {
 
     /// The repository's `install.sh`, told to install somewhere in here.
     ///
-    /// `--target` names the static Linux build so the glibc check, which runs
-    /// before a release is chosen, cannot stop the run on an older machine.
+    /// `--target` names the static Linux build, so that the archive asked for
+    /// is the same on every machine that runs this.
     fn install_sh(&self, args: &[&str]) -> String {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
         let out = Command::new("sh")
@@ -616,6 +635,38 @@ fn the_installer_takes_the_highest_release_not_the_first_listed() {
     let none = releases.install_sh(&[]);
     assert!(none.contains("could not find a stable release"), "{none}");
     assert!(!none.contains("downloading"), "{none}");
+}
+
+/// **`toolchain install` and `toolchain update` fetch the build that runs
+/// here**, chosen by the rule `install.sh` uses. What this prevents: a machine
+/// with an old glibc whose installer took the musl build, or whose compiler
+/// was built from source, and whose project's pin then fetched a glibc build
+/// that cannot start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fetched_toolchain_is_the_build_this_glibc_can_run() {
+    let releases = Releases::new();
+    let arch = std::env::consts::ARCH;
+    let musl = format!("{arch}-unknown-linux-musl");
+    releases.publish_for(&musl, "999.0.0");
+    releases.publish_for(&musl, "999.1.0");
+    releases.ldd("ldd (Debian GLIBC 2.36-9+deb12u10) 2.36");
+
+    let installed = releases.khora(&["toolchain", "install", "999.0.0"]);
+    assert!(installed.contains(&format!("Khora 999.0.0 for {musl}")), "{installed}");
+    assert!(installed.contains("installed at"), "{installed}");
+    assert!(releases.home().join("toolchains/999.0.0/bin/khora").is_file());
+
+    releases.list(&[("v999.1.0", false)]);
+    let updated = releases.khora(&["toolchain", "update"]);
+    assert!(updated.contains("installed, and now the default"), "{updated}");
+    let asked = releases.asked();
+    assert!(!asked.contains("linux-gnu"), "{asked}");
+
+    // Nothing in 0.4.0 runs here, and that is said before a download.
+    let old = releases.khora(&["toolchain", "install", "0.4.0"]);
+    assert!(old.contains("2.36") && old.contains("2.39"), "{old}");
+    assert!(!releases.asked().contains("0.4.0"), "{}", releases.asked());
 }
 
 /// **Installing an older release does not make it the default unasked.**

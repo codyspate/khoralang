@@ -20,8 +20,8 @@ Six toolchains, and they are exactly the ones the release workflow builds, packa
 | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | supported | on glibc 2.39 or newer — [see below](#the-linux-build-needs-glibc-239) |
 | `aarch64-unknown-linux-gnu` | supported | on glibc 2.39 or newer — Graviton, Ampere, arm64 containers |
-| `x86_64-unknown-linux-musl` | supported | Alpine — [see below](#the-toolchain-on-alpine) |
-| `aarch64-unknown-linux-musl` | supported | Alpine on arm64 |
+| `x86_64-unknown-linux-musl` | supported | [Alpine](#the-toolchain-on-alpine), and any glibc older than 2.39 |
+| `aarch64-unknown-linux-musl` | supported | the same, on arm64 |
 | `x86_64-pc-windows-msvc` | supported | |
 | `aarch64-apple-darwin` | supported | |
 
@@ -101,7 +101,9 @@ builds and runs one with each packaged Linux toolchain before publishing.
 
 The `*-unknown-linux-musl` toolchains run on Alpine, and `install.sh` chooses
 them there. The compiler is one statically linked executable: it needs no C
-library, so it also starts on any other Linux of its architecture.
+library, so it also starts on any other Linux of its architecture, and
+`install.sh` chooses it on [a glibc too old for the glibc
+toolchain](#the-linux-build-needs-glibc-239) as well.
 
 On Alpine, `khora build` with no `--target` builds a
 [static executable](#static-executables-musl) — that is the program an Alpine
@@ -126,42 +128,40 @@ which is what the glibc compiler does with the same file.
 
 ## The Linux build needs glibc 2.39
 
-**Both Linux triples mean a recent one.** The published Linux
+**Both `-gnu` triples mean a recent one.** The published Linux
 toolchains are compiled on GitHub's Ubuntu 24.04 runners, x86-64 and arm64,
 and a glibc program carries the symbol versions of the machine that
 built it. The published binary asks for `GLIBC_2.39` and will not start against
 anything older — not with a degraded feature, but with
 `libc.so.6: version 'GLIBC_2.39' not found` on every command.
 
-| distribution | glibc | the published toolchain |
+So a machine with an older glibc gets the musl toolchain, which needs no C
+library:
+
+| distribution | glibc | the toolchain `install.sh` installs |
 | --- | --- | --- |
-| Ubuntu 24.04 LTS | 2.39 | runs |
-| Debian 13 (trixie) | 2.41 | runs |
-| Debian 12 (bookworm), current stable | 2.36 | does not run |
-| Ubuntu 22.04 LTS | 2.35 | does not run |
-| RHEL 9 and rebuilds | 2.34 | does not run |
-| Alpine, and anything on musl | not glibc | runs the [musl toolchain](#the-toolchain-on-alpine) instead |
+| Ubuntu 24.04 LTS | 2.39 | glibc |
+| Debian 13 (trixie) | 2.41 | glibc |
+| Debian 12 (bookworm) | 2.36 | musl |
+| Ubuntu 22.04 LTS | 2.35 | musl |
+| RHEL 9 and rebuilds | 2.34 | musl |
+| Alpine, and anything on musl | not glibc | [musl](#the-toolchain-on-alpine) |
 
-That table is the honest reading of the release rule at the bottom of this
-page, applied to a detail the rule did not previously ask about: what a fresh
-CI environment produced was tested on the environment that produced it. Debian
-stable and a supported Ubuntu LTS are on the wrong side of the line, so the
-requirement is stated here rather than discovered by somebody installing.
+`khora toolchain install` chooses the same way, so the toolchain a project pins
+is one that starts here. A release with no musl toolchain, which is 0.4.0 and
+earlier, is refused on an older glibc before anything is downloaded, and an
+install stops with the error if the unpacked compiler cannot run anyway.
 
-`install.sh` refuses before downloading on a system below the floor, and stops
-with the error rather than reporting success if the unpacked binary cannot run
-anyway. `scripts/check-install.sh` is what holds the release to that: it
-installs from the published archive inside each of those images and checks that
-the toolchain and the installer agree.
+On an older glibc the musl toolchain builds [static
+executables](#static-executables-musl) with nothing but `gcc` installed, and it
+builds no `--lib`: a shared library would be musl's runtime inside a glibc
+process. A program that needs a shared library built from Khora, or a native
+library linked from the distribution's own packages, needs a machine with glibc
+2.39 or newer, or a compiler built from source on the older one.
 
-**Raising the floor is a release-workflow change, not a documentation one.**
-Building the Linux artifact on an older base image would lower the number; until
-that is done and checked, the number here is what the release actually is. What
-this page will not do is list a target as supported and leave the constraint
-that makes it unusable on half of today's Linux machines to be found at runtime.
-
-Nothing here applies to the programs *you* compile. A Khora executable links
-against the machine that built it, so its floor is that machine's glibc —
+The number is the toolchain's, and not that of the programs *you* compile. An
+executable from the glibc toolchain links against the machine that built it, so
+its floor is that machine's glibc —
 which is why [Containers](/docs/deployment/containers/) builds and runs in the
 same base image. A [static executable](#static-executables-musl) has no floor.
 

@@ -105,76 +105,87 @@ lockfile instead of absorbing the difference.
 
 ## Linux system requirements
 
-There are two Linux builds, and the installer picks the one for your C
-library:
+There are two Linux builds, and the installer picks the one that runs on your
+machine:
 
-- **glibc** — Ubuntu, Debian, Fedora, RHEL and most other distributions. This
-  build is dynamically linked against glibc and needs a recent one, below.
-- **musl** — Alpine, and anything else built on musl. This build is a single
-  static executable that needs no C library at all, so it has no version
-  floor.
+- **glibc** — for distributions with glibc 2.39 or newer. It is dynamically
+  linked, and so are the programs it builds.
+- **musl** — for Alpine and anything else built on musl, and for a glibc older
+  than 2.39. It is a single static executable that needs no C library, and it
+  builds static programs.
 
-The installer reads `ldd --version` to tell them apart: glibc's names glibc,
-and musl's names musl. On a machine with no `ldd`, it looks for the C
-library's own loader instead. To choose a build yourself, name it:
+| distribution | C library | the build it gets |
+| --- | --- | --- |
+| Ubuntu 24.04 LTS | glibc 2.39 | glibc |
+| Debian 13 (trixie) | glibc 2.41 | glibc |
+| Debian 12 (bookworm) | glibc 2.36 | musl |
+| Ubuntu 22.04 LTS | glibc 2.35 | musl |
+| RHEL 9 and rebuilds | glibc 2.34 | musl |
+| Alpine | musl | musl |
+
+The installer reads `ldd --version` to choose: glibc's names its version, and
+musl's names musl. On a machine with no `ldd`, it looks for the C library's own
+loader instead. When a glibc is too old, one line of its output says that it
+took the musl build. `khora toolchain install` and `khora toolchain update`
+apply the same rule, so the toolchain a project pins runs wherever the
+installer's did. A `khora` that is itself the musl build keeps fetching musl
+builds, on any glibc.
+
+To choose a build yourself, name it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --target x86_64-unknown-linux-musl
 ```
 
-`--target` (or the `KHORA_INSTALL_TARGET` variable) names one of the published
-builds and skips detection; anything else is refused with the list. Run the
-installer with `--print-target` to see what it would choose.
+`--target` names one of the published builds and skips detection; anything else
+is refused with the list. The `KHORA_INSTALL_TARGET` variable does the same, for
+the installer and for `khora toolchain install`. The glibc build is refused
+where the glibc is too old for it, named or not. Run the installer with
+`--print-target` to see what it would choose.
 
-### The glibc build needs glibc 2.39
+### Why the glibc build needs glibc 2.39
 
-A glibc program cannot run against a library older than the one it was
-compiled against. The release is built on Ubuntu 24.04, so the published
+A glibc program cannot run against a library older than the one it was compiled
+against. The release is built on Ubuntu 24.04, so the published
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` builds require
-**glibc 2.39 or newer**.
-
-That is a real constraint and not a rounding error. Distributions in wide use
-today are on both sides of it:
-
-| distribution | glibc | the published build |
-| --- | --- | --- |
-| Ubuntu 24.04 LTS | 2.39 | runs |
-| Debian 13 (trixie) | 2.41 | runs |
-| Debian 12 (bookworm) | 2.36 | does not run |
-| Ubuntu 22.04 LTS | 2.35 | does not run |
-| RHEL 9 and rebuilds | 2.34 | does not run |
-| Alpine, and anything on musl | not glibc | gets the musl build instead |
-
-`install.sh` checks this before it downloads anything, and refuses with the two
-numbers rather than installing a toolchain that cannot start. If you are on a
-distribution below the line, there are three ways forward:
-
-- **install the musl build**, with `--target x86_64-unknown-linux-musl` (or
-  `aarch64-…`) as above. It needs no C library, so it runs on any glibc. The
-  programs it builds are static executables linked against musl rather than
-  your glibc, with the [costs and
-  exclusions](/docs/deployment/supported-targets/#static-executables-musl)
-  that brings, and `--lib` is not available from it: a library from the musl
-  build would need a musl machine to be loaded by;
-- a newer distribution, including a container built on one;
-- [building from source](#build-the-compiler-from-source), which links the
-  compiler against the glibc you have.
-
-This is about the toolchain. The programs it builds can avoid the question
-entirely: a [static executable](/docs/deployment/supported-targets/#static-executables-musl)
-runs on Alpine and older distributions alike.
-
-Check yours with:
+**glibc 2.39 or newer**. Check yours with:
 
 ```bash
 ldd --version | head -1
 ```
 
-This is a property of the *toolchain*, not of the programs you compile with it:
-a program built by Khora is linked against the machine that built it, so
-building on Ubuntu 24.04 and deploying to Debian 12 has the same problem for
-the same reason. [Containers](/docs/deployment/containers/) says to use the
-same base image in both stages, which is that advice.
+The dynamically linked programs that build makes follow the same rule: one
+built on Ubuntu 24.04 does not start on Debian 12. A [static
+executable](/docs/deployment/supported-targets/#static-executables-musl) runs on
+both.
+
+### Debian 12, Ubuntu 22.04 and RHEL 9
+
+With the musl build on these systems, `khora build`, `run`, `check`, `test` and
+the language server work as they do elsewhere. A build needs `gcc` and nothing
+else: the C library it links is in the toolchain. What differs from the glibc
+build:
+
+- **Programs are static executables**, linked against musl. They run on any
+  Linux of the same architecture, this one included.
+- **No shared libraries.** `khora build --lib` is refused, because the library
+  would hold a second C library in the process that loads it. For one, use a
+  machine with glibc 2.39 or newer, or [build the compiler from
+  source](#build-the-compiler-from-source) here.
+- **Native libraries have to be built for musl.** The ones the distribution
+  packages are built against its glibc and are not used.
+- **Names are resolved from `/etc/hosts` and DNS only.** `nsswitch.conf` is not
+  read, so a name that only LDAP or mDNS knows is not found.
+
+Outbound TLS uses the machine's certificates, as the glibc build does. The
+memory allocator is the same one in both builds, and so is speed, to within
+about a tenth in compiling a package and in running programs that allocate
+heavily. [Static executables](/docs/deployment/supported-targets/#static-executables-musl)
+has each of these in full.
+
+Khora 0.4.0 and earlier have no musl build, so the installer and `khora
+toolchain install` refuse those versions on a glibc older than 2.39, before
+downloading anything.
 
 ### Alpine
 
@@ -212,14 +223,24 @@ Khora compiles to native object code, so producing an executable requires the pl
 | Platform | Linker/toolchain |
 | --- | --- |
 | macOS | `xcode-select --install` |
-| Debian / Ubuntu | `apt install clang` or `apt install build-essential` |
-| Fedora / RHEL | `dnf install clang` or `dnf install gcc` |
+| Debian / Ubuntu | `sudo apt install gcc libc6-dev` |
+| Fedora / RHEL | `sudo dnf install gcc` |
+| Arch | `sudo pacman -S gcc` |
+| openSUSE | `sudo zypper install gcc` |
 | Alpine | `apk add clang lld` |
-| Windows | [LLVM](https://releases.llvm.org), or the Visual Studio Build Tools with the **C++ Clang tools for Windows** component |
+| Windows | [LLVM](https://releases.llvm.org) with the Visual Studio Build Tools, or the Build Tools with their **C++ Clang Compiler for Windows** component, below |
 
-On Linux and macOS any of `clang`, `cc` or `gcc` will do as the driver; on Alpine the driver also needs a linker beside it, which `lld` is. Windows needs `clang` specifically: the **Desktop development with C++** workload does not install it by itself — its **C++ Clang tools for Windows** component is separate — and MSVC's own `cl.exe` is not a substitute, because the driver is what locates the C runtime and system libraries. Installing LLVM is the shorter route.
+On Linux and macOS any of `clang`, `cc` or `gcc` will do as the driver; on Alpine the driver also needs a linker beside it, which `lld` is.
 
-The installer checks for a usable linker and tells you if one is missing.
+Windows needs `clang` specifically: the **Desktop development with C++** workload does not install it by itself, and MSVC's own `cl.exe` is not a substitute, because the driver is what locates the C runtime and system libraries. This installs the workload and its Clang component:
+
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang"
+```
+
+If the Build Tools are already installed, add the **C++ Clang Compiler for Windows** component in the Visual Studio Installer instead. Either way, build from the **x64 Native Tools Command Prompt for VS 2022**, which has that `clang` on its `PATH`. The other developer prompts set up 32-bit tools by default, and Khora builds 64-bit programs.
+
+The installer installs none of this. When there is no linker, the last thing it prints is the command for your system, and `khora build` prints the same one. On a distribution neither knows, they ask for `clang` or `gcc` from your package manager.
 
 ## Update and manage toolchains
 

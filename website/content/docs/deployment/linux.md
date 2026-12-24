@@ -60,10 +60,11 @@ The executable is `build/<package>`. Run it:
 
 Nothing else is copied to the target host. The binary carries the Khora runtime
 and does not need `std/`, the compiler, or a language VM beside it. What it does
-need is the system libraries it was linked against — a default build on a
-glibc distribution is dynamically linked against glibc and gcc's `libgcc_s.so.1`,
-which a minimal image may lack (Debian has it in `libgcc-s1`), and one on
-Alpine is static — and `ca-certificates`, if the service opens outbound TLS
+need is the system libraries it was linked against — a default build with the
+glibc toolchain is dynamically linked against glibc and gcc's `libgcc_s.so.1`,
+which a minimal image may lack (Debian has it in `libgcc-s1`), and one with the
+musl toolchain, which is what Alpine, Debian 12 and Ubuntu 22.04 get, is
+static — and `ca-certificates`, if the service opens outbound TLS
 connections, because a `TlsClient` verifies against the machine's own trust
 store. To need no C library at all, build a static executable with
 `--target x86_64-unknown-linux-musl` (or `aarch64-unknown-linux-musl`); see

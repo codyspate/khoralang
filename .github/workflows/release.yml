@@ -89,8 +89,9 @@ jobs:
         # them.
         #
         # That is stated rather than hidden: `MIN_GLIBC` in `install.sh` is the
-        # same number, the installer refuses below it instead of unpacking a
-        # toolchain that cannot start, and `scripts/check-install.sh` installs
+        # same number, the installer takes the static musl archive below it
+        # instead of a toolchain that cannot start, `khora toolchain install`
+        # has the number too, and `scripts/check-install.sh` installs
         # the published release inside those images and fails if the two ever
         # disagree. **Changing this line means changing that one**, and running
         # that script afterwards.

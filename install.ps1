@@ -54,23 +54,6 @@ $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 }
 $triple = "$arch-pc-windows-msvc"
 
-# Checked before downloading eighty megabytes: a toolchain that unpacks and
-# then cannot link is a worse first five minutes than a warning. Not a
-# refusal — somebody may be installing here to build elsewhere.
-if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
-    Write-Host ""
-    Write-Host "  No clang found on PATH."
-    Write-Host ""
-    Write-Host "  Khora compiles to a native object and links it through clang."
-    Write-Host "    LLVM from https://releases.llvm.org"
-    Write-Host "    or Visual Studio Build Tools with the `"C++ Clang tools for Windows`""
-    Write-Host "    component (the `"Desktop development with C++`" workload alone does"
-    Write-Host "    not include clang, and MSVC's cl.exe is not a substitute)"
-    Write-Host ""
-    Write-Host "  Installing anyway; ``khora build`` will say the same until one exists."
-    Write-Host ""
-}
-
 # Two channels, and GitHub already had them: a candidate is published as a
 # *pre-release*. So a plain run never reaches one and `-Pre` is how somebody
 # volunteers to test. `-Pre` means "include candidates" rather than "only
@@ -463,4 +446,21 @@ if ($inUserPath) {
     Write-Host "       [Environment]::SetEnvironmentVariable('PATH', ((([Environment]::GetEnvironmentVariable('PATH', 'User')) -split ';' -ne '$bin') -join ';'), 'User')"
 } else {
     Write-Host "  Uninstall with: Remove-Item -Recurse -Force '$Home_'"
+}
+
+# Said last, so that it is known before the first build and not lost above the
+# rest. Not a refusal: somebody may be installing here to build elsewhere. And
+# nothing is installed for them, because that needs an administrator. The
+# compiler prints the same command (`linker_command` in the Rust source): the
+# workload is the C runtime and the system libraries, and the second component
+# is the clang the workload leaves out.
+if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+    Write-Host ""
+    Write-Host "  One thing is missing: ``khora build`` links programs with clang, and it was"
+    Write-Host "  not found on PATH. If the Visual Studio Build Tools are already installed,"
+    Write-Host "  add their `"C++ Clang Compiler for Windows`" component in the Visual Studio"
+    Write-Host "  Installer. If not, run the command below. Then build from the"
+    Write-Host "  x64 Native Tools Command Prompt for VS 2022, which has clang on its PATH."
+    Write-Host ""
+    Write-Host '    winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang"'
 }

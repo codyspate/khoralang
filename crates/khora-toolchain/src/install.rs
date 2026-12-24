@@ -64,14 +64,116 @@ pub fn repository() -> String {
 /// different downloads.
 pub const TARGET: &str = env!("KHORA_TARGET");
 
-/// What a release archive is called on this platform.
+/// What the release archive for `target` is called.
 ///
 /// Windows gets a `.zip` and everything else a `.tar.gz`, matching
 /// `scripts/package.sh`. One `tar` unpacks both: the one Windows has shipped
 /// since 1803 is bsdtar, which reads zip.
-pub fn archive_name(version: &str) -> String {
-    let extension = if TARGET.contains("windows") { "zip" } else { "tar.gz" };
-    format!("khora-{version}-{TARGET}.{extension}")
+pub fn archive_name(version: &str, target: &str) -> String {
+    let extension = if target.contains("windows") { "zip" } else { "tar.gz" };
+    format!("khora-{version}-{target}.{extension}")
+}
+
+/// The oldest glibc the published glibc builds start on: `MIN_GLIBC` in
+/// `install.sh`, which says where the number comes from. A test holds the two
+/// together.
+const MIN_GLIBC: (u32, u32) = (2, 39);
+
+/// The first release with a musl build.
+const FIRST_MUSL: &str = "0.5.0-rc.1";
+
+/// Which of a release's builds this machine gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    /// Its target triple, which its archive is named for.
+    pub target: String,
+    /// One line for the reader, when it is not the kind of build that is
+    /// asking.
+    pub why: Option<String>,
+}
+
+/// The build of `version` to fetch on this machine.
+///
+/// **Not always [`TARGET`], which is only what this `khora` was compiled
+/// for.** On a Linux with an old glibc the installer takes the static musl
+/// build; a `khora` compiled there from source is a glibc one, and it fetched
+/// a glibc toolchain that died on `GLIBC_2.39 not found` at the first command
+/// in a project pinned to it.
+///
+/// `KHORA_INSTALL_TARGET` names a build outright, as it does for the installer.
+/// A musl `khora` keeps fetching musl builds on a new glibc too: that is either
+/// a build somebody named, or a system upgraded since, and it runs on both.
+///
+/// An error when the release has nothing that starts here, so that it is said
+/// before a download and not by the dynamic loader after one.
+pub fn build_for(version: &str) -> Result<Build> {
+    if !TARGET.contains("-linux-") {
+        return Ok(Build { target: TARGET.to_string(), why: None });
+    }
+    choose(TARGET, std::env::var("KHORA_INSTALL_TARGET").ok().as_deref(), version, host_glibc())
+}
+
+/// [`build_for`], with the machine taken out so that it can be tested for
+/// machines this is not.
+fn choose(running: &str, named: Option<&str>, version: &str, glibc: Option<(u32, u32)>) -> Result<Build> {
+    const LINUX: &[&str] = &[
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ];
+    let plain = |target: &str| Ok(Build { target: target.to_string(), why: None });
+    if let Some(named) = named.filter(|named| !named.is_empty()) {
+        if !LINUX.contains(&named) {
+            bail!("KHORA_INSTALL_TARGET={named} is not a Linux build a release has; those are {}", LINUX.join(", "));
+        }
+        // Named or not, it would not start, and the installer refuses it too.
+        if let Some((a, b)) = glibc.filter(|have| named.ends_with("-gnu") && *have < MIN_GLIBC) {
+            bail!(
+                "KHORA_INSTALL_TARGET names the glibc build, which needs glibc {}.{} or newer, and this \
+                 machine has {a}.{b}.",
+                MIN_GLIBC.0,
+                MIN_GLIBC.1
+            );
+        }
+        return plain(named);
+    }
+    let arch = running.split('-').next().unwrap_or(running);
+    let (gnu, musl) = (format!("{arch}-unknown-linux-gnu"), format!("{arch}-unknown-linux-musl"));
+    let has_musl = is_newer(FIRST_MUSL, version) != Some(true);
+    let (major, minor) = MIN_GLIBC;
+    match glibc {
+        Some((a, b)) if (a, b) < MIN_GLIBC => {
+            if !has_musl {
+                bail!(
+                    "Khora {version} needs glibc {major}.{minor} or newer, and this machine has {a}.{b}. \
+                     The static build, which needs no C library, is published from {FIRST_MUSL} on."
+                );
+            }
+            let why = (running != musl).then(|| {
+                format!(
+                    "This machine's glibc is {a}.{b} and the glibc build needs {major}.{minor}, so this is \
+                     the static musl build."
+                )
+            });
+            Ok(Build { target: musl, why })
+        }
+        Some(_) if running == musl && !has_musl => Ok(Build {
+            target: gnu,
+            why: Some(format!("Khora {version} has no musl build, so this is the glibc one.")),
+        }),
+        _ => plain(running),
+    }
+}
+
+/// This machine's glibc, from the last field of the first line of
+/// `ldd --version`, which is where `install.sh` reads it. `None` where that is
+/// not a version: musl, or no `ldd`.
+fn host_glibc() -> Option<(u32, u32)> {
+    let out = Command::new("ldd").arg("--version").output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (major, minor) = said.lines().next()?.split_whitespace().last()?.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// Which version to fetch.
@@ -241,15 +343,17 @@ pub fn is_newer(a: &str, b: &str) -> Option<bool> {
 
 /// Downloads, verifies and unpacks a release into `<home>/toolchains/<version>`.
 ///
+/// `target` is the build to fetch, from [`build_for`].
+///
 /// Returns the executable. Reinstalling a version replaces it rather than
 /// merging into it: a file left over from an older build is one the new
 /// compiler was never tested against.
-pub fn install(version: &str) -> Result<PathBuf> {
+pub fn install(version: &str, target: &str) -> Result<PathBuf> {
     khora_manifest::Version::parse(version)
         .map_err(|why| anyhow::anyhow!("`{version}` is not a version: {why}"))?;
 
     let repo = repository();
-    let archive = archive_name(version);
+    let archive = archive_name(version, target);
     let base = format!("https://github.com/{repo}/releases/download/v{version}");
 
     let work = tempdir()?;
@@ -267,7 +371,7 @@ pub fn install(version: &str) -> Result<PathBuf> {
             );
         }
         anyhow::anyhow!(
-            "no build for {TARGET} in v{version} yet.\n\n\
+            "no build for {target} in v{version} yet.\n\n\
              If that release was just created, its artifacts are still building — \
              try again in a few minutes.\n\
              Otherwise this platform was not published for it.\n\n\
@@ -281,7 +385,7 @@ pub fn install(version: &str) -> Result<PathBuf> {
     verify(&bundle, &sums)?;
 
     unpack(&bundle, &work)?;
-    place(&work, version)
+    place(&work, version, target)
 }
 
 /// Whether GitHub says outright that `version` is not a release.
@@ -302,15 +406,15 @@ fn never_released(repo: &str, version: &str) -> bool {
 ///
 /// Separate from [`install`] because it is the half that can be tested: the
 /// download needs a release on GitHub, and this needs a directory.
-fn place(work: &Path, version: &str) -> Result<PathBuf> {
+fn place(work: &Path, version: &str, target: &str) -> Result<PathBuf> {
     // `package.sh` puts everything under one directory named for the release.
     // Flattened away here, because `installed` and `link` both expect
     // `toolchains/0.2.0/bin/khora` rather than
     // `toolchains/0.2.0/khora-0.2.0-<triple>/bin/khora`.
-    let unpacked = work.join(format!("khora-{version}-{TARGET}"));
+    let unpacked = work.join(format!("khora-{version}-{target}"));
     if !unpacked.is_dir() {
         bail!(
-            "the archive does not contain khora-{version}-{TARGET}/ as it should.\n\
+            "the archive does not contain khora-{version}-{target}/ as it should.\n\
              It may not be a Khora release."
         );
     }
@@ -642,6 +746,50 @@ mod tests {
         assert_eq!(is_newer("dev", "0.4.0"), None);
     }
 
+    /// **Which build each machine gets.** What this prevents: a pin fetching a
+    /// glibc toolchain that cannot start, on the machine whose installer chose
+    /// the musl one.
+    #[test]
+    fn an_old_glibc_gets_the_musl_build_of_every_release_that_has_one() {
+        for arch in ["x86_64", "aarch64"] {
+            let (gnu, musl) = (&format!("{arch}-unknown-linux-gnu"), &format!("{arch}-unknown-linux-musl"));
+            let target = |running: &str, named, version, glibc| choose(running, named, version, glibc).map(|b| b.target);
+            for version in ["0.5.0-rc.1", "0.5.0-rc.4", "0.5.0", "1.0.0"] {
+                assert_eq!(&target(gnu, None, version, Some((2, 36))).unwrap(), musl);
+                assert_eq!(&target(gnu, None, version, Some((2, 9))).unwrap(), musl, "by number, not as text");
+                assert_eq!(&target(gnu, None, version, Some((2, 39))).unwrap(), gnu);
+                assert_eq!(&target(gnu, None, version, None).unwrap(), gnu, "it is running, so it can");
+                for glibc in [Some((2, 36)), Some((2, 41)), None] {
+                    assert_eq!(&target(musl, None, version, glibc).unwrap(), musl);
+                }
+                assert_eq!(&target(musl, Some(gnu), version, Some((2, 41))).unwrap(), gnu, "a named build wins");
+                assert!(target(musl, Some(gnu), version, Some((2, 36))).is_err(), "but not one that cannot start");
+                assert_eq!(&target(gnu, Some(musl), version, Some((2, 41))).unwrap(), musl, "a named build wins");
+            }
+            // 0.4.0 has a glibc build only.
+            for running in [gnu, musl] {
+                let why = target(running, None, "0.4.0", Some((2, 36))).expect_err("nothing runs here").to_string();
+                assert!(why.contains("2.36") && why.contains("2.39") && why.contains("0.5.0-rc.1"), "{why}");
+                assert_eq!(&target(running, None, "0.4.0", Some((2, 41))).unwrap(), gnu);
+            }
+            assert!(target(gnu, Some("x86_64-unknown-linux-uclibc"), "0.5.0", None).is_err());
+            let said = choose(gnu, None, "0.5.0", Some((2, 36))).unwrap().why.expect("a line saying so");
+            assert!(said.contains("2.36") && !said.contains('\n'), "{said}");
+            assert_eq!(choose(musl, None, "0.5.0", Some((2, 36))).unwrap().why, None, "no news to a musl khora");
+        }
+    }
+
+    /// The number is written in two languages and moves when the runner that
+    /// builds the release does. A release built for a newer glibc with only
+    /// `install.sh` changed would have a pin fetch what the installer refuses.
+    #[test]
+    fn the_glibc_floor_is_the_installers() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+        let script = std::fs::read_to_string(script).expect("install.sh");
+        let (major, minor) = MIN_GLIBC;
+        assert!(script.contains(&format!("\nMIN_GLIBC=\"{major}.{minor}\"\n")), "install.sh has another MIN_GLIBC");
+    }
+
     /// `KHORA_HOME` is process-wide, so the tests that set it take turns.
     ///
     /// Under `cargo nextest` each test has a process of its own and this is
@@ -651,7 +799,7 @@ mod tests {
 
     #[test]
     fn the_archive_is_named_the_way_package_sh_names_it() {
-        let name = archive_name("0.2.0");
+        let name = archive_name("0.2.0", TARGET);
         assert!(name.starts_with("khora-0.2.0-"), "{name}");
         assert!(name.contains(TARGET), "{name}");
         if TARGET.contains("windows") {
@@ -791,7 +939,7 @@ mod tests {
         std::fs::write(inside.join(super::super::executable()), b"not really a compiler")
             .expect("the executable");
 
-        let landed = place(work.path(), "9.9.9").expect("placing it");
+        let landed = place(work.path(), "9.9.9", TARGET).expect("placing it");
         assert!(landed.is_file(), "{}", landed.display());
         assert_eq!(
             crate::installed().expect("listing").iter().map(|t| t.version.as_str()).collect::<Vec<_>>(),
@@ -807,7 +955,7 @@ mod tests {
     fn an_archive_without_the_expected_directory_is_refused() {
         let work = tempfile::tempdir().expect("a temporary directory");
         std::fs::write(work.path().join("surprise.txt"), b"hello").expect("a file");
-        let why = place(work.path(), "9.9.9").expect_err("it should refuse");
+        let why = place(work.path(), "9.9.9", TARGET).expect_err("it should refuse");
         assert!(format!("{why}").contains("may not be a Khora release"), "{why}");
     }
 }

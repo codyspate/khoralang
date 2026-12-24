@@ -66,10 +66,13 @@ A Khora executable built for the default target is dynamically linked against
 the system C library. So the runtime image
 has to supply a glibc at least as new as the one the binary was linked against.
 Same distribution and same release in both stages is the way to stop thinking
-about it, and **which** release is not free to choose: the published toolchain
-needs glibc 2.39 or newer, so `bookworm` cannot run it and `trixie` can. That
-is why both stages above are trixie and not the more familiar bookworm; the
-table on [Supported targets](/docs/deployment/supported-targets/) is the list.
+about it, and **which** release decides what is built: the glibc toolchain needs
+glibc 2.39 or newer, so `trixie` gets it. In `bookworm` or `ubuntu:22.04` the
+installer takes the musl toolchain, and `khora build` there makes a [static
+executable](#a-static-binary-in-a-scratch-image), which runs in any Linux image
+and has that section's exclusions. The table on [Supported
+targets](/docs/deployment/supported-targets/#the-linux-build-needs-glibc-239) is
+the list.
 A distroless runtime image works for the same reason and is smaller, as long as
 it is the Debian 13 variant. For Alpine, or for an image with no C library at
 all, build a static executable instead — the next section — or [build inside

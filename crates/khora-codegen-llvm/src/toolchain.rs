@@ -70,29 +70,106 @@ fn which(name: &str) -> Option<PathBuf> {
 
 /// What to say when there is no linker.
 ///
-/// Names the command for the platform the reader is actually on. "Install a C
-/// toolchain" is advice they have to translate, and this is the first thing
-/// anybody meets after downloading a compiler.
+/// **One command, for the system the reader is on.** "Install a C toolchain"
+/// is advice they have to translate, and this is the first thing anybody meets
+/// after downloading a compiler. A system this does not know gets the names of
+/// the packages rather than a guess at a command.
 fn no_linker() -> String {
-    let install = if cfg!(windows) {
-        // **Clang by name, because that is what is probed for.** The workload
-        // alone does not install one -- its C++ Clang tools are a separate
-        // component nobody ticks by accident -- and MSVC's own `cl.exe` is not
-        // a substitute here: `link` uses the driver to find the CRT and the
-        // system libraries, which `link.exe` does not do for it.
-        "install LLVM from https://releases.llvm.org, or add the \"C++ Clang tools for \
-         Windows\" component to the Visual Studio Build Tools. The \"Desktop development \
-         with C++\" workload on its own does not include one"
-    } else if cfg!(target_os = "macos") {
-        "run `xcode-select --install`"
-    } else {
-        "install `clang` or `gcc` from your package manager"
-    };
-    format!(
-        "no linker found. Khora compiles to a native object and needs a C driver to link it \
-         against the platform's runtime: {install}. Or set LLVM_SYS_221_PREFIX to an LLVM \
-         installation, or put `clang` on PATH."
-    )
+    let what = "no linker found. Khora compiles to a native object and needs a C driver to link it \
+                against the platform's runtime";
+    match linker_command() {
+        Some(command) if cfg!(windows) => format!(
+            "{what}. To install one, run this, and then build from the {WINDOWS_PROMPT}, which has \
+             `clang` on its PATH:\n\n    {command}\n\nIf the Build Tools are already installed, add \
+             their {WINDOWS_COMPONENT} component in the Visual Studio Installer instead."
+        ),
+        Some(command) => format!("{what}. To install one:\n\n    {command}"),
+        None => format!(
+            "{what}: install `clang` or `gcc` from your package manager. Or set LLVM_SYS_221_PREFIX to an \
+             LLVM installation, or put `clang` on PATH."
+        ),
+    }
+}
+
+/// The command that installs clang, and what it links against, on Windows.
+///
+/// **Clang by name, because that is what is probed for.** The workload alone
+/// does not install one -- its clang is a separate component -- and MSVC's own
+/// `cl.exe` is not a substitute: `link` uses the driver to find the CRT and
+/// the system libraries, which `link.exe` does not do for it. The workload is
+/// still needed, because those libraries are what it holds.
+const WINDOWS_LINKER_COMMAND: &str = "winget install Microsoft.VisualStudio.2022.BuildTools --override \
+     \"--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended \
+     --add Microsoft.VisualStudio.Component.VC.Llvm.Clang\"";
+
+/// The prompt to build from after [`WINDOWS_LINKER_COMMAND`].
+///
+/// **Not the Developer PowerShell or Developer Command Prompt**, which set up
+/// 32-bit tools unless told otherwise: `LIB` then names the x86 libraries, and
+/// clang searches those instead of finding the x64 ones for itself.
+const WINDOWS_PROMPT: &str = "x64 Native Tools Command Prompt for VS 2022";
+
+/// What the Visual Studio Installer calls the component that is clang. A
+/// machine that has the Build Tools without it is the common case, and there
+/// the command finds the package installed and has nothing to do.
+const WINDOWS_COMPONENT: &str = "\"C++ Clang Compiler for Windows\"";
+
+/// The command that installs a linker on this system, if this knows it.
+fn linker_command() -> Option<String> {
+    if cfg!(windows) {
+        return Some(WINDOWS_LINKER_COMMAND.to_string());
+    }
+    if cfg!(target_os = "macos") {
+        return Some("xcode-select --install".to_string());
+    }
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .ok()?;
+    linux_linker_command(&os_release, is_root())
+}
+
+/// The command that installs a linker on the Linux whose `os-release` this is,
+/// or `None` for a distribution this does not know.
+///
+/// `ID_LIKE` is read as well as `ID`, so a derivative gets its parent's
+/// command. `libc6-dev` is named for Debian because its `gcc` only recommends
+/// it, and a machine set not to install recommendations -- most container
+/// images -- then has no start files to link a glibc program with.
+///
+/// **No `sudo` for root**, because the images people run as root often have
+/// none, and the command would fail on its first word. Alpine's has none
+/// either way: a fresh Alpine has no `sudo`.
+///
+/// `install.sh` prints the same command from its own copy of this table;
+/// `a_missing_linker_is_named_last_and_as_the_compiler_names_it` compares them.
+pub fn linux_linker_command(os_release: &str, root: bool) -> Option<String> {
+    let command = os_release
+        .lines()
+        .filter_map(|line| line.strip_prefix("ID=").or_else(|| line.strip_prefix("ID_LIKE=")))
+        .flat_map(|value| value.trim_matches(['"', '\'']).split_whitespace())
+        .find_map(|id| match id {
+            "debian" | "ubuntu" => Some("apt install gcc libc6-dev"),
+            "fedora" | "rhel" | "centos" => Some("dnf install gcc"),
+            "arch" => Some("pacman -S gcc"),
+            "suse" | "opensuse" => Some("zypper install gcc"),
+            "alpine" => Some("apk add clang lld"),
+            _ => None,
+        })?;
+    let sudo = if root || command.starts_with("apk") { "" } else { "sudo " };
+    Some(format!("{sudo}{command}"))
+}
+
+/// Whether this process is root's, from who owns its `/proc` entry: the answer
+/// without a dependency for one call. Not root where there is no `/proc`.
+#[cfg(unix)]
+fn is_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
 }
 
 /// Links object files into an executable.
@@ -724,10 +801,13 @@ fn drive_static_musl(
     // such file or directory`, which names neither the missing program nor
     // the package that has it.
     if lld.is_none() && which("ld").is_none() {
+        let install = match linker_command() {
+            Some(command) => format!("to install one, run `{command}`"),
+            None => "install `lld` from your package manager".to_string(),
+        };
         return Err(format!(
             "linking for `{triple}` needs a linker, and neither `ld.lld` nor `ld` is on PATH. \
-             {} is a C driver, which runs a linker rather than being one: install `lld` from \
-             your package manager (on Alpine, `apk add lld`).",
+             {} is a C driver, which runs a linker rather than being one: {install}.",
             clang.display()
         ));
     }
@@ -1312,6 +1392,41 @@ fn static_musl_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each system's own command, a derivative's by what it is like, and no
+    /// guess for one that is not known.
+    #[test]
+    fn a_missing_linker_is_one_command_for_the_system() {
+        for (os_release, command) in [
+            ("PRETTY_NAME=\"Debian GNU/Linux 12\"\nVERSION_ID=\"12\"\nID=debian\n", "sudo apt install gcc libc6-dev"),
+            ("ID_LIKE=\"ubuntu debian\"\nID=linuxmint\n", "sudo apt install gcc libc6-dev"),
+            ("ID=fedora\n", "sudo dnf install gcc"),
+            ("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n", "sudo dnf install gcc"),
+            ("ID=arch\n", "sudo pacman -S gcc"),
+            ("ID='opensuse-tumbleweed'\nID_LIKE='opensuse suse'\n", "sudo zypper install gcc"),
+            ("ID=alpine\n", "apk add clang lld"),
+        ] {
+            assert_eq!(linux_linker_command(os_release, false).as_deref(), Some(command), "{os_release}");
+            let bare = command.trim_start_matches("sudo ");
+            assert_eq!(linux_linker_command(os_release, true).as_deref(), Some(bare), "root: {os_release}");
+        }
+        for unknown in ["ID=nixos\n", "", "VARIANT_ID=debian\n"] {
+            assert_eq!(linux_linker_command(unknown, false), None, "{unknown}");
+        }
+    }
+
+    /// `install.ps1` has its own copy of the Windows advice, as `install.sh`
+    /// has of the others, and the installation page has a third.
+    #[test]
+    fn the_windows_installer_names_the_same_command() {
+        for copy in ["install.ps1", "website/content/docs/getting-started/installation.md"] {
+            let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(copy)).expect(copy);
+            for said in [WINDOWS_LINKER_COMMAND, WINDOWS_PROMPT, WINDOWS_COMPONENT.trim_matches('"')] {
+                assert!(text.contains(said), "{copy} does not say {said}");
+            }
+            assert!(!text.contains("Developer PowerShell"), "{copy} names a prompt that is 32-bit by default");
+        }
+    }
 
     const LLD_22: &str = "LLD 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a)\n";
 

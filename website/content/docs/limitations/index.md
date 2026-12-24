@@ -65,7 +65,8 @@ targets](/docs/deployment/supported-targets/) lists the ones that do.
 
 The toolchain runs on six: `x86_64-unknown-linux-gnu`,
 `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and
-`aarch64-unknown-linux-musl` (Alpine), `x86_64-pc-windows-msvc` and
+`aarch64-unknown-linux-musl` (Alpine, and glibc older than 2.39),
+`x86_64-pc-windows-msvc` and
 `aarch64-apple-darwin`. Every Linux toolchain also builds static executables
 for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, which run on
 Alpine and in a `scratch` image; on Alpine that is what `khora build` produces
@@ -89,7 +90,9 @@ by default. What is not covered:
 - **A shared library from the musl toolchain on a glibc machine.** The musl
   toolchain runs anywhere, being static, but a library it built there would
   be musl's runtime linked to glibc, so `--lib` refuses unless the machine's
-  C library is musl.
+  C library is musl. The musl toolchain is the one installed on Debian 12,
+  Ubuntu 22.04 and RHEL 9, so a shared library cannot be built there without
+  building the compiler from source.
 
 ## Recursion depth and very large lists
 

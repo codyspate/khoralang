@@ -184,6 +184,21 @@ write.
   release build does not print; the Standard library page said that almost no
   example is compiled, when all are type-checked; Types misquoted an error.
 
+### Changed
+
+- **`khora toolchain install` and `khora toolchain update` fetch the build this
+  machine can run**, by the installer's rule. A `khora` compiled from source on an
+  older glibc fetched the glibc build, which failed on its first command. They read
+  `KHORA_INSTALL_TARGET`, as the installer does. The `khora` on your `PATH` answers
+  these commands, so run the installer again to get this.
+
+- **A missing linker is answered with the command that installs it**, such as
+  `sudo apt install gcc libc6-dev`, for Debian, Ubuntu, Fedora, RHEL, Arch,
+  openSUSE, Alpine, macOS and Windows, and what is like them. The installer prints
+  it last, where it was printed before the download and named Debian's command on
+  every Linux but Alpine. A build that stops for want of a linker no longer says
+  first that it "is not cached".
+
 ### Added
 
 - **Standard input.** `std::io` has a capability, `Stdin`, made by
@@ -194,6 +209,15 @@ write.
   It is a preview, and has no `[permissions]` key. [Read standard
   input](https://khoralang.com/docs/next/cookbook/reading-standard-input/)
   writes a filter.
+
+- **Khora installs on Debian 12, Ubuntu 22.04, RHEL 9 and any other Linux whose
+  glibc is older than 2.39**, on x86-64 and arm64, with the ordinary command. The
+  installer refused them, because the glibc build cannot start there. It takes the
+  static musl build instead and says so in one line. Building there needs `gcc` and
+  nothing else, programs are static executables, and `--lib` is not available;
+  [Installation](https://khoralang.com/docs/next/getting-started/installation/#debian-12-ubuntu-2204-and-rhel-9)
+  has the differences. `--target` still names a build outright. 0.4.0 and earlier
+  have no musl build and are still refused.
 
 ### Diagnostics
 

@@ -54,28 +54,28 @@ the same reason.
 
 | platform | what to install |
 | --- | --- |
-| Windows | [LLVM](https://releases.llvm.org), or the "C++ Clang tools for Windows" component of the Visual Studio Build Tools |
+| Windows | the Visual Studio Build Tools with their "C++ Clang Compiler for Windows" component |
 | macOS | `xcode-select --install` |
-| Linux | `clang` or `gcc` from your package manager |
+| Debian, Ubuntu | `sudo apt install gcc libc6-dev` |
+| Alpine | `apk add clang lld` |
+| other Linux | `gcc` or `clang` from your package manager |
 
 Windows needs `clang` by name: it is what the compiler probes for, the "Desktop
 development with C++" workload does not install one, and `cl.exe` is not a
-substitute because the driver is what locates the C runtime. Installing LLVM is
-the shorter route.
+substitute because the driver is what locates the C runtime.
 
-The installer checks before downloading anything and says so.
+When there is none, the installer ends with the one command that gets it on your
+system, and `khora build` prints the same command.
 
 **On Linux the glibc build needs glibc 2.39 or newer.** It is compiled on
 Ubuntu 24.04, and a glibc program cannot run against a library older than the
 one it was linked against — so Ubuntu 24.04 and Debian 13 run it, and Debian 12
-(2.36), Ubuntu 22.04 (2.35) and RHEL 9 (2.34) do not. The
-installer checks `ldd --version` before downloading and refuses rather than
-leaving you a `khora` that fails on every command; if you are below the line,
-use a newer distribution or build from source, which links against the glibc
-you have. A static musl toolchain is published from 0.5.0: the installer picks
-it on Alpine and anything else on musl, and `--target
-x86_64-unknown-linux-musl` installs it on an older glibc. `sh scripts/check-install.sh` is what checks that claim, by
-installing the published release inside each of those images.
+(2.36), Ubuntu 22.04 (2.35) and RHEL 9 (2.34) do not. Those get the static musl
+build, as Alpine does, which needs no C library and builds static programs; `khora
+toolchain install` chooses the same way. It is published from 0.5.0's candidates
+on, so 0.4.0 is refused there. `sh scripts/check-install.sh` checks that claim by
+installing the published release inside each of those images, and `sh
+scripts/time-first-run.sh` times the way from the installer to a program running.
 
 ### Release candidates
 

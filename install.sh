@@ -4,9 +4,10 @@
 #     curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh
 #
 # Downloads the release for this platform, checks it against the published
-# checksum, and unpacks it into ~/.khora. Nothing is compiled, and the only
-# thing written outside that directory is a PATH line appended to whichever of
-# ~/.profile, ~/.bashrc and ~/.zshrc already exist.
+# checksum, and unpacks it into ~/.khora. On a Linux whose glibc is older than
+# the release needs, that is the static musl build. Nothing is compiled, and
+# the only thing written outside that directory is a PATH line appended to
+# whichever of ~/.profile, ~/.bashrc and ~/.zshrc already exist.
 #
 # **Run this once.** After it, `khora` manages itself: `khora toolchain update`
 # gets the next release, `khora toolchain install` gets a particular one, and
@@ -100,7 +101,10 @@ unset CDPATH
 # So this number is a fact about the release rather than a policy, and it moves
 # only when the image that builds the release moves. Anybody changing the
 # runner there has to change it here, and `scripts/check-install.sh` is what
-# says whether the pair is still telling the truth.
+# says whether the pair is still telling the truth. `khora toolchain install`
+# has the same number, and a test compares them.
+#
+# An older glibc takes the static musl build instead, which has no such number.
 MIN_GLIBC="2.39"
 HOME_DIR="${KHORA_HOME:-$HOME/.khora}"
 VERSION=""
@@ -135,15 +139,11 @@ need() { command -v "$1" > /dev/null 2>&1 || die "this needs \`$1\` and cannot f
 # **Not `/docs/getting-started/..`, which is the newest stable release's
 # page.** Somebody whose candidate will not start was sent to instructions for
 # the release before it. `/docs/v0.5/` answers from the first 0.5.0 candidate
-# on: the site sends it to the unreleased pages until 0.5.0 has its own. The
-# version is not chosen yet where the C library is checked, so a plain `--pre`
-# is sent to those pages by name.
+# on: the site sends it to the unreleased pages until 0.5.0 has its own.
 docs_page() {
-    release=${NUMBER:-${VERSION#v}}
-    case "$release" in
-        0.*) tree="v$(printf '%s' "$release" | cut -d. -f1,2)/" ;;
-        [1-9]*) tree="v$(printf '%s' "$release" | cut -d. -f1)/" ;;
-        *) if [ "$PRERELEASE" -eq 1 ]; then tree=next/; else tree=""; fi ;;
+    case "$NUMBER" in
+        0.*) tree="v$(printf '%s' "$NUMBER" | cut -d. -f1,2)/" ;;
+        *) tree="v$(printf '%s' "$NUMBER" | cut -d. -f1)/" ;;
     esac
     printf 'https://khoralang.com/docs/%sgetting-started/installation/' "$tree"
 }
@@ -223,64 +223,77 @@ triple() {
 
 # --- what the compiler cannot bring with it ---------------------------------
 
-# Checked before downloading eighty megabytes, because a toolchain that unpacks
-# and then cannot link is a worse first five minutes than a warning. A warning
-# rather than a refusal: somebody may be installing on one machine to build on
-# another, and this script does not get to decide that.
-check_linker() {
-    case "$TRIPLE" in
-        *-musl) check_musl_linker; return 0 ;;
-    esac
-    if command -v clang > /dev/null 2>&1 || command -v cc > /dev/null 2>&1 \
-        || command -v gcc > /dev/null 2>&1; then
-        return 0
-    fi
-    say ""
-    say "  No C driver found on PATH."
-    say ""
-    say "  Khora compiles to a native object and needs one to link it against"
-    say "  this platform's runtime, which is the requirement rustc has too."
-    case "$(uname -s)" in
-        Darwin) say "    xcode-select --install" ;;
-        *)      say "    apt install clang     (or your package manager's clang/gcc)" ;;
-    esac
-    say ""
-    say "  Installing anyway; \`khora build\` will say the same until one exists."
-    say ""
-}
-
-# **On Alpine, `clang` alone does not link.** Its package brings the driver
-# and no linker -- `clang` then fails with `posix_spawn failed: No such file
-# or directory` -- so the linker is checked for as well, and the advice names
-# both packages. gcc brings its own (`binutils`), which also works.
-check_musl_linker() {
+# Whether this machine has what `khora build` links with: a C driver, and for a
+# musl build a linker beside it. **On Alpine, `clang` alone does not link.** Its
+# package brings the driver and no linker, and `clang` then fails with
+# `posix_spawn failed: No such file or directory`.
+has_linker() {
     driver=0
     linker=0
     for tool in clang cc gcc; do
         command -v "$tool" > /dev/null 2>&1 && driver=1
     done
-    for tool in ld.lld ld; do
-        command -v "$tool" > /dev/null 2>&1 && linker=1
+    case "$TRIPLE" in
+        *-musl)
+            for tool in ld.lld ld; do
+                command -v "$tool" > /dev/null 2>&1 && linker=1
+            done
+            ;;
+        *) linker=1 ;;
+    esac
+    [ "$driver" = 1 ] && [ "$linker" = 1 ]
+}
+
+# The command that installs one here, or nothing on a system this does not
+# know. The compiler prints the same when a build finds no linker, from its own
+# copy of this table (`linux_linker_command`); a test compares the two. No
+# `sudo` for root, whose images often have none, and none on Alpine, which has
+# none until it is installed.
+linker_command() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        printf 'xcode-select --install'
+        return 0
+    fi
+    sudo="sudo "
+    [ "$(id -u 2> /dev/null)" = 0 ] && sudo=""
+    ids=$({ cat /etc/os-release 2> /dev/null || cat /usr/lib/os-release 2> /dev/null; } \
+        | awk -F= '$1 == "ID" || $1 == "ID_LIKE" { gsub(/["\047]/, "", $2); print $2 }')
+    for id in $ids; do
+        case "$id" in
+            debian|ubuntu)      printf '%sapt install gcc libc6-dev' "$sudo"; return 0 ;;
+            fedora|rhel|centos) printf '%sdnf install gcc' "$sudo"; return 0 ;;
+            arch)               printf '%spacman -S gcc' "$sudo"; return 0 ;;
+            suse|opensuse)      printf '%szypper install gcc' "$sudo"; return 0 ;;
+            alpine)             printf 'apk add clang lld'; return 0 ;;
+        esac
     done
-    [ "$driver" = 1 ] && [ "$linker" = 1 ] && return 0
+}
+
+# **Said last, and only said.** It used to come before the download, where
+# thirty lines followed it, and the first build was where somebody learned of
+# it. Not a refusal: somebody may be installing on one machine to build on
+# another. And nothing is installed for them: that needs root, which this
+# script never asks for.
+report_linker() {
+    has_linker && return 0
     say ""
-    say "  No C driver and linker found on PATH."
-    say ""
-    say "  Khora links a static executable, and needs a driver and a linker"
-    say "  to do it:"
-    say "    apk add clang lld"
-    say ""
-    say "  Installing anyway; \`khora build\` will fail until both exist."
-    say ""
+    say "  One thing is missing: \`khora build\` links programs with a C compiler"
+    say "  and its linker, and they were not found on PATH."
+    install_with=$(linker_command)
+    if [ -n "$install_with" ]; then
+        say "  To install them:"
+        say ""
+        say "    $install_with"
+    else
+        say "  To get them, install \`clang\` or \`gcc\` from your package manager."
+    fi
 }
 
 # **The C library is not a warning, because the binary cannot start without
 # it.** The linker above is missing at *build* time and only for programs;
 # a glibc older than the one the release was compiled against stops `khora`
-# itself, on every command, including `--version`. Checked here for the same
-# reason the linker is -- before eighty megabytes are downloaded -- and refused
-# rather than warned about, because there is nothing an install can leave
-# behind here that would ever run.
+# itself, on every command, including `--version`. So it is read before eighty
+# megabytes are downloaded, and an older one takes the musl build.
 #
 # `ldd --version` prints the version on its first line, last field:
 #
@@ -309,16 +322,42 @@ glibc_older() {
     }'
 }
 
-check_glibc() {
-    [ "$(uname -s)" = "Linux" ] || return 0
-    # The musl build is static and asks nothing of the C library.
+# Whether release $1 has musl builds: every one from 0.5.0-rc.1 on. With no
+# version, the one about to be chosen is taken to.
+has_musl_build() {
+    case "$1" in
+        0.[0-4].*) return 1 ;;
+    esac
+    return 0
+}
+
+# Sets HAVE_GLIBC, and is true when the glibc build of the release cannot start
+# here. Never for a musl build, which is static and asks nothing of the C
+# library, nor for a C library whose version this cannot read.
+glibc_too_old() {
+    [ "$(uname -s)" = "Linux" ] || return 1
     case "$TRIPLE" in
-        *-musl) return 0 ;;
+        *-musl) return 1 ;;
     esac
     HAVE_GLIBC=$(host_glibc)
-    [ -n "$HAVE_GLIBC" ] || return 0
-    glibc_older "$HAVE_GLIBC" "$MIN_GLIBC" || return 0
+    [ -n "$HAVE_GLIBC" ] || return 1
+    glibc_older "$HAVE_GLIBC" "$MIN_GLIBC"
+}
 
+# The build for release $1, in TRIPLE, given what `triple` said of the machine.
+#
+# **An old glibc is no reason to refuse where the musl build runs.** Debian 12
+# and Ubuntu 22.04 were turned away with a page of text that had the flag for
+# it in the middle. A build named with `--target` is not swapped for another.
+# False when nothing in the release starts here.
+settle_build() {
+    glibc_too_old || return 0
+    [ -z "$TARGET" ] && has_musl_build "$1" || return 1
+    TRIPLE="${TRIPLE%-gnu}-musl"
+    WHY_MUSL="This machine's glibc is $HAVE_GLIBC and the glibc build needs $MIN_GLIBC, so this is the static musl build."
+}
+
+refuse_glibc() {
     say ""
     say "  This machine's C library is older than the published build needs."
     say ""
@@ -337,11 +376,20 @@ check_glibc() {
     say ""
     say "  Three ways forward:"
     say ""
-    say "    - install the static build, which needs no C library and runs here."
-    say "      Programs it builds are static too, linked against musl rather"
-    say "      than this machine's glibc, and it builds no --lib:"
-    say "        curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh \\"
-    say "          | sh -s -- --target $(uname -m | sed 's/^arm64$/aarch64/;s/^amd64$/x86_64/')-unknown-linux-musl"
+    if has_musl_build "$NUMBER"; then
+        say "    - install the static build, which needs no C library and runs here."
+        say "      Programs it builds are static too, linked against musl rather"
+        say "      than this machine's glibc, and it builds no --lib:"
+        say "        curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh \\"
+        say "          | sh -s -- --target ${TRIPLE%-gnu}-musl"
+    else
+        # `--target` would name an archive Khora $NUMBER does not have.
+        say "    - install a release with a static build, which needs no C library"
+        say "      and runs here. Khora $NUMBER has none; 0.5.0 and its release"
+        say "      candidates do:"
+        say "        curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh \\"
+        say "          | sh -s -- --pre"
+    fi
     say "    - install on a newer distribution, or in a container built on one;"
     say "    - build the toolchain from source here, which links it against the"
     say "      glibc you have:"
@@ -355,8 +403,9 @@ check_glibc() {
 need uname
 # Before anything is fetched, or needed for fetching.
 if [ "$PRINT_TARGET" -eq 1 ]; then
-    triple
-    printf '\n'
+    TRIPLE=$(triple)
+    settle_build "${VERSION#v}" || true
+    say "$TRIPLE"
     exit 0
 fi
 need tar
@@ -539,8 +588,6 @@ The download is not what the release says it is. Do not use it."
 }
 
 TRIPLE=$(triple)
-check_glibc
-check_linker
 
 if [ -n "$VERSION" ]; then
     TAG="v${VERSION#v}"
@@ -555,6 +602,10 @@ There may be a candidate: try --pre, or see https://github.com/$REPO/releases"
 fi
 NUMBER=${TAG#v}
 
+# Here and not sooner, because which builds there are depends on the release.
+WHY_MUSL=""
+settle_build "$NUMBER" || refuse_glibc
+
 NAME="khora-$NUMBER-$TRIPLE"
 BUNDLE="$NAME.tar.gz"
 BASE="https://github.com/$REPO/releases/download/$TAG"
@@ -563,6 +614,7 @@ case "$NUMBER" in
     *-*) say "Khora $NUMBER for $TRIPLE  (a release candidate)" ;;
     *)   say "Khora $NUMBER for $TRIPLE" ;;
 esac
+[ -z "$WHY_MUSL" ] || say "  $WHY_MUSL"
 
 WORK=$(mktemp -d)
 STAGE=""
@@ -989,3 +1041,5 @@ else
     say "    2. delete the line that names $BIN, marked"
     say "       \"${MARK#\# }\", from:$PROFILES"
 fi
+
+report_linker
