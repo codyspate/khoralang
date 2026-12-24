@@ -136,6 +136,24 @@ fn build_refuses_a_dependency_that_grew() {
 }
 
 #[test]
+fn a_dependency_that_reads_standard_input_is_refused() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let app = app(tmp.path(), PLAIN);
+    let (ok, output) = khora_in(&app, &home, &["check"]);
+    assert!(ok, "{output}");
+    write(
+        &tmp.path().join("dep").join("src").join("lib.kh"),
+        "module dep::lib;\n\nimport std::fs::{IoError};\nimport std::io::{Stdin, read_stdin_text};\n\n\
+         pub fn twice(n: Int) -> Int { n + n }\n\n\
+         pub fn typed() -> String with { stdin: Stdin } raises IoError { read_stdin_text()! }\n",
+    );
+    let (ok, output) = khora_in(&app, &home, &["check"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("capability Stdin"), "{output}");
+}
+
+#[test]
 fn a_dependency_importing_a_raw_socket_is_refused_as_network() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
     let home = tmp.path().join("home");

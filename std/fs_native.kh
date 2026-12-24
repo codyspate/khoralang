@@ -1,6 +1,7 @@
 module std::fs;
 
 import std::core::{Array, Eq, List, Option, Ptr, Region, Scope, Show, acquire};
+import std::fs::lines::{last_line, no_lines, take_lines};
 import std::permissions::{Reach, reach};
 import std::permissions::separator::{backslash_separates};
 import std::permissions::grants::{fs_read, fs_write};
@@ -98,7 +99,17 @@ pub type IoError =
 /// **Every operation here is one a test double has to write**, which is the
 /// standing argument against adding another.
 pub effect FsRead {
-  /// The whole file, as bytes.
+  /// The whole file, as bytes: everything up to its end, whatever size the
+  /// file system gave for it.
+  ///
+  /// The two differ. A file under `/proc` has content and a size of zero, one
+  /// under `/sys` says 4096 for 23 bytes, a pipe has no size, and a
+  /// log grows while it is read. The size only decides how much room is made
+  /// at first.
+  ///
+  /// **Reading a pipe waits for whoever writes it**, and a canceled fiber
+  /// stops only when that wait is over. A device that never ends, such as
+  /// `/dev/zero`, is read until memory runs out.
   read: (String) -> Array<U8> raises IoError,
   /// Whether the path can be opened for reading.
   ///
@@ -120,11 +131,20 @@ pub effect FsRead {
   /// had and for the same reason. What it buys is that the remaining `false`
   /// means one thing: the operating system would not open it.
   exists: (String) -> Bool raises IoError,
-  /// How many bytes the file holds.
+  /// How many bytes the file system says the file holds.
+  ///
+  /// `Failed` for one that has no size to give, such as a pipe. **It is not
+  /// always how many [`FsRead::read`] answers**: a file under `/proc` says 0
+  /// and one under `/sys` says 4096, whatever is in them.
   size: (String) -> Int raises IoError,
   /// At most `size` bytes, starting at `offset`.
   ///
-  /// Fewer near the end, and none at or past it. This is how a file larger
+  /// Fewer near the end, and none at or past it. From a pipe, what has
+  /// arrived, as soon as anything has: a pipe is read in order from 0, each
+  /// offset the end of the read before, by one fiber, and stays open until
+  /// its end is read or a fold over it is over. Any other offset is `Failed`.
+  ///
+  /// This is how a file larger
   /// than memory is read, and **the position is an argument rather than a
   /// handle** on purpose: a handle would be an opaque type nothing but this
   /// module could construct, and an effect whose operations only the real
@@ -474,7 +494,8 @@ pub fn chunk_size() -> Int { 65536 }
 /// Folds over a file in chunks, without holding it in memory.
 ///
 /// The whole point of `read_at`: a file larger than memory is read a piece at
-/// a time, and the accumulator is the only thing that grows.
+/// a time, and the accumulator is the only thing that grows. A pipe is folded
+/// as it arrives, so its chunks are whatever has been written.
 ///
 /// ```khora
 /// let bytes = fold_chunks(path, 0, fn (n, chunk) => n + Array::length(chunk))!;
@@ -496,6 +517,10 @@ fn fold_from<A>(path: String, offset: Int, acc: A, step: (A, Array<U8>) -> A) ->
   with { reads: FsRead }
   raises IoError
 {
+  // A pipe is held open between reads, and a step that is canceled leaves
+  // before the end that would have closed it.
+  let region = Region::open();
+  Region::defer(region, fn () => let_go(path));
   let mut offset = offset;
   let mut acc = acc;
   let mut going = true;
@@ -511,20 +536,6 @@ fn fold_from<A>(path: String, offset: Int, acc: A, step: (A, Array<U8>) -> A) ->
   };
   acc
 }
-
-/// What a fold over lines carries between chunks.
-///
-/// A line does not respect a chunk boundary, so the tail of one chunk is the
-/// head of the next line and has to survive until the rest of it arrives.
-///
-/// `text` is false once a chunk has turned out not to be UTF-8. The fold
-/// cannot raise from inside its own step, so the refusal rides along here and
-/// [`fold_lines`] raises it once the fold is over.
-type Lines<A> = {
-  done: A,
-  partial: String,
-  text: Bool,
-};
 
 /// Folds over a file's lines, without holding it in memory.
 ///
@@ -573,67 +584,12 @@ pub fn fold_lines<A>(path: String, start: A, step: (A, String) -> A) -> A
   with { reads: FsRead }
   raises IoError
 {
-  // `fold_chunks` takes a step that cannot raise, so the refusal is carried
-  // out in the accumulator and raised below rather than thrown from inside it.
-  let carried = fold_chunks(
-    path,
-    { done: start, partial: "", text: true },
-    fn (state, chunk) =>
-    if !state.text {
-      state
-    } else if Array::is_utf8(chunk) {
-      absorb(state, String::from_bytes(chunk), step)
-    } else {
-      { done: state.done, partial: state.partial, text: false }
-    },
-  )!;
-  if !carried.text {
-    raise IoError::Failed(path)
-  } else if String::byte_length(carried.partial) == 0 {
-    carried.done
-  } else {
-    step(carried.done, carried.partial)
-  }
-}
-
-/// Takes whole lines out of `text`, keeping the remainder.
-fn absorb<A>(state: Lines<A>, text: String, step: (A, String) -> A) -> Lines<A> {
-  let joined = "${state.partial}${text}";
-  split_lines({ done: state.done, partial: joined, text: state.text }, step)
-}
-
-/// Peels complete lines off the front of `partial`.
-///
-/// **A cursor, not a recursion on what is left.** Taking a line and then
-/// calling itself on `split.rest` kept a frame per line *and* a copy of the
-/// rest of the chunk in each, so a chunk of short lines cost stack in the
-/// number of lines and memory in its square: 64 KiB of blank lines held about
-/// 2 GB live at the deepest point, and 1,600 lines in one chunk ran a 256 KB
-/// stack out. Each line is one `slice`, and the remainder is copied once.
-fn split_lines<A>(state: Lines<A>, step: (A, String) -> A) -> Lines<A> {
-  let text = state.partial;
-  let mut done = state.done;
-  let mut at = 0;
-  let mut newline = String::find(text, "\n", 0);
-  while newline >= 0 {
-    done = step(done, without_return(String::slice(text, at, newline)));
-    at = newline + 1;
-    newline = String::find(text, "\n", at);
-  };
-  if at == 0 {
-    state
-  } else {
-    { done: done, partial: String::slice(text, at, String::byte_length(text)), text: state.text }
-  }
-}
-
-/// Drops a trailing carriage return, so `\r\n` and `\n` read alike.
-fn without_return(line: String) -> String {
-  let length = String::byte_length(line);
-  if length > 0 && String::byte(line, length - 1) == 13 {
-    String::slice(line, 0, length - 1)
-  } else {
-    line
+  // `fold_chunks` takes a step that cannot raise, so a refusal is carried out
+  // in the accumulator and raised here rather than thrown from inside it.
+  let carried = fold_chunks(path, no_lines(start), fn (state, chunk) => take_lines(state, chunk, step))!;
+  match last_line(carried, step) {
+    Option::Some(done) => done,
+    Option::None => raise IoError::Failed(path),
   }
 }
 
@@ -791,7 +747,7 @@ fn ends_with_separator(text: String) -> Bool {
 // everywhere Khora runs. `FILE *` is a `Ptr`, which is what `Ptr` is for.
 
 // The four that touch a disk go through the runtime rather than straight to C,
-// because a fiber is no longer a thread. `khora_fs_read` does the `fread` on a
+// because a fiber is no longer a thread. `khora_fs_read_to` does the `fread` on a
 // thread from the blocking pool and suspends the calling fiber, so a slow file
 // costs the fiber its turn instead of costing its worker — and every other
 // fiber queued behind that worker nothing at all. Off a scheduler the runtime
@@ -799,7 +755,8 @@ fn ends_with_separator(text: String) -> Bool {
 // `crates/khora-rt/src/fs.rs`, and `docs/design/scheduler.md` §9.
 extern fn khora_fs_open(path: Ptr, mode: Ptr) -> Ptr;
 extern fn khora_fs_open_why(path: Ptr, mode: Ptr, why: Ptr) -> Ptr;
-extern fn khora_fs_read(into: Ptr, size: Int, count: Int, file: Ptr) -> Int;
+extern fn khora_fs_read_to(into: Ptr, at: Int, capacity: Int, file: Ptr, state: Ptr) -> Int;
+extern fn khora_fs_length(file: Ptr) -> Int;
 extern fn khora_fs_write(from: Ptr, size: Int, count: Int, file: Ptr) -> Int;
 extern fn khora_fs_close(file: Ptr) -> I32;
 
@@ -820,7 +777,9 @@ extern fn khora_fs_rename(from: Ptr, to: Ptr) -> I32;
 //
 // So the seam is in `crates/khora-rt/src/fs.rs`, where Rust has already made
 // the choice correctly, and this module stays one file instead of three.
-extern fn khora_fs_read_at(path: Ptr, offset: Int, size: Int, into: Ptr) -> Int;
+extern fn khora_fs_read_at(path: Ptr, offset: Int, into: Ptr, at: Int, capacity: Int, why: Ptr) -> Int;
+extern fn khora_fs_read_done(path: Ptr) -> ();
+extern fn khora_fs_length_hint(path: Ptr) -> Int;
 extern fn khora_fs_create_dir(path: Ptr) -> I32;
 extern fn khora_fs_remove_dir(path: Ptr) -> I32;
 extern fn khora_fs_is_dir(path: Ptr) -> I32;
@@ -832,21 +791,6 @@ extern fn khora_fs_dir_close(dir: Ptr) -> ();
 // Where a path leads once its links are followed, for the grant check.
 // `crates/khora-rt/src/fs.rs` has why it is not `realpath`.
 extern fn khora_fs_real_path(path: Ptr, follow_last: I32, into: Ptr, cap: Int) -> Int;
-
-// These two stay direct. They adjust a buffer rather than reach a disk in the
-// ordinary case, and both deal in C's `long` — thirty-two bits on Windows and
-// sixty-four elsewhere — which is a width worth settling on its own rather
-// than inside a change about scheduling.
-extern fn fseek(file: Ptr, offset: Int, whence: I32) -> I32;
-extern fn ftell(file: Ptr) -> Int;
-
-/// `SEEK_SET` and `SEEK_END`.
-///
-/// Macros in C, so there is no symbol to bind — but 0, 1 and 2 are what every
-/// C library on every platform Khora targets defines them as, and have been
-/// since before C was standardized.
-fn seek_set() -> I32 { I32::of(0) }
-fn seek_end() -> I32 { I32::of(2) }
 
 // ---------------------------------------------------------------------------
 // Getting the conventions right, once
@@ -906,38 +850,74 @@ fn close(file: Ptr) -> () {
   if Ptr::is_null(file) {} else { khora_fs_close(file); }
 }
 
-/// How many bytes the file holds, by going to the end and asking where that is.
-///
-/// A negative answer means the question could not be answered — a pipe, a
-/// device — and is reported as a failure rather than turned into an allocation
-/// of some other size.
-fn size_of(file: Ptr) -> Int {
-  fseek(file, 0, seek_end());
-  let end = ftell(file);
-  fseek(file, 0, seek_set());
-  end
-}
+/// What `khora_fs_read_to` says about the end. The numbers are `khora-rt`'s
+/// `fs.rs`, and the two have to agree.
+fn read_ended() -> Int { 0 }
+fn read_failed() -> Int { 2 }
 
-/// The whole file.
+/// Room for a file whose size is nothing or is not known.
+fn first_room() -> Int { 65536 }
+
+/// The most room made on the word of a size nothing has confirmed.
+///
+/// **What this prevents: a size that is not one ending the program.**
+/// `/proc/kcore` says 128 TB, and making that much room is the end of the
+/// process. Past this, the bytes already read are the evidence: a file that
+/// fills a gigabyte and says it is ten is given ten.
+fn most_on_trust() -> Int { 1073741824 }
+
+/// The whole file, read until it ends.
+///
+/// **The size is where the buffer starts, not what the file is.** Believing
+/// it answered "empty" for `/proc/cpuinfo`, whose size is zero, and refused a
+/// file under `/sys`, whose size is a page. A file that is the size it says
+/// costs one read and no copy; one that is longer is copied as the buffer
+/// doubles, and one that is shorter is copied once.
 ///
 /// The region is what closes the file. It is a local, so leaving this function
-/// releases it whichever way the leaving happens — including the two `raise`s
+/// releases it whichever way the leaving happens — including the `raise`
 /// below, which is the reason the close is registered rather than written out
-/// after each one.
+/// after it.
 fn read_whole(path: String) -> Array<U8> raises IoError {
   let region = Region::open();
   with { scope: handler for Scope { defer: fn f => Region::defer(region, f) } } {
     let file = acquire(open_or_say_why(path, "rb")!, fn f => close(f));
-    let size = size_of(file);
-    if size < 0 {
-      raise IoError::Failed(path)
-    } else {
-      let bytes: Array<U8> = Array::new(size, 0);
-      let read = Array::with_data(bytes, fn (into, n) => khora_fs_read(into, 1, n, file));
-      if read == size { bytes } else { raise IoError::Failed(path) }
-    }
+    let size = khora_fs_length(file);
+    let state: Array<Int> = Array::new(1, 0);
+    let mut bytes: Array<U8> = Array::new(if size > 0 { smaller(size, most_on_trust()) } else { first_room() }, 0);
+    let mut filled = 0;
+    let mut going = true;
+    while going {
+      let at = filled;
+      filled = filled + Array::with_data(state, fn (end, _n) =>
+        Array::with_data(bytes, fn (into, n) => khora_fs_read_to(into, at, n, file, end)));
+      let end = Array::get(state, 0);
+      if end == read_failed() {
+        raise IoError::Failed(path)
+      } else if end == read_ended() {
+        going = false;
+      } else {
+        bytes = with_room(bytes, filled, larger(Array::length(bytes) * 2, size));
+      }
+    };
+    only(bytes, filled)
   }
 }
+
+/// A buffer of `room` bytes that starts with the first `filled` of `bytes`.
+fn with_room(bytes: Array<U8>, filled: Int, room: Int) -> Array<U8> {
+  let out: Array<U8> = Array::new(room, 0);
+  Array::copy_into(bytes, 0, out, 0, filled);
+  out
+}
+
+/// The first `filled` bytes, which is `bytes` itself when it is full.
+fn only(bytes: Array<U8>, filled: Int) -> Array<U8> {
+  if filled == Array::length(bytes) { bytes } else { Array::prefix(bytes, filled) }
+}
+
+fn smaller(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+fn larger(a: Int, b: Int) -> Int { if a > b { a } else { b } }
 
 /// Whether `path` opens for reading.
 ///
@@ -959,7 +939,7 @@ fn size_of_path(path: String) -> Int raises IoError {
   let region = Region::open();
   with { scope: handler for Scope { defer: fn f => Region::defer(region, f) } } {
     let file = acquire(open_or_say_why(path, "rb")!, fn f => close(f));
-    let size = size_of(file);
+    let size = khora_fs_length(file);
     if size < 0 { raise IoError::Failed(path) } else { size }
   }
 }
@@ -995,24 +975,63 @@ fn append_whole(path: String, bytes: Array<U8>) -> () raises IoError {
   }
 }
 
+/// The most a caller of `read_at` is given room for without asking how much
+/// there is.
+fn at_once() -> Int { 1048576 }
+
 /// At most `want` bytes from `offset`.
 ///
-/// The buffer is sized to what is actually there, because `Array` has no
-/// slice: asking `size_of_path` first costs one more open and means the array
-/// handed back is exactly the bytes read rather than a padded one the caller
-/// has to trim.
+/// **What came back is the answer, not what the size promised.** A file cut
+/// short between asking its size and reading it was `Failed`, and one with a
+/// size of zero had no bytes at any offset. A `want` larger than
+/// [`at_once`] is "the rest of it" more often than a buffer size, so it is
+/// given the room the size suggests and grows if that was wrong.
 fn read_part(path: String, offset: Int, want: Int) -> Array<U8> raises IoError {
-  let total = size_of_path(path)!;
-  if offset >= total {
-    Array::empty()
+  if offset < 0 || want < 0 {
+    raise IoError::Failed(path)
   } else {
-    let left = total - offset;
-    let n = if want < left { want } else { left };
-    let bytes: Array<U8> = Array::new(n, 0);
-    let got = String::with_c_string(path, fn p =>
-      Array::with_data(bytes, fn (into, len) => khora_fs_read_at(p, offset, len, into)));
-    if got == n { bytes } else { raise IoError::Failed(path) }
+    let room = if want <= at_once() {
+      want
+    } else {
+      let left = String::with_c_string(path, fn p => khora_fs_length_hint(p)) - offset;
+      smaller(want, larger(at_once(), smaller(left, most_on_trust())))
+    };
+    let mut bytes: Array<U8> = Array::new(room, 0);
+    let mut filled = 0;
+    let mut going = true;
+    while going {
+      let asked = Array::length(bytes) - filled;
+      let got = part_into(path, offset + filled, bytes, filled)!;
+      filled = filled + got;
+      if got < asked || filled >= want {
+        going = false;
+      } else {
+        bytes = with_room(bytes, filled, smaller(want, Array::length(bytes) * 2));
+      }
+    };
+    only(bytes, filled)
   }
+}
+
+/// Fills `bytes` from `at` on with what is at `offset`, and says how many
+/// bytes that was.
+fn part_into(path: String, offset: Int, bytes: Array<U8>, at: Int) -> Int raises IoError {
+  let reasons: Array<Int> = Array::new(1, 0);
+  let got = Array::with_data(reasons, fn (why, _n) =>
+    String::with_c_string(path, fn p =>
+      Array::with_data(bytes, fn (into, n) => khora_fs_read_at(p, offset, into, at, n, why))));
+  if got >= 0 {
+    got
+  } else if Array::get(reasons, 0) == why_not_found() {
+    raise IoError::NotFound(path)
+  } else {
+    raise IoError::Failed(path)
+  }
+}
+
+/// Closes the pipe at `path` if this fiber's `read_at` is holding one.
+fn let_go(path: String) -> () {
+  String::with_c_string(path, fn p => khora_fs_read_done(p))
 }
 
 /// Creates one directory.

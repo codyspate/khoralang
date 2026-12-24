@@ -150,9 +150,9 @@ fn answer(asked: Asked) -> String
 
 /// The document, from a file or from the sample.
 ///
-/// **A sample rather than standard input.** `std` has no way to read stdin
-/// yet, and a tool that could only be used with a file argument would be
-/// awkward to try — so `khq '.'` with no file works on something.
+/// **A sample rather than standard input.** `khq '.'` with nothing piped in
+/// would wait for somebody to type a document, which is no way to try a tool,
+/// so with no file it works on something.
 fn source(file: Option<String>) -> String
   with { reads: FsRead }
   raises Problem

@@ -527,6 +527,9 @@ test \"the clock moves\" {
 fn internal_item(module: &str) -> &'static str {
     match module {
         "std::process::shell" => "run",
+        // Reaches nothing: the part of `fold_lines` that three modules of
+        // `std` share, and no promise to anybody else.
+        "std::fs::lines" => "no_lines",
         "std::permissions::separator" => "backslash_separates",
         other => panic!("no item written for `{other}`: add one, and a reason it is internal"),
     }

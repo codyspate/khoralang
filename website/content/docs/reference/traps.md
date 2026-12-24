@@ -180,11 +180,16 @@ match contain(fn () => charge(account, amount)!)! {
 
 **Only a trap becomes `Err`.** An error raised inside `body` goes on as an error, out of `contain`, to whatever handles it; a cancellation goes on as a cancellation. A `catch` or an `attempt` inside `body` does not see a trap: it passes through them to the `contain`.
 
-**The trap is still reported.** It is printed to standard error as it would have been, followed by `(contained; the fiber continues)`:
+**The trap is still reported.** It is printed to standard error as it would have been, with `(contained; the fiber continues)` after the sentence:
 
 ```
 khora: Int addition overflowed on fiber 7 (contained; the fiber continues)
+note: re-run with KHORA_BACKTRACE=1 to see where
 ```
+
+Under `KHORA_BACKTRACE=1` the backtrace is there in place of the note.
+
+**Ten contained traps in any 60 seconds say where, and the rest only what.** Finding the names of a trap's frames is work done on the thread that was running the fiber: for a small program about 10 ms the first time in a release build and 50 ms in a debug build, and under 1 ms after that. Without a limit, a request that traps could be sent over and over to slow a server down and fill its log. The tenth says that it is the last. A backtrace of more than 60 frames, which a deep recursion has, is printed without its middle: the first 50, how many were left out, and the last 10. Reading a very deep one still takes time, about 0.3 s for a quarter of a million frames.
 
 **What `body` may capture is what a spawned fiber's body may.** A `mut` record, an `Array` or a `Region` from outside cannot be captured, because a trap halfway through writing one would leave it half-written after `contain` returned. A `Shared` cell, a `Channel` and immutable values are fine; `Shared` is the way to change something from inside a `contain`, because its update is all-or-nothing.
 
@@ -312,7 +317,8 @@ Inside a program, [`contain`](#containing-a-trap-with-contain) contains a trap o
 request inside a `contain`, so a handler that overflows, indexes outside an
 array or divides by zero answers `500 Internal Server Error`, and the requests
 beside it and after it are answered as usual. The trap is printed to standard
-error with the fiber and `(contained; the fiber continues)`; the client is told
+error with the fiber and `(contained; the fiber continues)`, and with where it
+happened [when asked](#containing-a-trap-with-contain); the client is told
 nothing about it, because the sentence can name an index or a value.
 
 The unit is the request, not the connection: on a keep-alive connection whose

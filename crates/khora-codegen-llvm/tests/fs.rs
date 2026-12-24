@@ -45,6 +45,7 @@ fn run(name: &str, main: &str) -> Ran {
         .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
+        SourceFile::new(&db, dir.join("fs_lines.kh"), std_source("fs_lines.kh")),
         SourceFile::new(&db, dir.join("main.kh"), main.replace("@DIR@", &here)),
         ])
         .collect();
@@ -315,6 +316,7 @@ fn nothing_reaches_a_file_without_the_capability() {
         .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
+        SourceFile::new(&db, dir.join("fs_lines.kh"), std_source("fs_lines.kh")),
         SourceFile::new(
             &db,
             dir.join("main.kh"),
@@ -653,6 +655,7 @@ fn reading_does_not_grant_writing() {
         .chain([
         SourceFile::new(&db, dir.join("core.kh"), std_source("core.kh")),
         SourceFile::new(&db, dir.join("fs_native.kh"), std_source("fs_native.kh")),
+        SourceFile::new(&db, dir.join("fs_lines.kh"), std_source("fs_lines.kh")),
         SourceFile::new(
             &db,
             dir.join("main.kh"),
@@ -843,6 +846,257 @@ fn main() -> Int {{
     assert_eq!(ran.code, Some(0));
 }
 
+
+// ---------------------------------------------------------------------------
+// A file that is not the size it says, or says none
+// ---------------------------------------------------------------------------
+
+/// Prints what every way of reading `@PATH@` finds in it: how many bytes,
+/// and for `read_text` the text.
+const EVERY_WAY: &str = r#"module demo::main;
+import std::core::{Array, Option, Result, attempt, print};
+import std::fs::{FsRead, fold_chunks, fold_lines, read_text};
+
+/// A pipe is read once, so each way gets a path of its own.
+fn main() -> Int {
+  with { reads: FsRead::real() } {
+    match attempt(fn () => read_text("@PATH@0")!) {
+      Result::Ok(text) => print("read_text ${Int::to_string(String::byte_length(text))}\n${text}"),
+      Result::Err(_) => print("read_text failed"),
+    };
+    match attempt(fn () => fold_chunks("@PATH@1", 0, fn (n, chunk) => n + Array::length(chunk))!) {
+      Result::Ok(n) => print("fold_chunks ${Int::to_string(n)}"),
+      Result::Err(_) => print("fold_chunks failed"),
+    };
+    match attempt(fn () => fold_lines("@PATH@2", 0, fn (n, line) => n + String::byte_length(line) + 1)!) {
+      Result::Ok(n) => print("fold_lines ${Int::to_string(n)}"),
+      Result::Err(_) => print("fold_lines failed"),
+    };
+    match attempt(fn () => reads.read_at("@PATH@3", 0, 5000000)!) {
+      Result::Ok(bytes) => print("read_at ${Int::to_string(Array::length(bytes))}"),
+      Result::Err(_) => print("read_at failed"),
+    };
+  };
+  0
+}
+"#;
+
+/// What [`EVERY_WAY`] says of a file holding `text`, whose lines all end in
+/// one newline.
+fn all_of(text: &str) -> String {
+    let n = text.len();
+    format!("read_text {n}\n{text}\nfold_chunks {n}\nfold_lines {n}\nread_at {n}\n")
+}
+
+/// Runs [`EVERY_WAY`] with each `@PATH@n` replaced by `paths[n]`.
+fn every_way(name: &str, paths: [&str; 4]) -> Ran {
+    let mut main = EVERY_WAY.to_string();
+    for (n, path) in paths.iter().enumerate() {
+        main = main.replace(&format!("@PATH@{n}"), path);
+    }
+    run(name, &main)
+}
+
+/// **A `/proc` file has content and no size; a `/sys` file says a page.**
+/// The size was believed, so the first read as empty, with no error, and the
+/// second failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_is_read_to_its_end_whatever_size_it_gives() {
+    for (name, path) in [("fs_proc", "/proc/version"), ("fs_sys", "/sys/class/net/lo/mtu")] {
+        let text = std::fs::read_to_string(path).expect("a kernel file");
+        let ran = every_way(name, [path; 4]);
+        assert_eq!(ran.stdout, all_of(&text), "{path}");
+        assert_eq!(ran.code, Some(0));
+    }
+}
+
+/// An empty file is still empty and a directory is still an error.
+#[test]
+fn an_empty_file_is_empty_and_a_directory_is_an_error() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs_empty_inputs");
+    std::fs::create_dir_all(&dir).expect("a workspace");
+    std::fs::write(dir.join("empty"), "").expect("an empty file");
+    let at = dir.to_string_lossy().replace('\\', "/");
+    assert_eq!(every_way("fs_empty", [&format!("{at}/empty"); 4]).stdout, all_of(""));
+    let ran = every_way("fs_directory", [&at; 4]);
+    assert_eq!(ran.stdout, "read_text failed\nfold_chunks failed\nfold_lines failed\nread_at failed\n");
+}
+
+/// **Nothing at or past the end, however far past.** A file system has a
+/// largest offset, and one beyond it was a failed read: 16 TB on ext4.
+#[test]
+fn an_offset_past_every_file_reads_nothing() {
+    let ran = run(
+        "fs_far_offset",
+        r#"module demo::main;
+import std::core::{Array, Iterator, List, Step, print};
+import std::fs::{FsRead, FsWrite, IoError, write_text};
+
+fn work() -> () with { reads: FsRead, writes: FsWrite } raises IoError {
+  write_text("@DIR@/short", "0123456789")!;
+  for offset in [10, 1125899906842624, 9223372036854775807] {
+    print(Int::to_string(Array::length(reads.read_at("@DIR@/short", offset, 4)!)));
+  }
+}
+
+fn main() -> Int {
+  with { reads: FsRead::real(), writes: FsWrite::real() } {
+    work()! catch { _ => print("failed") };
+  };
+  0
+}
+"#,
+    );
+    assert_eq!(ran.stdout, "0\n0\n0\n");
+}
+
+/// **A pipe is read as it is written and to its end**, and is one open for a
+/// whole fold: closing it between reads would lose what was written meanwhile
+/// and end the writer, which here would fail its `write_all`.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_read_to_its_end() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs_pipes");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a workspace");
+    // Bigger than a pipe holds and than one read of a fold, in pieces that
+    // end inside characters.
+    let text = "a line of \u{20ac}\u{1F600} text\n".repeat(9000);
+    let mut paths = Vec::new();
+    let mut writers = Vec::new();
+    for n in 0..4 {
+        let path = dir.join(format!("pipe{n}"));
+        let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(made.success());
+        paths.push(path.to_string_lossy().to_string());
+        let text = text.clone();
+        writers.push(std::thread::spawn(move || {
+            use std::io::Write;
+            let mut pipe = std::fs::OpenOptions::new().write(true).open(path).expect("a reader");
+            for piece in text.as_bytes().chunks(4099) {
+                pipe.write_all(piece)?;
+            }
+            Ok::<(), std::io::Error>(())
+        }));
+    }
+    let ran = every_way("fs_pipe", [&paths[0], &paths[1], &paths[2], &paths[3]]);
+    let said = ran.stdout.replace(&text, "<text>");
+    let n = text.len();
+    // `read_at` answers what has arrived, so its count is any of it.
+    let (rest, read_at) = said.split_once("\nread_at ").expect("four answers");
+    assert_eq!(rest, format!("read_text {n}\n<text>\nfold_chunks {n}\nfold_lines {n}"));
+    let first: usize = read_at.trim().parse().expect("a count");
+    assert!(first > 0 && first <= n, "{first}");
+    for (n, writer) in writers.into_iter().enumerate().take(3) {
+        writer.join().expect("the writer").unwrap_or_else(|e| panic!("pipe {n} was closed early: {e}"));
+    }
+}
+
+/// **A fold that is canceled closes the pipe it was reading**, which its
+/// writer finds out by failing to write.
+#[cfg(unix)]
+#[test]
+fn a_canceled_fold_closes_its_pipe() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs_pipe_canceled");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a workspace");
+    let path = dir.join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo").success());
+    let to = path.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(to).expect("a reader");
+        let line = "one line\n".repeat(1000);
+        for _ in 0..1000 {
+            pipe.write_all(line.as_bytes())?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let ran = run(
+        "fs_pipe_cancel",
+        &r#"module demo::main;
+import std::core::{Fiber, print};
+import std::fs::{FsRead, IoError, fold_lines};
+
+extern fn khora_cancel();
+extern fn khora_fs_handles_open() -> Int;
+
+fn count() -> Int with { reads: FsRead } raises IoError {
+  fold_lines("@PATH@", 0, fn (n, _line) => { khora_cancel(); n + 1 })!
+}
+
+pub fn main() -> Int {
+  let f = Fiber::spawn(fn () => {
+    with { reads: FsRead::real() } { let _ = count()!; }
+  });
+  Fiber::wait(f)! catch { _ => () };
+  print("open: ${Int::to_string(khora_fs_handles_open())}");
+  0
+}
+"#
+        .replace("@PATH@", &path.to_string_lossy()),
+    );
+    assert_eq!(ran.stdout, "open: 0\n");
+    assert_eq!(ran.code, Some(0));
+    let ended = writer.join().expect("the writer").expect_err("the pipe was closed");
+    assert_eq!(ended.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+/// **A file that changes while it is read is read as it is found**, to
+/// whatever end it has by then. One cut short between asking its size and
+/// reading it was an error.
+#[test]
+fn a_file_that_changes_while_it_is_folded_is_read_to_its_new_end() {
+    let ran = run(
+        "fs_changing",
+        r#"module demo::main;
+import std::core::{print};
+import std::fs::{FsRead, FsWrite, IoError, append_text, fold_lines, write_text};
+
+fn times(text: String, n: Int) -> String {
+  if n == 0 { "" } else { text + times(text, n - 1) }
+}
+
+/// Folds over `path`, doing `change` to it at the first line.
+fn counted(path: String, change: () -> ()) -> Int with { reads: FsRead } raises IoError {
+  fold_lines(path, 0, fn (n, _line) => {
+    if n == 0 { change() };
+    n + 1
+  })!
+}
+
+fn work() -> () with { reads: FsRead, writes: FsWrite } raises IoError {
+  // 200,000 bytes, which is four reads of the fold.
+  let hundred = times("123456789\n", 100);
+  let whole = times(hundred, 200);
+  write_text("@DIR@/grows", whole)!;
+  print(Int::to_string(counted("@DIR@/grows", fn () => {
+    append_text("@DIR@/grows", hundred)! catch { _ => () }
+  })!));
+  write_text("@DIR@/shrinks", whole)!;
+  print(Int::to_string(counted("@DIR@/shrinks", fn () => {
+    write_text("@DIR@/shrinks", times(hundred, 100))! catch { _ => () }
+  })!));
+  write_text("@DIR@/emptied", whole)!;
+  print(Int::to_string(counted("@DIR@/emptied", fn () => {
+    write_text("@DIR@/emptied", "")! catch { _ => () }
+  })!));
+}
+
+fn main() -> Int {
+  with { reads: FsRead::real(), writes: FsWrite::real() } {
+    work()! catch { _ => print("failed") };
+  };
+  0
+}
+"#,
+    );
+    // 20,000 lines and the hundred added; half of them; and the first chunk,
+    // which was read before the file was emptied: 65,536 bytes is 6,553 lines
+    // and the beginning of another.
+    assert_eq!(ran.stdout, "20100\n10000\n6554\n");
+}
 
 /// **`read = ["./data/**"]` did not grant `data/foo.txt`.**
 ///

@@ -93,7 +93,8 @@ impl Pool {
         Pool::named("khora-blocking", threads, depth)
     }
 
-    fn named(name: &'static str, threads: usize, depth: usize) -> Pool {
+    /// [`Pool::new`], with a name for its threads.
+    pub(crate) fn named(name: &'static str, threads: usize, depth: usize) -> Pool {
         Pool {
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),

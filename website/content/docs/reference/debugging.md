@@ -10,19 +10,25 @@ Khora compiles to an ordinary native executable with ordinary debug information,
 
 This is the first thing to reach for and the part that is covered by tests.
 
-A trap — a checked overflow, an index outside its array, a division by zero — prints the Khora source location that caused it:
+Under `KHORA_BACKTRACE=1`, a trap — a checked overflow, an index outside its array, a division by zero — prints where it happened and what called it. In a debug build:
 
 ```text
-khora: Int addition overflowed
-   6: deep
-             at .\main.kh:4
-   7: middle
-             at .\main.kh:8
-   8: main
-             at .\main.kh:13
+khora: Int division by zero
+   3: boom$main$average
+             at ./src/main.kh:5:49
+   4: boom$main$report
+             at ./src/main.kh:7:75
+   5: boom$main$main
+             at ./src/main.kh:10:10
 ```
 
-The frames below `main` belong to the C runtime that started the process and are not trimmed. Backtraces are off by default, because capturing one costs every well-behaved program a page of stack on the way out and the first thing anybody does with a bug is run it again. A trap without them says how to get them:
+**A release build says less.** It has no line numbers, and a function the optimizer inlined is not in the list: its work is part of whatever called it. In a small program that can be every function, and then the only frame left is `main`, the C entry point. The same trap in a debug build is the way to find the line.
+
+When a function can fail in the same way in two places, such as two additions, the compiler may make one trap of both. The function is then named without a line.
+
+A trap that [`contain`](/docs/reference/traps/#containing-a-trap-with-contain) or a `Router` takes prints the same backtrace after its line, for the first ten in any 60 seconds, and leaves out the middle of one longer than 60 frames.
+
+Backtraces are off by default, because capturing one costs every well-behaved program a page of stack on the way out and the first thing anybody does with a bug is run it again. A trap without them says how to get them:
 
 ```bash
 KHORA_BACKTRACE=1 ./build/myapp
@@ -36,7 +42,7 @@ failure would report one problem per run. It prints no backtrace and the
 process does not end with status 134. [Traps](/docs/reference/traps/) is the
 list of what does.
 
-**The runtime's own frames are not at the top.** The frames belonging to the backtrace machinery are trimmed, because the top of a backtrace is the part anybody reads first and six frames of library internals above the line that trapped make it useless. That trimming is tested.
+**The runtime's own frames are left out**, above the line that trapped and below `main`, because the top of a backtrace is the part anybody reads first and six frames of library internals above it make it useless. When no frame is a Khora function's, nothing is left out. That trimming is tested.
 
 ## Debug information
 
@@ -64,7 +70,7 @@ lldb ./build/myapp
 (lldb) run
 ```
 
-Linker symbols carry the module that defines them and a `kh$` prefix — `kh$myapp$main$handle` for `handle` in `myapp::main`. The debug information records the source name as well, so a debugger can show `handle`, but breaking by file and line avoids having to find out which one your debugger wants. **A backtrace prints the qualified form**, `myapp$main$handle`, because the frame is resolved from the symbol table rather than from the debug information:
+Linker symbols carry the module that defines them and a `kh$` prefix — `kh$myapp$main$handle` for `handle` in `myapp::main`. The debug information records the source name as well, so a debugger can show `handle`, but breaking by file and line avoids having to find out which one your debugger wants. **A backtrace prints the qualified form**, `myapp$main$handle`, without the prefix, in a debug build and a release build alike:
 
 ```
 khora: Int division by zero

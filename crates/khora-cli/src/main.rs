@@ -1643,8 +1643,10 @@ enum StdCommand {
     /// Private items are left out, because writing code against one produces
     /// "not exported" and that is a worse teacher than never having seen it.
     Search {
-        /// What to look for. Matched against names first, then documentation.
-        query: String,
+        /// What to look for: one word, or several that all have to be there.
+        /// Matched against names first, then documentation.
+        #[arg(required = true)]
+        query: Vec<String>,
         /// How many to show before saying how many more there were.
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -1663,7 +1665,7 @@ fn std_command(command: StdCommand) -> Result<bool> {
                 );
                 return Ok(false);
             }
-            print!("{}", khora_mcp::search(&query, limit, &surface));
+            print!("{}", khora_mcp::search(&query.join(" "), limit, &surface));
             Ok(true)
         }
     }
@@ -1773,7 +1775,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
         ToolchainCommand::Default { version, none } => {
             if none {
                 khora_toolchain::install::clear_default()?;
-                println!("no default; whatever is on the path runs.");
+                println!("the default is the Khora on your path again.");
                 return Ok(true);
             }
             match version {
@@ -1784,7 +1786,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                 None => match khora_toolchain::install::default_version() {
                     Some(version) => println!("{version}"),
                     None => println!(
-                        "no default; whatever is on the path runs. This is Khora {}.",
+                        "{}, the one on your path. `khora toolchain default <version>` chooses another",
                         khora_toolchain::RUNNING
                     ),
                 },
@@ -1804,7 +1806,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
             // out of when the command that fixes it is one of them.
             if khora_toolchain::install::default_version().as_deref() == Some(version.as_str()) {
                 khora_toolchain::install::clear_default()?;
-                println!("removed Khora {version}, which was the default; there is no default now");
+                println!("removed Khora {version}, which was the default; the default is the Khora on your path now");
             } else {
                 println!("removed Khora {version}");
             }
@@ -1848,9 +1850,11 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                 return Ok(true);
             }
             match pinned.or(default) {
+                // `list` calls this one the default, and saying here that there
+                // is none was the same fact told as its opposite.
                 None => println!(
-                    "no pin here and no default, so whatever is on the path runs. \
-                     This is Khora {}.",
+                    "{}, because no version is pinned here and the one on your path is \
+                     your default — and that is what is running",
                     khora_toolchain::RUNNING
                 ),
                 Some(wanted) => {

@@ -15,6 +15,7 @@ The current standard library includes APIs for:
 - files, in [`std::fs`](/docs/stdlib/api/fs/), and processes, in
   [`std::process`](/docs/stdlib/api/process/) and
   [`std::process::shell`](/docs/stdlib/api/process/shell/);
+- standard input, in [`std::io`](/docs/stdlib/api/io/);
 - the environment, in [`std::env`](/docs/stdlib/api/env/);
 - randomness, in [`std::random`](/docs/stdlib/api/random/);
 - hashes, HMAC signatures, hex and base64, and random bytes for secrets, in
@@ -85,10 +86,10 @@ They are checked rather than trusted. `khora doc --check` runs in the project ba
 
 Two limits worth knowing:
 
-- **Almost no example is compiled.** A CI job compiles the fenced blocks that
-  declare their own `module` line, and across the whole of `stdlib/api` there
-  is exactly one of those out of about 1,100 code blocks. The rest — signatures
-  and fragments — are prose, and can be wrong without anything noticing.
+- **Examples are checked and not run.** The project's build gate type-checks
+  every example here: one that is a whole program completely, and a fragment
+  for everything except what depends on a name it never declares. An example
+  that compiles can still print something other than what it says.
 - **Type names inside a rendered signature are not links.** A signature
   mentioning `Decimal` names it but does not link to it. Prose *around* a
   signature does link: `khora doc` renders the `` [`Name`] `` form as a working

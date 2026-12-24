@@ -127,6 +127,23 @@ fn serving(answer: &'static [u8]) -> (u16, mpsc::Receiver<String>) {
     (port, receive)
 }
 
+/// Serves one connection with `pieces`, far enough apart that the client's
+/// reads end where they do.
+fn serving_in_pieces(pieces: Vec<&'static [u8]>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let _ = socket.set_nodelay(true);
+        let _request = read_request(&mut socket);
+        for piece in pieces {
+            let _ = socket.write_all(piece);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+    port
+}
+
 /// Reads one request: headers, then whatever `Content-Length` promised.
 fn read_request(socket: &mut TcpStream) -> String {
     let mut got: Vec<u8> = Vec::new();
@@ -256,6 +273,81 @@ fn a_chunked_answer_is_reassembled() {
         ),
     );
     assert_eq!(out, "200\nhello world\n", "three chunks, one body, no framing left in it");
+}
+
+/// **A character cut by a read, or by a chunk, is one character.** What had
+/// arrived of a chunked answer was turned into text at every read, to look
+/// for its end, and each chunk was a piece of text of its own; a read or a
+/// chunk that ended inside a character ended the program.
+#[test]
+fn a_character_cut_on_its_way_here_is_read_whole() {
+    let cut_read = serving_in_pieces(vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\na\xe2",
+        b"\x82",
+        b"\xacb\r\n0\r\n\r\n",
+    ]);
+    let cut_chunk = serving_in_pieces(vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na\xe2\r\n1\r\n\x82\r\n2\r\n\xacb\r\n0\r\nA: b\r\n\r\n",
+    ]);
+    let counted = serving_in_pieces(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na\xe2\x82", b"\xacb"]);
+    let closed = serving_in_pieces(vec![b"HTTP/1.1 200 OK\r\n\r\na\xe2\x82", b"\xacb"]);
+    let out = run(
+        "client_cut_characters",
+        &format!(
+            r#"  with {{ http: HttpClient::real() }} {{
+    report(http.send(Call::get("http://127.0.0.1:{cut_read}/")));
+    report(http.send(Call::get("http://127.0.0.1:{cut_chunk}/")));
+    report(http.send(Call::get("http://127.0.0.1:{counted}/")));
+    report(http.send(Call::get("http://127.0.0.1:{closed}/")));
+  }}"#
+        ),
+    );
+    assert_eq!(out, "200\na\u{20ac}b\n".repeat(4), "cut in a read, in a chunk, in a counted body, before a close");
+}
+
+/// **An answer that is not text is an error, not the end of the program.**
+/// `Answer` holds a `String`, so there is nothing to hand back; what another
+/// server sends must not be able to trap this one.
+#[test]
+fn an_answer_that_is_not_text_is_malformed() {
+    let counted = serving_in_pieces(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\xff\xfe"]);
+    let chunked =
+        serving_in_pieces(vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na\xe2\r\n0\r\n\r\n"]);
+    let headers = serving_in_pieces(vec![b"HTTP/1.1 200 OK\r\nX: \xff\r\nContent-Length: 2\r\n\r\nok"]);
+    let out = run(
+        "client_not_text",
+        &format!(
+            r#"  with {{ http: HttpClient::real() }} {{
+    report(http.send(Call::get("http://127.0.0.1:{counted}/")));
+    report(http.send(Call::get("http://127.0.0.1:{chunked}/")));
+    report(http.send(Call::get("http://127.0.0.1:{headers}/")));
+  }}"#
+        ),
+    );
+    assert_eq!(
+        out,
+        "malformed: the body is not text\nmalformed: the body is not text\nmalformed: the headers are not text\n"
+    );
+}
+
+/// **A chunk size no `Int` can hold is not a size.** Twenty digits overflowed
+/// as they were read and sixteen when they were added to a position, so one
+/// line from another server ended the program.
+#[test]
+fn a_chunk_size_too_large_to_count_does_not_trap() {
+    let mut calls = String::new();
+    for answer in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\nab\r\n0\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nab\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff\r\nab\r\n0\r\n\r\n",
+        // Leading zeros are not size.
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n000000000000000000002\r\nab\r\n0\r\n\r\n",
+    ] {
+        let port = serving_in_pieces(vec![answer]);
+        calls += &format!("    report(http.send(Call::get(\"http://127.0.0.1:{port}/\")));\n");
+    }
+    let out = run("client_huge_chunk", &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}"));
+    assert_eq!(out, "200\n\n200\n\n200\n\n200\nab\n");
 }
 
 /// A chunk size may carry extensions after a `;`, and they are ignored.

@@ -102,7 +102,7 @@ it. `crates/khora-cli/tests/denied_outright.rs` holds the behavior.
   plugin's manifest refuses nothing at run time there either. A plain
   `khora check` of a plugin package checks it as a native program, and does
   refuse.
-- **A capability no key governs**: `Clock`, `Random`, `SecureRandom`,
+- **A capability no key governs**: `Clock`, `Random`, `SecureRandom`, `Stdin`,
   `PluginHost`, and `Foreign`, whose declarations `extern` governs instead.
 - **`Net::real`**, which two keys govern. Refusing it when both are empty is
   possible and not built: the constructor table names one grant.

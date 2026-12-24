@@ -442,7 +442,7 @@ Each line is one of five things:
 
 - `capability <Effect>`: the package names a capability only a program may
   make -- `Clock`, `SecureRandom`, `Random`, `Env`, `FsRead`, `FsWrite`,
-  `Process`, `HttpClient`, `Net` or `Foreign`. It imports the effect, or imports a type,
+  `Stdin`, `Process`, `HttpClient`, `Net` or `Foreign`. It imports the effect, or imports a type,
   function, effect or row from another dependency whose declaration names it,
   so a capability carried in a record's field counts as well as one in a
   `with` row.

@@ -313,7 +313,14 @@ fn which_reports_no_pin_outside_a_project() {
     let w = world(None);
     let (ok, output) = khora(&w, &w.project, &["toolchain", "which"]);
     assert!(ok, "{output}");
-    assert!(output.contains("no pin here and no default"), "{output}");
+    assert!(output.starts_with(&format!("{RUNNING}, because no version is pinned here")), "{output}");
+    // **The same word `list` uses.** One said "default" beside this version
+    // and the other said there was none.
+    assert!(output.contains("the one on your path is your default"), "{output}");
+    let (_, listed) = khora(&w, &w.project, &["toolchain", "list"]);
+    assert!(listed.starts_with(&format!("{RUNNING}  (running, default, on your path)")), "{listed}");
+    let (_, asked) = khora(&w, &w.project, &["toolchain", "default"]);
+    assert!(asked.starts_with(&format!("{RUNNING}, the one on your path")), "{asked}");
 }
 
 #[test]
@@ -437,7 +444,7 @@ fn removing_the_default_toolchain_clears_the_default() {
 
     let (ok, output) = khora(&w, &w.project, &["toolchain", "default"]);
     assert!(ok, "{output}");
-    assert!(output.contains("no default"), "{output}");
+    assert!(output.starts_with(&format!("{RUNNING}, the one on your path")), "{output}");
 }
 
 /// A default naming a version nobody has is refused at the point of setting it,

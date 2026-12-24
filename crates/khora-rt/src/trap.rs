@@ -445,7 +445,7 @@ fn on_which_fiber() -> String {
 /// so this is only as good as `KHORA_DEBUG` left it. With debug info off the
 /// backtrace is addresses, which is worth printing anyway: an address plus the
 /// binary is still something a symbolizer can be pointed at later.
-fn where_from(err: &mut impl Write) {
+pub(crate) fn where_from(err: &mut impl Write) {
     if !backtrace_asked() {
         let _ = writeln!(err, "note: re-run with KHORA_BACKTRACE=1 to see where");
         return;
@@ -492,7 +492,7 @@ pub(crate) fn backtrace_asked() -> bool {
 /// `a_trap_on_a_fiber_says_which_fiber` said so. These four are this module's
 /// whole `#[unsafe(no_mangle)]` surface; a fifth belongs here the day it is
 /// added, which is why they sit next to each other rather than being derived.
-pub(crate) fn from_khora_down(captured: &str) -> &str {
+pub(crate) fn from_khora_down(captured: &str) -> String {
     // `khora_overflow` and `khora_todo` also match their `_contain` forms,
     // which sit one frame below them when a site compiled to leave was not
     // inside a `contain`; `khora_bounds_contain` does not, so it is named.
@@ -507,7 +507,7 @@ pub(crate) fn from_khora_down(captured: &str) -> &str {
         "khora_connection_limit_fail",
     ];
     let Some(last) = MINE.iter().filter_map(|m| captured.rfind(m)).max() else {
-        return captured;
+        return captured.to_string();
     };
     // The frame *after* the trap handler: the next line that **opens** a
     // frame. A frame's own `at <file>:<line>` line is indented too, so
@@ -518,9 +518,54 @@ pub(crate) fn from_khora_down(captured: &str) -> &str {
         opens_a_frame(&captured[after..]).then_some(after)
     });
     match start {
-        Some(start) => trim_below_khora(&captured[start..]),
-        None => captured,
+        Some(start) => as_debugged(from_first_khora(trim_below_khora(&captured[start..]))),
+        None => captured.to_string(),
     }
+}
+
+/// `line` as a frame of a Khora function: its number, and the function's
+/// name without the `kh$` its symbol begins with.
+///
+/// **The `$` is what tells.** The compiler puts one between a function's
+/// module and its name (`btrace$main$deep`), and no C or Rust symbol has one.
+/// A release build has no debug information to name a frame from, so its name
+/// is the symbol, `kh$` and all; `kh$tagged_call0`, which has no module, is a
+/// trampoline of the compiler's own. So is `kh$answered_call$0`, which is
+/// below every fiber's first function: a number is not a function's name.
+fn khora_frame(line: &str) -> Option<(&str, &str)> {
+    let (number, name) = line.split_once(": ")?;
+    let name = name.strip_prefix("kh$").unwrap_or(name);
+    let (_, function) = name.split_once('$')?;
+    let numbered = function.trim_end().bytes().all(|b| b.is_ascii_digit());
+    (opens_a_frame(line) && !numbered).then_some((number, name))
+}
+
+/// Drops the frames above the first of Khora's: the runtime function that
+/// found the trap, such as `khora_decimal_add`, which carries the path of the
+/// machine the runtime was built on and hides the line that called it.
+///
+/// Unchanged when no frame is Khora's, by the rule [`from_khora_down`] gives.
+fn from_first_khora(trimmed: &str) -> &str {
+    let mut at = 0;
+    for line in trimmed.split_inclusive('\n') {
+        if khora_frame(line).is_some() {
+            return &trimmed[at..];
+        }
+        at += line.len();
+    }
+    trimmed
+}
+
+/// The frames, each function named as a debug build names it: without the
+/// `kh$` of its symbol, which is the linker's business and not the reader's.
+fn as_debugged(frames: &str) -> String {
+    frames
+        .split_inclusive('\n')
+        .map(|line| match khora_frame(line) {
+            Some((number, name)) => format!("{number}: {name}"),
+            None => line.to_string(),
+        })
+        .collect()
 }
 
 /// Drops the host's frames from the *bottom* of a trimmed backtrace.
@@ -542,24 +587,10 @@ pub(crate) fn from_khora_down(captured: &str) -> &str {
 /// rule above it: the failure mode is the noisy output this replaced, never a
 /// backtrace with something real missing.
 fn trim_below_khora(trimmed: &str) -> &str {
-    // Where each frame starts, so a cut lands on a boundary rather than inside
-    // a frame's `at <file>:<line>` continuation.
-    let openers: Vec<usize> = std::iter::once(0)
-        .filter(|_| opens_a_frame(trimmed))
-        .chain(trimmed.match_indices('\n').filter_map(|(i, _)| {
-            let after = i + 1;
-            opens_a_frame(&trimmed[after..]).then_some(after)
-        }))
-        .collect();
-
-    // The last frame whose name carries a module path. `kh$tagged_call0` is the
-    // runtime's own trampoline and has no `$`-separated module, so it does not
-    // count as Khora's.
-    let last_khora = openers.iter().rposition(|&start| {
-        let line = trimmed[start..].lines().next().unwrap_or("");
-        let name = line.split_once(':').map(|(_, rest)| rest.trim()).unwrap_or("");
-        name.contains('$') && !name.starts_with("kh$")
-    });
+    let openers = frame_starts(trimmed);
+    let last_khora = openers
+        .iter()
+        .rposition(|&start| khora_frame(trimmed[start..].lines().next().unwrap_or("")).is_some());
 
     match last_khora {
         Some(index) => match openers.get(index + 1) {
@@ -568,6 +599,41 @@ fn trim_below_khora(trimmed: &str) -> &str {
         },
         None => trimmed,
     }
+}
+
+/// Where each frame starts, so a cut lands on a boundary rather than inside a
+/// frame's `at <file>:<line>` continuation.
+fn frame_starts(frames: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .filter(|_| opens_a_frame(frames))
+        .chain(frames.match_indices('\n').filter_map(|(i, _)| {
+            let after = i + 1;
+            opens_a_frame(&frames[after..]).then_some(after)
+        }))
+        .collect()
+}
+
+/// How many frames of a contained trap are printed from the end that trapped,
+/// and how many from the end that called.
+#[cfg(not(target_family = "wasm"))]
+const FRAMES_KEPT: (usize, usize) = (50, 10);
+
+/// `frames` with the middle of a long backtrace left out, and how many were.
+///
+/// **What this prevents: a request that fills the disk.** A recursion as deep
+/// as its input has a frame for each step, and an 8 MB stack holds a quarter
+/// of a million of them: one trap at the bottom wrote 29 MB of log. A trap
+/// that ends the program prints them all, because it does so once.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn without_the_middle(frames: &str) -> String {
+    let (first, last) = FRAMES_KEPT;
+    let starts = frame_starts(frames);
+    if starts.len() <= first + last {
+        return frames.to_string();
+    }
+    let left_out = starts.len() - first - last;
+    let (from, to) = (starts[first], starts[starts.len() - last]);
+    format!("{}      ... {left_out} frames left out ...\n{}", &frames[..from], &frames[to..])
 }
 
 /// Whether `line` begins a numbered backtrace frame — spaces, digits, `:`.
@@ -714,6 +780,65 @@ mod tests {
         }
         assert!(!trimmed.contains("__libc_start_main"), "the C runtime goes: {trimmed:?}");
         assert!(!trimmed.contains("_start"), "the C runtime goes: {trimmed:?}");
+    }
+
+    /// **A release build names frames by their symbols**, which begin `kh$`.
+    /// Read as the compiler's own trampolines they were no Khora frame at
+    /// all, so nothing below was cut and the prefix was printed.
+    #[test]
+    fn a_release_backtrace_reads_like_a_debug_one() {
+        let capture = concat!(
+            "   1: khora_rt::trap::where_from\n",
+            "   2: khora_overflow\n",
+            "   3: kh$boom$main$average\n",
+            "   4: kh$tagged_call0\n",
+            "   5: kh$boom$main$main\n",
+            "   6: kh$answered_call$0\n",
+            "   7: main\n",
+            "   8: __libc_start_main\n",
+        );
+        assert_eq!(
+            from_khora_down(capture),
+            "   3: boom$main$average\n   4: kh$tagged_call0\n   5: boom$main$main"
+        );
+    }
+
+    /// Both ends of a long backtrace are kept, whole frames each, and a short
+    /// one and the note that stands in for one are left alone.
+    #[test]
+    fn a_long_backtrace_loses_its_middle() {
+        let frames = |n: usize| -> String {
+            (0..n).map(|i| format!("{i:4}: m$main$f{i}\n             at ./src/main.kh:{i}\n")).collect()
+        };
+        assert_eq!(super::without_the_middle(&frames(60)), frames(60));
+        let cut = super::without_the_middle(&frames(1000));
+        assert_eq!(cut.lines().count(), 121, "{cut}");
+        assert!(
+            cut.contains("at ./src/main.kh:49\n      ... 940 frames left out ...\n 990: m$main$f990\n"),
+            "{cut}"
+        );
+        assert!(cut.ends_with("at ./src/main.kh:999\n"), "{cut}");
+        let note = "note: re-run with KHORA_BACKTRACE=1 to see where\n";
+        assert_eq!(super::without_the_middle(note), note);
+    }
+
+    /// A runtime function that finds the trap itself is not where it
+    /// happened: the Khora line that called it is, and is first.
+    #[test]
+    fn the_runtime_function_that_trapped_comes_off_too() {
+        let capture = concat!(
+            "   0: khora_rt::trap::where_from\n",
+            "   1: khora_rt::fibertrap::record\n",
+            "             at /home/somebody/crates/khora-rt/src/fibertrap.rs:215\n",
+            "   2: khora_rt::decimal::refuse\n",
+            "             at /home/somebody/crates/khora-rt/src/decimal.rs:138\n",
+            "   3: khora_decimal_add\n",
+            "             at /home/somebody/crates/khora-rt/src/decimal.rs:200\n",
+            "   4: shop$main$total\n",
+            "             at ./src/main.kh:12\n",
+            "   5: main\n",
+        );
+        assert_eq!(from_khora_down(capture), "   4: shop$main$total\n             at ./src/main.kh:12");
     }
 
     /// **The shipped entry points are `#[no_mangle]`, so a real capture spells

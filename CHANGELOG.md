@@ -125,6 +125,76 @@ write.
 
   For a trait you do not own, such as `Show`, keep the capability in the value.
 
+- **Reading a file under `/proc` answered that it was empty.** `read_text`,
+  `FsRead::read`, `fold_chunks` and `fold_lines` asked for the size and believed
+  it, and those files say zero: `read_text("/proc/meminfo")` succeeded with no
+  text. A program that took the empty answer for "nothing there" gets the
+  content. See Fixed for the rest.
+
+- **`FsRead::read_at` with a negative size is `Failed`**, where it stopped the
+  program.
+
+### Fixed
+
+- **`fold_lines` refused some valid UTF-8 files.** Each 64 KiB of the file was
+  checked as text by itself, so a character of two, three or four bytes that
+  lay across a boundary made the whole file `IoError::Failed`. Whether a file
+  was accepted depended on where its characters fell. Bytes that are not UTF-8,
+  and a file that ends inside a character, are refused as before. A plugin's
+  `fold_lines` had the same fault.
+
+- **A file is read to its end, whatever size it gives.** A file under `/sys`
+  was `Failed` because it is shorter than it says; a pipe or FIFO was `Failed`
+  because it has no size; a file cut short while it was read was `Failed`. Each
+  is read until it ends, and a pipe is folded as it arrives. An ordinary file
+  is read as fast as before.
+
+- **An answer from another server could stop a program that called it.**
+  `HttpClient` turned what had arrived of a chunked answer into text at every
+  read, so an answer whose read or chunk ended inside a character trapped, and
+  so did an answer that was not UTF-8 at all. The first two are read whole. The
+  last is `CallError::Malformed`. A chunk size of sixteen or more digits
+  trapped too, and now counts as no size.
+
+- **A contained trap says where it happened.** `contain` and `Router` printed
+  one line and nothing else, `KHORA_BACKTRACE=1` or not, so a trap in a request
+  handler could not be found. They print the backtrace a trap that ends the
+  program prints, or without the variable the note that says how to get one.
+  Ten contained traps in any 60 seconds do, in at most 60 frames each; the
+  rest print one line, so a client that can cause a trap cannot make the
+  server spend its time on them.
+
+- **A release build's backtrace reads like a debug build's.** Functions were
+  named by their linker symbols, `kh$boom$main$main` for `boom$main$main`, and
+  the C runtime's frames were left below them. A runtime function that found
+  the trap, such as a `Decimal` operation's, is no longer above the line that
+  called it.
+
+- **`khora std search read line` needs no quotes.** The second word was refused
+  as an unexpected argument, and quoted the two were looked for side by side.
+  It finds the entries that have every word, in the name or the documentation.
+  The search an editor's agent makes does the same.
+
+- **`khora toolchain which` and `khora toolchain default` said there was no
+  default** where `khora toolchain list` showed one. All three name the version
+  on your path.
+
+- **The pages say what is printed.** The Environment page promised a location
+  for a trap where there is a note; Debugging and Linux described backtraces a
+  release build does not print; the Standard library page said that almost no
+  example is compiled, when all are type-checked; Types misquoted an error.
+
+### Added
+
+- **Standard input.** `std::io` has a capability, `Stdin`, made by
+  `Stdin::real()` where the program starts, with one operation that reads at
+  most so many bytes, and two functions over it: `read_stdin_text` and
+  `fold_stdin_lines`, which are `read_text` and `fold_lines` without a path.
+  Waiting for input holds up no other fiber, and a canceled fiber stops waiting.
+  It is a preview, and has no `[permissions]` key. [Read standard
+  input](https://khoralang.com/docs/next/cookbook/reading-standard-input/)
+  writes a filter.
+
 ### Diagnostics
 
 - **A missing capability names the function and shows its whole row**, with the

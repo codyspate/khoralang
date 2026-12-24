@@ -362,7 +362,7 @@ Rows may merge additional row values in the tail position:
 { 'left | 'right | clock: Clock }
 ```
 
-An **failure row** names failure types rather than capabilities, and its entries
+A **failure row** names failure types rather than capabilities, and its entries
 are bare:
 
 ```khora
@@ -372,7 +372,7 @@ are bare:
 
 The bare spelling above is the one a `raises` clause takes. In
 **type-argument** position — the one place a row has to be written down rather
-than inferred — an failure row's entries are *labeled*, and an failure row labels
+than inferred — a failure row's entries are *labeled*, and a failure row labels
 each type with its own name. A `Fiber`'s second parameter is a row, so the form
 that works everywhere is:
 
@@ -388,7 +388,7 @@ compiler prints the shape it wanted:
 ```
 error: this argument: expected `() -> () raises { | Oops }`, found
        `() -> () raises { Oops: Oops }`; `Oops` is a type and a row belongs
-       here. A row's entries are labeled, and an failure row labels each type
+       here. A row's entries are labeled, and an error row labels each type
        with its own name — write it `{ Oops: Oops }`. The bare name is right in
        a `raises` clause and only a type argument needs the braces
 ```

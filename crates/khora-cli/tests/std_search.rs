@@ -47,6 +47,25 @@ fn a_phrase_from_a_doc_comment_finds_the_item() {
     assert!(said.contains("std::core::"), "{said}");
 }
 
+/// **Several words need no quotes, and all of them have to be there.** `khora
+/// std search read line` was refused as an unexpected argument, and quoted it
+/// looked for the two words side by side and found nothing.
+#[test]
+fn several_words_are_all_looked_for() {
+    let (ok, said) = search(&["fold", "file", "lines", "--limit", "100"]);
+    assert!(ok, "{said}");
+    assert!(said.starts_with("--- std::fs::fold_lines (function)"), "in the name or beside it, and first: {said}");
+    let (_, quoted) = search(&["fold file lines", "--limit", "100"]);
+    assert_eq!(said, quoted, "quoted or not");
+    for entry in said.split("--- ").skip(1) {
+        let entry = entry.to_lowercase();
+        assert!(["fold", "file", "lines"].iter().all(|word| entry.contains(word)), "every word: {entry}");
+    }
+    let (ok, said) = search(&["fold", "unwrap_or_default"]);
+    assert!(ok, "a miss is an answer, not a failure: {said}");
+    assert!(said.contains("Nothing in `std` matches `fold unwrap_or_default`"), "{said}");
+}
+
 /// **A miss says the library is small, rather than nothing.** The failure this
 /// guards against is a reader assuming an absent function exists because every
 /// other language has it — which is exactly what four evaluators did, at

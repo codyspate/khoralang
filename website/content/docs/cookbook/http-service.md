@@ -563,7 +563,11 @@ it is in the log for somebody to fix:
 
 ```
 khora: Int addition overflowed on fiber 12 (contained; the fiber continues)
+note: re-run with KHORA_BACKTRACE=1 to see where
 ```
+
+With `KHORA_BACKTRACE=1` in the service's environment, the functions and lines
+that led to it follow instead, for the first ten traps in any 60 seconds.
 
 The client is told nothing about what went wrong; the sentence can name an
 index or a value, which is not its business.

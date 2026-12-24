@@ -72,8 +72,8 @@ store. To need no C library at all, build a static executable with
 **Strip the debug information before you ship it.** A release build emits none
 for your Khora code, but the runtime linked into every program carries its own
 — most of a release binary's size. `strip --strip-debug` removes that and
-nothing else, so a program behaves the same and a trap's backtrace still names
-its functions:
+nothing else, so a program behaves the same and a trap's backtrace is what it
+was: the names of the functions the optimizer did not inline, without lines.
 
 ```bash
 strip --strip-debug build/myservice

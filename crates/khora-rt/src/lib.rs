@@ -216,6 +216,8 @@ mod span;
 mod spawn;
 mod stack;
 #[cfg(not(target_family = "wasm"))]
+mod stdin;
+#[cfg(not(target_family = "wasm"))]
 mod stopping;
 #[cfg(not(target_family = "wasm"))]
 mod benching;

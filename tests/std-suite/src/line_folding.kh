@@ -1,0 +1,106 @@
+module std_suite::line_folding;
+
+//! `std::fs::fold_lines` over a file that arrives in pieces cut anywhere.
+//!
+//! A scripted `FsRead` stands in for the disk and answers `read_at` with at
+//! most `most` bytes, so where each read ends is chosen here. On a real file
+//! the ends fall every 64 KiB, and a character lies across one only by luck:
+//! that is how a valid file was refused for one byte of padding.
+
+import std::core::{Array, Iterator, List, Result, Step, assert_that, attempt};
+import std::fs::{FsRead, IoError, fold_lines};
+
+/// A file holding `text` and then the bytes `after`, read at most `most`
+/// bytes at a time.
+///
+/// The bytes are a `List` because a handler's captures have to be safe to
+/// hand to another fiber, which an `Array` is not.
+fn holding(text: String, after: List<Int>, most: Int) -> FsRead {
+  handler for FsRead {
+    read: fn _path => whole(text, after),
+    exists: fn _path => true,
+    size: fn _path => Array::length(whole(text, after)),
+    read_at: fn (_path, offset, want) => {
+      let bytes = whole(text, after);
+      let left = Array::length(bytes) - offset;
+      let room = if want < most { want } else { most };
+      let n = if left < room { left } else { room };
+      let part: Array<U8> = Array::new(n, 0);
+      Array::copy_into(bytes, offset, part, 0, n);
+      part
+    },
+    read_dir: fn _path => List::Nil,
+    is_dir: fn _path => false,
+  }
+}
+
+/// `text` and then the bytes `after`, which may not be text.
+fn whole(text: String, after: List<Int>) -> Array<U8> {
+  let at = String::byte_length(text);
+  let out: Array<U8> = Array::new(at + List::length(after), 0);
+  String::copy_into(text, 0, out, 0, at);
+  let mut i = at;
+  for byte in after {
+    Array::set(out, i, U8::of(byte));
+    i = i + 1;
+  };
+  out
+}
+
+/// The lines of the file as `[one][two]`, or `refused`.
+fn lines_of(text: String, after: List<Int>, most: Int) -> String {
+  with { reads: holding(text, after, most) } {
+    match attempt(fn () => fold_lines("a file", "", fn (seen, line) => "${seen}[${line}]")!) {
+      Result::Ok(seen) => seen,
+      Result::Err(_) => "refused",
+    }
+  }
+}
+
+/// What is wrong with reading the file in pieces of every size from one byte
+/// to all of it, or `""`. The first piece ends after each byte in turn, so
+/// every place a read can end is one of them.
+fn however_cut(text: String, after: List<Int>, want: String) -> String {
+  let bytes = String::byte_length(text) + List::length(after);
+  let mut wrong = "";
+  let mut most = 1;
+  while most <= bytes {
+    let got = lines_of(text, after, most);
+    if got != want { wrong = "${wrong} ${Int::to_string(most)} at a time: ${got}" };
+    most = most + 1;
+  };
+  wrong
+}
+
+/// Characters of two, three and four bytes, each at every place a read can
+/// end inside it.
+test "a character cut by the end of a read is read whole" {
+  assert_that(however_cut("a\u{e9}b\n\u{e9}\n", [], "[a\u{e9}b][\u{e9}]") == "", however_cut("a\u{e9}b\n\u{e9}\n", [], "[a\u{e9}b][\u{e9}]"));
+  assert_that(however_cut("a\u{20ac}b\n\u{20ac}\n", [], "[a\u{20ac}b][\u{20ac}]") == "", however_cut("a\u{20ac}b\n\u{20ac}\n", [], "[a\u{20ac}b][\u{20ac}]"));
+  assert_that(however_cut("a\u{1F600}b\n\u{1F600}\n", [], "[a\u{1F600}b][\u{1F600}]") == "", however_cut("a\u{1F600}b\n\u{1F600}\n", [], "[a\u{1F600}b][\u{1F600}]"));
+  assert_that(however_cut("\u{1F600}\u{20ac}\u{e9}\u{e9}\u{20ac}\u{1F600}", [], "[\u{1F600}\u{20ac}\u{e9}\u{e9}\u{20ac}\u{1F600}]") == "", however_cut("\u{1F600}\u{20ac}\u{e9}\u{e9}\u{20ac}\u{1F600}", [], "[\u{1F600}\u{20ac}\u{e9}\u{e9}\u{20ac}\u{1F600}]"));
+}
+
+test "a line ending cut in two is still one line ending" {
+  assert_that(however_cut("one\r\ntwo\u{e9}\r\n\r\nthree\r\n", [], "[one][two\u{e9}][][three]") == "", however_cut("one\r\ntwo\u{e9}\r\n\r\nthree\r\n", [], "[one][two\u{e9}][][three]"));
+}
+
+test "a last line with no newline is delivered however it is cut" {
+  assert_that(however_cut("one\ntwo \u{20ac}", [], "[one][two \u{20ac}]") == "", however_cut("one\ntwo \u{20ac}", [], "[one][two \u{20ac}]"));
+  assert_that(however_cut("\u{e9}", [], "[\u{e9}]") == "", however_cut("\u{e9}", [], "[\u{e9}]"));
+}
+
+/// Carrying the end of a read into the next must not carry a mistake: a
+/// character the file ends inside, a continuation byte with nothing before
+/// it, a lead byte followed by a letter, a surrogate, an overlong form and a
+/// byte UTF-8 never uses.
+test "bytes that are not text are refused however they are cut" {
+  assert_that(however_cut("ab\n", [195], "refused") == "", however_cut("ab\n", [195], "refused"));
+  assert_that(however_cut("ab\n", [226, 130], "refused") == "", however_cut("ab\n", [226, 130], "refused"));
+  assert_that(however_cut("ab\n", [240, 159, 152], "refused") == "", however_cut("ab\n", [240, 159, 152], "refused"));
+  assert_that(however_cut("ab\n", [169, 10], "refused") == "", however_cut("ab\n", [169, 10], "refused"));
+  assert_that(however_cut("ab\n", [226, 130, 65, 10], "refused") == "", however_cut("ab\n", [226, 130, 65, 10], "refused"));
+  assert_that(however_cut("ab\n", [237, 160, 128, 10], "refused") == "", however_cut("ab\n", [237, 160, 128, 10], "refused"));
+  assert_that(however_cut("ab\n", [192, 175, 10], "refused") == "", however_cut("ab\n", [192, 175, 10], "refused"));
+  assert_that(however_cut("ab\n", [255, 10], "refused") == "", however_cut("ab\n", [255, 10], "refused"));
+}

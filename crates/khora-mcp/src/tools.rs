@@ -249,22 +249,39 @@ fn fmt_options(start: &std::path::Path) -> khora_fmt::Options {
     khora_fmt::Options::default()
 }
 
-/// Substring search over names and documentation.
+/// Search over names and documentation: every word of `query` somewhere in an
+/// entry's name or its documentation.
+///
+/// **Words, not one string**, because `read line` typed by somebody who wants
+/// to read a line is two things to look for: as one string it found nothing,
+/// and "nothing" reads as "`std` has no such function". Where the words stand
+/// together, or in the name, still comes first.
 ///
 /// Public because `khora std search` answers out of it too. The wording is
 /// written for whoever reads the result, and both readers want the same thing:
 /// what exists, spelled the way the compiler spells it.
 pub fn search(query: &str, limit: usize, surface: &[Entry]) -> String {
-    let needle = query.to_lowercase();
-    let mut hits: Vec<&Entry> = surface
-        .iter()
-        .filter(|e| {
-            e.name.to_lowercase().contains(&needle) || e.doc.to_lowercase().contains(&needle)
-        })
-        .collect();
-
+    let lowered = query.to_lowercase();
+    let words: Vec<&str> = lowered.split_whitespace().collect();
+    let phrase = words.join(" ");
     // A name match is what was asked for; a documentation match is a guess.
-    hits.sort_by_key(|e| (!e.name.to_lowercase().contains(&needle), e.module.clone(), e.name.clone()));
+    let rank = |e: &Entry| {
+        let (name, doc) = (e.name.to_lowercase(), e.doc.to_lowercase());
+        if name.contains(&phrase) {
+            Some(0)
+        } else if words.iter().all(|w| name.contains(w)) {
+            Some(1)
+        } else if doc.contains(&phrase) {
+            Some(2)
+        } else if words.iter().all(|w| name.contains(w) || doc.contains(w)) {
+            Some(3)
+        } else {
+            None
+        }
+    };
+    let mut ranked: Vec<(u8, &Entry)> = surface.iter().filter_map(|e| rank(e).map(|r| (r, e))).collect();
+    ranked.sort_by_key(|(rank, e)| (*rank, e.module.clone(), e.name.clone()));
+    let hits: Vec<&Entry> = ranked.into_iter().map(|(_, e)| e).collect();
 
     if hits.is_empty() {
         return format!(

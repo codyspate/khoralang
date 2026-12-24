@@ -173,11 +173,12 @@ stops being selected the moment `wasm` is none of those — the sockets and the
 process bindings fell out without being touched. What was left was the
 *unsuffixed* modules that call the host anyway, and bare means every target. So
 there is now a `_native` suffix meaning the three families that are an
-operating system, and five files wear it:
+operating system, and six files wear it:
 
 | | why |
 | --- | --- |
-| `fs_native.kh` | `fseek`, `ftell`, and a filesystem |
+| `fs_native.kh` | a filesystem |
+| `io_native.kh` | standard input |
 | `env_native.kh` | `getenv`, `strlen`, `memcpy` |
 | `process_native.kh` | its `std::process::shell` is per-OS |
 | `net/http_native.kh` | needs sockets |

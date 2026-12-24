@@ -1,0 +1,224 @@
+module std::io;
+
+import std::core::{Array, Option, Ptr};
+import std::fs::{IoError};
+import std::fs::lines::{Lines, last_line, no_lines, take_lines};
+
+//! Standard input.
+//!
+//! What a filter reads: `cat access.log | prog`, `prog < access.log`, or what
+//! somebody types. Writing is `print`, in `std::core`, and standard error is
+//! `std::log`'s.
+//!
+//! **A capability, like a file.** What arrives on standard input is chosen
+//! outside the program, so a function that reads it says so in its row, and a
+//! test hands it something else. It has no `[permissions]` key, because
+//! whoever started the program decided what is there.
+//!
+//! Failures are `std::fs`'s `IoError`, with `standard input` for the path, so
+//! a program that takes a file or standard input handles one kind of failure.
+
+/// Reading standard input.
+///
+/// One operation, so a test double is one line. This one answers with a piece
+/// at a time:
+///
+/// ```khora
+/// module shout::main;
+///
+/// import std::core::{List, Shared, assert_that};
+/// import std::fs::{IoError};
+/// import std::io::{Stdin, fold_stdin_lines};
+///
+/// fn count() -> Int with { stdin: Stdin } raises IoError {
+///   fold_stdin_lines(0, fn (n, _line) => n + 1)!
+/// }
+///
+/// /// Standard input holding `pieces`, one for each read.
+/// fn typed(pieces: List<String>) -> Stdin {
+///   let left = Shared::of(pieces);
+///   handler for Stdin {
+///     read: fn _most => String::bytes(Shared::modify(left, fn now => match now {
+///       List::Nil => { state: List::Nil, result: "" },
+///       List::Cons(piece, rest) => { state: rest, result: piece },
+///     })),
+///   }
+/// }
+///
+/// test "every line is counted" {
+///   with { stdin: typed(["one\ntw", "o\nthree"]) } {
+///     assert_that(count()! == 3, "three lines");
+///   }
+/// }
+/// ```
+pub unstable effect Stdin {
+  /// At most this many bytes, as soon as there are any; none is the end.
+  ///
+  /// **A short answer is not the end.** A pipe gives what has been written
+  /// and a terminal gives a line, however much was asked for. Asking for none
+  /// answers none and says nothing about the end.
+  ///
+  /// It waits for as long as nothing arrives. Other fibers run meanwhile, and
+  /// a fiber that is canceled stops waiting at once; what then arrives goes
+  /// to the next read. Fibers that read at the same time take turns, and
+  /// which gets what is not decided.
+  ///
+  /// On Linux and macOS nothing is taken that was not asked for, so another
+  /// program started afterward gets the rest. On Windows up to 8 KiB more may
+  /// be taken, and is kept for the next read here.
+  read: (Int) -> Array<U8> raises IoError,
+}
+
+impl Stdin {
+  /// The process's own standard input.
+  pub fn real() -> Stdin {
+    handler for Stdin {
+      read: fn most => read_some(most)!,
+    }
+  }
+}
+
+/// Everything on standard input, up to its end, as text.
+///
+/// `read_text` for a program that is given its input rather than a path. Bytes
+/// that are not UTF-8 raise `IoError::Failed`.
+///
+/// ```khora
+/// module words::main;
+///
+/// import std::core::{List, Result, attempt, print};
+/// import std::fs::{IoError};
+/// import std::io::{Stdin, read_stdin_text};
+///
+/// fn words() -> Int with { stdin: Stdin } raises IoError {
+///   List::length(String::split_whitespace(read_stdin_text()!))
+/// }
+///
+/// pub fn main() -> Int {
+///   with { stdin: Stdin::real() } {
+///     match attempt(fn () => words()!) {
+///       Result::Ok(n) => { print(Int::to_string(n)); 0 },
+///       Result::Err(_) => { print("not text"); 1 },
+///     }
+///   }
+/// }
+/// ```
+///
+/// All of it is held in memory. [`fold_stdin_lines`] is for input that may be
+/// larger than that, or that should be answered as it arrives.
+pub unstable fn read_stdin_text() -> String
+  with { stdin: Stdin }
+  raises IoError
+{
+  let mut bytes: Array<U8> = Array::new(most_at_once(), 0);
+  let mut filled = 0;
+  let mut going = true;
+  while going {
+    let piece = stdin.read(most_at_once())!;
+    let got = Array::length(piece);
+    if got == 0 {
+      going = false;
+    } else {
+      if filled + got > Array::length(bytes) {
+        // Doubling, so that all of it costs a copy or two and not one per read.
+        let bigger: Array<U8> = Array::new((filled + got) * 2, 0);
+        Array::copy_into(bytes, 0, bigger, 0, filled);
+        bytes = bigger;
+      };
+      Array::copy_into(piece, 0, bytes, filled, got);
+      filled = filled + got;
+    }
+  };
+  let whole = Array::prefix(bytes, filled);
+  if Array::is_utf8(whole) { String::from_bytes(whole) } else { raise IoError::Failed(standard_input()) }
+}
+
+/// Folds over the lines of standard input, each as soon as it has arrived.
+///
+/// `fold_lines` for a program that is given its input rather than a path, with
+/// the same rules: lines end at `\n`, a trailing `\r` is dropped, a last line
+/// without a newline is delivered, bytes that are not UTF-8 raise
+/// `IoError::Failed`, and `step` cannot fail.
+///
+/// ```khora
+/// module errors::main;
+///
+/// import std::core::{print};
+/// import std::fs::{IoError};
+/// import std::io::{Stdin, fold_stdin_lines};
+///
+/// /// Prints the lines that contain `word`, and says how many there were.
+/// fn matching(word: String) -> Int with { stdin: Stdin } raises IoError {
+///   fold_stdin_lines(0, fn (found, line) =>
+///     if String::contains(line, word) { print(line); found + 1 } else { found })!
+/// }
+///
+/// pub fn main() -> Int {
+///   with { stdin: Stdin::real() } {
+///     let found = matching("ERROR")! catch { _ => return 2 };
+///     if found == 0 { 1 } else { 0 }
+///   }
+/// }
+/// ```
+///
+/// Only the line being read is held, so the input may be larger than memory
+/// and may never end. `start` is the answer when there is no input.
+pub unstable fn fold_stdin_lines<A>(start: A, step: (A, String) -> A) -> A
+  with { stdin: Stdin }
+  raises IoError
+{
+  let mut lines = no_lines(start);
+  let mut going = true;
+  while going {
+    let piece = stdin.read(most_at_once())!;
+    if Array::length(piece) == 0 {
+      going = false;
+    } else {
+      lines = take_lines(lines, piece, step);
+      // Input that is not text is refused now, not at its end: it may have
+      // none.
+      going = lines.text;
+    }
+  };
+  match last_line(lines, step) {
+    Option::Some(done) => done,
+    Option::None => raise IoError::Failed(standard_input()),
+  }
+}
+
+/// What an [`IoError`] from here calls the file.
+fn standard_input() -> String { "standard input" }
+
+/// How much the two readers above ask for: as `std::fs::chunk_size`.
+fn most_at_once() -> Int { 65536 }
+
+// `crates/khora-rt/src/stdin.rs`: a read on a thread of its own, waited for as
+// a name lookup is.
+extern fn khora_stdin_read(into: Ptr, size: Int) -> Int;
+
+/// What it answers when the fiber was canceled first.
+fn canceled() -> Int { -2 }
+
+/// Nothing, but a call that could fail, so that the `!` after it is a place
+/// for a canceled fiber to stop.
+fn stopping() -> () raises IoError { () }
+
+/// One read of the process's standard input.
+///
+/// **A canceled read leaves as a cancellation**, which no `catch` sees, at the
+/// `!` on [`stopping`]. Where a cancellation cannot be taken, inside a change
+/// function that has to run to its end, it is a failure and never the end:
+/// "nothing more" would be half the input taken for all of it.
+fn read_some(most: Int) -> Array<U8> raises IoError {
+  let room = if most < 0 { 0 } else if most > most_at_once() { most_at_once() } else { most };
+  let bytes: Array<U8> = Array::new(room, 0);
+  let got = Array::with_data(bytes, fn (into, n) => khora_stdin_read(into, n));
+  if got < 0 {
+    if got == canceled() { stopping()! };
+    raise IoError::Failed(standard_input())
+  } else if got == room {
+    bytes
+  } else {
+    Array::prefix(bytes, got)
+  }
+}

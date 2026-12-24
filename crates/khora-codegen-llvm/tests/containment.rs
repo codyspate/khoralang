@@ -263,6 +263,77 @@ ok 42
             ran.fibers,
             ran.err
         );
+        assert_eq!(
+            ran.err.matches("note: re-run with KHORA_BACKTRACE=1 to see where\n").count(),
+            10,
+            "{}: ten of the twelve say how to find out where: {}",
+            ran.fibers,
+            ran.err
+        );
+    }
+
+    // **And where it happened, when asked.** The first frame is the program's
+    // own, whichever runtime function found the trap; and the eleventh and
+    // twelfth, in one minute, say what and not where.
+    for ran in run(&exe, &[], &[("KHORA_BACKTRACE", "1")]) {
+        assert_eq!(ran.code, Some(0), "{}: {}{}", ran.fibers, ran.out, ran.err);
+        assert_eq!(ran.out, expected, "{}", ran.fibers);
+        let reports: Vec<&str> = ran.err.split("khora: ").skip(1).collect();
+        assert_eq!(reports.len(), 12, "{}: {}", ran.fibers, ran.err);
+        // Which function, and the line of it. No line for the two that can
+        // overflow in the same way in two places: the compiler makes one call
+        // of both, so the call is on neither line, contained or not.
+        for (n, (trapping, line)) in [
+            ("overflow_with_live_values", false),
+            ("index_with_live_values", true),
+            ("set_out_of_range", true),
+            ("decimal_overflow", true),
+            ("unwritten", true),
+            ("divide_by_zero", true),
+            ("negated", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lines: Vec<&str> = reports[n].lines().collect();
+            assert!(lines[1].contains('$'), "{}: the first frame is Khora's: {}", ran.fibers, reports[n]);
+            let at = lines.iter().position(|l| l.ends_with(&format!(": demo$main${trapping}")));
+            let at = at.unwrap_or_else(|| panic!("{}: {trapping}: {}", ran.fibers, reports[n]));
+            assert!(!line || lines[at + 1].contains("main.kh:"), "{}: {}", ran.fibers, reports[n]);
+        }
+        let located = reports.iter().filter(|r| r.contains("demo$main$")).count();
+        assert_eq!(located, 10, "{}: {}", ran.fibers, ran.err);
+        assert!(reports[9].ends_with("the next ones say only what\n"), "{}: {}", ran.fibers, reports[9]);
+        assert_eq!(reports[11].lines().count(), 1, "{}: {}", ran.fibers, reports[11]);
+        assert!(!ran.err.contains("khora-rt/src"), "{}: no frame of the runtime's: {}", ran.fibers, ran.err);
+    }
+}
+
+/// **A trap at the bottom of a deep recursion says where in a page.** Each
+/// step has a frame, and how many there are is the input's choice: a request
+/// nested deeply enough wrote megabytes of log each time it trapped.
+#[test]
+fn a_deep_contained_trap_is_located_in_a_page() {
+    let main = program(
+        r#"
+fn down(n: Int) -> Int {
+  if n == 0 { divide_by_zero(1) } else { down(n - 1) + n % 3 }
+}
+
+pub fn main() -> Int {
+  print(show(contain(fn () => down(20000))));
+  0
+}
+"#,
+    );
+    let exe = build("contain_deep_located", &main);
+    for ran in run(&exe, &[], &[("KHORA_BACKTRACE", "1")]) {
+        assert_eq!(ran.code, Some(0), "{}: {}", ran.fibers, ran.out);
+        let lines = ran.err.lines().count();
+        assert!(lines < 200, "{}: {lines} lines", ran.fibers);
+        assert!(ran.err.contains(": demo$main$divide_by_zero\n"), "{}: where: {}", ran.fibers, ran.err);
+        assert!(ran.err.contains(" frames left out ...\n"), "{}: {}", ran.fibers, ran.err);
+        assert!(ran.err.contains(": demo$main$main\n"), "{}: and who called: {}", ran.fibers, ran.err);
     }
 }
 

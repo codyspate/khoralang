@@ -1,0 +1,81 @@
+module std_suite::standard_input;
+
+//! The two readers over `Stdin`, against input that arrives in pieces a
+//! handler chose. What needs a real standard input -- waiting, canceling, a
+//! pipe -- is in `crates/khora-codegen-llvm/tests/stdin.rs`.
+
+import std::core::{Array, Changed, Eq, List, Result, Shared, assert_that, attempt};
+import std::fs::{IoError};
+import std::io::{Stdin, fold_stdin_lines, read_stdin_text};
+
+/// `text` and then the bytes `after`, given at most `most` at a time. One
+/// piece longer than what is asked for is never given: both readers ask for
+/// far more.
+fn typed(text: String, after: List<Int>, most: Int) -> Stdin {
+  let at = Shared::of(0);
+  handler for Stdin {
+    read: fn _most => {
+      let bytes = whole(text, after);
+      let total = Array::length(bytes);
+      let from = Shared::modify(at, fn now => { state: if now + most < total { now + most } else { total }, result: now });
+      let n = if from + most < total { most } else { total - from };
+      let piece: Array<U8> = Array::new(n, 0);
+      Array::copy_into(bytes, from, piece, 0, n);
+      piece
+    },
+  }
+}
+
+fn whole(text: String, after: List<Int>) -> Array<U8> {
+  let at = String::byte_length(text);
+  let out: Array<U8> = Array::new(at + List::length(after), 0);
+  String::copy_into(text, 0, out, 0, at);
+  let _ = List::fold(after, at, fn (i, byte) => { Array::set(out, i, U8::of(byte)); i + 1 });
+  out
+}
+
+fn lines(input: Stdin) -> String {
+  with { stdin: input } {
+    match attempt(fn () => fold_stdin_lines("", fn (seen, line) => "${seen}[${line}]")!) {
+      Result::Ok(seen) => seen,
+      Result::Err(_) => "refused",
+    }
+  }
+}
+
+fn text(input: Stdin) -> String {
+  with { stdin: input } {
+    match attempt(fn () => read_stdin_text()!) {
+      Result::Ok(all) => all,
+      Result::Err(_) => "refused",
+    }
+  }
+}
+
+test "standard input reads the same however it arrives" {
+  let given = "one\r\n\u{e9}\u{20ac}\u{1F600}\n\nlast \u{1F600}";
+  let mut most = 1;
+  while most <= String::byte_length(given) {
+    let got = lines(typed(given, [], most));
+    assert_that(got == "[one][\u{e9}\u{20ac}\u{1F600}][][last \u{1F600}]", "${Int::to_string(most)} at a time: ${got}");
+    let all = text(typed(given, [], most));
+    assert_that(all == given, "${Int::to_string(most)} at a time: ${all}");
+    most = most + 1;
+  }
+}
+
+test "standard input that is not text is refused" {
+  let mut most = 1;
+  while most <= 5 {
+    assert_that(lines(typed("ab\n", [226, 130], most)) == "refused", "ends inside a character, ${Int::to_string(most)}");
+    assert_that(text(typed("ab\n", [226, 130], most)) == "refused", "ends inside a character, ${Int::to_string(most)}");
+    assert_that(lines(typed("ab\n", [255, 10], most)) == "refused", "a byte UTF-8 never uses, ${Int::to_string(most)}");
+    assert_that(text(typed("ab\n", [255, 10], most)) == "refused", "a byte UTF-8 never uses, ${Int::to_string(most)}");
+    most = most + 1;
+  }
+}
+
+test "no standard input is no lines and no text" {
+  assert_that(lines(typed("", [], 1)) == "", "no lines");
+  assert_that(text(typed("", [], 1)) == "", "no text");
+}

@@ -118,6 +118,7 @@ of `std`'s public API:
 | `Env` | `env` | [`std::env`](/docs/stdlib/api/env/) |
 | `FsRead` | `reads` | [`std::fs`](/docs/stdlib/api/fs/) |
 | `FsWrite` | `writes` | [`std::fs`](/docs/stdlib/api/fs/) |
+| `Stdin` | `stdin` | [`std::io`](/docs/stdlib/api/io/) |
 | `Clock` | `clock` | [`std::clock`](/docs/stdlib/api/clock/) |
 | `Random` | `random` | [`std::random`](/docs/stdlib/api/random/) |
 | `SecureRandom` | `nonces` | [`std::crypto`](/docs/stdlib/api/crypto/) |
@@ -145,9 +146,9 @@ functions and for a dependency's. Three rules make it so.
 ### Real capabilities are made where the program starts
 
 `Clock::real()`, `SecureRandom::real()`, `Random::real()`, `Env::real()`,
-`FsRead::real()`, `FsWrite::real()`, `Process::real()`, `Net::real()`,
-`Foreign::real()`, and `HttpClient::real()` with its variants `within`,
-`bounded` and `bounded_within`, may be named only in a body that something
+`FsRead::real()`, `FsWrite::real()`, `Stdin::real()`, `Process::real()`,
+`Net::real()`, `Foreign::real()`, and `HttpClient::real()` with its variants
+`within`, `bounded` and `bounded_within`, may be named only in a body that something
 outside the program calls, in the **package being built** (the one `khora
 build`, `run`, `test` or `check` is pointed at):
 
@@ -273,7 +274,9 @@ These reach outside the program, or observe something there, from a function who
 row is empty:
 
 - **Standard output and standard error.** `print`, `std::log::eprint` and
-  `Log::plain` write to them; `Router::listen` announces itself with a `print`.
+  `Log::plain` write to them; `Router::listen` announces itself with a `print`,
+  and `contain` reports the trap it stopped on standard error.
+  Reading standard input is not on this list: it needs `stdin: Stdin`.
 - **Stopping the program.** A trap -- an index out of bounds, an overflow, a
   `todo` -- ends it, with a message on standard error. So does running out of
   memory or stack.
@@ -605,8 +608,8 @@ capability it cannot use, or grant the kind.
 grant, so a program under `env = []` can still use it for that, and reading a
 variable through it is refused when the program runs, with
 `EnvError::Denied`. Neither is `Net::real()`, which two keys govern and either
-may grant something. `Clock`, `Random`, `SecureRandom` and `Foreign` have no such
-key, and nothing refuses them. A test
+may grant something. `Clock`, `Random`, `SecureRandom`, `Stdin` and `Foreign` have
+no such key, and nothing refuses them. A test
 block is held to the same rule, since it runs under the same grants.
 **Listening and raw sockets are checked against the manifest only when they
 run**: under a denied `listen` or `network`, `listen_on`, `Router::listen`,

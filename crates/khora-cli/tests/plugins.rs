@@ -31,7 +31,7 @@ use khora_plugin_host::{Error, Grant, Host, Plugin};
 const PLUGIN: &str = r#"module plug::lib;
 
 import std::core::{Array, List, Option, print};
-import std::fs::{FsRead, IoError, read_text};
+import std::fs::{FsRead, IoError, fold_lines, read_text};
 import std::env::{Env, EnvError};
 
 fn said(path: String) -> String
@@ -59,6 +59,11 @@ fn shown(name: String) -> String
   }
 }
 
+fn lines(path: String) -> Int with { reads: FsRead } {
+  fold_lines(path, 0, fn (n, _line) => n + 1)! catch { _ => 0 - 1 }
+}
+
+pub extern fn folded() -> Int { with { reads: FsRead::real() } { lines("granted/long.txt") } }
 pub extern fn legit() -> Int { with { reads: FsRead::real() } { show("granted/doc.txt") }; 0 }
 pub extern fn outside() -> Int { with { reads: FsRead::real() } { show("secret.txt") }; 0 }
 pub extern fn absolute() -> Int { with { reads: FsRead::real() } { show("/etc/hostname") }; 0 }
@@ -275,6 +280,19 @@ fn a_granted_file_is_read() {
     let work = work();
     let Some(out) = said(narrow(&work), "legit") else { return };
     assert_eq!(out, "READ the plugin may read this\n");
+}
+
+/// **A character across two reads of a plugin's fold is one character.** The
+/// file is read 64 KiB at a time, and the first ends inside the `\u{e9}`.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "builds a plugin, which needs the wasm32 khora-rt that only Linux CI builds")]
+fn a_plugin_folds_over_a_character_cut_by_a_read() {
+    let work = work();
+    let long = format!("{}\u{e9}\nlast", "x".repeat(65_535));
+    std::fs::write(work.root.join("granted").join("long.txt"), long).expect("long.txt");
+    let Some(bytes) = plugin_bytes() else { return };
+    let mut plugin = host().load(bytes, narrow(&work)).expect("loads");
+    assert_eq!(plugin.call("folded", &[]).expect("answers"), 2);
 }
 
 /// **A variable the host showed this plugin is read.**

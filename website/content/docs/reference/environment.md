@@ -229,9 +229,14 @@ These are read by the program Khora builds, not by `khora`. Setting them changes
 
 ### `KHORA_BACKTRACE`
 
-Print a backtrace when a trap kills the program.
+Print a backtrace when a trap happens, whether it ends the program or a [`contain`](/docs/reference/traps/#containing-a-trap-with-contain) takes it.
 
-**Default:** unset — a trap prints the failure and the source location, and says to re-run with this set.
+**Default:** unset — a trap prints what failed, without where, and says to re-run with this set:
+
+```text
+khora: Int division by zero
+note: re-run with KHORA_BACKTRACE=1 to see where
+```
 
 **Values:** any value. `RUST_BACKTRACE` is honored identically, so a machine that already exports it for everything is not asked twice.
 
@@ -239,7 +244,11 @@ Print a backtrace when a trap kills the program.
 KHORA_BACKTRACE=1 ./build/myapp
 ```
 
-Off by default because capturing a backtrace costs every well-behaved program a page of stack on the way out, and the first thing anybody does with a bug is run it again. The frames are symbolized from the debug information the executable carries, so a build made without it gives addresses rather than names — still worth printing, since an address and the binary can be symbolized later. [Traps](/docs/reference/traps/) is the list of what counts as one; a failed `assert` does not.
+Off by default because capturing a backtrace costs every well-behaved program a page of stack on the way out, and the first thing anybody does with a bug is run it again. A debug build names each function with its file and line. A release build names functions only, and leaves out those the optimizer inlined; an executable whose symbols were stripped prints `<unknown>` for each frame. [Backtraces](/docs/reference/debugging/#backtraces) shows both.
+
+Of the traps that `contain` or `Router` takes, ten in any 60 seconds say where they happened, so that a client able to cause one per request cannot keep the server busy describing them. The tenth says that it is the last; the ones after it print what failed and nothing more.
+
+[Traps](/docs/reference/traps/) is the list of what counts as one; a failed `assert` does not.
 
 ### `KHORA_TRAP_BUDGET`
 

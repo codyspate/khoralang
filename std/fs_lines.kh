@@ -1,0 +1,158 @@
+module std::fs::lines;
+
+import std::core::{Array, Option};
+
+//! Lines out of bytes that arrive in pieces.
+//!
+//! **A program cannot import this module**; it uses `std::fs::fold_lines` or
+//! `std::io::fold_stdin_lines`. It is what they do with each piece, in one
+//! place because three readers need it: the file system, the file system a
+//! plugin host lends, and standard input. A reader that split its own lines
+//! would be a second place to refuse a valid file.
+
+/// What a fold over lines carries from one piece to the next.
+///
+/// Neither a line nor a character respects where a read ends, so both have a
+/// remainder. `partial` is the start of a line whose end has not arrived, and
+/// `tail` is the first one, two or three bytes of a character whose last has
+/// not. **Checking each piece as text on its own refused valid files**: one
+/// byte of padding put an accented letter across a 64 KiB boundary, and
+/// `fold_lines` said the file was not text.
+///
+/// `text` is false once the bytes have turned out not to be UTF-8. A fold's
+/// step cannot raise, so the refusal rides along here until [`last_line`]
+/// answers `None`.
+pub type Lines<A> = {
+  pub done: A,
+  pub partial: String,
+  pub tail: Array<U8>,
+  pub text: Bool,
+};
+
+/// A fold over lines that has read nothing.
+pub fn no_lines<A>(start: A) -> Lines<A> {
+  { done: start, partial: "", tail: Array::empty(), text: true }
+}
+
+/// Gives `step` every line that `chunk` completes, and keeps the rest.
+///
+/// What a character across two pieces costs: one copy of the second piece,
+/// with the kept bytes in front. A piece that ends between characters is
+/// checked and converted where it is.
+pub fn take_lines<A>(state: Lines<A>, chunk: Array<U8>, step: (A, String) -> A) -> Lines<A> {
+  if !state.text {
+    state
+  } else {
+    let bytes = after_tail(state.tail, chunk);
+    let length = Array::length(bytes);
+    let cut = length - unfinished(bytes);
+    let whole = if cut == length { bytes } else { Array::prefix(bytes, cut) };
+    if Array::is_utf8(whole) {
+      let partial = "${state.partial}${String::from_bytes(whole)}";
+      split_lines({ done: state.done, partial: partial, tail: from_here(bytes, cut), text: true }, step)
+    } else {
+      { done: state.done, partial: state.partial, tail: state.tail, text: false }
+    }
+  }
+}
+
+/// The answer once everything has arrived: the last line is delivered whether
+/// or not a newline ended it, and `None` says the bytes were not text.
+///
+/// **A stream that ends inside a character is not text.** The bytes kept for
+/// the next piece are still here when there is none, and dropping them would
+/// deliver a last line missing its last character.
+pub fn last_line<A>(state: Lines<A>, step: (A, String) -> A) -> Option<A> {
+  if !state.text || Array::length(state.tail) > 0 {
+    Option::None
+  } else if String::byte_length(state.partial) == 0 {
+    Option::Some(state.done)
+  } else {
+    Option::Some(step(state.done, state.partial))
+  }
+}
+
+/// `chunk` with the bytes kept from the piece before it in front.
+fn after_tail(tail: Array<U8>, chunk: Array<U8>) -> Array<U8> {
+  let kept = Array::length(tail);
+  if kept == 0 {
+    chunk
+  } else {
+    let n = Array::length(chunk);
+    let out: Array<U8> = Array::new(kept + n, 0);
+    Array::copy_into(tail, 0, out, 0, kept);
+    Array::copy_into(chunk, 0, out, kept, n);
+    out
+  }
+}
+
+/// The bytes from `at` on.
+fn from_here(bytes: Array<U8>, at: Int) -> Array<U8> {
+  let n = Array::length(bytes) - at;
+  if n == 0 {
+    Array::empty()
+  } else {
+    let out: Array<U8> = Array::new(n, 0);
+    Array::copy_into(bytes, at, out, 0, n);
+    out
+  }
+}
+
+/// How many bytes at the end begin a character that is not all there: at most
+/// three, and none when the last character is whole.
+///
+/// Only the lead byte is asked how long its character is. Whether the bytes
+/// after it belong there is `is_utf8`'s question, asked when the rest has
+/// arrived; a byte that can begin nothing is not kept, so it is refused now.
+fn unfinished(bytes: Array<U8>) -> Int {
+  let length = Array::length(bytes);
+  let mut back = 1;
+  let mut kept = 0;
+  while back <= 3 && back <= length {
+    let byte = U8::to_int(Array::get(bytes, length - back));
+    if byte >= 128 && byte < 192 {
+      // A continuation byte: its lead is further back.
+      back = back + 1;
+    } else {
+      let whole = if byte >= 240 { 4 } else if byte >= 224 { 3 } else if byte >= 192 { 2 } else { 1 };
+      if byte < 248 && whole > back { kept = back };
+      back = 4;
+    }
+  };
+  kept
+}
+
+/// Peels complete lines off the front of `partial`.
+///
+/// **A cursor, not a recursion on what is left.** Taking a line and then
+/// calling itself on `split.rest` kept a frame per line *and* a copy of the
+/// rest of the chunk in each, so a chunk of short lines cost stack in the
+/// number of lines and memory in its square: 64 KiB of blank lines held about
+/// 2 GB live at the deepest point, and 1,600 lines in one chunk ran a 256 KB
+/// stack out. Each line is one `slice`, and the remainder is copied once.
+fn split_lines<A>(state: Lines<A>, step: (A, String) -> A) -> Lines<A> {
+  let text = state.partial;
+  let mut done = state.done;
+  let mut at = 0;
+  let mut newline = String::find(text, "\n", 0);
+  while newline >= 0 {
+    done = step(done, without_return(String::slice(text, at, newline)));
+    at = newline + 1;
+    newline = String::find(text, "\n", at);
+  };
+  if at == 0 {
+    state
+  } else {
+    { done: done, partial: String::slice(text, at, String::byte_length(text)), tail: state.tail, text: true }
+  }
+}
+
+/// Drops a trailing carriage return, so `\r\n` and `\n` read alike.
+fn without_return(line: String) -> String {
+  let length = String::byte_length(line);
+  if length > 0 && String::byte(line, length - 1) == 13 {
+    String::slice(line, 0, length - 1)
+  } else {
+    line
+  }
+}

@@ -10,13 +10,8 @@
 //! [`crate::blocking`] and suspends; off a scheduler there is no worker to
 //! protect, and the pool is not involved at all.
 //!
-//! # What is not here
-//!
-//! `fseek` and `ftell` stay direct foreign calls in `std::fs`. They adjust a
-//! buffer rather than touch a disk in the ordinary case, and both take or
-//! return C's `long` — thirty-two bits on Windows and sixty-four on Linux —
-//! which is a width question worth settling on its own rather than inside a
-//! change about scheduling.
+//! [`khora_fs_length`] is the exception: it moves a position that is in memory,
+//! so it runs where it is called.
 //!
 //! # The pointers
 //!
@@ -38,12 +33,19 @@
 
 use crate::blocking::blocking;
 use core::ffi::c_void;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 unsafe extern "C" {
     fn fopen(path: *const u8, mode: *const u8) -> *mut c_void;
     fn fread(into: *mut u8, size: usize, count: usize, file: *mut c_void) -> usize;
     fn fwrite(from: *const u8, size: usize, count: usize, file: *mut c_void) -> usize;
     fn fclose(file: *mut c_void) -> i32;
+    fn ferror(file: *mut c_void) -> i32;
+    fn fgetc(file: *mut c_void) -> i32;
+    fn ungetc(byte: i32, file: *mut c_void) -> i32;
     fn remove(path: *const u8) -> i32;
     fn rename(from: *const u8, to: *const u8) -> i32;
 }
@@ -189,18 +191,28 @@ fn classify(errno: Option<i32>) -> i64 {
 #[cfg(unix)]
 unsafe fn is_a_directory(file: *mut c_void) -> bool {
     // SAFETY: the caller guarantees a live handle.
+    unsafe { status_of(file) }.is_some_and(|about| about.st_mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
+/// What the file system says about an open handle.
+///
+/// # Safety
+///
+/// `file` must be a live handle from `fopen`.
+#[cfg(unix)]
+unsafe fn status_of(file: *mut c_void) -> Option<libc::stat> {
+    // SAFETY: the caller guarantees a live handle.
     let fd = unsafe { libc::fileno(file.cast()) };
     if fd < 0 {
-        return false;
+        return None;
     }
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: a valid descriptor and a writable `stat`.
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return false;
+        return None;
     }
     // SAFETY: `fstat` returned 0, so it filled the struct in.
-    let mode = unsafe { stat.assume_init() }.st_mode;
-    mode & libc::S_IFMT == libc::S_IFDIR
+    Some(unsafe { stat.assume_init() })
 }
 
 /// # Safety
@@ -211,26 +223,123 @@ unsafe fn is_a_directory(_file: *mut c_void) -> bool {
     false
 }
 
-/// `fread`, off the worker.
+/// The file ended, and everything before its end has been read.
+pub const READ_ENDED: i64 = 0;
+/// The buffer is full and there is more.
+pub const READ_MORE: i64 = 1;
+/// The read failed: what was read is not all there was.
+pub const READ_FAILED: i64 = 2;
+
+/// Fills `into` from `at` up to `capacity`, and says in `state` whether the
+/// file ended there: [`READ_ENDED`], [`READ_MORE`] or [`READ_FAILED`].
+///
+/// **What `state` prevents: a short read taken for the whole file, and a full
+/// one taken for the end.** `fread` answers a count, and the same short count
+/// means the end or an error; only `ferror` tells them apart. A full buffer
+/// says nothing about what follows it, so this looks one byte further and
+/// puts it back. Both are asked here, on the pool thread, so that a file the
+/// size it said it was costs one trip there and not two.
 ///
 /// # Safety
 ///
-/// `into` must be writable for `size * count` bytes and `file` must be a live
-/// handle from [`khora_fs_open`]. Both stay valid for the call because their
-/// owner is suspended.
+/// `into` must be writable for `capacity` bytes, `file` must be a live handle
+/// from [`khora_fs_open`], and `state` a writable `i64`. All stay valid for
+/// the call because their owner is suspended.
 #[unsafe(no_mangle)]
 // SHARE: writes bytes into a buffer; takes no Khora object.
-pub unsafe extern "C" fn khora_fs_read(
+pub unsafe extern "C" fn khora_fs_read_to(
     into: *mut u8,
-    size: usize,
-    count: usize,
+    at: usize,
+    capacity: usize,
     file: *mut c_void,
+    state: *mut i64,
 ) -> usize {
     let (into, file) = (into as usize, file as usize);
+    let room = capacity.saturating_sub(at);
+    let (got, end) = blocking(move || {
+        let file = file as *mut c_void;
+        // SAFETY: the destination is writable for `capacity` bytes, `at` is
+        // within them or `room` is zero, and it belongs to a suspended fiber.
+        let got = if room == 0 { 0 } else { unsafe { fread((into as *mut u8).add(at), 1, room, file) } };
+        let more = if got == room {
+            // SAFETY: `file` is live, and the one byte put back is the one
+            // just taken, which C guarantees room for.
+            unsafe {
+                let next = fgetc(file);
+                next >= 0 && ungetc(next, file) >= 0
+            }
+        } else {
+            false
+        };
+        // SAFETY: as above.
+        let failed = unsafe { ferror(file) } != 0;
+        (got, if failed { READ_FAILED } else if more { READ_MORE } else { READ_ENDED })
+    });
+    // SAFETY: the caller promised a writable word.
+    unsafe { state.write(end) };
+    got
+}
+
+#[cfg(unix)]
+use libc::{fseeko as seek_to, ftello as position_of};
+#[cfg(windows)]
+unsafe extern "C" {
+    #[link_name = "_fseeki64"]
+    fn seek_to(file: *mut c_void, offset: i64, whence: i32) -> i32;
+    #[link_name = "_ftelli64"]
+    fn position_of(file: *mut c_void) -> i64;
+}
+
+/// How many bytes the file says it holds, or -1 when it has no size to give,
+/// as a pipe has none.
+///
+/// A regular file's size is on its entry, and that is the answer even when it
+/// is not true: 0 for one under `/proc`. **Not asked by going to its end**,
+/// which `/proc` refuses, and which C libraries then disagree about: glibc
+/// answers 0 and musl fails. Anything else, a disk above all, is asked that
+/// way.
+///
+/// Sixty-four bits everywhere. C's own `fseek` and `ftell` work in `long`,
+/// thirty-two bits on Windows, where a file of 2 GB had no size.
+///
+/// # Safety
+///
+/// `file` must be a live handle from [`khora_fs_open`] that nothing has read
+/// from: it is left at the start.
+#[unsafe(no_mangle)]
+// SHARE: a C `FILE *`; takes no Khora object.
+pub unsafe extern "C" fn khora_fs_length(file: *mut c_void) -> i64 {
+    #[cfg(unix)]
+    // SAFETY: the caller guarantees a live handle.
+    if let Some(about) = unsafe { status_of(file) } {
+        if about.st_mode & libc::S_IFMT == libc::S_IFREG {
+            return about.st_size;
+        }
+    }
+    // `SEEK_SET` and `SEEK_END`, which are 0 and 2 in every C library.
+    // SAFETY: the caller guarantees a live handle.
+    unsafe {
+        let end = if seek_to(file.cast(), 0, 2) == 0 { position_of(file.cast()) } else { -1 };
+        seek_to(file.cast(), 0, 0);
+        end
+    }
+}
+
+/// The size on the file's entry, or 0 when there is none to go by.
+///
+/// **Without opening it**, because opening a pipe and closing it again tells
+/// whoever writes it that its reader has gone.
+///
+/// # Safety
+///
+/// `path` must be a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn khora_fs_length_hint(path: *const u8) -> i64 {
+    let path = path as usize;
     blocking(move || {
-        // SAFETY: the destination belongs to a suspended fiber, which cannot
-        // read it or give it away before this returns.
-        unsafe { fread(into as *mut u8, size, count, file as *mut c_void) }
+        // SAFETY: the string belongs to a fiber suspended for the whole call.
+        let Some(path) = (unsafe { path_of(path as *const u8) }) else { return 0 };
+        std::fs::metadata(path).map_or(0, |about| i64::try_from(about.len()).unwrap_or(0))
     })
 }
 
@@ -306,9 +415,111 @@ pub unsafe extern "C" fn khora_fs_rename(from: *const u8, to: *const u8) -> i32 
     blocking(move || unsafe { rename(from as *const u8, to as *const u8) })
 }
 
-/// Reads at most `size` bytes from `offset`, into `into`.
+/// A pipe one fiber is part of the way through.
+struct Stream {
+    file: std::fs::File,
+    /// How many bytes have been read from it.
+    offset: i64,
+}
+
+/// The pipes [`khora_fs_read_at`] holds open between reads, by the fiber
+/// reading and the path it gave.
 ///
-/// Returns the number written, `0` at or past the end, and `-1` on failure.
+/// By fiber, so that two fibers reading one path each have an open of their
+/// own, as two processes would.
+static STREAMS: Mutex<BTreeMap<(usize, PathBuf), Stream>> = Mutex::new(BTreeMap::new());
+
+/// How many are in [`STREAMS`], so that the end of every fold over a file
+/// costs a load rather than a lock.
+static STREAMS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Takes the pipe out of [`STREAMS`], if there is one.
+///
+/// Out of it, not a look at it: a read of a pipe can wait for ever, and the
+/// lock must not be held while it does.
+fn take_stream(key: &(usize, PathBuf)) -> Option<Stream> {
+    if STREAMS_HELD.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let taken = STREAMS.lock().unwrap_or_else(|held| held.into_inner()).remove(key);
+    if taken.is_some() {
+        STREAMS_HELD.fetch_sub(1, Ordering::Relaxed);
+        count_handle(-1);
+    }
+    taken
+}
+
+/// Keeps `stream` for the read after this one.
+fn keep_stream(key: (usize, PathBuf), stream: Stream) {
+    let replaced = STREAMS.lock().unwrap_or_else(|held| held.into_inner()).insert(key, stream);
+    if replaced.is_none() {
+        STREAMS_HELD.fetch_add(1, Ordering::Relaxed);
+        count_handle(1);
+    }
+}
+
+/// `read`, again when a signal interrupted it.
+fn read_once(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    loop {
+        match file.read(buffer) {
+            Err(why) if why.kind() == std::io::ErrorKind::Interrupted => {}
+            answer => return answer,
+        }
+    }
+}
+
+/// What [`khora_fs_read_at`] does on the pool thread.
+fn read_at(key: (usize, PathBuf), offset: i64, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::{Seek, SeekFrom};
+    let held = take_stream(&key).filter(|stream| offset > 0 && stream.offset == offset);
+    let (mut file, is_stream) = match held {
+        Some(stream) => (stream.file, true),
+        None => {
+            let mut file = std::fs::File::open(&key.1)?;
+            let is_stream = file.stream_position().is_err();
+            if offset > 0 {
+                // Past the largest file there can be: the system refuses a
+                // read whose last position is not a number.
+                if !is_stream && offset.checked_add(buffer.len() as i64).is_none() {
+                    return Ok(0);
+                }
+                match file.seek(SeekFrom::Start(offset as u64)) {
+                    // Past the largest file this file system can hold, which
+                    // it says is no offset at all (`EINVAL`, from 16 TB on
+                    // ext4). Past the end is past the end, wherever that is.
+                    Err(why) if !is_stream && why.kind() == std::io::ErrorKind::InvalidInput => return Ok(0),
+                    // On a pipe this is the error: those bytes are gone.
+                    moved => moved?,
+                };
+            }
+            (file, is_stream)
+        }
+    };
+    if is_stream {
+        let got = read_once(&mut file, buffer)?;
+        if got > 0 {
+            keep_stream(key, Stream { file, offset: offset + got as i64 });
+        }
+        return Ok(got);
+    }
+    // `read` is allowed to return fewer bytes than asked for without being
+    // at the end, so this loops until the buffer is full or the file is.
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match read_once(&mut file, &mut buffer[filled..])? {
+            0 => break,
+            got => filled += got,
+        }
+    }
+    Ok(filled)
+}
+
+/// Reads from `offset` into `into`, from `at` up to `capacity`.
+///
+/// Returns the number of bytes read, `0` at or past the end, and `-1` on
+/// failure, with which failure it was in `why` ([`OPEN_NOT_FOUND`] and the
+/// rest).
 ///
 /// **Position is an argument, so there is no handle.** A streaming read needs
 /// somewhere to keep "how far have I got", and the two places to keep it are a
@@ -319,49 +530,75 @@ pub unsafe extern "C" fn khora_fs_rename(from: *const u8, to: *const u8) -> i32 
 /// is an `Int`, so a test double needs arithmetic and nothing else.
 ///
 /// The cost is a fresh open per call, which is what a held handle would have
-/// avoided. It is not paid where it cannot be repaid: nothing in the signature
-/// says the file is opened once per call, so a cache of open handles can go
-/// behind this later without any Khora changing.
+/// avoided.
+///
+/// **A pipe cannot be opened again, so it is held.** Closing it between reads
+/// loses what its writer sent meanwhile and kills the writer with `SIGPIPE`.
+/// It is kept in [`STREAMS`] from a read at 0 until a read finds its end, a
+/// read fails, or [`khora_fs_read_done`]. What that costs: a fiber that calls
+/// this itself and stops half way leaves one descriptor open. A pipe answers
+/// what one `read` gave rather than a full buffer, so a fold over one sees
+/// each piece as it arrives.
 ///
 /// # Safety
 ///
-/// `path` must be NUL-terminated, `into` writable for `size` bytes, and both
-/// valid for the call -- which they are, their owner being suspended.
+/// `path` must be NUL-terminated, `into` writable for `capacity` bytes, `why`
+/// null or a writable `i64`, and all valid for the call -- which they are,
+/// their owner being suspended.
 #[unsafe(no_mangle)]
 // SHARE: writes bytes into a buffer; takes no Khora object.
 pub unsafe extern "C" fn khora_fs_read_at(
     path: *const u8,
     offset: i64,
-    size: usize,
     into: *mut u8,
+    at: usize,
+    capacity: usize,
+    why: *mut i64,
 ) -> isize {
-    if into.is_null() || offset < 0 {
+    if into.is_null() || offset < 0 || at > capacity {
         return -1;
     }
     let (path, into) = (path as usize, into as usize);
-    blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
+    // Here, because on the pool thread it would be the pool thread's.
+    let fiber = crate::current::current(|fiber| fiber.id());
+    let (got, reason) = blocking(move || {
         // SAFETY: the string belongs to a fiber suspended for the whole call.
-        let Some(path) = (unsafe { path_of(path as *const u8) }) else { return -1 };
-        let Ok(mut file) = std::fs::File::open(path) else { return -1 };
-        if file.seek(SeekFrom::Start(offset as u64)).is_err() {
-            return -1;
+        let Some(path) = (unsafe { path_of(path as *const u8) }) else { return (-1, OPEN_FAILED) };
+        // SAFETY: the destination is writable from `at` to `capacity`, checked
+        // above to be in order, and belongs to the suspended fiber, so nothing
+        // else can touch it meanwhile.
+        let buffer = unsafe { std::slice::from_raw_parts_mut((into as *mut u8).add(at), capacity - at) };
+        match read_at((fiber, path), offset, buffer) {
+            Ok(got) => (got as isize, OPEN_OK),
+            Err(error) => (-1, classify(error.raw_os_error())),
         }
-        // SAFETY: the destination is writable for `size` bytes and belongs to
-        // the suspended fiber, so nothing else can touch it meanwhile.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, size) };
-        // `read` is allowed to return fewer bytes than asked for without being
-        // at the end, so this loops until the buffer is full or the file is.
-        let mut filled = 0;
-        while filled < size {
-            match file.read(&mut buffer[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => return -1,
-            }
-        }
-        filled as isize
-    })
+    });
+    if !why.is_null() {
+        // SAFETY: the caller promised a writable word.
+        unsafe { why.write(reason) };
+    }
+    got
+}
+
+/// Closes the pipe this fiber's [`khora_fs_read_at`] holds at `path`, if it
+/// holds one.
+///
+/// **For a fold that is left before the end**, by a cancellation, which would
+/// otherwise leave its writer talking to nobody. One relaxed load when no
+/// pipe is held anywhere, which is every fold over an ordinary file.
+///
+/// # Safety
+///
+/// `path` must be a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn khora_fs_read_done(path: *const u8) {
+    if STREAMS_HELD.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: the caller promises a NUL-terminated string that outlives this.
+    let Some(path) = (unsafe { path_of(path) }) else { return };
+    let fiber = crate::current::current(|fiber| fiber.id());
+    drop(take_stream(&(fiber, path)));
 }
 
 // ---------------------------------------------------------------------------
@@ -820,11 +1057,47 @@ mod tests {
         unsafe {
             let file = khora_fs_open(name.as_ptr(), c"rb".as_ptr().cast());
             assert!(!file.is_null());
-            assert_eq!(khora_fs_read(into.as_mut_ptr(), 1, into.len(), file), text.len());
+            let mut end = -1;
+            assert_eq!(khora_fs_length(file), text.len() as i64);
+            assert_eq!(khora_fs_read_to(into.as_mut_ptr(), 0, into.len(), file, &mut end), text.len());
+            assert_eq!(end, READ_ENDED, "a buffer the size of the file finds its end");
             assert_eq!(khora_fs_close(file), 0);
         }
         assert_eq!(&into, text);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// **Full, short and failed are three answers.** A full buffer with more
+    /// behind it says so and loses no byte to the look; the rest of the file
+    /// goes in after what is there; and a read that fails is not the end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_says_whether_the_file_ended() {
+        let path = std::env::temp_dir().join(format!("khora-fs-ends-{}.txt", std::process::id()));
+        std::fs::write(&path, b"0123456789").expect("the fixture");
+        let name = format!("{}\0", path.display());
+        let mut into = [b'.'; 14];
+        let mut end = -1;
+        // SAFETY: as in the test above.
+        unsafe {
+            let file = khora_fs_open(name.as_ptr(), c"rb".as_ptr().cast());
+            assert_eq!(khora_fs_read_to(into.as_mut_ptr(), 0, 4, file, &mut end), 4);
+            assert_eq!(end, READ_MORE);
+            assert_eq!(khora_fs_read_to(into.as_mut_ptr(), 4, 14, file, &mut end), 6);
+            assert_eq!(end, READ_ENDED);
+            assert_eq!(khora_fs_close(file), 0);
+        }
+        assert_eq!(&into, b"0123456789....");
+        // Page zero of this process, which is not mapped: `EIO`.
+        // SAFETY: as above.
+        unsafe {
+            let file = khora_fs_open(c"/proc/self/mem".as_ptr().cast(), c"rb".as_ptr().cast());
+            assert!(!file.is_null());
+            assert_eq!(khora_fs_read_to(into.as_mut_ptr(), 0, 14, file, &mut end), 0);
+            assert_eq!(end, READ_FAILED, "no bytes and no end either");
+            khora_fs_close(file);
+        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -833,7 +1106,6 @@ mod tests {
     fn a_read_on_a_worker_goes_through_the_pool() {
         use crate::coro::Task;
         use crate::scheduler::Scheduler;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
         let mut path = std::env::temp_dir();
@@ -856,7 +1128,8 @@ mod tests {
             unsafe {
                 let file = khora_fs_open(name.as_ptr(), c"rb".as_ptr().cast());
                 assert!(!file.is_null());
-                count.store(khora_fs_read(into.as_mut_ptr(), 1, 7, file), Ordering::SeqCst);
+                let mut end = -1;
+                count.store(khora_fs_read_to(into.as_mut_ptr(), 0, 7, file, &mut end), Ordering::SeqCst);
                 khora_fs_close(file);
             }
         }));

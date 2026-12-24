@@ -190,9 +190,9 @@ fn listed(function: &Function) -> bool {
 }
 
 /// The modules whose foreign functions reach the machine: the clock, files,
-/// the environment, processes, sockets, entropy.
+/// standard input, the environment, processes, sockets, entropy.
 fn machine(module: &str) -> bool {
-    ["std::clock", "std::fs", "std::env", "std::process", "std::net::socket", "std::net::tls", "std::random"]
+    ["std::clock", "std::fs", "std::io", "std::env", "std::process", "std::net::socket", "std::net::tls", "std::random"]
         .iter()
         .any(|m| module == *m || module.strip_prefix(m).is_some_and(|rest| rest.starts_with("::")))
 }
@@ -203,7 +203,7 @@ const NETWORK: [&str; 2] = ["std::net::socket", "std::net::tls"];
 /// Public functions that reach the machine and are not counted in a
 /// dependency's reach, each with why that is accepted. The ones that take a
 /// socket need `net: Net`, which `silent_rows.rs` holds.
-const UNGUARDED: [(&str, &str); 9] = [
+const UNGUARDED: [(&str, &str); 11] = [
     // The `Date` header: the current second, from the real clock. The
     // capabilities page lists it as unguarded.
     ("std::net::http::Connection::over", "reads the real clock for `Date`"),
@@ -220,6 +220,11 @@ const UNGUARDED: [(&str, &str); 9] = [
     // (whatever handler is installed), then resolves the name without
     // reading the file: guarded by the grant, not by a handler.
     ("std::fs::real_path", "takes `reads: FsRead` and checks the read grant itself"),
+    // Every byte comes from `reads: FsRead`. What they reach themselves is
+    // `khora_fs_read_done`, which closes a pipe the real handler left open
+    // for this fiber at that path, and opens and reads nothing.
+    ("std::fs::fold_chunks", "takes `reads: FsRead`; only closes what its handler opened"),
+    ("std::fs::fold_lines", "takes `reads: FsRead`; only closes what its handler opened"),
 ];
 
 fn spelled(f: &Function) -> String {

@@ -28,6 +28,7 @@ Start with the recipe closest to the problem you are solving:
 - [Log, and correlate it with traces](/docs/cookbook/logging/) — emit one JSON object per line with `std::log`, and carry the trace and span identifiers onto every line inside a span.
 - [Sign and verify a webhook](/docs/cookbook/webhook-signatures/) — sign a timestamp and the body with HMAC-SHA-256, refuse old deliveries, verify in constant time, rotate the secret without dropping deliveries, and generate it with `SecureRandom`.
 - [Stream a response](/docs/cookbook/streaming-responses/) — write a body while the client reads it with `Response::streamed`, send server-sent events with `Sse`, and stop when the client leaves.
+- [Read standard input](/docs/cookbook/reading-standard-input/) — write a filter for `cat x | prog` with `Stdin`, take a file or standard input in one function, and test it without a pipe.
 
 ## How to read the examples
 

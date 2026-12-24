@@ -84,7 +84,7 @@ pub struct Constructor {
 /// (`khora-types/tests/forging.rs`, `every_constructor_in_std_is_decided`),
 /// which makes the author decide which side it is on rather than leaving it
 /// open by default.
-pub const CONSTRUCTORS: [Constructor; 11] = [
+pub const CONSTRUCTORS: [Constructor; 12] = [
     // `clock`, `random` and `nonces` are not manifest keys: there is nothing
     // to list about knowing the time, so no grant governs them.
     Constructor { module: "std::clock", effect: "Clock", label: "clock", functions: &["real"], grant: None },
@@ -104,6 +104,8 @@ pub const CONSTRUCTORS: [Constructor; 11] = [
     // that installs `Env::real()` for its arguments works; refusing it would
     // make the strict posture grant a variable it never reads.
     Constructor { module: "std::env", effect: "Env", label: "env", functions: &["real"], grant: None },
+    // No manifest key: whoever started the program chose what is there.
+    Constructor { module: "std::io", effect: "Stdin", label: "stdin", functions: &["real"], grant: None },
     Constructor { module: "std::fs", effect: "FsRead", label: "reads", functions: &["real"], grant: Some("fs.read") },
     Constructor {
         module: "std::fs",
@@ -213,13 +215,16 @@ pub struct Internal {
 ///
 /// Found by looking for modules declared by more than one file, each selected
 /// for a target, and `khora-types/tests/forging.rs` holds every such module to
-/// a decision. `std::permissions::separator` reaches nothing -- it answers
+/// a decision. `std::fs::lines` is here for the second reason and not the
+/// first: it has one file and reaches nothing, and is the part of `fold_lines`
+/// that three readers share. `std::permissions::separator` reaches nothing -- it answers
 /// whether `\` separates paths here -- and is on the list because it is the
 /// same kind of thing, half of `std::permissions`, which a program should not
 /// come to depend on. `std::net::socket` is declared once per target too and
 /// is not here: it is the module a program uses, the raw network, which
 /// postgres dials through and `[permissions] network` governs.
-pub const STD_INTERNAL: [Internal; 2] = [
+pub const STD_INTERNAL: [Internal; 3] = [
+    Internal { module: "std::fs::lines", instead: "`std::fs::fold_lines`" },
     Internal { module: "std::process::shell", instead: "`std::process` with a `Process` capability" },
     Internal { module: "std::permissions::separator", instead: "`std::permissions`, which asks it for this target" },
 ];

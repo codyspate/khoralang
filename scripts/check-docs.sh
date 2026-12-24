@@ -178,10 +178,10 @@ fi
 # them turned a fragment's `server` into `std::net::tls::server` and failed it
 # for a type it never had. A platform file (`_windows`, `_macos`) is left out:
 # it declares the same module as the Linux one and would import every name
-# twice.
+# twice. So is `std::fs::lines`, whose `Lines` only `std` may import.
 imports="$work/imports.inc"
 names="$work/std-names"
-for source in $(find std -name '*.kh' -not -name '*_windows.kh' -not -name '*_macos.kh' | sort); do
+for source in $(find std -name '*.kh' -not -name '*_windows.kh' -not -name '*_macos.kh' -not -name 'fs_lines.kh' | sort); do
     awk '
         /^module [A-Za-z_:]+;/ { home = $2; sub(/;$/, "", home) }
         /^pub (unstable )?(type|effect|trait|fn|const|extern fn) / {

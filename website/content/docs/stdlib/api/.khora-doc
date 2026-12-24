@@ -10,6 +10,8 @@ decimal.md
 env.md
 foreign.md
 fs.md
+fs/lines.md
+io.md
 json.md
 log.md
 net.md

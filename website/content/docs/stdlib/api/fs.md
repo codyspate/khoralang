@@ -129,7 +129,17 @@ standing argument against adding another.
 read: (String) -> Array<U8> raises IoError
 ```
 
-The whole file, as bytes.
+The whole file, as bytes: everything up to its end, whatever size the
+file system gave for it.
+
+The two differ. A file under `/proc` has content and a size of zero, one
+under `/sys` says 4096 for 23 bytes, a pipe has no size, and a
+log grows while it is read. The size only decides how much room is made
+at first.
+
+**Reading a pipe waits for whoever writes it**, and a canceled fiber
+stops only when that wait is over. A device that never ends, such as
+`/dev/zero`, is read until memory runs out.
 
 #### exists
 
@@ -163,7 +173,11 @@ means one thing: the operating system would not open it.
 size: (String) -> Int raises IoError
 ```
 
-How many bytes the file holds.
+How many bytes the file system says the file holds.
+
+`Failed` for one that has no size to give, such as a pipe. **It is not
+always how many [`FsRead::read`](#read) answers**: a file under `/proc` says 0
+and one under `/sys` says 4096, whatever is in them.
 
 #### read_at
 
@@ -173,7 +187,12 @@ read_at: (String, Int, Int) -> Array<U8> raises IoError
 
 At most `size` bytes, starting at `offset`.
 
-Fewer near the end, and none at or past it. This is how a file larger
+Fewer near the end, and none at or past it. From a pipe, what has
+arrived, as soon as anything has: a pipe is read in order from 0, each
+offset the end of the read before, by one fiber, and stays open until
+its end is read or a fold over it is over. Any other offset is `Failed`.
+
+This is how a file larger
 than memory is read, and **the position is an argument rather than a
 handle** on purpose: a handle would be an opaque type nothing but this
 module could construct, and an effect whose operations only the real
@@ -471,7 +490,8 @@ pub fn fold_chunks<A>(path: String, start: A, step: (A, Array<U8>) -> A) -> A wi
 Folds over a file in chunks, without holding it in memory.
 
 The whole point of `read_at`: a file larger than memory is read a piece at
-a time, and the accumulator is the only thing that grows.
+a time, and the accumulator is the only thing that grows. A pipe is folded
+as it arrives, so its chunks are whatever has been written.
 
 ```khora
 let bytes = fold_chunks(path, 0, fn (n, chunk) => n + Array::length(chunk))!;

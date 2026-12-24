@@ -4379,7 +4379,7 @@ fn converse(
   } else {
     match read_answer(dialed, limit, millis) {
       Result::Err(why) => Result::Err(why),
-      Result::Ok(text) => parse_answer(text),
+      Result::Ok(bytes) => parse_answer(bytes),
     }
   }
 }
@@ -4454,7 +4454,10 @@ fn default_port(secure: Bool) -> Int { if secure { 443 } else { 80 } }
 /// framed only by the close would otherwise come back whole-looking and cut
 /// short, so `cut` records it and the call is `TimedOut`. Whether the
 /// deadline ended it is the transport's own account, not the clock's.
-fn read_answer(dialed: Dialed, limit: Int, millis: Int) -> Result<String, CallError> {
+///
+/// **Bytes, not text**, because what has arrived so far may end inside a
+/// character: see [`parse_answer`].
+fn read_answer(dialed: Dialed, limit: Int, millis: Int) -> Result<Array<U8>, CallError> {
   let transport = dialed.transport;
   let into: Array<U8> = Array::new(limit, 0);
   let scratch: Array<U8> = Array::new(chunk(), 0);
@@ -4496,7 +4499,7 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int) -> Result<String, CallEr
   } else if closed && want >= 0 && filled < want {
     Result::Err(CallError::Closed("the answer stopped short of its length"))
   } else {
-    Result::Ok(String::from_bytes(byte_prefix(into, filled)))
+    Result::Ok(byte_prefix(into, filled))
   }
 }
 
@@ -4532,16 +4535,14 @@ fn answer_length(bytes: Array<U8>, filled: Int) -> Int {
   if after < 0 {
     -1
   } else {
-    let head = String::from_bytes(byte_prefix(bytes, after));
-    if is_chunked(head) {
-      let body = String::from_bytes(byte_prefix(bytes, filled));
-      let ends = chunked_end(body, after);
-      if ends < 0 { -1 } else { ends }
-    } else {
-      match declared_length(head) {
+    match text_of(byte_prefix(bytes, after)) {
+      // Nothing more is worth waiting for: `parse_answer` refuses it.
+      Option::None => after,
+      Option::Some(head) if is_chunked(head) => chunked_end(bytes, filled, after),
+      Option::Some(head) => match declared_length(head) {
         Option::None => -1,
         Option::Some(length) => after + length,
-      }
+      },
     }
   }
 }
@@ -4578,28 +4579,28 @@ fn declared_length(head: String) -> Option<Int> {
   }
 }
 
+/// `bytes` as text, if they are text.
+fn text_of(bytes: Array<U8>) -> Option<String> {
+  if Array::is_utf8(bytes) { Option::Some(String::from_bytes(bytes)) } else { Option::None }
+}
+
 /// Where a chunked body ends, counting from the start of the whole answer, or
-/// -1 while the terminating chunk has not arrived.
-fn chunked_end(text: String, from: Int) -> Int {
+/// -1 while the terminating chunk has not arrived. `filled` is how much has.
+fn chunked_end(bytes: Array<U8>, filled: Int, from: Int) -> Int {
   let mut at = from;
   let mut answer = -1;
   let mut going = true;
   while going {
-    match chunk_header(text, at) {
+    match chunk_header(bytes, filled, at) {
       Option::None => going = false,
       Option::Some(header) => {
         if header.size == 0 {
           // The last chunk, then a trailer section ending in a blank line.
-          match String::index_of(String::slice(text, header.after, String::byte_length(text)), "\r\n") {
-            Option::None => going = false,
-            Option::Some(_) => {
-              answer = trailer_end(text, header.after);
-              going = false;
-            },
-          }
+          answer = trailer_end(bytes, filled, header.after);
+          going = false;
         } else {
           let next = header.after + header.size + 2;
-          if next > String::byte_length(text) { going = false } else { at = next }
+          if next > filled { going = false } else { at = next }
         }
       },
     }
@@ -4611,41 +4612,58 @@ fn chunked_end(text: String, from: Int) -> Int {
 type ChunkHeader = { size: Int, after: Int };
 
 /// Reads `1a3\r\n`, or `1a3;ext=1\r\n`, at `at`.
-fn chunk_header(text: String, at: Int) -> Option<ChunkHeader> {
-  let length = String::byte_length(text);
-  if at >= length {
+fn chunk_header(bytes: Array<U8>, filled: Int, at: Int) -> Option<ChunkHeader> {
+  let line = line_break(bytes, filled, at);
+  if line < 0 {
     Option::None
   } else {
-    let line = String::find(text, "\r\n", at);
-    if line < 0 {
-      Option::None
-    } else {
-      let raw = String::slice(text, at, line);
-      // A chunk size may carry extensions after a `;`. Nothing uses them and
-      // ignoring them is what the specification asks for.
-      let digits = match String::index_of(raw, ";") {
-        Option::None => raw,
-        Option::Some(semi) => String::slice(raw, 0, semi),
-      };
-      match hex_of(trimmed(digits)) {
-        Option::None => Option::None,
-        Option::Some(size) => Option::Some({ size: size, after: line + 2 }),
-      }
+    match text_of(bytes_between(bytes, at, line)) {
+      Option::None => Option::None,
+      Option::Some(raw) => {
+        // A chunk size may carry extensions after a `;`. Nothing uses them and
+        // ignoring them is what the specification asks for.
+        let digits = match String::index_of(raw, ";") {
+          Option::None => raw,
+          Option::Some(semi) => String::slice(raw, 0, semi),
+        };
+        match hex_of(trimmed(digits)) {
+          Option::None => Option::None,
+          Option::Some(size) => Option::Some({ size: size, after: line + 2 }),
+        }
+      },
     }
   }
 }
 
-/// Where the trailer section after the final chunk ends.
-fn trailer_end(text: String, from: Int) -> Int {
-  let rest = String::slice(text, from, String::byte_length(text));
-  match String::index_of(rest, "\r\n\r\n") {
-    // No trailers: the final chunk's CRLF is immediately the terminating one.
-    Option::None => if String::starts_with(rest, "\r\n") { from + 2 } else { -1 },
-    Option::Some(at) => if at == 0 { from + 2 } else { from + at + 4 },
-  }
+/// Where the trailer section after the final chunk ends: after its blank
+/// line, which with no trailers comes at once. -1 while it has not arrived.
+fn trailer_end(bytes: Array<U8>, filled: Int, from: Int) -> Int {
+  let mut at = from;
+  let mut line = line_break(bytes, filled, at);
+  while line > at {
+    at = line + 2;
+    line = line_break(bytes, filled, at);
+  };
+  if line < 0 { -1 } else { line + 2 }
 }
 
-/// A hexadecimal number, or `None` if it is not one.
+/// Where the first `\r\n` at or after `at` is, or -1.
+fn line_break(bytes: Array<U8>, filled: Int, at: Int) -> Int {
+  let mut i = at;
+  while i + 1 < filled && ! (U8::to_int(Array::get(bytes, i)) == 13 && U8::to_int(Array::get(bytes, i + 1)) == 10) {
+    i = i + 1;
+  };
+  if i + 1 < filled { i } else { -1 }
+}
+
+/// The bytes from `from` up to `to`, copied.
+fn bytes_between(bytes: Array<U8>, from: Int, to: Int) -> Array<U8> {
+  let out: Array<U8> = Array::new(to - from, 0);
+  Array::copy_into(bytes, from, out, 0, to - from);
+  out
+}
+
+/// A hexadecimal number, or `None` if it is not one or is past fifteen digits.
 fn hex_of(text: String) -> Option<Int> {
   let length = String::byte_length(text);
   if length == 0 {
@@ -4657,6 +4675,10 @@ fn hex_of(text: String) -> Option<Int> {
     while at < length {
       match hex_value(String::byte(text, at)) {
         Option::None => { ok = false; at = length },
+        // Fifteen digits are more than any answer holds. A sixteenth can
+        // overflow, here or where the size is added to a position, and that
+        // is a trap another server could spring with one line.
+        Option::Some(_) if total >= 72057594037927936 => { ok = false; at = length },
         Option::Some(value) => {
           total = total * 16 + value;
           at = at + 1
@@ -4668,16 +4690,29 @@ fn hex_of(text: String) -> Option<Int> {
 }
 
 /// Splits an answer into its status, its headers and its body.
-fn parse_answer(text: String) -> Result<Answer, CallError> {
-  match String::split_once(text, "\r\n") {
-    Option::None => Result::Err(CallError::Malformed("no status line")),
-    Option::Some(first) => match status_of(first.head) {
-      Option::None => Result::Err(CallError::Malformed(first.head)),
-      Option::Some(status) => {
-        let headers = parse_headers(first.rest);
-        let body = body_of(first.rest);
-        let whole = if is_chunked(text) { dechunked(body) } else { body };
-        Result::Ok({ status: status, headers: headers, body: whole })
+///
+/// **Text only once each part is whole.** A read ends wherever the network
+/// cut it and a chunk wherever the server did, either of them inside a
+/// character; asked too early, half a character is not text, and turning it
+/// into a `String` ended the program. A part that is whole and still not text
+/// is `Malformed`, because an [`Answer`] has no way to hold it.
+fn parse_answer(bytes: Array<U8>) -> Result<Answer, CallError> {
+  let length = Array::length(bytes);
+  let blank = end_of_headers(bytes, length);
+  let after = if blank < 0 { length } else { blank };
+  match text_of(byte_prefix(bytes, after)) {
+    Option::None => Result::Err(CallError::Malformed("the headers are not text")),
+    Option::Some(head) => match String::split_once(head, "\r\n") {
+      Option::None => Result::Err(CallError::Malformed("no status line")),
+      Option::Some(first) => match status_of(first.head) {
+        Option::None => Result::Err(CallError::Malformed(first.head)),
+        Option::Some(status) => {
+          let whole = if is_chunked(head) { dechunked(bytes, after) } else { bytes_between(bytes, after, length) };
+          match text_of(whole) {
+            Option::None => Result::Err(CallError::Malformed("the body is not text")),
+            Option::Some(body) => Result::Ok({ status: status, headers: parse_headers(first.rest), body: body }),
+          }
+        },
       },
     },
   }
@@ -4701,37 +4736,34 @@ fn status_of(line: String) -> Option<Int> {
   }
 }
 
-/// A chunked body, with the framing taken back out.
+/// The chunked body that starts at `from`, with the framing taken back out.
 ///
-/// **The pieces are collected and joined once.** Appending each chunk to what
-/// had arrived so far copied the whole body per chunk, so a ten-megabyte
-/// response in eight-kilobyte chunks moved something like six gigabytes to
-/// assemble ten. `String::join` pairs, so it moves the body about a dozen
-/// times instead — and the chunks arrive in order, so collecting them front to
-/// back and reversing once is the linear way to hold them.
-fn dechunked(body: String) -> String {
-  let mut at = 0;
-  let mut pieces: List<String> = List::Nil;
+/// **Each chunk is copied once, into a buffer the size of what arrived.**
+/// Appending each to what had come before copied the whole body per chunk, so
+/// a ten-megabyte response in eight-kilobyte chunks moved something like six
+/// gigabytes to assemble ten.
+fn dechunked(bytes: Array<U8>, from: Int) -> Array<U8> {
+  let length = Array::length(bytes);
+  let out: Array<U8> = Array::new(length - from, 0);
+  let mut written = 0;
+  let mut at = from;
   let mut going = true;
   while going {
-    match chunk_header(body, at) {
+    match chunk_header(bytes, length, at) {
       Option::None => going = false,
       Option::Some(header) => {
-        if header.size == 0 {
+        let end = header.after + header.size;
+        if header.size == 0 || end > length {
           going = false
         } else {
-          let end = header.after + header.size;
-          if end > String::byte_length(body) {
-            going = false
-          } else {
-            pieces = List::Cons(String::slice(body, header.after, end), pieces);
-            at = end + 2
-          }
+          Array::copy_into(bytes, header.after, out, written, header.size);
+          written = written + header.size;
+          at = end + 2
         }
       },
     }
   };
-  String::join(List::reverse(pieces), "")
+  byte_prefix(out, written)
 }
 
 // ---------------------------------------------------------------------------

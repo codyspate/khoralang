@@ -1,6 +1,7 @@
 module std::fs;
 
 import std::core::{Array, Eq, List, Option, Ptr, Show};
+import std::fs::lines::{last_line, no_lines, take_lines};
 import std::permissions::separator::{backslash_separates};
 
 // The file system, inside a sandboxed plugin.
@@ -173,13 +174,6 @@ fn fold_from<A>(path: String, offset: Int, acc: A, step: (A, Array<U8>) -> A) ->
   acc
 }
 
-/// What a fold over lines carries between chunks.
-type Lines<A> = {
-  done: A,
-  partial: String,
-  text: Bool,
-};
-
 /// Folds over a file's lines, without holding it in memory. Lines are split
 /// on `\n` and a trailing `\r` is dropped; bytes that are not UTF-8 raise
 /// `IoError::Failed`.
@@ -187,58 +181,10 @@ pub fn fold_lines<A>(path: String, start: A, step: (A, String) -> A) -> A
   with { reads: FsRead }
   raises IoError
 {
-  let carried = fold_chunks(
-    path,
-    { done: start, partial: "", text: true },
-    fn (state, chunk) =>
-    if !state.text {
-      state
-    } else if Array::is_utf8(chunk) {
-      absorb(state, String::from_bytes(chunk), step)
-    } else {
-      { done: state.done, partial: state.partial, text: false }
-    },
-  )!;
-  if !carried.text {
-    raise IoError::Failed(path)
-  } else if String::byte_length(carried.partial) == 0 {
-    carried.done
-  } else {
-    step(carried.done, carried.partial)
-  }
-}
-
-/// Takes whole lines out of `text`, keeping the remainder.
-fn absorb<A>(state: Lines<A>, text: String, step: (A, String) -> A) -> Lines<A> {
-  let joined = "${state.partial}${text}";
-  split_lines({ done: state.done, partial: joined, text: state.text }, step)
-}
-
-/// Peels complete lines off the front of `partial`.
-fn split_lines<A>(state: Lines<A>, step: (A, String) -> A) -> Lines<A> {
-  let text = state.partial;
-  let mut done = state.done;
-  let mut at = 0;
-  let mut newline = String::find(text, "\n", 0);
-  while newline >= 0 {
-    done = step(done, without_return(String::slice(text, at, newline)));
-    at = newline + 1;
-    newline = String::find(text, "\n", at);
-  };
-  if at == 0 {
-    state
-  } else {
-    { done: done, partial: String::slice(text, at, String::byte_length(text)), text: state.text }
-  }
-}
-
-/// Drops a trailing carriage return, so `\r\n` and `\n` read alike.
-fn without_return(line: String) -> String {
-  let length = String::byte_length(line);
-  if length > 0 && String::byte(line, length - 1) == 13 {
-    String::slice(line, 0, length - 1)
-  } else {
-    line
+  let carried = fold_chunks(path, no_lines(start), fn (state, chunk) => take_lines(state, chunk, step))!;
+  match last_line(carried, step) {
+    Option::Some(done) => done,
+    Option::None => raise IoError::Failed(path),
   }
 }
 

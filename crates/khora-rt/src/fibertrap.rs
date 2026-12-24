@@ -35,6 +35,11 @@
 //! compiler invariant (`trap_fatal` in the code generator), and the runtime's
 //! own `fatal(..)`, which says the runtime's state cannot be trusted.
 //!
+//! **What a contained trap says.** What an uncontained one does: its
+//! sentence, and where it happened under `KHORA_BACKTRACE` or how to ask
+//! without it. Where is said [`LOCATED_TRAPS`] times in a window and no more,
+//! because a server can be made to trap on every request.
+//!
 //! **What it costs.** A trap site is a way out of its frame, so a function
 //! with checked arithmetic, an index or a narrowing carries a tag where it
 //! did not, and its callers branch on it. The exit itself is a cold block; a
@@ -139,22 +144,69 @@ fn spend_the_budget() -> bool {
     let now = Instant::now();
     #[cfg(not(target_family = "wasm"))]
     if let Some(own) = crate::testing::own_budget() {
-        return spend_from(own.spent(), most, window, now);
+        return spend_from(own.spent(), most, window, now).is_some();
     }
-    spend_from(&SPENT, most, window, now)
+    spend_from(&SPENT, most, window, now).is_some()
 }
 
-/// Takes one trap from the window `spent`, or says it is full.
-fn spend_from(spent: &Mutex<std::collections::VecDeque<Instant>>, most: usize, window: Duration, now: Instant) -> bool {
+/// Takes one from the window `spent` and says how many are left in it, or
+/// `None` when it is full.
+fn spend_from(
+    spent: &Mutex<std::collections::VecDeque<Instant>>,
+    most: usize,
+    window: Duration,
+    now: Instant,
+) -> Option<usize> {
     let mut spent = spent.lock().unwrap_or_else(|held| held.into_inner());
     while spent.front().is_some_and(|at| now.duration_since(*at) >= window) {
         spent.pop_front();
     }
     if spent.len() >= most {
-        return false;
+        return None;
     }
     spent.push_back(now);
-    true
+    Some(most - spent.len())
+}
+
+/// How many contained traps in any [`BUDGET_WINDOW`] say where they happened.
+///
+/// **What this prevents: a request that traps turned into a way to stop the
+/// server.** Naming the frames of one trap reads the program's symbols, on the
+/// worker that was serving the request: for a small program 10 ms the first
+/// time in a release build and 50 ms in a debug one, under 1 ms after, and
+/// more in a larger program. It is also twenty lines of log where there was
+/// one. A client that traps every request would keep a worker and a disk at
+/// that. Ten a minute is enough to find a bug by. A recursion a quarter of a
+/// million frames deep, which is all an 8 MB stack holds, takes 0.3 s.
+#[cfg(not(target_family = "wasm"))]
+const LOCATED_TRAPS: usize = 10;
+
+/// When each contained trap that said where it happened was contained.
+#[cfg(not(target_family = "wasm"))]
+static LOCATED: Mutex<std::collections::VecDeque<Instant>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Where a contained trap happened, as `crate::trap` says it, or nothing once
+/// [`LOCATED_TRAPS`] have in this window. The last to say so says it is the
+/// last, so that the ones after it do not read as having no location.
+///
+/// Text, not a write to stderr: finding the names is the slow part, and
+/// holding stderr for it would stop every fiber that logs.
+#[cfg(not(target_family = "wasm"))]
+fn where_contained() -> String {
+    let Some(left) = spend_from(&LOCATED, LOCATED_TRAPS, BUDGET_WINDOW, Instant::now()) else {
+        return String::new();
+    };
+    let mut said: Vec<u8> = Vec::new();
+    crate::trap::where_from(&mut said);
+    let mut said = crate::trap::without_the_middle(&String::from_utf8_lossy(&said)).into_bytes();
+    if left == 0 && crate::trap::backtrace_asked() {
+        let _ = writeln!(
+            said,
+            "note: {LOCATED_TRAPS} contained traps in {} s have said where; the next ones say only what",
+            BUDGET_WINDOW.as_secs()
+        );
+    }
+    String::from_utf8_lossy(&said).into_owned()
 }
 
 /// Whether a trap on this fiber, here, may be contained: a `contain` frame of
@@ -202,17 +254,19 @@ fn contains(sentence: &str) -> bool {
 
 /// Reports a contained trap and keeps its sentence for `contain`.
 ///
-/// The same sentence the fatal path prints, and the fiber, so a log reads the
-/// same either way and can be matched against a request log. A trap the test
-/// runner takes is reported as that test's instead (`crate::testing::trapped`):
-/// "the fiber continues" is a server's sentence, and the test does not.
+/// The same sentence the fatal path prints, the fiber, and where, so a log
+/// reads the same either way and can be matched against a request log. A trap
+/// the test runner takes is reported as that test's instead
+/// (`crate::testing::trapped`): "the fiber continues" is a server's sentence,
+/// and the test does not.
 #[cfg(not(target_family = "wasm"))]
 fn record(sentence: &str) {
     if !crate::testing::trapped(sentence) {
         let _ = std::io::stdout().flush();
         let fiber = crate::trap::on_which_fiber();
+        let at = where_contained();
         let mut err = std::io::stderr().lock();
-        let _ = writeln!(err, "khora: {sentence}{fiber} (contained; the fiber continues)");
+        let _ = write!(err, "khora: {sentence}{fiber} (contained; the fiber continues)\n{at}");
     }
     current(|fiber| {
         let mut held = fiber.trap_message().lock().unwrap_or_else(|held| held.into_inner());

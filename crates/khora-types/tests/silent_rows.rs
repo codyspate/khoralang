@@ -103,6 +103,27 @@ fn only_an_entry_point_makes_a_real_capability() {
     }
 }
 
+/// Every constructor in the table and not only the clock's, so that a new
+/// module's capability, as `std::io`'s was, is held to the rule from its first
+/// day.
+#[test]
+fn a_helper_makes_none_of_them() {
+    let (mut imports, mut helpers, mut made) = (String::new(), String::new(), Vec::new());
+    for c in khora_types::CONSTRUCTORS.iter().filter(|c| c.module.starts_with("std::")) {
+        imports.push_str(&format!("import {}::{{{}}};\n", c.module, c.effect));
+        for name in c.functions {
+            let (effect, helper) = (c.effect, format!("helper{}", made.len()));
+            helpers.push_str(&format!("fn {helper}() -> Int {{ let make = {effect}::{name}; 1 }}\n"));
+            made.push((format!("`{effect}::{name}` makes a real `{effect}`"), format!("`{helper}` is not where")));
+        }
+    }
+    assert!(made.len() >= 14, "only {} constructors: the table has been cut short", made.len());
+    let found = app(&format!("{imports}{helpers}fn sneak() -> Int {{ 1 }}"));
+    for (makes, place) in &made {
+        assert!(found.iter().any(|m| m.contains(makes) && m.contains(place)), "{makes}, {place}: {found:#?}");
+    }
+}
+
 /// The refusal names the function and gives both halves of the change.
 #[test]
 fn the_refusal_names_the_function_and_both_remedies() {

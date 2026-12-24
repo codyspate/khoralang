@@ -128,6 +128,7 @@ mod server_cancel;
 mod sleeping;
 mod sockets;
 mod spike;
+mod stdin;
 mod strings;
 mod testing;
 mod text;
