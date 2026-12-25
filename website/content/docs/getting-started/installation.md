@@ -358,7 +358,7 @@ That makes the compiler version part of the reproducible project configuration:
 khora toolchain which
 ```
 
-shows which version the current directory selects, and `khora toolchain which app` which one `app` does.
+shows which version the current directory selects, and `khora toolchain which app` which one `app` does. It exits with status 1 when that version is not installed.
 
 ## Uninstall
 

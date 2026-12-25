@@ -28,10 +28,11 @@ module khq::main;
 //! language, except the last, which is absent because `std::json::parse` takes
 //! a `String`.
 
-import std::core::{List, Option, Raised, Result, Show, String, Validated, attempt, print};
+import std::core::{List, Option, Raised, Result, String, Validated, attempt, print};
 import std::env::{Env, EnvError};
 import std::fs::{FsRead, IoError, read_text};
 import std::json::{Json, JsonError, parse};
+import std::log::{eprint};
 import std::schema::{Raw, Schema, bool, default, list, string, struct};
 import khq::diag::{Problem, Span, bare, render};
 import khq::ast::{Filter};
@@ -51,18 +52,36 @@ type Asked = {
   explain: Bool,
 };
 
-pub fn main() -> () raises EnvError {
+/// The status of a run that failed: a query or a document that cannot be
+/// carried out. A command line that cannot be read is [`misused`].
+const failed = 1;
+
+const misused = 2;
+
+pub fn main() -> Int raises EnvError {
   with { env: Env::real(), reads: FsRead::real() } {
     let args = List::drop(env.arguments()!, 1);
     match plan(args) {
-      Option::None => usage(),
+      Option::None => {
+        usage();
+        misused
+      },
       Option::Some(asked) => match attempt(fn () => answer(asked)!) {
-        Result::Ok(text) => print(text),
+        Result::Ok(text) => {
+          print(text);
+          0
+        },
         // **Every failure comes out here, in one shape.** A tool that reported
         // a bad query one way, an unreadable file another and a malformed
         // document a third would be three tools. `Problem` is what they all
         // become, and `khq::diag::render` is the only thing that formats one.
-        Result::Err(trouble) => print(render(asked.filter, Raised::only(trouble))),
+        //
+        // On standard error with a status of its own: `khq .. > out.json` in a
+        // script wrote the error into the file and carried on.
+        Result::Err(trouble) => {
+          eprint(render(asked.filter, Raised::only(trouble)));
+          failed
+        },
       },
     }
   }
@@ -159,9 +178,12 @@ fn source(file: Option<String>) -> String
 {
   match file {
     Option::None => sample(),
-    Option::Some(path) => match attempt(fn () => read_text(path)!) {
-      Result::Ok(text) => text,
-      Result::Err(why) => raise bare("cannot read ${path}: ${Show::show(why)}"),
+    Option::Some(path) => read_text(path)! catch {
+      // Not a fault of the file: `khora.toml` grants the directory `khq` runs
+      // in, and whoever typed the path has never seen that file.
+      IoError::Denied(_) => raise bare("cannot read ${path}: khq may only read files below the directory it runs in"),
+      IoError::NotFound(_) => raise bare("there is no file ${path}"),
+      IoError::Failed(_) => raise bare("cannot read ${path}: it is not a text file this user may open"),
     },
   }
 }
@@ -176,17 +198,17 @@ fn sample() -> String {
 }
 
 fn usage() -> () {
-  print("khq — a query language over JSON");
-  print("");
-  print("  khq <filter> [file] [-c] [-r] [--explain]");
-  print("");
-  print("  -c         one line per value, for piping");
-  print("  -r         a string without its quotes");
-  print("  --explain  print the parsed query and stop");
-  print("");
-  print("With no file, a small sample document is used:");
-  print("");
-  print("  khq '.users[] | select(.age > 30) | .name'");
-  print("  khq '[.users[].age] | add / length'");
-  print("  khq '.users | group_by(.city) | map({city: .[0].city, n: length})'")
+  eprint("khq — a query language over JSON");
+  eprint("");
+  eprint("  khq <filter> [file] [-c] [-r] [--explain]");
+  eprint("");
+  eprint("  -c         one line per value, for piping");
+  eprint("  -r         a string without its quotes");
+  eprint("  --explain  print the parsed query and stop");
+  eprint("");
+  eprint("With no file, a small sample document is used:");
+  eprint("");
+  eprint("  khq '.users[] | select(.age > 30) | .name'");
+  eprint("  khq '[.users[].age] | add / length'");
+  eprint("  khq '.users | group_by(.city) | map({city: .[0].city, n: length})'")
 }

@@ -1,10 +1,10 @@
 module link_shortener::main;
 
-import std::core::{Changed, ChildFailed, Dict, Eq, List, Map, Option, Ord, Pair, Result, Shared, SharedFn, Show, Split, print};
+import std::core::{Changed, ChildFailed, Dict, Eq, Iterator, List, Map, Option, Ord, Pair, Result, Shared, SharedFn, Show, Split, Step, assert, assert_that, print};
 import std::clock::{Clock};
 import std::env::{Env, EnvError, variable_or};
 import std::fs::{FsRead, FsWrite, IoError, read_text, write_text};
-import std::json::{Json, parse};
+import std::json::{Json, encode, parse};
 import std::log::{eprint};
 import std::net::{Net};
 import std::net::http::{HttpError, Params, Request, Response, Router};
@@ -135,6 +135,8 @@ fn create(store: Store, request: Request) -> Response
     Option::Some(url) =>
       if !absolute(url) {
         problem(400, "`url` must be absolute, as `https://example.com/x`")
+      } else if !writable(url) {
+        problem(400, "`url` must have no spaces, line breaks or other control characters; write them as `%20`, `%0A`")
       } else {
         // Drawing the code, inserting under it, and learning which code it was
         // are one step. `modify` rather than `update` because `update` can only
@@ -249,6 +251,19 @@ fn absolute(url: String) -> Bool {
     Option::None => false,
     Option::Some(at) => at > 0,
   }
+}
+
+/// Whether a URL can be written on one line, in a `Location` and in the links
+/// file: no space, and none of the control characters.
+///
+/// **Asked when the link is made, because later is too late.** A response
+/// whose header holds a line break is sent as a 500, so a link stored with
+/// one was answered `201` and then failed for everybody who followed it. And
+/// the links file has a line per link and a tab between fields.
+fn writable(url: String) -> Bool {
+  let mut i = 0;
+  while i < String::byte_length(url) && U8::to_int(String::byte(url, i)) > 32 && String::byte(url, i) != 127 { i = i + 1 };
+  i == String::byte_length(url)
 }
 
 /// The `url` of a JSON object, if the body was one and it had a string there.
@@ -384,7 +399,7 @@ fn parse_line(line: String) -> Option<Link> {
                   match Int::of_string(c.head) {
                     Option::None => Option::None,
                     Option::Some(hits) =>
-                      if String::byte_length(a.head) == 0 || String::byte_length(c.rest) == 0 {
+                      if String::byte_length(a.head) == 0 || String::byte_length(c.rest) == 0 || !writable(c.rest) {
                         Option::None
                       } else {
                         Option::Some({ created: created, code: a.head, url: c.rest, hits: hits })
@@ -453,4 +468,62 @@ pub fn main() -> Int raises HttpError + EnvError + ChildFailed {
     };
     status
   }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// A disk that takes every write and keeps none.
+fn nowhere() -> FsWrite {
+  handler for FsWrite {
+    write: fn (_path, _bytes) => (),
+    append: fn (_path, _bytes) => (),
+    remove: fn _path => (),
+    rename: fn (_from, _to) => (),
+    create_dir: fn _path => (),
+    remove_dir: fn _path => (),
+  }
+}
+
+/// No variables and no arguments, so every setting is its default.
+fn unset() -> Env {
+  handler for Env { variable: fn _name => Option::None, arguments: fn () => List::Nil }
+}
+
+fn empty_store() -> Store { { links: Shared::of(Dict::new()), started: 0 } }
+
+/// `POST /links` for `url`, written into the body as JSON.
+fn posted(store: Store, url: String) -> Response
+  with { clock: Clock }
+{
+  let fields = Map::new();
+  Map::insert(fields, "url", Json::Text(url));
+  with { random: Random::seeded(7), writes: nowhere(), env: unset() } {
+    create(store, Request::post("/links", encode(Json::Object(fields))))
+  }
+}
+
+test "a url that cannot be a Location is refused and not stored" {
+  with { clock: Clock::real() } {
+    let store = empty_store();
+    let refused = [
+      "https://a.test/\r\nSet-Cookie: x=1", "https://a.test/\n", "https://a.test/\r", "https://a.test/\u{0}",
+      "https://a.test/\tb", "https://a.test/a b", "https://a.test/\u{7f}", " https://a.test/",
+    ];
+    for url in refused {
+      let answer = posted(store, url);
+      assert_that(answer.status == 400, "[${url}] was answered ${answer.status}");
+    };
+    assert(Dict::size(Shared::get(store.links)) == 0);
+    for url in ["https://a.test/x%0Ay?a=1&b=2", "https://a.test/caf\u{e9}"] {
+      let answer = posted(store, url);
+      assert_that(answer.status == 201, "[${url}] was answered ${answer.status}");
+    };
+  }
+}
+
+test "a stored link that cannot be followed is left behind" {
+  assert(Option::is_some(parse_line("bcdfgh\t1\t2\thttps://a.test/")));
+  assert(Option::is_none(parse_line("bcdfgh\t1\t2\thttps://a.test/\r")));
 }

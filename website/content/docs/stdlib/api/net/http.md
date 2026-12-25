@@ -695,11 +695,12 @@ What reading a connection produced.
 | Arrived(request: Request, keep: Bool)
 ```
 
-A whole request, and whether the client asked to keep the connection open.
+A whole request, and whether the connection stays open after its answer.
 
-The flag is read from the `Connection` header here rather than by the
-caller, because the caller would have to fold the header's case and this
-has already done it.
+It does for an HTTP/1.1 client that did not say `Connection: close`, and
+for an older one that said `Connection: keep-alive`. The flag is worked
+out here rather than by the caller, because the caller would have to fold
+the header's case and this has already done it.
 
 #### Ended
 

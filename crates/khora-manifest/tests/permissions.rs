@@ -48,6 +48,39 @@ fn a_network_grant_with_an_empty_port_is_refused_at_load() {
     }
 }
 
+/// **`read = ["."]` grants no file, and is said to**, for `write` too: it
+/// reads as "this directory", so a program under it was denied every file it
+/// opened. The message shows the entry that covers them. `.` beside another
+/// entry stays: it is what lets a program list the directory it runs in.
+///
+/// The manifest still loads. It may be a dependency's, which nobody here can
+/// edit.
+#[test]
+fn a_file_grant_of_the_working_directory_alone_grants_no_file() {
+    let load = |key: &str, entries: &str| {
+        let text = format!(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[permissions.fs]\n{key} = [{entries}]\n"
+        );
+        let fs = Manifest::parse(&text).expect("it loads").manifest.permissions.fs.expect("the table");
+        fs.grants_no_file().map_or(Ok(()), |why| Err(why.to_string()))
+    };
+    for key in ["read", "write"] {
+        for (entries, named) in [("\".\"", "."), ("\"./\"", "./"), ("\"./.\"", "./."), ("\".\", \"./\"", ".")] {
+            let why = load(key, entries).expect_err(entries);
+            assert!(why.contains(&format!("permissions.fs.{key}")), "names the key: {why}");
+            assert!(why.contains(&format!("`{named}`")), "names the entry: {why}");
+            assert!(why.contains(&format!("{key} = [\"./**\"]")), "shows what to write: {why}");
+        }
+        for entries in ["", "\"./**\"", "\".\", \"./**\"", "\".\", \"data/**\"", "\"data\"", "\"/\"", "\"**\"", "\"..\""] {
+            assert_eq!(load(key, entries), Ok(()), "{key} = [{entries}]");
+        }
+    }
+    // What the refusal rests on, and that what it offers is a way out.
+    assert!(!granted_path(&owned(&["."]), "people.json"));
+    assert!(granted_path(&owned(&["./**"]), "people.json"));
+    assert!(granted_path(&owned(&["./**"]), "data/people.json"));
+}
+
 fn listen_manifest(entries: &str, default: &str) -> Result<Manifest, String> {
     let text = format!(
         "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[permissions]\n{default}listen = [{entries}]\n"

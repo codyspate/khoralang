@@ -46,6 +46,11 @@ is left out too, but only of the package's own compilation: each file there is
 built as a program of its own against the package's modules, and is still
 checked.
 
+A symbolic link to a directory outside the package is not followed, and a note
+says so if there are Khora files in it. To share sources, make them a package
+and depend on it by `path`. A link to a single `.kh` file is compiled wherever
+it leads, and the package's `src` may itself be a link.
+
 Delete a scratch file or move it under a directory with its own `khora.toml`;
 there is no ignore list.
 

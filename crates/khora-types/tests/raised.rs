@@ -461,6 +461,24 @@ fn a_binding_over_two_rigid_tails_is_refused() {
 
 // ---- `Opaque`.
 
+/// **A failure given where its error is wanted is told how to get it out**,
+/// as an argument and as a result: "expected `Pay`, found `Raised<Pay>`" was
+/// all it said. One that holds another error, or none that is wanted, is not
+/// sent to a function that will not help.
+#[test]
+fn a_failure_where_its_error_is_wanted_is_told_to_open_it() {
+    let one = "A `Raised<Pay>` holds the error and is not one; write `Raised::only(r)`";
+    assert_reports(&format!("{CORE}fn cost(p: Pay) -> Int {{ 1 }}\npub fn f(r: Raised<Pay>) -> Int {{ cost(r) }}\n"), one);
+    assert_reports(&format!("{CORE}pub fn f(r: Raised<Pay>) -> Pay {{ r }}\n"), one);
+    assert_reports(
+        &format!("{CORE}fn cost(p: Pay) -> Int {{ 1 }}\npub fn f(r: Raised<Inv + Pay>) -> Int {{ cost(r) }}\n"),
+        "holds one of several errors; raise it into a `catch` with an arm for each, `(raise r) catch { .. }`",
+    );
+    let other = errors(&format!("{CORE}fn cost(p: Int) -> Int {{ 1 }}\npub fn f(r: Raised<Pay>) -> Int {{ cost(r) }}\n"));
+    assert!(other.iter().any(|e| e.contains("expected `Int`")), "{other:?}");
+    assert!(!other.iter().any(|e| e.contains("Raised::only")), "{other:?}");
+}
+
 /// **`Opaque` is never a value of its own.** `Raised::only` at
 /// `E := Opaque` handed back a bare `Opaque`, which has no drop glue.
 #[test]

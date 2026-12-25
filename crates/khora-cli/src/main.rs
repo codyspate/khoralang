@@ -706,6 +706,15 @@ enum Handed {
     Never,
     /// By a `khora` that may be too old to look at the project it names.
     Once,
+    /// The variable names a version that is not this one.
+    ///
+    /// Two things leave it so. A toolchain up to 0.5.0-rc.3 passes the
+    /// variable on to what its tasks start, so in a project pinned to 0.4.0
+    /// the `khora` of a task's line is this one with 0.4.0's name in it:
+    /// nobody handed it anything. Or a toolchain was linked under a version it
+    /// does not report, and was handed the command after all. Looking at the
+    /// pin again is right for the first, and costs the second one more start.
+    Misnamed,
     /// By one that had been handed it too.
     Twice,
 }
@@ -723,13 +732,14 @@ impl Handed {
     /// Called before any other thread exists, since the environment belongs to
     /// the process.
     fn take() -> Handed {
-        let set = |name| std::env::var_os(name).is_some();
-        let handed = match (set(khora_toolchain::ACTIVE), set(khora_toolchain::FINAL)) {
-            (true, true) => Handed::Twice,
-            (true, false) => Handed::Once,
+        let active = std::env::var_os(khora_toolchain::ACTIVE);
+        let handed = match (active, std::env::var_os(khora_toolchain::FINAL)) {
+            (Some(_), Some(_)) => Handed::Twice,
+            (Some(name), None) if name == khora_toolchain::RUNNING => Handed::Once,
+            (Some(_), None) => Handed::Misnamed,
             // No `khora` sets the second alone, so this one is left over from
             // something else and stops nothing.
-            (false, _) => Handed::Never,
+            (None, _) => Handed::Never,
         };
         std::env::remove_var(khora_toolchain::ACTIVE);
         std::env::remove_var(khora_toolchain::FINAL);
@@ -1389,7 +1399,7 @@ fn has_code(root: &Path, verb: &str) -> Result<()> {
 fn package_below(root: &Path) -> Option<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
     entries.sort();
-    entries.into_iter().filter(|p| p.is_dir() && !passed_over(p)).find_map(|directory| {
+    entries.into_iter().filter(|p| p.is_dir() && !passed_over(p) && !khora_manifest::leads_out(p)).find_map(|directory| {
         if directory.join("khora.toml").is_file() { Some(directory) } else { package_below(&directory) }
     })
 }
@@ -1417,6 +1427,7 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
 
     let mut total = 0usize;
     let mut warnings = 0usize;
+    let mut wrong: Vec<&Path> = Vec::new();
     for (path, input) in &inputs {
         let parse = khora_db::parse(&db, *input);
         let text = input.text(&db);
@@ -1426,6 +1437,7 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         // type errors invented on top of a syntax error are noise.
         if !parse.errors().is_empty() {
             total += parse.errors().len();
+            wrong.extend(parse.errors().iter().map(|_| path.as_path()));
             eprintln!("{}", render_parse_errors(path, text, parse.errors()));
             eprintln!();
             continue;
@@ -1434,6 +1446,7 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         let semantic = khora_types::diagnostics(&db, *input);
         if !semantic.is_empty() {
             total += semantic.len();
+            wrong.extend(semantic.iter().map(|_| path.as_path()));
             eprintln!("{}", render_hir_errors(path, text, semantic));
             eprintln!();
             // Half of what a lint sees downstream of a type error is an
@@ -1480,6 +1493,9 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         println!("checked {} file(s): no errors, {warnings} warning(s)", files.len());
     } else {
         eprintln!("{total} error(s) across {} file(s)", files.len());
+        for said in dependencies::misfits(&wrong) {
+            eprintln!("\n{said}");
+        }
     }
     Ok(total == 0)
 }
@@ -1528,6 +1544,9 @@ fn report_unimportable(paths: &[PathBuf]) -> Result<()> {
 fn report_manifest_warnings(start: Option<&Path>) -> Result<()> {
     lint_levels(start)?;
     let Some((manifest_path, parsed)) = manifest_governing(start)? else { return Ok(()) };
+    if let Some(why) = parsed.manifest.permissions.fs.as_ref().and_then(khora_manifest::FsGrants::grants_no_file) {
+        anyhow::bail!("{}", why.with_file(&manifest_path));
+    }
     for warning in &parsed.warnings {
         eprintln!("warning: {}: {warning}", manifest_path.display());
     }
@@ -1830,6 +1849,7 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
             // manifest actually holds it. See `khora_toolchain::pinned_at`.
             let found = khora_toolchain::pinned_at(&path);
             let pinned = found.as_ref().map(|(version, _)| version.clone());
+            let from_pin = pinned.is_some();
             let because = match &found {
                 Some((_, manifest)) if pins_here(&path, manifest) => "this project pins it",
                 Some(_) => "the workspace pins it",
@@ -1863,11 +1883,13 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                 ),
                 Some(wanted) => {
                     let installed = khora_toolchain::installed()?;
-                    match khora_toolchain::decide(
+                    let decision = khora_toolchain::decide(
                         Some(&wanted),
                         khora_toolchain::RUNNING,
                         &installed,
-                    ) {
+                    );
+                    let decision = if from_pin { khora_toolchain::or_the_one_on_the_path(decision) } else { decision };
+                    match decision {
                         khora_toolchain::Decision::Proceed => {
                             println!("{wanted}, because {because} — and that is what is running")
                         }
@@ -1876,9 +1898,17 @@ fn toolchain(command: ToolchainCommand) -> Result<bool> {
                             t.binary.display(),
                             khora_toolchain::RUNNING
                         ),
-                        khora_toolchain::Decision::Missing { wanted, available } => {
-                            println!("{}", khora_toolchain::missing_message(&wanted, &available))
+                        // The status says so too, for a script that asks before
+                        // it builds: every command that needs the pin fails.
+                        khora_toolchain::Decision::Missing { wanted, available } if from_pin => {
+                            println!("{}", khora_toolchain::missing_message(&wanted, &available));
+                            return Ok(false);
                         }
+                        // A default that is gone stops nothing, and is not a pin.
+                        khora_toolchain::Decision::Missing { wanted, .. } => println!(
+                            "{}, because your default is Khora {wanted}, which is not installed",
+                            khora_toolchain::RUNNING
+                        ),
                     }
                 }
             }
@@ -2015,8 +2045,8 @@ fn unpinned_message(manifest: &Path) -> String {
 /// command goes there, and that is the last time.
 ///
 /// **It ends because hand-overs are counted, not because versions agree.**
-/// [`Handed`] goes from never to once to twice and nowhere else, and a process
-/// at twice returns at the top. A version up to 0.5.0-rc.3 stops sooner, at
+/// [`Handed`] goes from never to once (or misnamed) to twice and nowhere else,
+/// and a process at twice returns at the top. A version up to 0.5.0-rc.3 stops sooner, at
 /// the first variable. So there are three processes at most, and nothing
 /// about them matters to that: which versions are installed, how many, what
 /// each is filed under, or whether `latest` means the same to all of them. A
@@ -2035,13 +2065,20 @@ fn unpinned_message(manifest: &Path) -> String {
 fn hand_over_if_pinned(line: Option<(&str, &Command)>, handed: Handed) {
     let more = match (handed, line) {
         (Handed::Never, _) => khora_toolchain::ACTIVE,
-        (Handed::Once, Some(_)) => khora_toolchain::FINAL,
+        (Handed::Once, Some(_)) | (Handed::Misnamed, _) => khora_toolchain::FINAL,
         // Handed over for the working directory's pin already, if it has one,
         // and there is no project to read out of a rejected line. `--version`
-        // is one of those, and the installer and `khora toolchain link` ask it
-        // of a new binary with the variable set so that it answers for itself.
+        // is one of those, and the installer asks it of a new binary with the
+        // variable set to that binary's version, so that it answers for itself.
         (Handed::Once, None) | (Handed::Twice, _) => return,
     };
+    // **A rejected line under another version's name is handed over or
+    // answered, and never refused for the pin.** `khora --version` in a task
+    // of a project pinned to 0.4.0 named the `khora` on the `PATH`, while
+    // `khora check` beside it was run by 0.4.0. But an older `khora toolchain
+    // link` asks a new binary for its version this way too, from a project
+    // whose pin may be the very version being linked.
+    let only_asking = handed == Handed::Misnamed && line.is_none();
     // **`khora toolchain ...` never hands over.** It is about the machine
     // rather than the project, and handing it over makes the situation it
     // exists for unrecoverable: inside a project whose pinned version is
@@ -2101,6 +2138,9 @@ fn hand_over_if_pinned(line: Option<(&str, &Command)>, handed: Handed) {
     // every unpinned directory over that would be a machine somebody has to
     // repair before they can use it.
     let from_pin = pin.is_some();
+    if only_asking && !from_pin {
+        return;
+    }
     // **A project must say which Khora builds it.** `NoProject` is an empty
     // directory, which is entitled to no opinion -- `khora --version` has to
     // work anywhere. The other two failures are both real and read differently,
@@ -2165,6 +2205,10 @@ fn hand_over_if_pinned(line: Option<(&str, &Command)>, handed: Handed) {
         khora_toolchain::RUNNING,
         &installed,
     );
+    let decision = if from_pin { khora_toolchain::or_the_one_on_the_path(decision) } else { decision };
+    if only_asking && matches!(decision, khora_toolchain::Decision::Missing { .. }) {
+        return;
+    }
 
     // **A dependency `update` is never handed to a toolchain where `update`
     // meant the toolchain's own update.** Handed to 0.4, a request for newer
@@ -2188,11 +2232,11 @@ fn hand_over_if_pinned(line: Option<(&str, &Command)>, handed: Handed) {
         }
     }
 
-    // **`publish` and `search` are not handed to a toolchain older than
-    // 0.5**, which has neither: it would answer "unrecognized subcommand",
-    // which reads as a typo rather than as the pin. Refused with the reason,
-    // installed pin or not, like `update` above.
-    if let command @ ("publish" | "search") = name.as_str() {
+    // **The commands 0.5 added are not handed to an older toolchain**, which
+    // would answer "unrecognized subcommand" and offer the nearest one it has:
+    // `parse` for `approve`. That reads as a typo rather than as the pin.
+    // Refused with the reason, installed pin or not, like `update` above.
+    if let command @ ("approve" | "publish" | "search" | "tree") = name.as_str() {
         let older = match &decision {
             khora_toolchain::Decision::Proceed => None,
             khora_toolchain::Decision::Handover(target) => Some(target.version.as_str()),
@@ -3945,15 +3989,20 @@ fn load(path: &Path) -> Result<Loaded> {
     let root = dependencies.root(&db, inputs.iter().map(|(_, _, f)| *f).collect());
 
     let mut clean = true;
+    let mut wrong: Vec<&Path> = Vec::new();
     for (path, text, input) in &inputs {
         let parse = khora_db::parse(&db, *input);
         if !parse.errors().is_empty() {
             clean = false;
+            wrong.extend(parse.errors().iter().map(|_| path.as_path()));
             eprintln!("{}", render_parse_errors(path, text, parse.errors()));
             eprintln!();
         }
     }
     if !clean {
+        for said in dependencies::misfits(&wrong) {
+            eprintln!("{said}\n");
+        }
         anyhow::bail!("{} did not parse", path.display());
     }
     Ok((db, inputs, root, natives))
@@ -3990,6 +4039,12 @@ fn report_build_errors(
         eprintln!("error: {}\n", error.message);
     }
     eprintln!("{} error(s)", errors.len());
+    let place = |error: &khora_codegen_llvm::BuildError| {
+        inputs.iter().find(|(_, _, input)| error.file == Some(*input)).map(|(path, _, _)| path.as_path())
+    };
+    for said in dependencies::misfits(&errors.iter().filter_map(place).collect::<Vec<_>>()) {
+        eprintln!("\n{said}");
+    }
 }
 
 #[cfg(not(feature = "llvm"))]
@@ -4347,6 +4402,7 @@ fn dependencies_of(root: &Path) -> Result<Vec<PathBuf>> {
         khora_pkg::SourceMode::Build { locked: locked_requested() },
     )?;
     let resolution = &compilation.resolution;
+    dependencies::remember(resolution, parsed.manifest.package().map(|p| p.name.as_str()), &manifest_path);
 
     check_extern_allowlist(
         &parsed.manifest.permissions,
@@ -5103,6 +5159,10 @@ fn every_source(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if path.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git") {
                 continue;
             }
+            if khora_manifest::leads_out(&path) {
+                left_out(&path);
+                continue;
+            }
             every_source(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "kh") {
             out.push(path);
@@ -5781,6 +5841,23 @@ fn passed_over(directory: &Path) -> bool {
     directory.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git")
 }
 
+/// Says that the sources in a linked directory are not compiled, if there are
+/// any: the error that follows is "cannot find module", about a file the
+/// reader can see. Looks in the directory itself and no deeper, since it may
+/// be `/`.
+fn left_out(link: &Path) {
+    let Ok(entries) = std::fs::read_dir(link) else { return };
+    let holds_source = entries.flatten().any(|entry| entry.path().extension().is_some_and(|e| e == "kh"));
+    let back_up = link.canonicalize().ok().zip(link.parent().and_then(|p| p.canonicalize().ok()));
+    if holds_source && !back_up.is_some_and(|(target, holder)| holder.starts_with(target)) {
+        note_once(format!(
+            "`{}` is a symbolic link out of the package, so the Khora files in it are not part of it. To use \
+             them, make that directory a package and depend on it by `path`, or link each file",
+            link.display()
+        ));
+    }
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: Files) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
@@ -5809,6 +5886,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: Files) -> Result<()> {
             // program, which is the state this directory exists to leave.
             // `binaries` lists them and `sources_for` puts exactly one back.
             if is_bin_dir(&path) {
+                continue;
+            }
+            if khora_manifest::leads_out(&path) {
+                left_out(&path);
                 continue;
             }
             walk(&path, out, wanted)?;

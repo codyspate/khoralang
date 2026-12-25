@@ -151,6 +151,51 @@ pub fn enclosing(start: &Path) -> Option<Workspace> {
     None
 }
 
+/// Whether `directory`, met while walking a package for its sources, is a
+/// symbolic link that a walk must not follow: one that leads out of the
+/// package, or back to a directory the walk is in.
+///
+/// **What this prevents: a link reading the rest of the machine into a
+/// program.** A link to `/etc` below a manifest made `khora check` fail on a
+/// file nobody may read, and one to a home directory compiled, and formatted
+/// in place, whatever was there. One rule for every walk, so that the
+/// commands, a dependent's build and the editor agree on what a package is.
+///
+/// The package is the nearest `khora.toml` above the link, as the path is
+/// written. With none there is nothing to lead out of, and only a link back up
+/// is refused: that is the standard library, which a package manager may
+/// install as links.
+///
+/// **The package's own `src` may be a link to anywhere**, and is then part of
+/// the package: it is one link, at the place whose name says that the sources
+/// are there. Refused, a package laid out so had no sources at all. A link
+/// below it is held to the package or to where `src` leads.
+///
+/// What it costs: sources shared between packages by a linked directory are
+/// not compiled. A `path` dependency is how to share them, or a link to each
+/// file, which is followed wherever it leads: naming one file is not a walk.
+pub fn leads_out(directory: &Path) -> bool {
+    if !directory.symlink_metadata().is_ok_and(|found| found.file_type().is_symlink()) {
+        return false;
+    }
+    let parent = directory.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (Ok(holder), Ok(target)) = (parent.canonicalize(), directory.canonicalize()) else { return true };
+    if holder.starts_with(&target) {
+        return true;
+    }
+    // As written first: below a linked `src`, the real path is in some other
+    // directory, which may be in another package or in none. It stops at a
+    // `..`, above which the written path is not where the link is.
+    let named = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let is_package = |dir: &&Path| dir.join("khora.toml").is_file();
+    let written = named.ancestors().take_while(|dir| dir.file_name().is_some()).find(is_package);
+    let Some(package) = written.or_else(|| holder.ancestors().find(is_package)) else { return false };
+    // A linked `src` is where `src` leads, so it passes here as well.
+    ![package.to_path_buf(), package.join("src")]
+        .iter()
+        .any(|root| root.canonicalize().is_ok_and(|root| target.starts_with(root)))
+}
+
 /// `start` as an absolute path, so that a walk upwards can leave the working
 /// directory.
 ///

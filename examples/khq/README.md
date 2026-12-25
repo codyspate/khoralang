@@ -147,6 +147,11 @@ $ ./build/khq.exe '<filter>' [file] [-c] [-r] [--explain]
 `-c` writes one line per value, for piping. `-r` writes a string without its
 quotes, which is what a shell script wants. `--explain` parses and stops.
 
+The file has to be below the directory `khq` runs in: that is what its
+`khora.toml` grants. An answer goes to standard output with status 0. An error
+goes to standard error, with status 1 for a query or a document it cannot carry
+out and 2 for a command line it cannot read.
+
 `khora test .` runs the thirty-four tests in `src/khq_test.kh`. Half of them
 are refusals: a query language's failure mode is producing nothing and looking
 like it worked.

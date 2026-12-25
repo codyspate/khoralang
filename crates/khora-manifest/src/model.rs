@@ -687,6 +687,25 @@ pub struct Permissions {
     pub extern_: Option<Vec<String>>,
 }
 
+impl FsGrants {
+    /// Why this table cannot be what its author means, if `read` or `write`
+    /// names the directory the program runs in and nothing else.
+    ///
+    /// **For the package being built, and not part of loading a manifest.**
+    /// Loading is how a dependency's manifest is read, and those of the other
+    /// members of its workspace, and the pin of a project that an older Khora
+    /// builds. None of those is the reader's to edit, and a grant that covers
+    /// nothing harms nobody there: refused at load, one such line in an
+    /// example stopped every project that took a package from this
+    /// repository's earlier tags.
+    pub fn grants_no_file(&self) -> Option<ManifestError> {
+        [("read", &self.read), ("write", &self.write)].into_iter().find_map(|(key, grants)| {
+            let why = only_the_working_directory(key, grants)?;
+            Some(ManifestError::invalid_value(&format!("permissions.fs.{key}"), why))
+        })
+    }
+}
+
 /// `[permissions.fs]`: reading and writing are not the same grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct FsGrants {
@@ -977,6 +996,38 @@ fn split_port(text: &str) -> (&str, Option<&str>) {
         Some((name, port)) => (name, Some(port)),
         None => (text, None),
     }
+}
+
+/// Why a `[permissions.fs]` list cannot be accepted, if all it names is the
+/// directory the program runs in. `key` is `read` or `write`.
+///
+/// **What it prevents: a grant that reads like a whole directory and covers
+/// no file in it.** An entry with no glob names one path, so `.` covers
+/// listing the working directory and nothing inside it. `read = ["."]`
+/// passed `khora check`, and had every file refused as the program ran.
+///
+/// **Refused rather than read as `./**`**, because `.` beside another entry
+/// already means something: `[".", "data/**"]` lists the working directory
+/// and reads `data`. Reading its `.` as everything below would widen a grant
+/// somebody wrote narrowly, without a word. That is why `.` is refused only
+/// alone.
+///
+/// What it costs: a program that lists its working directory and opens
+/// nothing in it cannot say only that, and has to grant the files too.
+fn only_the_working_directory(key: &str, grants: &[String]) -> Option<String> {
+    let names_it = |grant: &String| {
+        !normalized(grant).starts_with('/') && normalized(grant).split('/').all(|piece| piece.is_empty() || piece == ".")
+    };
+    if !grants.iter().all(names_it) {
+        return None;
+    }
+    grants.first().map(|grant| {
+        format!(
+            "`{grant}` names the directory the program runs in and none of the files in it, so \
+             this grants no file. Write `{key} = [\"./**\"]` for every file below it, or \
+             `{key} = [\".\", \"./**\"]` if the program also lists that directory"
+        )
+    })
 }
 
 /// Why a `network` grant cannot be accepted, if one of them ends in a `:`

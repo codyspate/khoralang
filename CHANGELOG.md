@@ -227,6 +227,24 @@ write.
 
 - **A client that shuts down its sending half ends its streamed response**, as one
   that closes the connection does. See Fixed.
+- **`read = ["."]` under `[permissions.fs]` is refused**, and so is
+  `write = ["."]`. It reads as the directory the program runs in and covered no
+  file there, so every read was `IoError::Denied` while the program ran. Write
+  `["./**"]` for every file below that directory. `"."` beside another entry is
+  accepted, and grants listing the directory.
+
+- **A symbolic link to a directory outside the package is not followed** when its
+  sources are read. A link to `/etc` made `khora check` fail on a file the user
+  could not open, and `khora fmt` rewrote files outside the project. If the
+  directory holds Khora files, a note says they are left out: make it a package
+  and depend on it by `path`. A link inside the package, or to a single file, is
+  followed, and so is the package's `src` when that is itself a link.
+
+- **An HTTP/1.0 request is answered and the connection closed**, unless it says
+  `Connection: keep-alive` (see Fixed).
+
+- **`khora toolchain which` exits with status 1** when the version a project pins
+  is not installed. It exited 0.
 
 ### Fixed
 
@@ -279,7 +297,33 @@ write.
   named by their linker symbols, `kh$boom$main$main` for `boom$main$main`, and
   the C runtime's frames were left below them. A runtime function that found
   the trap, such as a `Decimal` operation's, is no longer above the line that
-  called it.
+  called it. On Windows the runtime's frames no longer follow the program's.
+
+- **A backtrace of a package named like a trap, such as `khora_todo`, showed none
+  of the program's frames.** It shows them all.
+
+- **A server kept an HTTP/1.0 connection open.** Such a client reads until the
+  close unless it asked to stay, so one that sent no `Connection` header waited,
+  and held one of the server's places, until the idle limit. `Connection` is also
+  read as the list it is: `close, TE` closes.
+
+- **`khora --version` in a task named the wrong version.** In a project pinned to
+  0.4.0 with a newer `khora` on the `PATH`, `khora check` in a task was run by
+  0.4.0 and `khora --version` beside it answered for the newer one. Both go to
+  the pinned version.
+
+- **A pinned version that is on the `PATH` was called "not installed".** With
+  0.4.0 from the installer and a newer version as the default, `khora check app`
+  was refused for an `app` that pins 0.4.0. The `khora` on the `PATH`, or where
+  the installer puts it, is used when it is the version pinned.
+
+- **`khora approve` and `khora tree` say that they need Khora 0.5** in a project
+  pinned to an older version, as `khora search` does. They answered
+  "unrecognized subcommand".
+
+- **Links into the documentation keep their `#section`.** Those that
+  `khora --help` and error messages print led to the top of the page, and to a
+  page with nothing on it for `curl`.
 
 - **`khora std search read line` needs no quotes.** The second word was refused
   as an unexpected argument, and quoted the two were looked for side by side.
@@ -387,6 +431,18 @@ write.
   In a method of a trait impl it names the trait as well, and the editor no
   longer offers to add `raises` to the impl alone.
 
+- **A `Raised` given where its error is wanted says how to get the error out**:
+  ``write `Raised::only(trouble)` ``. It said "expected `Problem`, found
+  `Raised<Problem>`".
+
+- **A pattern that names too few values is shown completed**: ``Write
+  `Pair::Two(a, _)` `` for `Pair::Two(a)`. It said `Pair::Two(_, _)`, which drops
+  the `a` the arm uses.
+
+- **Errors inside a dependency name the package**, the version of it that does
+  not compile, and how to get one that does. A project moved to a new Khora
+  without its `postgres` was shown 24 errors in files it does not own.
+
 - **What follows from a name that does not resolve is not an error of its own.**
   Nothing is said about the `catch` around it, or about `+` on what it would
   have returned. An effect whose operations a function calls without asking for
@@ -422,6 +478,21 @@ write.
   together](https://khoralang.com/docs/next/cookbook/whole-service/)** is a new
   recipe: a `Router`, a PostgreSQL pool, a background worker, a retry that cannot
   apply a change twice, and a clean stop, in one program.
+
+- **Two entries of 0.5.0-rc.4 made faults of 0.4.0 look smaller than they are**,
+  and are corrected below. In a release build made by 0.4.0 or earlier, a `match`
+  whose arms all have guards could run an arm whose guard was false and carry on
+  with a wrong answer. A `let` that takes a `String` out of a record by name can
+  crash in every release from 0.2.0 to 0.5.0-rc.3.
+
+- The capabilities page said that a Khora program cannot host a plugin. It can,
+  with the [`plugin_host`](https://khoralang.com/docs/next/packages/plugin-host/)
+  package.
+
+- The `khq` example can read a file: its manifest granted none. It exits 1 or 2
+  when it fails and writes its errors to standard error. The `link_shortener`
+  example refuses a URL with a line break, a space or another control character
+  with a `400`; it stored the link, and every visit was a `500`.
 
 ## 0.5.0-rc.4 — 2026-12-23
 
@@ -463,12 +534,23 @@ tag**, with the candidate's own version:
   Linux) and no message from Khora, in a debug and a release build alike. Such a
   `match` is refused, and the error names each missing case, up to a hundred;
   add an arm for it, or a `_`. Every release up to 0.5.0-rc.3 has this fault.
-  An arm of one that can never run is reported too.
+  Where the last arm had a guard, 0.4.0 and earlier did not stop: see the next
+  entry. An arm of one that can never run is reported too.
 
-- **A `match` whose only arms have guards was accepted over some types.** Over a
-  type parameter, a function, an `Array` or `()`, `match f { g if g(1) > 5 => 1 }`
-  passed `khora check`, and the program stopped the same way when the guard was
-  false. It is refused. Add an arm without a guard.
+- **A `match` whose only arms have guards was accepted over some types, and in
+  0.4.0 and earlier it gave wrong answers.** Over a type parameter, a function,
+  an `Array`, `()` or a tuple, `match f { g if g(1) > 5 => 1 }` passed
+  `khora check`. When every guard was false:
+
+  - **0.1.0 to 0.4.0, `--release`**: the program usually ran the last arm as if
+    its guard were true, and carried on with status 0. It could also return a
+    meaningless number or crash.
+  - **0.1.0 to 0.4.0, debug**: a segmentation fault, or a meaningless number
+    where the arms hold an `Int`.
+  - **0.5.0-rc.2 and 0.5.0-rc.3**: the program stopped, as in the entry above.
+
+  It is refused. Add an arm without a guard. If a program built with 0.4.0 or
+  earlier is refused here, what it answered may have been wrong.
 
 - **A literal pattern has to be of the value's type.** `1` over a `String`
   passed `khora check` and crashed the compiler in `khora build`. `true` or
@@ -612,8 +694,10 @@ tag**, with the candidate's own version:
 
 - **A `let` that takes a `String`, or any other value on the heap, out of a
   record by name could crash.** `let User { id, name } = user;` released `name`
-  twice, and a program that did so stopped with a segmentation fault. 0.5.0-rc.3
-  has this fault. A `match` on the same pattern was right, and so was a `let`
+  twice, and a program that did so stopped with a segmentation fault, often not
+  at the first record but at a later one. Every release from 0.2.0 to
+  0.5.0-rc.3 has this fault, in debug and release builds. A `match` on the same
+  pattern was right, and so was a `let`
   through a tuple or a case taken by position.
 
 - A `match` that names every case is accepted however deep the cases nest.

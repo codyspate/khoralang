@@ -1,3 +1,5 @@
+import { redirectFor } from './redirects.mjs';
+
 interface Env {
   ASSETS: Fetcher;
 }
@@ -20,13 +22,18 @@ export default {
       return Response.redirect(new URL('/', url), 301);
     }
 
-    if (url.pathname === '/docs') {
-      return Response.redirect(new URL('/docs/', url), 301);
+    // Not permanent: where an unversioned path leads moves with every release,
+    // and a browser keeps a 301 for as long as it likes.
+    const target = redirectFor(url.pathname);
+    if (target !== null) {
+      const to = new URL(target, url);
+      if (!to.search) to.search = url.search;
+      return Response.redirect(to, 302);
     }
 
     // Astro now owns the real route structure: / is the product homepage and
     // Starlight content is generated under /docs/. The Worker only handles the
-    // small canonical redirects above and otherwise serves the built asset as-is.
+    // redirects above and otherwise serves the built asset as-is.
     return env.ASSETS.fetch(request);
   },
 };

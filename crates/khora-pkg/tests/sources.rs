@@ -444,16 +444,20 @@ fn links_that_stay_inside_a_fetched_package_are_followed() {
 }
 
 /// A package the user's own manifest names by `path` is their directory, and
-/// links in it lead where they like.
+/// no link in it is refused. One to a file is compiled wherever it leads. One
+/// to a directory outside the package is passed over, as it is when the
+/// package itself is checked: a link to `/` is not the package's source.
 #[cfg(unix)]
 #[test]
-fn links_in_the_users_own_path_package_are_followed() {
+fn links_in_the_users_own_path_package_are_not_refused() {
     let w = beside_a_private_directory();
     symlink(w.at("private"), w.at("repo/src/more")).expect("a link");
+    symlink(w.at("private/secret.kh"), w.at("repo/src/chosen.kh")).expect("a link");
     std::fs::remove_file(w.at("private/khora.toml")).expect("only sources there");
     w.app("dep = { path = \"../repo\" }\n");
     let built = compilation(&w.app.join("khora.toml"), &w.store, SourceMode::Build { locked: false }).expect("builds");
-    assert!(built.files.iter().any(|f| f.ends_with("src/more/secret.kh")), "{:?}", built.files);
+    assert!(built.files.iter().any(|f| f.ends_with("src/chosen.kh")), "{:?}", built.files);
+    assert!(!built.files.iter().any(|f| f.ends_with("src/more/secret.kh")), "{:?}", built.files);
 }
 
 /// **A checksum is the name of a directory in the store**, so one that is a

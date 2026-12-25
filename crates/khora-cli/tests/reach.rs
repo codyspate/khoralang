@@ -413,6 +413,75 @@ fn a_transitive_git_dependency_moved_by_its_parent_is_refused() {
     assert!(ok, "{output}");
 }
 
+/// **Errors in a fetched package say which package, and that it is the
+/// package's release that has to change.** After a move to a new Khora they
+/// were 24 errors in files of the store, and nothing about the `rev` that chose
+/// them. An error of the project's own gets no such advice.
+#[test]
+fn errors_in_a_fetched_package_name_it() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let stale = "module inner::lib;\n\npub fn one() -> Int { gone() }\n\npub fn two() -> Int { gone() }\n";
+    let inner = tagged(&tmp.path().join("inner"), "inner", &[("v1", "", stale)]);
+    let depend = |name: &str, url: &str| format!("\n[dependencies]\n{name} = {{ git = \"{url}\", rev = \"v1\" }}\n");
+    let outer = tagged(
+        &tmp.path().join("outer"),
+        "outer",
+        &[("v1", &depend("inner", &inner), "module outer::lib;\n\npub fn three() -> Int { 3 }\n")],
+    );
+    let app = tmp.path().join("app");
+    write(&app.join("src").join("main.kh"), "module app::main;\n\npub fn main() -> Int { missing() }\n");
+    let on = |name: &str, url: &str| {
+        write(
+            &app.join("khora.toml"),
+            &pinned(&format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n{}", depend(name, url))),
+        );
+    };
+
+    on("inner", &inner);
+    let named = "of these errors are in the package `inner`, which does not compile on Khora";
+    let commands: &[&str] = if cfg!(feature = "llvm") { &["check", "build"] } else { &["check"] };
+    for command in commands {
+        let (ok, output) = khora_in(&app, &home, &[command]);
+        assert!(!ok && output.contains(&format!("2 {named}")), "{command}: {output}");
+        assert!(output.contains("at `v1`. To get one that does, ask its repository"), "{command}: {output}");
+        assert!(!output.contains("package `app`"), "{command}: {output}");
+    }
+
+    std::fs::remove_file(app.join("khora.lock")).expect("the lockfile of the first project");
+    on("outer", &outer);
+    let (ok, output) = khora_in(&app, &home, &["check"]);
+    assert!(!ok && output.contains(named), "{output}");
+    assert!(output.contains("it is a newer release of `outer` that is needed"), "{output}");
+}
+
+/// **A package of one's own in between is not told to be released.** `mylib`
+/// is a `path` package, so its manifest is the reader's to edit, and "a newer
+/// release of `mylib`" is nothing anybody can fetch. At a workspace's root each
+/// member's errors get the advice for that member, once: what the member before
+/// it had asked for was still remembered, and one error had two answers.
+#[test]
+fn a_fetched_package_under_ones_own_is_ones_own_to_move() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("home");
+    let stale = "module inner::lib;\n\npub fn one() -> Int { gone() }\n";
+    let inner = tagged(&tmp.path().join("inner"), "inner", &[("v1", "", stale)]);
+    let on_inner = format!("\n[dependencies]\ninner = {{ git = \"{inner}\", rev = \"v1\" }}\n");
+    let all = tmp.path().join("all");
+    write(&all.join("khora.toml"), &pinned("[workspace]\nmembers = [\"app\", \"mylib\"]\n"));
+    for (name, dependencies) in [("app", "\n[dependencies]\nmylib = { path = \"../mylib\" }\n"), ("mylib", &on_inner)] {
+        write(&all.join(name).join("khora.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}"));
+        write(&all.join(name).join("src").join("lib.kh"), &format!("module {name}::lib;\n\npub fn two() -> Int {{ 2 }}\n"));
+    }
+    for (dir, members) in [(all.join("app"), 1), (all, 2)] {
+        let (ok, output) = khora_in(&dir, &home, &["check"]);
+        assert!(!ok && !output.contains("newer release of"), "{output}");
+        let said = "in the package `inner`, which does not compile on Khora";
+        assert_eq!(output.matches(said).count(), members, "once for each member: {output}");
+        assert_eq!(output.matches("at `v1`. To get one that does, ask its repository").count(), members, "{output}");
+    }
+}
+
 /// **A pin kept because its repository could not be asked is said, once.**
 /// A lockfile written before `rev` was recorded, whose repository has gone:
 /// the build uses the stored commit, and prints one line saying so -- one,

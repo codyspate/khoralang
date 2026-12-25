@@ -95,6 +95,8 @@ jobs:
       - name: The agent-readable files are complete and every link resolves
         run: node --test scripts/llms.test.mjs
       - run: node scripts/check-llms.mjs
+      - name: Old and short paths are real redirects, which keep a link's anchor
+        run: node --test scripts/redirects.test.mjs
 
   deploy:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')

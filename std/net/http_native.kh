@@ -1742,15 +1742,22 @@ fn carries_body(status: Int) -> Bool {
 /// Whether the request line at the start of `text` ends in ` HTTP/1.1`.
 ///
 /// **What this prevents: a chunked body sent to a client that reads it as
-/// the body.** HTTP/1.0 has no chunked framing, so the hex sizes and blank
-/// lines would arrive as part of the text. A request line with no version,
-/// or another one, is answered as HTTP/1.0 is.
+/// the body, and a connection kept open for one that waits for the close.**
+/// HTTP/1.0 has no chunked framing, so the hex sizes and blank lines would
+/// arrive as part of the text. A request line with no version, or another
+/// one, is answered as HTTP/1.0 is.
 ///
-/// Asked once per streamed answer, and of nothing else: see
-/// `Connection::request`.
-fn reads_chunks(text: String) -> Bool {
+/// Asked once per request, for whether the connection stays open, and again
+/// for a streamed answer: see `Connection::request`.
+fn speaks_http_1_1(text: String) -> Bool {
   let end = String::find(text, "\r\n", 0);
   end >= 9 && String::matches_at(text, " HTTP/1.1", end - 9)
+}
+
+/// Whether the `Connection` header `said` names `option`, which is lowercase.
+/// It is a list: `close, TE` asks for a close as `close` does.
+fn names_option(said: String, option: String) -> Bool {
+  List::any(String::split(lowered(said), ","), fn one => String::trim(one) == option)
 }
 
 /// `second` (since 1970) as RFC 9110's IMF-fixdate, the one form a server
@@ -1915,11 +1922,12 @@ fn leaving(server: Int) -> () -> () {
 
 /// What reading a connection produced.
 pub type Incoming =
-  /// A whole request, and whether the client asked to keep the connection open.
+  /// A whole request, and whether the connection stays open after its answer.
   ///
-  /// The flag is read from the `Connection` header here rather than by the
-  /// caller, because the caller would have to fold the header's case and this
-  /// has already done it.
+  /// It does for an HTTP/1.1 client that did not say `Connection: close`, and
+  /// for an older one that said `Connection: keep-alive`. The flag is worked
+  /// out here rather than by the caller, because the caller would have to fold
+  /// the header's case and this has already done it.
   | Arrived(request: Request, keep: Bool)
   /// The peer closed, or was silent for too long, between requests; or the
   /// last request was [`Incoming::Rejected`]. There is nothing to answer and
@@ -2323,9 +2331,14 @@ impl Connection {
         // request, for an answer that was already sitting in a map. Worth
         // 3.4% — a note here once said "about a fifth", which was a guess
         // written down as though it had been measured.
+        //
+        // **HTTP/1.0 is the other way round**: its client reads until the
+        // close unless it said `keep-alive` (RFC 9112, section 9.3). Kept
+        // open, it waited for an end that did not come, and held a place in
+        // the server while it did.
         let keep = match Request::header(request, "connection") {
-          Option::None => true,
-          Option::Some(said) => lowered(said) != "close",
+          Option::None => speaks_http_1_1(text),
+          Option::Some(said) => !names_option(said, "close") && (speaks_http_1_1(text) || names_option(said, "keep-alive")),
         };
         Incoming::Arrived(request, keep)
       },
@@ -2413,7 +2426,7 @@ impl Connection {
     headless: Bool,
     contained: Bool,
   ) -> Int {
-    let chunked = reads_chunks(self.request);
+    let chunked = speaks_http_1_1(self.request);
     self.request = "";
     let date = Connection::date_for(self, response);
     if headless || !carries_body(response.status) {

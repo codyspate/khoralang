@@ -522,7 +522,8 @@ impl<'a> Checker<'a> {
                     let got = self.unifier.zonk(&got);
                     let detail = disagreement((&expected, &actual), (&inner, &got));
                     let head = format!("this function returns `{expected}`,");
-                    format!("{head} but its body has type `{actual}`{detail}")
+                    let remedy = self.failure_for_its_error(&expected, &actual, range);
+                    format!("{head} but its body has type `{actual}`{detail}{remedy}")
                 }
                 // The other mismatches are whole sentences of their own, so
                 // they are joined rather than folded into "but its body ...",
@@ -1034,10 +1035,7 @@ impl<'a> Checker<'a> {
             _ => Vec::new(),
         };
         let written = crate::raised_written(row);
-        let import = match self.undeclared_adt(owner) {
-            Some(_) => ", with `Raised` imported from `std::core`",
-            None => "",
-        };
+        let import = self.raised_import(owner);
         match errors.as_slice() {
             // `Raised::only` answers for exactly one type.
             [one] if !crate::is_std_opaque(one) => format!(
@@ -1049,6 +1047,15 @@ impl<'a> Checker<'a> {
                  own. `Raised::only` is for a failure of one type; here, raise it into a `catch` \
                  with an arm for each, `(raise {held}) catch {{ .. }}`"
             ),
+        }
+    }
+
+    /// What to add to advice that names `Raised`, in a file that has not
+    /// imported it. `failure` is the `Raised`'s type.
+    fn raised_import(&self, failure: &Type) -> &'static str {
+        match self.undeclared_adt(failure) {
+            Some(_) => ", with `Raised` imported from `std::core`",
+            None => "",
         }
     }
 

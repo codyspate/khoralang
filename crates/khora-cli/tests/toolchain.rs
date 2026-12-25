@@ -235,15 +235,16 @@ fn a_dependency_update_is_not_handed_to_a_toolchain_where_update_meant_the_toolc
     assert!(ok, "0.99.0 has the dependency update: {output}");
 }
 
-/// **`publish` and `search` are not handed to a toolchain older than 0.5**,
-/// which has neither and would answer "unrecognized subcommand". The pinned
+/// **The commands 0.5 added are not handed to an older toolchain**, which
+/// would answer "unrecognized subcommand", with `parse` as a tip for
+/// `approve`. The pinned
 /// "0.3.0" is this executable linked under that name, so without the refusal
 /// the handover would run the command and it would answer as 0.5 does.
 #[test]
-fn publish_and_search_are_not_handed_to_a_toolchain_older_than_0_5() {
+fn a_command_that_0_5_added_is_not_handed_to_an_older_toolchain() {
     let w = world(Some("0.3.0"));
     link(&w, "0.3.0");
-    for args in [&["publish", "--dry-run"][..], &["search", "colors"][..]] {
+    for args in [&["publish", "--dry-run"][..], &["search", "colors"][..], &["approve", "colors"][..], &["tree"][..]] {
         let (ok, output) = khora(&w, &w.project, args);
         assert!(!ok, "{args:?} was handed to 0.3.0:\n{output}");
         assert!(
@@ -264,9 +265,11 @@ fn publish_and_search_are_not_handed_to_a_toolchain_older_than_0_5() {
 fn toolchain_commands_work_inside_a_project_with_a_missing_pin() {
     let w = world(Some("9.9.9"));
 
+    // `which` answers rather than being handed over, and its status says that
+    // nothing here can run, for a script that asks before it builds.
     let (ok, output) = khora(&w, &w.project, &["toolchain", "which"]);
-    assert!(ok, "`which` must answer rather than be handed over: {output}");
-    assert!(output.contains("9.9.9"), "{output}");
+    assert!(!ok, "{output}");
+    assert!(output.contains("pins Khora 9.9.9, which is not installed"), "{output}");
 
     let (ok, output) =
         khora(&w, &w.project, &["toolchain", "link", "9.9.9", env!("CARGO_BIN_EXE_khora")]);
@@ -420,6 +423,10 @@ fn a_default_that_is_not_installed_does_not_stop_anything() {
     std::fs::write(w.home.join("default"), "9.9.9\n").expect("the default");
     let elsewhere = w.project.parent().expect("a parent").join("no_project");
     std::fs::create_dir_all(&elsewhere).expect("a directory");
+
+    // A default is not a pin, and is not reported as one.
+    let (ok, output) = run(&w, &installed, &elsewhere, &["toolchain", "which"]);
+    assert!(ok && output.starts_with(&format!("{RUNNING}, because your default is Khora 9.9.9, which is not")), "{output}");
 
     let (ok, output) = run(&w, &installed, &elsewhere, &["--version"]);
     assert!(ok, "a missing default must not stop a command: {output}");
@@ -971,12 +978,83 @@ fn a_command_is_handed_over_twice_at_most() {
 
 /// **A toolchain asked about itself answers for itself.** The installer and
 /// `khora toolchain link` run a new binary's `--version` with the variable
-/// set, from a directory that may pin another version.
+/// set, from a directory that may pin another version. The installer names the
+/// new binary's version in it, and an older `link` its own.
 #[test]
 fn a_version_question_is_not_handed_on() {
+    let itself = format!("khora {RUNNING} ");
     let w = world(Some("9.9.9"));
+    for older in [&[][..], &[("KHORA_TOOLCHAIN", "0.4.0")][..]] {
+        let (ok, output) = handed(&w, &w.project, &["--version"], older);
+        assert!(ok && output.starts_with(&itself), "{older:?}: {output}");
+    }
+    let bare = world(None);
+    let (ok, output) = handed(&bare, &bare.project, &["--version"], &[("KHORA_TOOLCHAIN", "0.4.0")]);
+    assert!(ok && output.starts_with(&itself), "{output}");
+    link(&w, "9.9.9");
     let (ok, output) = handed(&w, &w.project, &["--version"], &[]);
-    assert!(ok && output.starts_with(&format!("khora {RUNNING} ")), "{output}");
+    assert!(ok && output.starts_with(&itself), "{output}");
+}
+
+/// **`khora --version` in a task names the version that does the task's
+/// work.** 0.4.0 leaves the variable set for its tasks, so the `khora` on the
+/// `PATH` took itself to be handed the question and answered with its own
+/// version, beside a `khora check` that 0.4.0 ran.
+#[cfg(unix)]
+#[test]
+fn a_version_question_in_an_older_toolchains_task_goes_to_the_pin() {
+    let w = world(Some("0.98.0"));
+    stand_in(&w, "0.98.0");
+    for args in [&["--version"][..], &["--help"][..], &["check", "."][..], &["from-a-later-version"][..]] {
+        let (ok, output) = handed(&w, &w.project, args, &[("KHORA_TOOLCHAIN", "0.98.0")]);
+        assert!(ok && output.contains(&format!("0.98.0 ran, told 0.98.0: {}\n", args.join(" "))), "{args:?}: {output}");
+    }
+}
+
+/// A `khora` in `bin` that reports `version` and otherwise says it ran.
+#[cfg(unix)]
+fn unfiled(bin: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(bin).expect("the bin directory");
+    let exe = bin.join("khora");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'khora {version} (abc1234) x86_64-unknown-linux-gnu' && exit\n\
+         echo \"{version} ran: $*\"\n"
+    );
+    std::fs::write(&exe, script).expect("the script");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// **A pin naming the `khora` on the path is met by it.** The installer puts
+/// a version in `<home>/bin` and files nothing under `toolchains`, so with
+/// 0.4.0 there and a newer default, `khora check app` for an `app` that pins
+/// 0.4.0 was told by the default that the 0.4.0 it came from "is not
+/// installed".
+#[cfg(unix)]
+#[test]
+fn a_pin_is_met_by_the_khora_the_installer_put_on_the_path() {
+    let w = world(Some("0.98.0"));
+    let above = w.project.parent().expect("a parent").to_path_buf();
+    let elsewhere = above.join("elsewhere");
+    let path = |first: &Path| format!("{}:/usr/bin:/bin", first.display());
+
+    // Another version there does not meet it, and the refusal is as before.
+    unfiled(&w.home.join("bin"), "0.97.0");
+    unfiled(&elsewhere, "0.98.0-rc.1");
+    let with = [("KHORA_TOOLCHAIN", "0.97.0"), ("PATH", &path(&elsewhere))];
+    let (ok, output) = handed(&w, &above, &["check", "project"], &with);
+    assert!(!ok && output.contains("pins Khora 0.98.0, which is not installed"), "{output}");
+
+    // On the `PATH` alone, and then where the installer puts it.
+    unfiled(&elsewhere, "0.98.0");
+    let (ok, output) = handed(&w, &above, &["check", "project"], &with);
+    assert!(ok && output == "0.98.0 ran: check project\n", "{output}");
+    let (ok, output) = handed(&w, &above, &["toolchain", "which", "project"], &with);
+    assert!(ok && output.contains(&format!("at {}", elsewhere.join("khora").display())), "{output}");
+    unfiled(&w.home.join("bin"), "0.98.0");
+    let without = [("KHORA_TOOLCHAIN", "0.98.0"), ("PATH", "/usr/bin:/bin")];
+    let (ok, output) = handed(&w, &above, &["check", "project"], &without);
+    assert!(ok && output == "0.98.0 ran: check project\n", "{output}");
 }
 
 /// **The variables of a hand-over stop at the toolchain it reached.** Left in

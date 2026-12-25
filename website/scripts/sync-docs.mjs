@@ -540,7 +540,8 @@ for (const tree of trees) {
 async function writeUnversionedRedirects(tree, next, release) {
   const upcoming = {};
   const id = release && treeIdFor(release);
-  if (id && !versions.some((each) => each.id === id)) {
+  const uncut = Boolean(id) && !versions.some((each) => each.id === id);
+  if (uncut) {
     for (const route of next.knownRoutes) {
       upcoming[route.replace(`/docs/${next.version.id}/`, `/docs/${id}/`).replace(/\/$/, '')] = route;
     }
@@ -560,7 +561,8 @@ async function writeUnversionedRedirects(tree, next, release) {
     file,
     '// Written by scripts/sync-docs.mjs. Not edited by hand, not committed.\n'
       + `export const unversioned = ${JSON.stringify(map, null, 2)};\n`
-      + `export const upcoming = ${JSON.stringify(upcoming, null, 2)};\n`,
+      + `export const upcoming = ${JSON.stringify(upcoming, null, 2)};\n`
+      + `export const upcomingTree = ${JSON.stringify(uncut ? id : null)};\n`,
     'utf8',
   );
   return Object.keys(map).length;

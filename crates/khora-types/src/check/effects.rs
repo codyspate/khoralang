@@ -128,7 +128,8 @@ impl<'a> Checker<'a> {
                             found: Box::new(whole.clone()),
                         };
                         let detail = disagreement((&outer, &whole), (&inner, &got));
-                        format!("{context}: {head}{detail}")
+                        let remedy = self.failure_for_its_error(&outer, &whole, range);
+                        format!("{context}: {head}{detail}{remedy}")
                     }
                     other => {
                         let note = one_error_type_note(
@@ -143,6 +144,47 @@ impl<'a> Checker<'a> {
                 false
             }
         }
+    }
+
+    /// What to write where a failure held as a `Raised` was given for the
+    /// error it holds, or nothing where that is not the mistake.
+    ///
+    /// **What this prevents: "expected `Problem`, found `Raised<Problem>`"
+    /// and no more**, which names two types and not the function between
+    /// them. Reading a field of the same value said what to write.
+    pub(super) fn failure_for_its_error(&self, wanted: &Type, found: &Type, range: TextRange) -> String {
+        let Some(row @ Type::Row { fields, .. }) = crate::raised_row(found) else { return String::new() };
+        if !fields.iter().any(|(_, error)| error == wanted) {
+            return String::new();
+        }
+        let held = self.name_at(range);
+        let written = crate::raised_written(row);
+        match fields.as_slice() {
+            [_] => format!(
+                ". A `Raised<{written}>` holds the error and is not one; write `Raised::only({held})`{}",
+                self.raised_import(found)
+            ),
+            _ => format!(
+                ". A `Raised<{written}>` holds one of several errors; raise it into a `catch` with an \
+                 arm for each, `(raise {held}) catch {{ .. }}`"
+            ),
+        }
+    }
+
+    /// The variable written at `range`, or `failure` where it is anything else.
+    ///
+    /// A function's result is reported at its whole body, so the last
+    /// expression of a block stands for the block.
+    fn name_at(&self, range: TextRange) -> String {
+        let mut at = self.body.exprs().map(|(id, _)| id).find(|id| self.body.range(*id) == range);
+        while let Some(id) = at {
+            at = match self.body.expr(id) {
+                Expr::Local(local) => return self.body.local(*local).name.clone(),
+                Expr::Block { tail, .. } => *tail,
+                _ => None,
+            };
+        }
+        "failure".to_string()
     }
 
     /// What to change when a closure written here needs a capability that

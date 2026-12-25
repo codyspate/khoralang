@@ -87,7 +87,7 @@ pub fn readable(path: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 pub use crate::warning::{Warning, WarningKind};
-pub use crate::workspace::{enclosing, read as read_workspace, Workspace as WorkspaceLayout};
+pub use crate::workspace::{enclosing, leads_out, read as read_workspace, Workspace as WorkspaceLayout};
 
 /// The names no dependency may have, nor start with before a `.`.
 const RESERVED_NAMES: [&str; 2] = ["std", "khora"];

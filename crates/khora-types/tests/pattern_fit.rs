@@ -93,6 +93,24 @@ fn a_case_is_matched_with_all_it_holds() {
     );
 }
 
+/// **The pattern shown keeps the names that were written.** For `Pair::Two(a)
+/// => a` it was `Pair::Two(_, _)`, which leaves the arm's `a` unbound.
+#[test]
+fn a_short_pattern_is_completed_and_not_replaced() {
+    let zero = "Pair::Zero => 2";
+    for (arm, wanted) in [
+        ("Pair::Two(a) => a", "Write `Pair::Two(a, _)`, where `_` takes a value and gives it no name"),
+        ("Pair::Two(7) => 1, Pair::Two(_, _) => 3", "Write `Pair::Two(7, _)`, where"),
+        ("Pair::Two(a, b, _) => a + b", "Write `Pair::Two(a, b)`"),
+        // Nothing worth keeping, or not simply said again.
+        ("Pair::Two(_) => 1", "Write `Pair::Two(_, _)` to match it whatever it holds"),
+        ("Pair::Two => 1", "Write `Pair::Two(_, _)` to match it whatever it holds"),
+    ] {
+        let found = errors(&format!("fn f(x: Pair) -> Int {{ match x {{ {arm}, {zero} }} }}"));
+        assert!(found.iter().any(|e| e.contains(wanted)), "{arm}: {found:?}");
+    }
+}
+
 /// Coverage reads one pattern per field, so the first arm counted as taking
 /// every `true`, and the program stopped on one.
 #[test]

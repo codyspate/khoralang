@@ -595,6 +595,11 @@ only that line a program can read every file in the directory and cannot list
 it. `read_dir("data")` and `is_dir("data")` both raise `Denied` rather than
 answering `false`, for the reason given under the probes below.
 
+**`read = ["."]` is refused by `khora check`**, and so is `write = ["."]`. By the
+same rule it names the directory the program runs in and none of the files in
+it, so it would grant no file. Write `["./**"]` for every file below that
+directory, or `[".", "./**"]` to list it too.
+
 The grants are compiled into the binary rather than read at run time. A file the program consults for its own permissions is a file an attacker edits.
 
 **A missing table grants everything, and each category is independent.** Naming `network` says nothing about `env`. Tightening is opt-in.
@@ -848,5 +853,5 @@ code that is trying to get out:
 separate process under its own user, in a container, or in a virtual machine,
 and give that boundary the files and the network the code may have. A
 [plugin](/docs/deployment/plugins/) runs isolated inside the host process with
-only what the host grants it; building one works, and hosting one from a Khora
-program does not yet.
+only what the host grants it. A Khora program hosts one through the
+[`plugin_host`](/docs/packages/plugin-host/) package, which is experimental.

@@ -387,6 +387,43 @@ pub fn decide(pin: Option<&str>, running: &str, have: &[Toolchain]) -> Decision 
     }
 }
 
+/// `decision`, or the `khora` on this machine that is the missing version
+/// without being filed under `toolchains`.
+///
+/// **What this prevents: "0.4.0 is not installed", said to somebody running
+/// it.** The installer unpacks a version into `<home>/bin` and files nothing.
+/// With 0.4.0 there and a newer default, `khora check app` for an `app` that
+/// pins 0.4.0 starts in 0.4.0, which hands it to the default without looking
+/// at `app`; and the default knew only the directory.
+///
+/// Looks in `<home>/bin` and then along `PATH`, and asks each `khora` it finds
+/// for its version. **That runs them**, which is why it is done only where the
+/// command would otherwise be refused. A build of somebody's own that reports
+/// the pinned version counts, as it does when it is the one typed.
+pub fn or_the_one_on_the_path(decision: Decision) -> Decision {
+    let Decision::Missing { wanted, available } = decision else { return decision };
+    let along_the_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).filter(|dir| dir.is_absolute()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let real = |path: &Path| path.canonicalize().ok();
+    // This one has said already that it is not the version wanted.
+    let mut asked: Vec<PathBuf> = std::env::current_exe().ok().and_then(|exe| real(&exe)).into_iter().collect();
+    for dir in home().ok().map(|home| home.join("bin")).into_iter().chain(along_the_path) {
+        let binary = dir.join(executable());
+        let Some(place) = real(&binary) else { continue };
+        if asked.contains(&place) {
+            continue;
+        }
+        asked.push(place);
+        // `0.4.0 (930a05c) x86_64-unknown-linux-gnu`
+        let said = reported_version(&binary).unwrap_or_default();
+        if said.split_whitespace().next() == Some(wanted.as_str()) {
+            return Decision::Handover(Toolchain { version: wanted, binary });
+        }
+    }
+    Decision::Missing { wanted, available }
+}
+
 /// What to tell somebody whose pinned version is not installed.
 ///
 /// Names the version, what is there, and the command that fixes it. "Not
@@ -460,9 +497,12 @@ fn reported_within(binary: &Path, limit: Duration) -> Result<String> {
     let program = std::path::absolute(binary).with_context(|| format!("finding {}", binary.display()))?;
     let mut child = std::process::Command::new(program)
         .arg("--version")
-        // It is being asked about itself: without this it would hand the
-        // question to whatever this directory pins.
+        // It is being asked about itself: without these it would hand the
+        // question to whatever this directory pins. Both, because the first
+        // alone, with a version that is not its own, looks like one left over
+        // from a task.
         .env(ACTIVE, RUNNING)
+        .env(FINAL, RUNNING)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

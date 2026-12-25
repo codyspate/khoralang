@@ -87,7 +87,7 @@ pub(crate) fn walk(dir: &Path, which: Files, out: &mut Vec<PathBuf>) -> Result<(
             {
                 continue;
             }
-            if path.join("khora.toml").is_file() || is_bin_dir(&path) {
+            if path.join("khora.toml").is_file() || is_bin_dir(&path) || khora_manifest::leads_out(&path) {
                 continue;
             }
             walk(&path, which, out)?;

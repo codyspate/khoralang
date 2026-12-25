@@ -720,6 +720,100 @@ fn a_nested_package_still_checks_on_its_own() {
     assert!(text.contains("no errors"), "{text}");
 }
 
+/// **A symbolic link to a directory outside the package is not followed**, so
+/// what is there is neither compiled nor able to stop the command: a link to
+/// `/etc` failed `khora check` on a file the person may not read, and `khora
+/// fmt` rewrote sources outside the project. Where the directory holds Khora
+/// files a note says they are left out. A link that stays in the package is
+/// followed, one to a single file is wherever it leads, and one that leads
+/// back up ends.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_package_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let write = |path: &str, text: &str| {
+        let at = tmp.path().join(path);
+        std::fs::create_dir_all(at.parent().expect("a parent")).expect("a directory");
+        std::fs::write(at, text).expect("a file");
+    };
+    let pin = format!("[toolchain]\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+    write("app/khora.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbeside = {{ path = \"../beside\" }}\n\n{pin}"));
+    write("app/src/main.kh", "module app::main;\n\nimport app::one::{one};\nimport app::two::{two};\nimport beside::lib::{three};\n\npub fn main() -> Int { one() + two() + three() }\n");
+    write("app/parts/one.kh", "module app::one;\n\npub fn one() -> Int { 1 }\n");
+    write("beside/khora.toml", &format!("[package]\nname = \"beside\"\nversion = \"0.1.0\"\n\n{pin}"));
+    write("beside/src/lib.kh", "module beside::lib;\n\npub fn three() -> Int { 3 }\n");
+    write("elsewhere/two.kh", "module app::two;\n\npub fn two() -> Int { 2 }\n");
+    let broken = "module app::broken;\n\nfn (((\n";
+    write("elsewhere/lib/broken.kh", broken);
+    let at = |path: &str| tmp.path().join(path);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(args)
+            .current_dir(at("app"))
+            .env("KHORA_HOME", at("home"))
+            .output()
+            .expect("running khora");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+
+    symlink("../../elsewhere/two.kh", at("app/src/two.kh")).expect("a link to a file");
+    symlink("..", at("app/src/up")).expect("a link back up");
+    let (ok, output) = run(&["check"]);
+    assert!(ok && !output.contains("is a symbolic link"), "{output}");
+
+    symlink("../../elsewhere/lib", at("app/src/lib")).expect("a link out");
+    symlink("../../elsewhere/lib", at("beside/src/lib")).expect("a link out");
+    symlink(tmp.path(), at("app/everything")).expect("a link out");
+    let (ok, output) = run(&["check"]);
+    assert!(ok, "{output}");
+    assert_eq!(output.matches("src/lib` is a symbolic link out of the package").count(), 1, "{output}");
+    assert!(!output.contains("everything"), "no Khora files in it, so nothing to say: {output}");
+    let (ok, output) = run(&["fmt", "--check", "."]);
+    assert!(ok, "{output}");
+    // `khora doc` has a walk of its own, and does not document what it does
+    // not compile. `broken.kh` stopped it.
+    let (ok, output) = run(&["doc", ".", "--out", "pages"]);
+    assert!(ok && output.contains("src/lib` is a symbolic link out of the package"), "{output}");
+    assert!(at("app/pages").is_dir(), "{output}");
+    assert_eq!(std::fs::read_to_string(at("elsewhere/lib/broken.kh")).expect("the file"), broken);
+}
+
+/// **A `src` that is a link is the package's, wherever it leads**, and a link
+/// below it is held to that directory. Taken for a link out like any other, it
+/// left a package laid out this way with no sources, for every command.
+#[cfg(unix)]
+#[test]
+fn a_linked_src_is_followed_and_links_below_it_are_held_to_it() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let at = |path: &str| tmp.path().join(path);
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(at(path).parent().expect("a parent")).expect("a directory");
+        std::fs::write(at(path), text).expect("a file");
+    };
+    let pin = format!("[toolchain]\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+    write("app/khora.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{pin}"));
+    write("real/main.kh", "module app::main;\n\nimport app::one::{one};\n\npub fn main() -> Int { one() }\n");
+    write("real/.parts/one.kh", "module app::one;\n\npub fn one() -> Int { 1 }\n");
+    write("elsewhere/broken.kh", "module app::broken;\n\nfn (((\n");
+    symlink("../real", at("app/src")).expect("the linked src");
+    symlink(".parts", at("real/parts")).expect("a link inside it");
+    symlink("../elsewhere", at("real/out")).expect("a link out of it");
+    for (cwd, project) in [("app", "."), (".", "app")] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(["check", project])
+            .current_dir(at(cwd))
+            .env("KHORA_HOME", at("home"))
+            .output()
+            .expect("running khora");
+        let output = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{output}");
+        assert_eq!(output.matches("is a symbolic link out of the package").count(), 1, "{output}");
+        assert!(output.contains("src/out` is a symbolic link out"), "{output}");
+    }
+}
+
 /// Runs one of `khora`'s commands over a package written under the scratch
 /// directory, and hands back everything it said.
 fn command_on_package(name: &str, verb: &str, files: &[(&str, &str)]) -> (bool, String) {

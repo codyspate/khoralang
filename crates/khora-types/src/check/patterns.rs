@@ -28,7 +28,7 @@ impl<'a> Checker<'a> {
                         }
                         return;
                     }
-                    self.payload_is_whole(pat, v, Some(fields.len()));
+                    self.payload_is_whole(pat, v, Some(&fields));
                     // `match port { Port(n) => .. }` outside the declaring
                     // module opens a private newtype, which is a read of its
                     // value. A case's payload records no privacy (`public`
@@ -218,24 +218,63 @@ impl<'a> Checker<'a> {
     /// field added to a case has to reach every pattern that names it.
     ///
     /// What it costs is a `(_)` on a case whose payload nobody wants.
-    fn payload_is_whole(&mut self, pat: PatId, variant: &crate::VariantInfo, named: Option<usize>) {
+    ///
+    /// **The pattern shown keeps what was written**, `Pair::Two(a, _)` for
+    /// `Pair::Two(a)`: shown as `Pair::Two(_, _)`, it lost a name the arm uses,
+    /// and pasting it traded this error for one about `a`.
+    fn payload_is_whole(&mut self, pat: PatId, variant: &crate::VariantInfo, named: Option<&[PatId]>) {
         let held = variant.fields.len();
-        if named.unwrap_or(0) == held {
+        let written = named.unwrap_or_default();
+        if written.len() == held {
             return;
         }
         let head = self.types.spelled(variant);
-        let names = named.map_or_else(|| "none".to_string(), |n| n.to_string());
+        let names = named.map_or_else(|| "none".to_string(), |n| n.len().to_string());
+        let kept: Option<Vec<String>> = written.iter().take(held).map(|field| self.simple_pattern(*field)).collect();
         let message = match held {
             0 => format!("`{head}` holds nothing, and this pattern names {names} in it. Write `{head}`"),
-            _ => format!(
-                "`{head}` holds {held} value{}, and this pattern names {names}. Write `{head}({})` \
-                 to match it whatever it holds",
-                if held == 1 { "" } else { "s" },
-                vec!["_"; held].join(", ")
-            ),
+            _ => {
+                let holds = format!("`{head}` holds {held} value{}", if held == 1 { "" } else { "s" });
+                match kept {
+                    Some(mut kept) if kept.iter().any(|field| field != "_") => {
+                        let missing = held - kept.len();
+                        kept.resize(held, "_".to_string());
+                        let rest = if missing == 0 { "" } else { ", where `_` takes a value and gives it no name" };
+                        format!("{holds}, and this pattern names {names}. Write `{head}({})`{rest}", kept.join(", "))
+                    }
+                    Some(_) | None => format!(
+                        "{holds}, and this pattern names {names}. Write `{head}({})` to match it \
+                         whatever it holds",
+                        vec!["_"; held].join(", ")
+                    ),
+                }
+            }
         };
         self.error(message, self.body.pat_range(pat));
         self.broken_pats.insert(pat);
+    }
+
+    /// `pat` as it is written, if it is a name, a `_`, or a number, `Bool` or
+    /// case with nothing in it.
+    ///
+    /// Not a printer for patterns: text and nested patterns answer `None`, and
+    /// the message above then says less rather than something nobody wrote.
+    fn simple_pattern(&self, pat: PatId) -> Option<String> {
+        match self.body.pat(pat) {
+            Pat::Bind(local) => Some(self.body.local(*local).name.clone()),
+            Pat::Wildcard => Some("_".to_string()),
+            Pat::Literal(Literal::Int(text) | Literal::Float(text)) => Some(text.clone()),
+            Pat::Literal(Literal::Bool(value)) => Some(value.to_string()),
+            Pat::Path(resolution) => {
+                let (home, owner, case) = variant_case(resolution)?;
+                self.types.variant_of(home.as_ref(), &owner, &case).map(|variant| self.types.spelled(variant))
+            }
+            Pat::Literal(Literal::Str(_) | Literal::Char(_))
+            | Pat::TupleStruct { .. }
+            | Pat::Record { .. }
+            | Pat::Tuple(_)
+            | Pat::Missing => None,
+        }
     }
 
     /// Whether a constructor pattern of `variant` can match a value of `ty`,

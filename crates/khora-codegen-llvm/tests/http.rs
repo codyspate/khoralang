@@ -380,6 +380,13 @@ fn the_server_reads_what_a_client_actually_sends() {
     closing.read_to_string(&mut nothing).expect("the server should hang up");
     assert!(nothing.is_empty(), "nothing should follow: {nothing:?}");
 
+    // --- and so does an HTTP/1.0 client that said nothing: it reads to the end
+    let mut old = connect().expect("could not reach the server");
+    old.write_all(b"GET /tagged HTTP/1.0\r\n\r\n").expect("a request");
+    let mut answer = String::new();
+    old.read_to_string(&mut answer).expect("the server should hang up after the answer");
+    assert!(answer.contains("Connection: close"), "an HTTP/1.0 client is told: {answer}");
+    assert_eq!(body_of(&answer), "tagged", "{answer}");
 
     // --- query strings, percent-decoding, and the path they are not part of
     let answer = ask(

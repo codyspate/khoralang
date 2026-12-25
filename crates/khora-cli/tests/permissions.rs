@@ -665,6 +665,41 @@ fn check_refuses_a_network_grant_with_an_empty_port() {
     assert!(output.contains("`[::1]:`") && output.contains("`[::1]:*`"), "{output}");
 }
 
+/// **`read = ["."]` is refused for the package being built, and only for
+/// it.** It covers no file, so `check` and `build` say what to write. In a
+/// dependency, or in a package that shares a workspace with one, it stops
+/// nothing: `postgres` could not be taken from any earlier tag of its
+/// repository, because an example beside it had such a line.
+#[test]
+fn a_grant_of_the_working_directory_alone_is_refused_for_the_package_itself() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let grant = "\n[permissions.fs]\nread = [\".\"]\n";
+    let package = |name: &str, more: &str| pinned(&format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{more}"));
+    let app = tmp.path().join("app");
+    write(&app.join("src").join("main.kh"), "module app::main;\n\npub fn main() -> Int { 0 }\n");
+    write(&app.join("khora.toml"), &package("app", grant));
+    // Without LLVM the other two stop at that, before they read the grant.
+    let commands: &[&str] = if cfg!(feature = "llvm") { &["check", "build", "test"] } else { &["check"] };
+    for &command in commands {
+        let (ok, output) = khora_in(&app, &tmp.path().join("home"), &[command]);
+        assert!(!ok && output.contains("`permissions.fs.read`: `.` names the directory"), "{command}: {output}");
+        assert!(output.contains("khora.toml") && output.contains("read = [\"./**\"]"), "{command}: {output}");
+    }
+
+    let shared = tmp.path().join("shared");
+    write(
+        &shared.join("khora.toml"),
+        "[workspace]\nmembers = [\"lib\", \"tool\"]\n\n[workspace.policy]\nfs = [\"lib\", \"tool\"]\n",
+    );
+    for name in ["lib", "tool"] {
+        write(&shared.join(name).join("khora.toml"), &package(name, grant));
+        write(&shared.join(name).join("src").join("lib.kh"), &format!("module {name}::lib;\n\npub fn one() -> Int {{ 1 }}\n"));
+    }
+    write(&app.join("khora.toml"), &package("app", "\n[dependencies]\nlib = { path = \"../shared/lib\" }\n"));
+    let (ok, output) = khora_in(&app, &tmp.path().join("home"), &["check"]);
+    assert!(ok, "{output}");
+}
+
 /// **`khora check` accepts a `listen` entry that names an address, and
 /// refuses one that names its interface by a name, with advice that loads.**
 /// A listener binds an address -- `listen_on("localhost", ..)` binds

@@ -148,6 +148,35 @@ test "request_length says where a request ends or refuses it" {
   };
 }
 
+/// Whether the connection carries another request after `text`, or `false`
+/// for what is not a request.
+fn stays(text: String) -> Bool {
+  match Connection::understood(text) {
+    Incoming::Arrived(_request, keep) => keep,
+    Incoming::Rejected(_response) => false,
+    Incoming::Ended => false,
+  }
+}
+
+/// **An HTTP/1.0 client reads until the close unless it asked otherwise**
+/// (RFC 9112, section 9.3). Kept open, it waits for an end that never comes.
+test "a connection stays open only for a client that expects it to" {
+  let one = "GET / HTTP/1.1\r\nHost: x\r\n";
+  let old = "GET / HTTP/1.0\r\n";
+  let kept = ["", "Connection: keep-alive\r\n", "Connection: Keep-Alive, TE\r\n", "Connection: enclosed\r\n"];
+  for header in kept { assert_that(stays("${one}${header}\r\n"), "1.1 closed on [${header}]") };
+  let closed = ["Connection: close\r\n", "Connection: CLOSE\r\n", "Connection: TE, close\r\n", "Connection: keep-alive,close\r\n"];
+  for header in closed { assert_that(!stays("${one}${header}\r\n"), "1.1 stayed on [${header}]") };
+  // A 1.0 client has to ask.
+  let asked = ["Connection: keep-alive\r\n", "Connection: Keep-Alive, TE\r\n"];
+  for header in asked { assert_that(stays("${old}${header}\r\n"), "1.0 closed on [${header}]") };
+  let unasked = ["", "Connection: close\r\n", "Connection: TE\r\n", "Connection: keep-alive, close\r\n"];
+  for header in unasked { assert_that(!stays("${old}${header}\r\n"), "1.0 stayed on [${header}]") };
+  // A line with no version, and one with another, are read as 1.0.
+  assert_that(!stays("GET /\r\n\r\n"), "a line with no version stayed");
+  assert_that(!stays("GET / HTTP/0.9\r\n\r\n"), "HTTP/0.9 stayed");
+}
+
 /// The `Content-Length` a handler would see on `text`, without leading
 /// zeros, or nothing when it has none or `text` is not a request.
 fn header_of(text: String) -> String {
