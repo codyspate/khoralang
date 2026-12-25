@@ -137,7 +137,8 @@ jobs:
       - uses: taiki-e/install-action@37f7c5781271959fb65b6b35224e28652ff2b63d # v2.87.0
         with:
           tool: nextest
-      - run: cargo nextest run --workspace
+      # Every failure and not the first, because a run is an hour.
+      - run: cargo nextest run --workspace --no-fail-fast
       # nextest drives libtest binaries and rustdoc does not produce one, so
       # the doctests are not in that run. Eleven seconds, and without it the
       # examples in the documentation stop being compiled at all.
