@@ -296,7 +296,7 @@ mod handoff;
 mod inline;
 mod plugin;
 use inline::Adjust;
-mod header;
+pub(crate) mod header;
 pub(crate) mod raised;
 mod shims;
 mod statics;
@@ -825,7 +825,7 @@ fn mangle(name: &str) -> String {
 /// Appended rather than substituted for the extension: `app.exe` must become
 /// `app.exe.o`, not `app.o`, or a program named `app.o` would overwrite its own
 /// object file halfway through being linked from it.
-fn with_suffix(out: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(out: &Path, suffix: &str) -> PathBuf {
     let mut name = out.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)

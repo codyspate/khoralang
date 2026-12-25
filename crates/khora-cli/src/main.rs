@@ -21,6 +21,7 @@ mod affected;
 #[cfg(feature = "llvm")]
 mod cache;
 mod dependencies;
+mod overwrite;
 mod publish;
 mod release;
 mod service;
@@ -199,6 +200,9 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Where to write the executable. Defaults to the source file's stem.
+        ///
+        /// A file that is there is replaced if an earlier build wrote it, and
+        /// refused otherwise.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Build a shared library instead of an executable.
@@ -484,7 +488,7 @@ enum Command {
         /// A draft. The pre-1.0 rule wants every behavior change described in
         /// both directions, which a commit subject does not contain, so it
         /// leaves that section empty rather than pretending to have written
-        /// it.
+        /// it. A draft that has been written in is not drafted over.
         #[arg(long, value_name = "FILE")]
         notes: Option<PathBuf>,
         #[command(flatten)]
@@ -2849,11 +2853,12 @@ fn build_harness(
         .unwrap_or_else(|| &inputs.first().expect("at least one source").0);
     let own: Vec<SourceFile> =
         inputs.iter().filter(|(file, _, _)| is_mine(file)).map(|(_, _, f)| *f).collect();
-    let target = artifact(&output_dir(path, entry), name, std::env::consts::EXE_EXTENSION);
-    make_room_for(&target)?;
-
     // The profile `compile_tests` and `compile_benches` read for themselves.
     let profile = khora_codegen_llvm::Profile::from_env();
+    let target = artifact(&output_dir(path, entry), name, std::env::consts::EXE_EXTENSION);
+    let target = clear_of_files(target, profile, inputs.iter().map(|(file, _, _)| file.as_path()))?;
+    make_room_for(&target)?;
+
     let sources = cache_sources(&inputs);
     let wanted = cache::Inputs {
         sources: &sources,
@@ -2982,12 +2987,17 @@ fn build(
         if let Some(root) = package_of(path) {
             let others = binaries(&root);
             if !others.is_empty() {
-                let mut every = true;
-                if root.join("src").join("main.kh").is_file() {
-                    every &= build_one(path, None, lib, release, no_cache)?;
+                let own = root.join("src").join("main.kh").is_file().then(|| path.to_path_buf());
+                let programs: Vec<PathBuf> = own.into_iter().chain(others).collect();
+                // Every one is asked about before the first is built, or the
+                // refusal of the last would come after the others were written.
+                for program in &programs {
+                    let sources = std::iter::once(program.as_path());
+                    refuse_to_overwrite(&executable_for(program)?, lib, profile_for(release), sources)?;
                 }
-                for program in others {
-                    every &= build_one(&program, None, lib, release, no_cache)?;
+                let mut every = true;
+                for program in &programs {
+                    every &= build_one(program, None, lib, release, no_cache)?;
                 }
                 return Ok(every);
             }
@@ -3075,11 +3085,7 @@ fn build_one(
     // `--release` wins over the variable, and the variable is how everything
     // without a flag says it. Passed rather than set, because the linker asks
     // the same question later and has to be given the same answer.
-    let profile = if release {
-        khora_codegen_llvm::Profile::Release
-    } else {
-        khora_codegen_llvm::Profile::from_env()
-    };
+    let profile = profile_for(release);
 
     // The artifact is named after the module holding `main`, and for a
     // library -- which has none -- after the package's own first source.
@@ -3096,26 +3102,8 @@ fn build_one(
     // So `khora build . --lib` wrote `ai.so` and `ai.h` into the standard
     // library's own directory on Linux, and passed on Windows by the alphabet.
     // Errata 56.
-    let owned = package_of(path);
-    // **And with no package, "mine" is the file the user actually named.**
-    //
-    // `None => true` let every input qualify, which put the standard library
-    // back in exactly the position errata 56 took it out of: `khora run
-    // scratch.kh` outside a package found no `fn main(` in `scratch.kh`
-    // before it found one in a `std` module that sorted earlier, and built
-    // `/…/std/config_native` -- an executable and an object file written into
-    // the toolchain's own directory, which every later diagnostic then named.
-    // Roadmap 16.9.
-    // Canonical, because `inputs` are: `scratch.kh` and
-    // `/home/me/scratch.kh` are the same file and compare unequal.
-    let asked = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mine = |file: &Path| match &owned {
-        Some(root) => file.starts_with(root),
-        // A directory argument owns what is under it; a file argument owns
-        // itself and nothing else.
-        None if asked.is_dir() => file.starts_with(&asked),
-        None => file == asked,
-    };
+    // Which files are the package's is [`belonging_to`]'s, shared with `run`.
+    let mine = belonging_to(path);
     let entry = inputs
         .iter()
         .find(|(file, text, _)| mine(file) && text.contains("fn main("))
@@ -3135,6 +3123,7 @@ fn build_one(
             target.join(inside.file_name().unwrap_or_default()).display()
         );
     }
+    refuse_to_overwrite(&target, lib, profile, inputs.iter().map(|(file, _, _)| file.as_path()))?;
     make_room_for(&target)?;
 
     // **Everything the output depends on**, which is the source plus the
@@ -3182,6 +3171,61 @@ fn build_one(
             Ok(false)
         }
     }
+}
+
+/// The profile a build with or without `--release` is made in.
+#[cfg(feature = "llvm")]
+fn profile_for(release: bool) -> khora_codegen_llvm::Profile {
+    if release {
+        khora_codegen_llvm::Profile::Release
+    } else {
+        khora_codegen_llvm::Profile::from_env()
+    }
+}
+
+/// Stops a build to `target` that would write over a file somebody wrote.
+///
+/// **Refused rather than put somewhere else**, unlike `run`: whoever builds
+/// wants the file, and one that is not where it was asked for, or where it
+/// always goes, is one they have to go looking for.
+#[cfg(feature = "llvm")]
+fn refuse_to_overwrite<'a>(
+    target: &Path,
+    library: bool,
+    profile: khora_codegen_llvm::Profile,
+    sources: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+    match overwrite::of_a_build(target, library, profile.debug_info(), sources) {
+        None => Ok(()),
+        Some(blocked) => anyhow::bail!(
+            "cannot build to {}: {blocked}. Nothing was built. Name another output with `--out`, \
+             or move what is there",
+            target.display()
+        ),
+    }
+}
+
+/// Where to build a program that is about to be started: `target`, or a place
+/// in the cache when a file somebody wrote is in the way there.
+///
+/// **What this prevents: `khora run prog` replacing `prog`, its own source,
+/// with the program.** Nobody named the output, so it can go anywhere, and
+/// running the program is what was asked for. It says where, because the
+/// executable is not where the documentation puts it.
+#[cfg(feature = "llvm")]
+fn clear_of_files<'a>(
+    target: PathBuf,
+    profile: khora_codegen_llvm::Profile,
+    sources: impl Iterator<Item = &'a Path>,
+) -> Result<PathBuf> {
+    let Some(blocked) = overwrite::of_a_build(&target, false, profile.debug_info(), sources) else {
+        return Ok(target);
+    };
+    let aside = cache::Cache::open()
+        .and_then(|cache| cache.aside(&target))
+        .with_context(|| format!("{blocked}, and there is nowhere else to build the program"))?;
+    eprintln!("note: {blocked}, so the program is built to {}", aside.display());
+    Ok(aside)
 }
 
 /// The cache entry a build is filed under once it has built: empty when the
@@ -3548,7 +3592,7 @@ fn run_program(
 ) -> Result<ExitCode> {
     one_program(path, "run")?;
     which_program(path)?;
-    let target = executable_for(path)?;
+    let target = clear_of_files(executable_for(path)?, profile_for(release), std::iter::once(path))?;
     if !build(path, Some(&target), false, release, no_cache)? {
         // `build` has already said what was wrong, at the offending line.
         return Ok(ExitCode::FAILURE);
@@ -3657,6 +3701,33 @@ fn which_program(path: &Path) -> Result<()> {
     )
 }
 
+/// Whether a file is part of what `path` names, rather than the standard
+/// library's or a dependency's: under its package, or outside one, `path`
+/// itself or what is under it.
+///
+/// **What this prevents: a program written into the toolchain.** A
+/// compilation's files include `std`, and the output goes beside the first
+/// one found here. With no file recognized, that was whichever sorted first,
+/// and `khora build scratch.kh` wrote `/…/std/clock_native`. Errata 56 and
+/// roadmap 16.9 are the same mistake.
+///
+/// **Both sides canonical, and one rule for `build` and `run`.** The files are
+/// spelled however the caller spelled the root, and `scratch.kh` and
+/// `/home/me/scratch.kh` are one file that compares unequal. `run` had that
+/// right and `build` compared the one with the other, so a relative path was
+/// never found.
+#[cfg(feature = "llvm")]
+fn belonging_to(path: &Path) -> impl Fn(&Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let owned = package_of(path).map(|root| real(&root));
+    let asked = real(path);
+    move |file| match &owned {
+        Some(root) => real(file).starts_with(root),
+        None if asked.is_dir() => real(file).starts_with(&asked),
+        None => real(file) == asked,
+    }
+}
+
 /// Where `khora run` puts the executable it is about to start.
 ///
 /// The same place `khora build` would, so the two share a cache entry and an
@@ -3664,25 +3735,7 @@ fn which_program(path: &Path) -> Result<()> {
 #[cfg(feature = "llvm")]
 fn executable_for(path: &Path) -> Result<PathBuf> {
     let files = collect_sources(std::slice::from_ref(&path.to_path_buf()))?;
-    // **`collect_sources` appends the standard library**, so "the first file
-    // containing `fn main(`" was a search over `std` as well as over the
-    // program -- and `std/config_native.kh` matches it. Outside a package,
-    // `khora run scratch.kh` therefore built and ran
-    // `/…/std/config_native`, writing an executable and an object file into
-    // the toolchain's own directory and naming them in every later
-    // diagnostic. Errata 56 fixed this shape for `khora build --lib` inside a
-    // package; this is the same mistake one path over. Roadmap 16.9.
-    let owned = package_of(path);
-    // Both sides canonical: `files` holds the paths `gather` walked to, which
-    // are spelled however the caller spelled the root, and `scratch.kh` and
-    // `/home/me/scratch.kh` are one file that compares unequal.
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let asked = real(path);
-    let mine = |file: &Path| match &owned {
-        Some(root) => real(file).starts_with(real(root)),
-        None if asked.is_dir() => real(file).starts_with(&asked),
-        None => real(file) == asked,
-    };
+    let mine = belonging_to(path);
     let entry = files
         .iter()
         .find(|file| mine(file) && read(file).is_ok_and(|text| text.contains("fn main(")))
@@ -4886,6 +4939,12 @@ fn sbom(path: &Path, out: Option<&Path>) -> Result<()> {
             manifest_path.display()
         )
     })?;
+    if let Some(file) = out {
+        let ours = || std::fs::read(file).map(|text| text.is_empty() || is_an_sbom_of_ours(&text));
+        if let Some(blocked) = overwrite::in_the_way(file, true, ours) {
+            anyhow::bail!("{blocked}. Nothing was written. Name another file with `--out`, or move that one");
+        }
+    }
     let document = khora_pkg::cyclonedx(
         &resolution.lockfile,
         &subject.name,
@@ -4900,6 +4959,14 @@ fn sbom(path: &Path, out: Option<&Path>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Whether `text` is a bill of materials that `khora` alone made. One put
+/// together from several names the other tools beside it.
+fn is_an_sbom_of_ours(text: &[u8]) -> bool {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(text) else { return false };
+    let tools = document["metadata"]["tools"].as_array();
+    tools.is_some_and(|tools| !tools.is_empty() && tools.iter().all(|tool| tool["vendor"] == "khora"))
 }
 
 /// What to document and where to put it, when the command line said neither.
@@ -5000,6 +5067,21 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
     let pages: BTreeMap<PathBuf, String> =
         modules.iter().map(|(path, module)| (out.join(&names[path.as_str()]), khora_doc::markdown(module))).collect();
 
+    // **A page is written over only if this command wrote it**, and it says so
+    // at its top. The record of pages cannot answer: a tree older than the
+    // record has none, and a page in it may have been replaced by hand since.
+    // The record itself is ours by its name, whoever edited it.
+    let record = out.join(DOC_OWNED);
+    for path in pages.keys().chain(std::iter::once(&record)) {
+        let ours = || Ok(*path == record || is_a_page_of_ours(path)?);
+        if let Some(blocked) = overwrite::in_the_way(path, false, ours) {
+            anyhow::bail!(
+                "{blocked}, and `khora doc` writes a file there. Nothing was written. Choose another \
+                 directory with `--out`, or move that file"
+            );
+        }
+    }
+
     // **Only what this command wrote is this command's to delete.** The
     // stale-page sweep used to take every `.md` under `--out`, which is
     // correct when the directory is a generated tree and destroys somebody's
@@ -5007,18 +5089,22 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
     // caller had never named. What it owns is recorded in the directory, so
     // the sweep is scoped to pages a previous run put there, and a directory
     // with no record is one this command has not written to before.
-    let owned = owned_pages(out);
+    // A page that was replaced by hand since is not a page of this command's,
+    // whatever the record says.
+    let owned: BTreeSet<PathBuf> =
+        owned_pages(out).into_iter().filter(|p| is_a_page_of_ours(p).unwrap_or(false)).collect();
     let unowned: Vec<PathBuf> = existing_pages(out)
         .into_iter()
         .filter(|p| !pages.contains_key(p) && !owned.contains(p))
         .collect();
     let stale: Vec<PathBuf> =
-        owned.into_iter().filter(|p| !pages.contains_key(p) && p.exists()).collect();
+        owned.into_iter().filter(|p| !pages.contains_key(p)).collect();
     let mut changed: Vec<String> = Vec::new();
     for path in stale {
         changed.push(format!("  delete {}", path.display()));
         if !check {
             let _ = std::fs::remove_file(&path);
+            prune_empty(out, &path);
         }
     }
     for path in &unowned {
@@ -5055,7 +5141,6 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
 
     if !check {
         write_owned(out, pages.keys())?;
-        prune_empty(out);
     }
 
     for module in &undocumented {
@@ -5194,6 +5279,17 @@ fn unified(text: &str) -> String {
 /// The name of the record a generated tree keeps of its own pages.
 const DOC_OWNED: &str = ".khora-doc";
 
+/// Whether the file at `path` says that `khora doc` wrote it, or is empty.
+///
+/// **It says so first, below the front matter.** Anywhere else it is a page
+/// somebody wrote that quotes one of these.
+fn is_a_page_of_ours(path: &Path) -> std::io::Result<bool> {
+    let bytes = std::fs::read(path)?;
+    let text = unified(&String::from_utf8_lossy(&bytes));
+    let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map(|(_, body)| body);
+    Ok(bytes.is_empty() || body.is_some_and(|body| body.trim_start().starts_with(khora_doc::GENERATED)))
+}
+
 /// The pages a previous `khora doc` wrote into `out`.
 ///
 /// **Absent means "nothing here is mine"**, which is the safe reading in both
@@ -5271,14 +5367,17 @@ fn existing_pages(out: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Removes directories left behind by a deleted module.
-fn prune_empty(out: &Path) {
-    let Ok(entries) = std::fs::read_dir(out) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            prune_empty(&path);
-            let _ = std::fs::remove_dir(&path);
+/// Removes the directories that deleting `page` left empty, up to `out`.
+///
+/// **Not every empty directory under `out`**, which is what this removed. In
+/// a new repository `.git/refs` holds only empty ones, and after `khora doc
+/// src --out .` git found no repository there.
+fn prune_empty(out: &Path, page: &Path) {
+    let above = page.ancestors().skip(1).take_while(|dir| *dir != out && dir.starts_with(out));
+    for dir in above {
+        // Refused for one that is not empty, and then so are those above it.
+        if std::fs::remove_dir(dir).is_err() {
+            return;
         }
     }
 }

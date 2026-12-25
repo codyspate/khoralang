@@ -4140,7 +4140,8 @@ pub type CallError =
   /// Something arrived and it was not an HTTP answer this can read, a length
   /// or a chunk size that is not a number included.
   | Malformed(String)
-  /// The answer was longer than the client was willing to hold.
+  /// The answer was longer than the client was willing to hold, or the
+  /// interim answers ahead of it were, together.
   | TooLarge(Int)
   /// The manifest does not grant this host.
   ///
@@ -4227,6 +4228,10 @@ pub effect HttpClient {
   /// carrying that status on the `Answer`; only a call that never became an
   /// answer is a `CallError`. `Answer::ok` is the question about the status,
   /// and it is a separate question on purpose.
+  ///
+  /// **An interim answer is not the answer.** A 1xx such as `100 Continue` or
+  /// `103 Early Hints` is read past, asked for or not, and what comes back is
+  /// the one it was sent ahead of. Only a `101` is handed over.
   send: (Call) -> Result<Answer, CallError>,
 }
 
@@ -4727,33 +4732,54 @@ fn default_port(secure: Bool) -> Int { if secure { 443 } else { 80 } }
 /// without the `close_notify` that should come first is taken for one that
 /// was meant, because many servers never send it.
 ///
+/// **Nor is an interim answer the answer.** What this prevents: a
+/// `103 Early Hints` that nobody asked for, returned as the answer with the
+/// real one dropped. Each 1xx but `101` is taken out from in front of what has
+/// arrived, and reading goes on under the same deadline. They may hold `limit`
+/// bytes together, apart from the answer's own, so a server that sends nothing
+/// else cannot hold the caller: one with a deadline of days, or none, is let
+/// go by the count.
+///
 /// **Bytes, not text**, because what has arrived so far may end inside a
 /// character: see [`parse_answer`].
 fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Array<U8>, CallError> {
   let transport = dialed.transport;
-  let into: Array<U8> = Array::new(limit, 0);
+  // A read's worth more than the limit, so that a read is always taken whole:
+  // one that ends an interim answer can hold the start of the answer too.
+  let into: Array<U8> = Array::new(limit + chunk(), 0);
   let scratch: Array<U8> = Array::new(chunk(), 0);
   let mut filled = 0;
+  let mut interim = 0;
   let mut extent = Extent::InHead;
   let mut answer = Option::None;
   while Option::is_none(answer) {
     answer = match extent {
-      Extent::Whole(end) if filled >= end => Option::Some(Result::Ok(byte_prefix(into, end))),
+      Extent::Whole(end) if filled >= end && end <= limit => Option::Some(Result::Ok(byte_prefix(into, end))),
       Extent::Unclear(why) => Option::Some(Result::Err(CallError::Malformed(why))),
-      _ if filled >= Array::length(into) => Option::Some(Result::Err(CallError::TooLarge(limit))),
+      _ if filled >= limit || interim > limit => Option::Some(Result::Err(CallError::TooLarge(limit))),
       _ => {
         let read = transport.receive(scratch);
         if read < 0 && dialed.ran_out() {
           Option::Some(Result::Err(CallError::TimedOut(millis)))
         } else if read <= 0 {
-          Option::Some(ended(extent, byte_prefix(into, filled), broke: read < 0))
+          Option::Some(ended(extent, byte_prefix(into, filled), broke: read < 0, after_interim: interim > 0))
         } else {
-          let room = Array::length(into) - filled;
-          let taken = if read > room { room } else { read };
-          copy_at(scratch, into, taken, filled);
-          filled = filled + taken;
-          // An answer whose end is known has headers that were read once.
-          extent = match extent { Extent::Whole(_) => extent, _ => answer_extent(into, filled, bare) };
+          copy_at(scratch, into, read, filled);
+          filled = filled + read;
+          extent = match extent {
+            // An answer whose end is known has headers that were read once.
+            Extent::Whole(_) => extent,
+            Extent::InHead => {
+              let past = interim_end(into, filled);
+              Array::copy_into(into, past, into, 0, filled - past);
+              filled = filled - past;
+              interim = interim + past;
+              answer_extent(into, filled, bare)
+            },
+            Extent::InChunks => answer_extent(into, filled, bare),
+            Extent::ToTheClose => extent,
+            Extent::Unclear(_) => extent,
+          };
           Option::None
         }
       },
@@ -4766,10 +4792,37 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Ar
   }
 }
 
+/// Where the interim answers that `bytes[.. filled]` begins with end: 0 when it
+/// begins with none that is whole.
+///
+/// **Only the status is read.** An interim answer ends at its blank line
+/// whatever its headers say, and since nobody is given them, one that is not
+/// text is no reason to refuse the answer behind it.
+fn interim_end(bytes: Array<U8>, filled: Int) -> Int {
+  let mut at = 0;
+  let mut going = true;
+  while going {
+    let after = end_of_headers(bytes, filled, at);
+    let interim = after >= 0 && match text_of(bytes_between(bytes, at, line_break(bytes, after, at))) {
+      Option::None => false,
+      Option::Some(line) => match status_of(line) {
+        Option::None => false,
+        // After a `101` the connection no longer speaks HTTP.
+        Option::Some(status) => status >= 100 && status < 200 && status != 101,
+      },
+    };
+    if interim { at = after } else { going = false }
+  };
+  at
+}
+
 /// What `came` is, when the connection has ended with that much of an answer
-/// read. `broke` is whether it failed rather than closed.
-fn ended(extent: Extent, came: Array<U8>, broke: Bool) -> Result<Array<U8>, CallError> {
+/// read. `broke` is whether it failed rather than closed, and `after_interim`
+/// whether an interim answer came before it.
+fn ended(extent: Extent, came: Array<U8>, broke: Bool, after_interim: Bool) -> Result<Array<U8>, CallError> {
   match extent {
+    _ if Array::length(came) == 0 && after_interim =>
+      Result::Err(CallError::Closed("only an interim answer came back")),
     _ if Array::length(came) == 0 => Result::Err(CallError::Closed("nothing came back")),
     Extent::ToTheClose if broke => Result::Err(CallError::Closed("the connection broke before the answer ended")),
     Extent::ToTheClose => Result::Ok(came),
@@ -4791,13 +4844,14 @@ fn speaks_http(bytes: Array<U8>) -> Bool {
   i == length
 }
 
-/// Where the body starts, or negative if the blank line has not arrived.
+/// Where the body of the answer that begins at `from` starts, or negative if
+/// the blank line has not arrived.
 ///
 /// Searched over bytes rather than text, because the headers are only complete
 /// once this says so: converting first would mean converting a fragment, and a
 /// fragment can split a character.
-fn end_of_headers(bytes: Array<U8>, filled: Int) -> Int {
-  let mut i = 0;
+fn end_of_headers(bytes: Array<U8>, filled: Int, from: Int) -> Int {
+  let mut i = from;
   let mut found = -1;
   while found < 0 && i + 3 < filled {
     if U8::to_int(Array::get(bytes, i)) == 13
@@ -4836,7 +4890,7 @@ type Extent =
 /// Not `request_length`, because an answer has a third way to end: one with
 /// neither a length nor chunks is framed by the close.
 fn answer_extent(bytes: Array<U8>, filled: Int, bare: Bool) -> Extent {
-  let after = end_of_headers(bytes, filled);
+  let after = end_of_headers(bytes, filled, 0);
   if after < 0 {
     Extent::InHead
   } else {
@@ -5033,7 +5087,7 @@ fn hex_of(text: String) -> Option<Int> {
 /// is `Malformed`, because an [`Answer`] has no way to hold it.
 fn parse_answer(bytes: Array<U8>) -> Result<Answer, CallError> {
   let length = Array::length(bytes);
-  let blank = end_of_headers(bytes, length);
+  let blank = end_of_headers(bytes, length, 0);
   let after = if blank < 0 { length } else { blank };
   match text_of(byte_prefix(bytes, after)) {
     Option::None => Result::Err(CallError::Malformed("the headers are not text")),

@@ -121,6 +121,9 @@ what to write if there were none. An empty required section is the tool saying
 "you are not done", which is the only honest thing it can say about prose it
 cannot write.
 
+It drafts again over an earlier draft, and refuses to once somebody has written
+in it: the prose it asks for exists nowhere else.
+
 ## Question 4 — which commits count as a change to a member?
 
 14.16 already answers the hard half. `khora check --since` selects members a

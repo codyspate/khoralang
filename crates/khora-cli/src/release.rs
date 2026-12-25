@@ -101,6 +101,16 @@ pub fn release(
     println!("{} member(s), {} changed since {since}", members.len(), selection.members.len());
     println!();
 
+    // Before the version is written: `--notes khora.toml` replaced the manifest
+    // with the draft, and a refusal after it would leave half a release.
+    if let (Some(out), Some(step)) = (notes, step) {
+        let draft = draft(&step.applied(&version).to_string(), since, &selection.members, &commits);
+        let ours = || std::fs::read(out).map(|text| holds_nothing_but(&String::from_utf8_lossy(&text), &draft));
+        if let Some(blocked) = crate::overwrite::in_the_way(out, true, ours) {
+            bail!("{blocked}. Nothing was written. Name another file with `--notes`, or move that one");
+        }
+    }
+
     if let Some(file) = &selection.everything_because {
         println!(
             "  every member, because {} is outside all of them",
@@ -160,7 +170,8 @@ pub fn release(
             "writing notes needs to know the version, so pass --major, --minor or --patch too"
         })?;
         let next = step.applied(&version);
-        write_notes(out, &next.to_string(), since, &selection.members, &commits)?;
+        let draft = draft(&next.to_string(), since, &selection.members, &commits);
+        std::fs::write(out, draft).with_context(|| format!("writing {}", out.display()))?;
         println!();
         println!("  notes drafted in {}", out.display());
         println!("  They are a draft. See the empty section it left you.");
@@ -234,7 +245,25 @@ fn write_version(manifest: &Path, from: &str, to: &str) -> Result<()> {
     std::fs::write(manifest, updated).with_context(|| format!("writing {}", manifest.display()))
 }
 
-/// Writes the notes skeleton.
+/// How the heading of the list of commits begins; the revision follows.
+const LISTED: &str = "## What changed, by member (since ";
+
+/// Whether `there` has no line that writing `draft` over it would lose, apart
+/// from the version and the revision it is for.
+///
+/// **What this prevents: the "Behavior changes" somebody wrote replaced by the
+/// empty section again**, and a changelog that has a draft in it by a draft
+/// alone. An earlier draft of the same release passes, because the commits in
+/// it are still among the ones since that revision.
+fn holds_nothing_but(there: &str, draft: &str) -> bool {
+    let drafted: std::collections::HashSet<&str> = draft.lines().collect();
+    there.lines().enumerate().all(|(at, line)| {
+        let title = at == 0 && line.strip_prefix("# ").is_some_and(|version| Version::parse(version).is_ok());
+        title || line.is_empty() || line.starts_with(LISTED) || drafted.contains(line)
+    })
+}
+
+/// The notes skeleton.
 ///
 /// **A skeleton, and it says so.** `docs/design/compatibility.md` requires that
 /// before 1.0 every change altering what a valid program does is named in the
@@ -242,13 +271,7 @@ fn write_version(manifest: &Path, from: &str, to: &str) -> Result<()> {
 /// writes it. What a tool can do is group the commit subjects and leave a
 /// required section empty — an empty required section is the only honest thing
 /// it can say, and it says "you are not done".
-fn write_notes(
-    out: &Path,
-    version: &str,
-    since: &str,
-    changed: &[PathBuf],
-    commits: &BTreeMap<PathBuf, Vec<String>>,
-) -> Result<()> {
+fn draft(version: &str, since: &str, changed: &[PathBuf], commits: &BTreeMap<PathBuf, Vec<String>>) -> String {
     let mut text = format!("# {version}\n\n## Behavior changes\n\n");
     text.push_str(
         "<!-- Required before 1.0: every change that alters what a valid program does,\n\
@@ -256,7 +279,7 @@ fn write_notes(
          \x20    An empty section here means the release is not ready, not that there\n\
          \x20    were none -- say \"none\" if there were none. -->\n\n",
     );
-    text.push_str(&format!("## What changed, by member (since {since})\n\n"));
+    text.push_str(&format!("{LISTED}{since})\n\n"));
     for member in changed {
         let Some(subjects) = commits.get(member) else { continue };
         text.push_str(&format!("### {}\n\n", member.display()));
@@ -270,7 +293,7 @@ fn write_notes(
          \x20    says what changed and not what it changed *from*, which is what the\n\
          \x20    section above needs. -->\n",
     );
-    std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))
+    text
 }
 
 /// Runs git in `root` and returns its output.

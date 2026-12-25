@@ -335,7 +335,8 @@ are on standard error.
 The compiled tests are written to `build/khora-tests` in the package (beside
 the file, for a lone `.kh` file), and run the same way when started directly:
 `build/khora-tests --filter <name>` and `build/khora-tests --format json`
-work, and `junit` is built by `khora test`.
+work, and `junit` is built by `khora test`. Where a file you wrote is in the
+way, the tests are built elsewhere and a `note:` says where.
 
 ## Write a benchmark
 

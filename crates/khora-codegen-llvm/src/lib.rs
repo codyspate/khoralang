@@ -38,6 +38,8 @@ mod debug;
 #[cfg(feature = "llvm")]
 mod lower;
 #[cfg(feature = "llvm")]
+pub mod outputs;
+#[cfg(feature = "llvm")]
 mod runtime;
 // Gated with its only consumer. `backend` is the whole of what reads a phase
 // timer and is `llvm`-only, so without the feature this module compiled with

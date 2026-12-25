@@ -38,7 +38,7 @@ mod markdown;
 mod scope;
 mod signature;
 
-pub use markdown::markdown;
+pub use markdown::{markdown, GENERATED};
 
 use std::collections::{BTreeMap, BTreeSet};
 

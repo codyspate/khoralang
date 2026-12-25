@@ -206,6 +206,15 @@ track.
 `--out` overrides the path, and adds the platform's extension if you did not
 write one.
 
+A single file that is in no package is built beside itself: `khora build
+notes.kh` writes `notes`, or `notes.exe` on Windows.
+
+`khora build` replaces what an earlier build wrote, and refuses to write over
+any other file, naming it: a source, a script that has the program's name, an
+object file or a header beside it, or a file called `build` where the directory
+goes. `khora run`, `khora test` and `khora bench` build somewhere else then and
+say where, so `khora run prog` works on a source called `prog`.
+
 `khora check` is the fast feedback command: it parses and resolves your package, checks types and exhaustiveness, and reports diagnostics without producing an executable. `khora build` continues through native code generation and linking.
 
 ## 4. Format and test as you work

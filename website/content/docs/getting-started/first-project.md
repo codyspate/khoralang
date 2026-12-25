@@ -162,7 +162,9 @@ pages would differ only in case, the second is numbered, as in `util-2.md`.
 It keeps a `.khora-doc` record beside the pages listing the ones it generated.
 That is what lets a later run delete the page of a module you removed without
 touching anything it did not write, so a hand-written file in the same
-directory is safe and is reported rather than removed. `khora doc --check`
+directory is safe and is reported rather than removed, also when it took the
+place of a generated one. One that has the name of
+a page stops the command before it writes anything. `khora doc --check`
 writes nothing and fails when a checked-in page no longer matches its source,
 which is how a project keeps generated documentation honest in CI.
 

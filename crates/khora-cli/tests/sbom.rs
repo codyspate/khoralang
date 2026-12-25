@@ -163,3 +163,40 @@ fn locked_refuses_a_stale_lockfile() {
     assert!(!ok, "a stale lockfile should be refused:\n{out}");
     assert!(out.contains("--locked"), "and the message should name the flag:\n{out}");
 }
+
+/// **`--out` does not write over what somebody wrote.** `--out khora.toml`
+/// replaced the manifest the document was made from.
+#[test]
+fn a_file_somebody_wrote_is_not_written_over() {
+    let dir = scratch("sbom_over_a_file");
+    package(&dir, "solo", "1.2.3", "");
+    for name in ["khora.toml", "src/lib.kh"] {
+        let file = dir.join(name);
+        let before = std::fs::read(&file).expect("the file");
+        let (ok, out) = sbom(&dir, &["--out", file.to_str().expect("a path")]);
+        assert_eq!(std::fs::read(&file).expect("the file"), before, "{name} was written over: {out}");
+        assert!(!ok, "{out}");
+        assert!(out.contains("--out"), "it should say what to do: {out}");
+    }
+
+    // Another tool's document is not ours; ours is, formatted again or not.
+    let theirs = "{ \"bomFormat\": \"CycloneDX\", \"metadata\": { \"tools\": [ { \"vendor\": \"other\" } ] } }";
+    let file = dir.join("bom.json");
+    let path = file.to_str().expect("a path").to_string();
+    std::fs::write(&file, theirs).expect("a document");
+    assert!(!sbom(&dir, &["--out", &path]).0);
+    assert_eq!(std::fs::read_to_string(&file).expect("the document"), theirs);
+    // Nor is one made by putting ours together with others.
+    let merged = "{ \"metadata\": { \"tools\": [ { \"vendor\": \"khora\" }, { \"vendor\": \"other\" } ] } }";
+    std::fs::write(&file, merged).expect("a document");
+    assert!(!sbom(&dir, &["--out", &path]).0);
+    assert_eq!(std::fs::read_to_string(&file).expect("the document"), merged);
+    std::fs::write(&file, "").expect("an empty file");
+    for _ in 0..2 {
+        let (ok, out) = sbom(&dir, &["--out", &path]);
+        assert!(ok, "{out}");
+        let compact: String = std::fs::read_to_string(&file).expect("ours").split_whitespace().collect();
+        assert!(compact.contains("\"name\":\"solo\""), "{compact}");
+        std::fs::write(&file, compact).expect("formatted again");
+    }
+}

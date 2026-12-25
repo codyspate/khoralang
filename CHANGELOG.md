@@ -247,7 +247,57 @@ write.
 - **`khora toolchain which` exits with status 1** when the version a project pins
   is not installed. It exited 0.
 
+- **`khora build` refuses to write over a file it did not make**, whether `--out`
+  names it or the program's own name does, and so do `khora doc`,
+  `khora sbom --out` and `khora release --notes`. A script that relied on one of
+  them replacing such a file has to delete it first. An empty file, as `mktemp`
+  makes, is written to. A package with programs in `src/bin` builds all of them or,
+  with such a file in the way of one, none. See Fixed.
+
 ### Fixed
+
+- **`khora run prog` destroyed `prog`.** A source with no extension has the name
+  its program is built to, so the program was written over it. `khora build` could
+  do the same, and wrote over whatever file `--out` named; `khora test` and
+  `khora bench` wrote over a file called `khora-tests` or `khora-benches`. `run`,
+  `test` and `bench` build somewhere else when a file that `khora` did not make is
+  in the way, and say where. `build` refuses before it writes anything, and names
+  the file. That covers the object file, header and LLVM IR beside the output, a
+  link to a source, and a file called `build` in a package. Every published
+  version from 0.1.0-rc.3 to 0.5.0-rc.4 does this.
+
+- **`khora toolchain remove` deleted any directory it was given.** It takes a
+  version, and a path was accepted: `khora toolchain remove ~/project` deleted the
+  project, `..` deleted everything Khora keeps in `KHORA_HOME`, and an empty name,
+  as from a shell variable that is not set, deleted every toolchain. Anything but a
+  single name is refused. Every published version from 0.1.0-rc.1 to 0.5.0-rc.4 does
+  this.
+
+- **`khora build prog.kh` wrote the program into the toolchain.** For a file in no
+  package, named by a relative path, the output was `std/clock_native` in the
+  installed standard library, unless the working directory sorted before it. It is
+  built beside the source. 0.2.0 to 0.5.0-rc.4 have this; delete
+  `std/clock_native` and `std/clock_native.o` there if you find them.
+
+- **`khora doc`, `khora sbom --out` and `khora release --notes` wrote over files
+  they did not make.** `khora doc` replaced a page written by hand that had a
+  module's name, and `khora sbom --out khora.toml` replaced the manifest. A second
+  `khora release --notes` put the empty section back over the behavior changes
+  somebody had written in the first draft. Each refuses, names the file and writes
+  nothing.
+
+- **`khora doc` deleted what it had not made.** It removed every empty directory
+  under `--out`, so `khora doc src --out .` in a new repository took `.git/refs`,
+  and git found no repository there. It also deleted a page somebody had written in
+  the place of a generated one, when that page's module went. It deletes its own
+  pages, and the directories that leaves empty.
+
+- **`HttpClient` took an interim answer for the answer.** A server may send
+  `103 Early Hints`, or a `100 Continue` nobody asked for, ahead of its answer. It
+  was returned with an empty body, and the real answer was dropped. Every 1xx but
+  `101` is read past, within the same deadline. Together they may be as long as the
+  client lets an answer be, and a server that sends more is
+  `CallError::TooLarge`.
 
 - **`fold_lines` refused some valid UTF-8 files.** Each 64 KiB of the file was
   checked as text by itself, so a character of two, three or four bytes that

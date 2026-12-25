@@ -69,6 +69,9 @@ produce identical bytes:
 khora sbom . --out myservice.cdx.json
 ```
 
+`--out` replaces an earlier document of `khora sbom`, and refuses to write over
+any other file.
+
 ## Where to go next
 
 For native services, see [Linux](/docs/deployment/linux/) and

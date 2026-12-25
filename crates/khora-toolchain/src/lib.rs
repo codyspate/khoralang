@@ -584,7 +584,19 @@ pub fn link(version: &str, binary: &Path) -> Result<PathBuf> {
 }
 
 /// Forgets a registered toolchain.
+///
+/// **One name in the toolchains' directory, and nothing that leads out of
+/// it.** Joined as it came, an absolute path deleted that directory, `..`
+/// deleted all of `KHORA_HOME`, and an empty name deleted every toolchain. A
+/// name that is not a version is still allowed, since a directory put there by
+/// hand is listed under its name.
 pub fn unlink(version: &str) -> Result<()> {
+    use std::path::Component;
+    let mut parts = Path::new(version).components();
+    let one = matches!((parts.next(), parts.next()), (Some(Component::Normal(name)), None) if name == version);
+    if !one {
+        bail!("`{version}` is not a version. `khora toolchain list` names the ones that are installed");
+    }
     let dir = toolchains_dir()?.join(version);
     if !dir.is_dir() {
         bail!("no toolchain {version} is registered");

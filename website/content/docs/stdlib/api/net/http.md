@@ -996,7 +996,8 @@ or a chunk size that is not a number included.
 | TooLarge(Int)
 ```
 
-The answer was longer than the client was willing to hold.
+The answer was longer than the client was willing to hold, or the
+interim answers ahead of it were, together.
 
 #### Denied
 
@@ -1067,6 +1068,10 @@ host, a cached copy, a retry — and a failure that is a value is one a
 carrying that status on the `Answer`; only a call that never became an
 answer is a `CallError`. `Answer::ok` is the question about the status,
 and it is a separate question on purpose.
+
+**An interim answer is not the answer.** A 1xx such as `100 Continue` or
+`103 Early Hints` is read past, asked for or not, and what comes back is
+the one it was sent ahead of. Only a `101` is handed over.
 
 ## Methods
 

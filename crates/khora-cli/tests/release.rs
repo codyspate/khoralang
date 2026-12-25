@@ -247,3 +247,56 @@ fn a_package_that_is_not_a_workspace_is_refused() {
     assert!(!ok, "{output}");
     assert!(output.contains("not a workspace root"), "{output}");
 }
+
+/// **`--notes` does not write over what somebody wrote**, and the version is
+/// not moved when it cannot write. A draft of its own it drafts again.
+#[test]
+fn notes_are_not_drafted_over_a_file_somebody_wrote() {
+    let root = fixture("notes_over_a_file");
+    let before = manifest(&root);
+    let args = |file| ["release", "--since", "v0.5.0", "--minor", "--notes", file];
+
+    let (ok, output) = run(&root, &args("khora.toml"));
+    assert_eq!(manifest(&root), before, "the manifest was written over: {output}");
+    assert!(!ok, "{output}");
+    assert!(output.contains("--notes"), "it should say what to do: {output}");
+
+    for _ in 0..2 {
+        let (ok, output) = run(&root, &args("NOTES.md"));
+        assert!(ok, "{output}");
+    }
+}
+
+/// **A draft somebody has written in is not a draft.** The command leaves a
+/// section empty and asks for it to be filled in, and running it again put the
+/// empty one back. A changelog with a draft pasted into it was replaced whole.
+#[test]
+fn notes_somebody_filled_in_are_not_drafted_again() {
+    let root = fixture("notes_filled_in");
+    let notes = root.join("NOTES.md");
+    let args = ["release", "--since", "v0.5.0", "--minor", "--notes", "NOTES.md"];
+    let (ok, output) = run(&root, &args);
+    assert!(ok, "{output}");
+    let draft = std::fs::read_to_string(&notes).expect("the draft");
+
+    let list = "## What changed, by member";
+    for mine in [
+        draft.replace(list, &format!("`alpha::lib::go` answered 1. It answers 2.\n\n{list}")),
+        draft.replace("- alpha:", "Written by hand.\n\n- alpha:"),
+        format!("{draft}\nThanks to everybody.\n"),
+        format!("# Changelog\n\nYears of it.\n\n{draft}"),
+    ] {
+        assert_ne!(mine, draft, "the draft has another shape: {draft}");
+        std::fs::write(&notes, &mine).expect("the notes");
+        let before = manifest(&root);
+        let (ok, output) = run(&root, &args);
+        assert_eq!(std::fs::read_to_string(&notes).expect("the notes"), mine, "drafted over: {output}");
+        assert!(!ok, "{output}");
+        assert_eq!(manifest(&root), before, "the version moved: {output}");
+    }
+
+    // As a checkout on Windows hands it back, it is still a draft.
+    std::fs::write(&notes, draft.replace('\n', "\r\n")).expect("the notes");
+    let (ok, output) = run(&root, &args);
+    assert!(ok, "{output}");
+}

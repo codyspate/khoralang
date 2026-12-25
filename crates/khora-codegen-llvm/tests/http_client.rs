@@ -612,6 +612,141 @@ fn an_answer_that_has_no_body_is_whole_without_one() {
     assert_eq!(said, ["204 []", "304 []"]);
 }
 
+/// **An interim answer is not the answer.** A server may send any number of
+/// 1xx answers before the one it means, asked for or not: `103 Early Hints`
+/// is sent to clients that have never heard of it. The first was handed back
+/// as the answer, and the real one dropped.
+///
+/// `101` is the exception, because it is the last thing said in HTTP.
+#[test]
+fn an_interim_answer_is_read_past() {
+    let said = each_answer(
+        "client_interim",
+        "Method::Get",
+        &[
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n",
+            b"HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 199 \r\n\r\nHTTP/1.1 200 OK\r\n\r\nto the close",
+            // An interim answer has no body, whatever it says, and nobody
+            // reads its headers, so they need not be text.
+            b"HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\nX: \xff\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: other\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        ],
+    );
+    assert_eq!(said, ["200 [ok]", "404 [no]", "200 [to the close]", "204 []", "101 []"]);
+
+    let said = each_answer(
+        "client_interim_head",
+        "Method::Head",
+        &[b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"],
+    );
+    assert_eq!(said, ["200 []"]);
+}
+
+/// The same, when the network cuts them anywhere, and when the answer they
+/// were for never comes.
+#[test]
+fn an_interim_answer_may_arrive_in_pieces_or_alone() {
+    let cut = serving_in_pieces(vec![
+        b"HTTP/1.1 10",
+        b"3 Early Hints\r\nLink: a\r\n\r",
+        b"\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 2",
+        b"00 OK\r\nContent-Length: 2\r\n\r\no",
+        b"k",
+    ]);
+    let alone = serving_in_pieces(vec![b"HTTP/1.1 103 Early Hints\r\n\r\n"]);
+    let short = serving_in_pieces(vec![b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-"]);
+    let out = run(
+        "client_interim_pieces",
+        &format!(
+            r#"  with {{ http: HttpClient::real() }} {{
+    report(http.send(Call::get("http://127.0.0.1:{cut}/")));
+    report(http.send(Call::get("http://127.0.0.1:{alone}/")));
+    report(http.send(Call::get("http://127.0.0.1:{short}/")));
+  }}"#
+        ),
+    );
+    assert_eq!(
+        out,
+        "200\nok\nclosed: only an interim answer came back\nclosed: the answer stopped inside its headers\n"
+    );
+}
+
+/// **What is read past does not count against the answer**, and none of the
+/// answer is lost with it. Here the two come in one read, and together are
+/// longer than the client's limit.
+#[test]
+fn an_interim_answer_takes_no_room_from_the_answer() {
+    let whole = |interim: usize, body: usize| -> &'static [u8] {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n");
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: \r\n\r\n";
+        format!(
+            "HTTP/1.1 103 Early Hints\r\nLink: {}\r\n\r\n{head}{}",
+            "l".repeat(interim - hints.len()),
+            "b".repeat(body)
+        )
+        .into_bytes()
+        .leak()
+    };
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 400\r\n\r\n".len();
+    let (fits, _a) = serving(whole(430, 400));
+    let (exactly, _b) = serving(whole(430, 400));
+    let (over, _c) = serving(whole(430, 400));
+    let limit = head + 400;
+    let short = limit - 1;
+    let out = run(
+        "client_interim_room",
+        &format!(
+            r#"  let asked = fn (limit: Int, port: Int) => {{
+    with {{ http: HttpClient::bounded(limit) }} {{
+      match http.send(Call::get("http://127.0.0.1:${{port}}/")) {{
+        Result::Ok(got) => print("${{got.status}} ${{String::byte_length(got.body)}}"),
+        Result::Err(why) => print(said(why)),
+      }}
+    }}
+  }};
+  asked(512, {fits});
+  asked({limit}, {exactly});
+  asked({short}, {over});"#
+        ),
+    );
+    assert_eq!(out, format!("200 400\n200 400\ntoo large: {short}\n"));
+}
+
+/// **A server cannot hold a caller with interim answers**: together they may
+/// be as long as an answer may, and the call's deadline runs through them.
+/// Neither server here ever gets to an answer.
+#[test]
+fn an_endless_run_of_interim_answers_ends() {
+    let endless = |pause: std::time::Duration| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let _request = read_request(&mut socket);
+            while socket.write_all(b"HTTP/1.1 102 Processing\r\n\r\n").is_ok() {
+                std::thread::sleep(pause);
+            }
+        });
+        port
+    };
+    let fast = endless(std::time::Duration::ZERO);
+    // Slow enough that the deadline comes long before the limit.
+    let slow = endless(std::time::Duration::from_millis(100));
+    let out = run(
+        "client_interim_endless",
+        &format!(
+            r#"  with {{ http: HttpClient::bounded_within(2000, 0) }} {{
+    report(http.send(Call::get("http://127.0.0.1:{fast}/")));
+  }};
+  with {{ http: HttpClient::within(1000) }} {{
+    report(http.send(Call::get("http://127.0.0.1:{slow}/")));
+  }}"#
+        ),
+    );
+    assert_eq!(out, "too large: 2000\ntimed out: 1000\n");
+}
+
 /// **A body that ends only at the close is not whole when the connection
 /// broke instead.** The server here closes with the request unread, which
 /// resets the connection.

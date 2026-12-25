@@ -342,6 +342,27 @@ fn remove_forgets_and_says_so() {
     assert!(!output.contains("0.99.0"), "{output}");
 }
 
+/// **`remove` takes the name of a toolchain, and never a path.** It joined
+/// whatever it was given to the toolchains' directory and deleted that, so
+/// `khora toolchain remove /home/me/project` deleted the project, `..` deleted
+/// all of `KHORA_HOME`, and an empty name, as from a variable that is not set,
+/// deleted every toolchain.
+#[test]
+fn remove_deletes_nothing_but_a_toolchain() {
+    let w = world(None);
+    link(&w, "0.99.0");
+    let toolchains = w.home.join("toolchains");
+    let project = w.project.to_str().expect("a path").to_string();
+    let inside = format!("0.99.0{}bin", std::path::MAIN_SEPARATOR);
+    for name in [project.as_str(), "../../project", "..", ".", "", "0.99.0/..", "0.99.0/", inside.as_str()] {
+        let (ok, output) = khora(&w, &w.project, &["toolchain", "remove", name]);
+        assert!(w.project.join("src").join("main.kh").is_file(), "{name:?} deleted the project: {output}");
+        assert!(toolchains.join("0.99.0").join("bin").is_dir(), "{name:?} deleted a toolchain: {output}");
+        assert!(!ok, "{name:?} should be refused: {output}");
+        assert!(output.contains("is not a version"), "{name:?}: {output}");
+    }
+}
+
 /// The pin is found from wherever the command is run, not only from the root.
 #[test]
 fn a_pin_applies_from_a_subdirectory() {

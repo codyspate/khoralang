@@ -492,6 +492,20 @@ impl Cache {
         let _ = std::fs::write(marker, key);
     }
 
+    /// Where a program goes that cannot be built to `target`, because a file
+    /// somebody wrote is there.
+    ///
+    /// **One place per target, kept until `khora cache --clear`**, so that a
+    /// test binary can still be started again under a debugger. Absolute,
+    /// because `khora run --cwd` and `khora publish` start it from another
+    /// directory.
+    pub fn aside(&self, target: &Path) -> Result<PathBuf> {
+        let name = target.file_name().unwrap_or_default();
+        let place = self.root.join("aside").join(self.marker(target).file_name().unwrap_or_default());
+        std::fs::create_dir_all(&place).with_context(|| format!("creating {}", place.display()))?;
+        Ok(std::path::absolute(&place).unwrap_or(place).join(name))
+    }
+
     /// Records a freshly built artifact under `key`.
     ///
     /// Built under a temporary name and renamed, so an interrupted store
@@ -682,8 +696,13 @@ impl Cache {
         out
     }
 
-    /// Removes every entry, and the memoized digests with them.
+    /// Removes every entry, the memoized digests with them, and the programs
+    /// [`Cache::aside`] found a place for.
     pub fn clear(&self) -> Result<()> {
+        let aside = self.root.join("aside");
+        if aside.is_dir() {
+            std::fs::remove_dir_all(&aside).with_context(|| format!("clearing {}", aside.display()))?;
+        }
         for name in ["build", "ids"] {
             let directory = self.root.join(name);
             if directory.is_dir() {
@@ -819,7 +838,7 @@ fn replace(from: &Path, to: &Path) -> Result<()> {
 /// genuine failure -- a path that is not there, a directory with no room --
 /// still reports promptly, and long enough to outlast a scanner holding a
 /// freshly linked executable.
-fn retrying<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn retrying<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut waited = std::time::Duration::from_millis(5);
     for _ in 0..6 {
         match op() {
