@@ -10,7 +10,7 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
-## Unreleased
+## 0.5.0-rc.5 — 2026-12-25
 
 **If a function's signature names no capability, it and everything it calls
 reach nothing outside the program, except what [a short published
@@ -18,6 +18,32 @@ list](https://khoralang.com/docs/next/reference/capabilities/#what-a-signature-d
 names.** The first three entries under Breaking are what makes that true. Most
 programs change only in `main`. Each error names the function and shows the row to
 write.
+
+**rc.5 also fixes commands that destroyed files, in rc.4, in 0.4.0 and in almost
+every version before.** `khora run prog` wrote the program over a source called
+`prog`, and `khora toolchain remove` deleted any directory it was given. With an
+older version, give your sources an extension, and `toolchain remove` a version
+number and never a path.
+
+**Coming from rc.4**, run the installer again with `--pre`, move each project's
+`[toolchain] version` to `0.5.0-rc.5` and any `rev = "v0.5.0-rc.4"` to
+`v0.5.0-rc.5`. Then:
+
+- **Make real capabilities in `main`**, and pass them down. `Net` and `Foreign`
+  are new, for the network and for calling C.
+- **`DbError` has a new case, `OutcomeUnknown`**, for work that may have been
+  done. Look before you retry it.
+- **A server lets go of clients that do not read their answer.** Check
+  `Router::sending_at_least` if yours has very slow ones.
+
+**Coming from 0.4.0**, read the rc.4, rc.3 and rc.2 sections as well. What rc.3's
+opening says about the installer and the `khora` on your `PATH` holds here, with
+this version's number.
+
+**With a release candidate, install the packages in this repository by its
+tag**, with the candidate's own version:
+
+    khora install postgres --rev v0.5.0-rc.5
 
 ### Breaking
 

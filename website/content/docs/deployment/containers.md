@@ -13,7 +13,7 @@ single file.
 ## A Dockerfile
 
 This example pins the stable 0.5.0 release. For a published release
-candidate, set `KHORA_VERSION` to its full version (`0.5.0-rc.4`) and pin
+candidate, set `KHORA_VERSION` to its full version (`0.5.0-rc.5`) and pin
 the application and its Khora-repository dependencies to the same candidate.
 
 ```dockerfile

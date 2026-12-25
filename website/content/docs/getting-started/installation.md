@@ -309,7 +309,7 @@ project pinned to a newer version:
 | `khora update` | Installs the newest stable release and makes it the default. In a project pinned to a 0.5.0 candidate, that moves every unpinned directory to 0.4.0; it does not touch the project's dependencies |
 | `khora new` | Writes a pin for 0.4.0, whatever your default is |
 | `khora toolchain update` | `error: unrecognized subcommand 'update'` |
-| `khora build app`, and any command given a project's path | Goes to the version the directory you are in pins, or else to your default, and that version hands it on to the one `app/khora.toml` pins if it is 0.5.0-rc.4 or later. If it is older, or there is neither a pin nor a default, `app`'s pin is ignored |
+| `khora build app`, and any command given a project's path | Goes to the version the directory you are in pins, or else to your default, and that version hands it on to the one `app/khora.toml` pins if it is 0.5.0-rc.5 or later. If it is older, or there is neither a pin nor a default, `app`'s pin is ignored |
 
 If `khora update` has moved your default, running the installer clears that
 too. Then move the project's `[toolchain] version`, and the `rev` or `version`
@@ -409,10 +409,10 @@ On macOS or Linux, choose the newest published version including candidates, or 
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --pre
-curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.5.0-rc.4
+curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh | sh -s -- --version 0.5.0-rc.5
 ```
 
-A candidate has its own version and pin, such as `0.5.0-rc.4`: use it in an
+A candidate has its own version and pin, such as `0.5.0-rc.5`: use it in an
 application manifest's `[toolchain] version` for candidate testing, and pin
 packages from the same release tag.
 `--version` takes the version without the leading `v`, and works for any published release, candidate or not.
@@ -436,7 +436,7 @@ A project built with a candidate pins it by its full name. `khora new` writes th
 
 ```toml
 [toolchain]
-version = "0.5.0-rc.4"
+version = "0.5.0-rc.5"
 ```
 
 When you are ready to write code, continue with [Your first Khora project](/docs/getting-started/first-project/).
