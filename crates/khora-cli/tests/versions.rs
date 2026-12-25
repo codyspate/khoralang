@@ -727,6 +727,9 @@ fn install_ps1(shell: &str, body: &str, args: &str) -> String {
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &command])
         .current_dir(tmp.path())
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        // Its own, because two PowerShells started at once can corrupt the
+        // one they share, and then neither starts (PowerShell issue 26528).
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
         .output()
         .expect("running PowerShell");
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
@@ -742,9 +745,11 @@ fn install_ps1(shell: &str, body: &str, args: &str) -> String {
 /// candidate, and downloads nothing.
 #[test]
 fn the_windows_installer_takes_the_highest_release_not_the_first_listed() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
     let present = |shell: &str| {
         Command::new(shell)
             .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+            .env("XDG_CACHE_HOME", tmp.path().join(format!("cache-{shell}")))
             .output()
             .is_ok_and(|out| out.status.success())
     };

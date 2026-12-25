@@ -642,9 +642,11 @@ mod ps1 {
     const NAME: &str = "x86_64-pc-windows-msvc";
 
     fn shells() -> Vec<&'static str> {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
         let present = |shell: &str| {
             Command::new(shell)
                 .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+                .env("XDG_CACHE_HOME", own_cache(tmp.path()))
                 .output()
                 .is_ok_and(|out| out.status.success())
         };
@@ -656,6 +658,18 @@ mod ps1 {
             eprintln!("no PowerShell on PATH; install.ps1 is not exercised here");
         }
         shells
+    }
+
+    /// A cache directory in `at` that no other PowerShell uses.
+    ///
+    /// **What this prevents: PowerShell 7 aborting as it starts**, with "The
+    /// given assembly name was invalid". Two started at once can corrupt the
+    /// startup profile they share (PowerShell issue 26528), and every start
+    /// after that reads it. macOS and Linux only: Windows ignores the variable.
+    fn own_cache(at: &Path) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        at.join(format!("powershell-cache-{}", STARTED.fetch_add(1, Ordering::Relaxed)))
     }
 
     fn quote(path: &Path) -> String {
@@ -671,6 +685,7 @@ mod ps1 {
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command])
             .current_dir(at)
             .env("PROCESSOR_ARCHITECTURE", "AMD64")
+            .env("XDG_CACHE_HOME", own_cache(at))
             .env_remove("KHORA_HOME")
             // Under PowerShell 7 this names its modules, and Windows PowerShell
             // then finds no `Get-FileHash`. Unset, each has its own.
