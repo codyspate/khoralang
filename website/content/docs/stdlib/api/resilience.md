@@ -380,6 +380,8 @@ fn load(id: Int) -> Row
   retry_while(Schedule::times(3), fn problem =>
     match Raised::only(problem) {
       DbError::Disconnected(_) => true,
+      // Whether it was done is not known; for a read that does not matter.
+      DbError::OutcomeUnknown(_) => true,
       DbError::Rejected(_, _) => false,
       DbError::RolledBack(_) => false,
     }, fn () => fetch(id)!)!

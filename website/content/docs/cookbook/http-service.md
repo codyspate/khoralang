@@ -267,11 +267,18 @@ and the client retries; other systems may refuse them. A limit below 1 is a
 compile error when it is written as a number, and stops the program with
 status 134 when it is computed.
 
-**Reaching the limit is silent.** The server logs nothing and answers nothing
-while connections wait, and a health check waits in the same queue: one that
-times out while the process is up may mean a full server and not a broken
-one. Count the requests in progress in a `Shared` if you need to see it
-coming.
+**The server says when the last place is taken**, with a warning on standard
+error, at most one a minute:
+
+```text
+{"timestamp":1757021376817,"level":"warn","message":"every connection is taken: others wait until one closes","port":8080,"connections":256}
+```
+
+A health check waits in the same queue as everybody else, so one that times out
+while the process is up may mean a full server and not a broken one. Count the
+requests in progress in a `Shared` if you need to see it coming. A program that
+runs `serve_forever` or `serve_secured` in a nursery of its own sets the limit
+there, and gets no line.
 
 That bound is not usually what limits throughput for handlers that answer at
 once: a server saturates its cores well before it runs out of connection
@@ -350,13 +357,48 @@ Router::new()
 Both are milliseconds, and zero means no limit. The time you allow a slow
 client is also how long a hostile one can hold a connection by sending
 nothing useful, so allow what the slowest legitimate upload needs. Neither
-limit covers the handler or the answer; a handler that must finish in time
-uses [`timeout`](/docs/cookbook/timeouts-and-cancellation/).
+limit covers the handler or the answer. A handler that must finish in time
+uses [`timeout`](/docs/cookbook/timeouts-and-cancellation/), and the answer has
+[a limit of its own](#bound-how-slowly-an-answer-may-be-read).
 
 A request body may be counted or chunked, so a client that streams an upload
 works, but the handler runs only once all of it has arrived. A request whose
 length is unclear is refused before any handler sees it: [Known
 limitations](/docs/limitations/#http-surface) lists what that covers.
+
+## Bound how slowly an answer may be read
+
+A client can also ask and then not read. The operating system takes a few
+megabytes for it, and after that the server waits. So a client that keeps the
+server waiting has to take at least 32 KB in every thirty seconds, or all that
+is left of the answer when that is less. One that does not is let go of, and the
+connection is reset.
+
+**This judges progress and not time**, so a large download over a slow link is
+not cut off for taking long. Measured on Linux with an answer of 4 MB, clients
+that read 5 and 10 KB a second were kept, and clients that read 2 KB a second and
+less were not. A client that pauses its download for more than thirty seconds is
+let go of too.
+
+`Router::sending_at_least` takes other numbers, in bytes and milliseconds, and
+zero for either means no limit:
+
+```khora
+Router::new()
+  |> Router::sending_at_least(65536, 20000)
+  |> Router::get("/export", SharedFn::of(export))
+  |> Router::listen("0.0.0.0", 8080)!
+```
+
+What you choose is also how long a client that reads nothing can hold a
+connection. Shorter than thirty seconds, the limit begins to cut off honest
+clients on slow links: the operating systems at the two ends say only now and
+then that something was read, and for a client reading 5 KB a second that was
+once in 26 seconds.
+
+An answer small enough for the operating system to take whole never waits, so
+nothing about it is judged. [Streamed responses](/docs/cookbook/streaming-responses/#when-it-stops)
+are held to the same limit while a write waits.
 
 ## Stopping a service
 
@@ -399,10 +441,10 @@ Two things to know about the wait:
   a fiber beside the router, a connection pool's for one, so nothing outside
   the router is canceled until the requests are done. A background worker hears
   of the signal that much later.
-- **A streamed response counts as a request**, and its producer is not told.
-  A stream that finishes in time is whole. A feed that never ends uses up the
-  entire limit and is then cut off, without the last chunk, so the client can
-  tell. [When it stops](/docs/cookbook/streaming-responses/#when-it-stops) has
+- **A streamed response counts as a request.** A stream that finishes in time
+  is whole. A feed that never ends uses up the entire limit and is then cut
+  off, without the last chunk, so the client can tell, unless it asks
+  `is_stopping()` and ends itself. [When it stops](/docs/cookbook/streaming-responses/#when-it-stops) has
   the detail.
 
 The rest of this section is for a service that stops *itself*. Only a signal
@@ -598,5 +640,8 @@ Router::new()
 With that, a trap in a handler ends the process with status 134, taking every
 in-flight request with it. [Traps](/docs/reference/traps/#what-this-means-for-a-server)
 has the whole of it.
+
+To see these pieces in one program, with a database pool and a background
+worker, see [Put a whole service together](/docs/cookbook/whole-service/).
 
 For the complete router, request, response, and client surface, see the [HTTP API reference](/docs/stdlib/api/net/http/).

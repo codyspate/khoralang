@@ -133,6 +133,13 @@ statement, counted by the client. There is none by default.
 `DbError::RolledBack(cause)` keeps the error that ended the transaction.
 `why.code()` finds the code in either.
 
+**A lost connection says whether the work may have been done**:
+`DbError::Disconnected` means that it was not, and `DbError::OutcomeUnknown` that a
+`COMMIT`, or a statement outside a transaction, was sent and never answered.
+
+**The pool logs an outage once when it begins and once when it is over**, on
+standard error as JSON, with the reason and never the password.
+
 **A program with a `[permissions]` table** grants the server under `network`
 (`network = ["db.example.com:5432"]`), and under `default = "deny"` lists the
 package too: `extern = ["postgres"]`.
@@ -170,6 +177,8 @@ fn main() -> Int {
           PgError::Refused(m, _) => print("refused: " + m),
           PgError::Unreachable(m) => print("unreachable: " + m),
           PgError::Closed(m) => print("closed: " + m),
+          // Sent, and the answer never came: it may have been done.
+          PgError::Unanswered(m) => print("unanswered: " + m),
           PgError::Unsupported(m) => print("unsupported: " + m),
         },
       };

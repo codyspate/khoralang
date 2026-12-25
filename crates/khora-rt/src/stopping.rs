@@ -225,6 +225,14 @@ pub extern "C" fn khora_server_stopping() -> i64 {
     i64::from(STOPPING.load(Ordering::Acquire) && !crate::current::current(|fiber| fiber.is_holding()))
 }
 
+/// Whether the program has been asked to stop and its servers are finishing
+/// what they have begun, 1 or 0. What a streamed body's producer asks, so
+/// that one that would never end can end itself.
+#[unsafe(no_mangle)]
+pub extern "C" fn khora_server_finishing() -> i64 {
+    i64::from(STOPPING.load(Ordering::Acquire))
+}
+
 /// Takes every connection waiting at `server`'s listener, and closes the
 /// listener.
 ///
@@ -350,10 +358,12 @@ mod tests {
         early.write_all(b"hello").expect("writing");
         khora_server_idle(1);
         assert!(!idle_is_over(), "nothing has been asked to stop");
+        assert_eq!(khora_server_finishing(), 0);
 
         let Signaled::Finish(Some(until)) = signaled() else { panic!("a server has requests to finish") };
         assert!(until > Instant::now() + Duration::from_secs(30), "the server's own grace");
         assert!(idle_is_over());
+        assert_eq!(khora_server_finishing(), 1);
         khora_server_idle(0);
         assert!(!idle_is_over(), "a request that has begun is waited for");
         assert!(std::net::TcpStream::connect(address).is_err(), "the listener still takes connections");

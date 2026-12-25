@@ -179,7 +179,42 @@ If the fiber is canceled at any point after `transaction` starts, including whil
 
 The failure that ended the transaction is kept inside `DbError::RolledBack`, and `code()` gives the database's own code for it, such as PostgreSQL's `40001` for a serialization failure that is worth another try.
 
-If `commit` itself fails, the commit error is returned. The helper does not report success for a transaction the database did not commit. A commit that loses its connection is reported as `DbError::Disconnected` with a message saying it is not known whether the transaction committed: the `COMMIT` may have reached the server, so do not treat that error as "nothing happened" and blindly retry.
+If `commit` itself fails, the commit error is returned. The helper does not report success for a transaction the database did not commit.
+
+### When a commit's answer is lost
+
+If the connection is lost after the `COMMIT` was sent, the transaction may have committed and may not, and nothing on this side can tell. `transaction` answers `DbError::OutcomeUnknown`. Every other error means that nothing in the transaction was applied. A `timeout` around a transaction that answers `None` is in doubt in the same way, because it may have run out during the `COMMIT`.
+
+So a transaction can be tried again after `OutcomeUnknown` only if doing it twice is the same as doing it once. Give the work a key, and write the key in the same transaction:
+
+```khora
+import std::db::{Cell, Db, DbError, transaction};
+
+/// Pays once for each `key`: 1 when this call paid, 0 when an earlier one had.
+fn pay(key: String, account: Int, amount: Int) -> Result<Int, DbError> with { db: Db } {
+  transaction(fn () =>
+    match db.execute("insert into payments (key) values ($1) on conflict (key) do nothing", [Cell::Text(key)]) {
+      Result::Ok(1) => db.execute(
+        "update accounts set balance = balance - $1 where id = $2",
+        [Cell::Number(amount), Cell::Number(account)],
+      ),
+      already => already,
+    })
+}
+
+/// Whether to call `pay` again with the same key.
+fn try_again(why: DbError) -> Bool {
+  match why {
+    DbError::Disconnected(_) => true,
+    DbError::OutcomeUnknown(_) => true,
+    DbError::RolledBack(cause) => try_again(cause),
+    // A serialization failure, or a deadlock.
+    DbError::Rejected(_, code) => code == Option::Some("40001") || code == Option::Some("40P01"),
+  }
+}
+```
+
+If the first attempt did commit, the second finds the key and changes nothing. The key has to be chosen once, before the first attempt, and it is best chosen by whoever asked for the payment. Then a client that lost *your* answer can ask again too. [Put a whole service together](/docs/cookbook/whole-service/) uses this from an HTTP handler.
 
 A body that ignores a failed statement and returns `Result::Ok` anyway is told `DbError::RolledBack`. PostgreSQL ends such a transaction with a rollback when it is asked to commit, and the PostgreSQL package reports that as the rollback it is.
 

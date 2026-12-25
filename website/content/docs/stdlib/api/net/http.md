@@ -236,16 +236,13 @@ Sends `chunk` to the client before it returns, rather than when the
 producer is done. An empty chunk sends nothing.
 
 **Raises `StreamError::Closed` when the connection will not take it**:
-the client went away, or the fiber serving the connection was
-canceled. A client that disconnects while the producer is between
-writes is found out at the next write, not before -- and that write can
-succeed, because the operating system takes the bytes before it learns
-the other end is gone, so it may be the write after that one that
-raises. A producer that writes rarely learns late; one that must notice
-sooner writes more often (an SSE comment is one way).
-
-It waits while the client is not reading, for as long as the client
-holds the connection open: no deadline applies to it.
+the client went away, it took less than
+[`Router::sending_at_least`](#sending_at_least) asks while this waited for it, or the fiber
+serving the connection was canceled. A client that disconnects while
+the producer is between writes ends the producer where it is, as
+[`Response::streamed`](#streamed) says; one whose machine or network vanished says
+nothing, and is found out by a write that fails minutes later or, once
+the operating system's buffers are full, by that limit.
 
 ### StreamError
 
@@ -513,6 +510,7 @@ pub type Connection = {
   mut date: String,
   mut request: String,
   server: Int,
+  client: Int,
 };
 ```
 
@@ -670,6 +668,16 @@ server: Int
 The stopping server this connection belongs to, as `Router` numbers
 them, or 0 when it belongs to none: see `Router::enrolled`.
 
+#### client
+
+```khora
+client: Int
+```
+
+The socket under `transport`, for the connections a `Router` accepted
+itself, and `invalid_handle` for one it was handed: what is watched
+while a producer runs.
+
 ### Incoming
 
 ```khora
@@ -750,6 +758,8 @@ pub unstable type Router<'er> = {
   pub limit: Int,
   pub head_within: Int,
   pub body_within: Int,
+  pub send_least: Int,
+  pub send_window: Int,
   pub contained: Bool,
   pub connections: Int,
   pub stop_within: Int,
@@ -790,6 +800,16 @@ pub head_within: Int
 
 Milliseconds a client has to send a request's headers, and its body.
 `Router::reading_within` sets them.
+
+#### send_least
+
+```khora
+pub send_least: Int
+```
+
+The bytes of an answer a client has to take in every `send_window`
+milliseconds that the server waits for it. `Router::sending_at_least`
+sets them.
 
 #### contained
 
@@ -956,7 +976,9 @@ The TLS handshake did not complete.
 | Closed(String)
 ```
 
-The peer went away before the answer was whole.
+The peer went away before the answer was whole: inside its headers,
+short of its `Content-Length`, before its last chunk, or by a connection
+that broke. What had arrived is not handed over.
 
 #### Malformed
 
@@ -964,7 +986,8 @@ The peer went away before the answer was whole.
 | Malformed(String)
 ```
 
-Something arrived and it was not an HTTP answer this can read.
+Something arrived and it was not an HTTP answer this can read, a length
+or a chunk size that is not a number included.
 
 #### TooLarge
 
@@ -1242,14 +1265,22 @@ left out, since the framing is the connection's. A `HEAD` request is
 sent the headers and the producer is not run, and so is every request
 when `status` is one that has no body: a 1xx, 204 or 304.
 
-**Stopping.** The producer stops at its next `write` when the client
-has gone (that write raises `StreamError::Closed`), and wherever it is
-waiting when the fiber serving the connection is canceled, which is
-what stopping the server does: at once when the program stops it, and
-after the time [`Router::stopping_within`](#stopping_within) gives when a signal does.
-Either way what it registered with
-`Region::defer` or `acquire` runs. Nothing bounds how long it runs
-but those and a `timeout` it writes itself. A producer that raises
+**Stopping.** The producer stops wherever it is waiting within about
+half a second of the client leaving, or at a `write` that raises
+`StreamError::Closed` if that comes first; and wherever it is waiting
+when the fiber serving the connection is canceled, which is what
+stopping the server does: at once when the program stops it, and after
+the time [`Router::stopping_within`](#stopping_within) gives when a signal does.
+[`is_stopping`](#is_stopping) tells it before that. Every way what it registered with
+`Region::defer` or `acquire` runs. Nothing else bounds how long it runs
+but a `timeout` it writes itself.
+
+**A client that shuts down its sending half has left**, though it may
+still be reading: the two look alike from here, and the other is every
+browser tab that is closed. A router notices for the connections it
+accepts, and not for a transport handed to [`Router::answer_on`](#answer_on).
+
+A producer that raises
 `StreamError::Abandoned`, or traps in a router that contains traps,
 ends the body unfinished and closes the connection. Nothing reaches
 the client about why: the status went out before the first chunk.
@@ -1662,6 +1693,52 @@ that accepts 10 MB cuts off every client that sends less than 1.4
 Mbit/s. What it costs is that a client sending nothing useful can hold
 one of [`Router::serving_at_most`](#serving_at_most)'s connections for that long.
 
+#### sending_at_least
+
+```khora
+pub fn sending_at_least<'er>(router: Router<'er>, bytes: Int, millis: Int) -> Router<'er>
+```
+
+The same router, letting go of a client that takes less than `bytes`
+bytes of its answer in `millis` milliseconds.
+
+```khora
+Router::new()
+  |> Router::sending_at_least(65536, 20000)
+  |> Router::get("/export", SharedFn::of(export))
+```
+
+32 KB in every thirty seconds when this is not called
+([`default_send_least`](#default_send_least), [`default_send_window`](#default_send_window)). **What it prevents:
+clients that ask and do not read holding every connection there is**
+([`Router::serving_at_most`](#serving_at_most)), for as long as they like and at no cost
+to them. Zero or less for either means no limit.
+
+**It is progress that is judged, not how long the answer takes.** Only
+the time the server spends waiting for the client counts, and a client
+that keeps taking has as long as it needs, however large the answer. A
+client that has less than `bytes` left to take has to take that.
+
+**Which clients the default lets go of**, measured on Linux with a 4 MB
+answer: those reading 5 and 10 KB a second were kept, and those reading
+2 KB a second and less were not, though 32 KB in thirty seconds is about
+1 KB a second. The operating systems at both ends say only now and then
+that something was read. A server on macOS needs a faster client, about
+10 KB a second: it was seen to make room only some 256 KB at a time. A
+client that stops reading for longer than thirty seconds, a paused
+download, is let go of as well.
+
+The connection is reset with the answer unfinished, so the client can
+tell that it is, and what it had not taken is dropped at once. The
+producer of a streamed body sees `StreamError::Closed` from the `write`
+that was waiting. A small answer, or an event on a quiet stream, fits in
+the operating system's buffers whether the client reads or not, so
+nothing waits and nothing is judged.
+
+It holds for the connections the router accepts, over TLS as well. A
+caller that brings a transport of its own to [`Router::answer_on`](#answer_on)
+bounds its writes itself.
+
 #### serving_at_most
 
 ```khora
@@ -1692,8 +1769,14 @@ connection that opened and an answer that is late. Past the queue too,
 a new connection is not completed: Linux drops it and the client tries
 again, other systems may refuse it.
 
-**Nothing says that the limit was reached.** The server logs nothing
-while connections wait in the queue, a health check among them.
+**The server says when the last place is taken**, because everything
+after it waits in that queue, a health check among them. One warning on
+standard error, as `std::log::Log::json` writes them, and at most one
+a minute however often it happens:
+
+```text
+{"timestamp":1757021376817,"level":"warn","message":"every connection is taken: others wait until one closes","port":8080,"connections":256}
+```
 
 What it costs: a fiber per open connection, plus the request buffer
 `Router::holding` sizes. Each fiber is an operating system thread by
@@ -1753,13 +1836,13 @@ every request with it, at once.
 router runs on while requests finish, because one of them may be waiting
 for it, a connection pool's for one.
 
-**A streamed response is a request like any other**, and its producer is
-not told that the server is stopping. It ends whole if it finishes in
-time, and is cut off without its last chunk if it does not, so an
-HTTP/1.1 client can tell. Stopping producers first would cut short the
-ones about to finish, an export or a model's answer, and nothing here
-can tell those from a feed that never ends. What it costs: a server with
-an endless stream open takes the whole of `millis` to stop.
+**A streamed response is a request like any other.** It ends whole if it
+finishes in time, and is cut off without its last chunk if it does not,
+so an HTTP/1.1 client can tell. Stopping producers first would cut short
+the ones about to finish, an export or a model's answer, and nothing
+here can tell those from a feed that never ends. So a feed asks
+[`is_stopping`](#is_stopping) between its writes and ends itself. What it costs one
+that does not: the server takes the whole of `millis` to stop.
 
 **Give whatever stops the program longer than this**, or it is killed
 before its finalizers run. With more than one router, they all have the
@@ -2334,6 +2417,21 @@ A client holding up to `limit` bytes of answer and giving each call
 
 ## Trait implementations
 
+### Show for Method
+
+```khora
+impl Show for Method
+```
+
+The verb as it goes on the wire, `GET`, so that a line about a request
+can say `"${request.method} ${request.path}"`. [`Method::of`](#of) reads it back.
+
+#### show
+
+```khora
+fn show(self) -> String
+```
+
 ### Show for CallError
 
 ```khora
@@ -2464,6 +2562,31 @@ sends in a minute: 1 MB needs 140 kbit/s, 10 MB needs 1.4 Mbit/s and
 `Router::reading_within` give more time, and what they give a slow client
 they give an idle one: it is how long either can hold a connection.
 
+### default_send_least
+
+```khora
+pub fn default_send_least() -> Int
+```
+
+The least of an answer a client has to take in every
+[`default_send_window`](#default_send_window) while the server waits for it, in bytes, unless
+`Router::sending_at_least` says otherwise: 32 KB.
+
+### default_send_window
+
+```khora
+pub fn default_send_window() -> Int
+```
+
+How long a client has to take [`default_send_least`](#default_send_least) bytes in, in
+milliseconds, unless `Router::sending_at_least` says otherwise: thirty
+seconds.
+
+Not shorter, because an honest client on a slow link is seen in steps. The
+operating systems at both ends keep what is on its way in buffers of up to
+several megabytes, and a client that reads 5 KB a second all the time was
+measured to make room here once in 26 seconds.
+
 ### default_connections
 
 ```khora
@@ -2563,6 +2686,34 @@ differently:
 
 A `Content-Length` past what a caller can hold is not refused here: it is
 a certain length, and too large.
+
+### is_stopping
+
+```khora
+pub fn is_stopping() -> Bool
+```
+
+Whether the program has been asked to stop, by a `SIGTERM` or a `SIGINT`,
+and its routers are finishing the requests they have begun.
+
+**For a streamed body that would never end.** Its producer is a request
+already begun, so the server waits for it as long as
+[`Router::stopping_within`](#stopping_within) allows and then cuts it off. One that asks
+this between its writes ends instead, with its last event and a whole
+body, and the server stops sooner:
+
+```khora
+fn ticks(events: BodyWriter) -> () with { clock: Clock } raises StreamError {
+  while !is_stopping() {
+    Sse::event(events, "tick", "")!;
+    clock.sleep(1000)
+  };
+  Sse::event(events, "restarting", "")!
+}
+```
+
+What it costs: one atomic read. It is false in a program that is running
+no router, and always on Windows, which has no such signal.
 
 ### matches
 

@@ -190,6 +190,44 @@ write.
 - **`FsRead::read_at` with a negative size is `Failed`**, where it stopped the
   program.
 
+- **`HttpClient` returned part of an answer as though it were all of it.** A
+  chunked answer whose connection closed inside a chunk or before the last one was
+  a `200` with what had come, and so was one with a chunk size that is not a
+  number. The first is `CallError::Closed`, which a cut answer with a
+  `Content-Length` already was, and the second `CallError::Malformed`. A program
+  that took such an answer for whole gets the error. See Fixed for the rest.
+
+- **`DbError` has a new case, `OutcomeUnknown(why)`**: the connection was lost, or
+  a statement ran out of time, after the request was sent and before the answer
+  came, so the work may have been done. `Disconnected` said this as well as
+  "nothing was applied", and only its text told them apart, so a program that
+  retried it could apply a write twice. `Disconnected` means that nothing was
+  applied. A `match` without a `_` arm needs the new case:
+
+      match why {
+        DbError::Disconnected(_) => try_again(),
+        DbError::OutcomeUnknown(_) => look_before_trying_again(),
+        ..
+      }
+
+  `transaction` answers it for a `COMMIT`. `postgres` answers it for a statement
+  outside a transaction too, a query included, and for the codes `08007` and
+  `40003`. `postgres::conn::PgError` has a new case for it, `Unanswered`. [Database
+  transactions](https://khoralang.com/docs/next/cookbook/database-transactions/#when-a-commits-answer-is-lost)
+  has a retry that is safe.
+
+- **A `Router` lets go of a client that does not read its answer.** While the
+  server waits for it, a client has to take at least 32 KB in every thirty seconds,
+  or what is left of the answer when that is less; otherwise the connection is
+  reset. There was no limit, so as many such clients as a server has connections
+  kept everybody else out. Clients that read 5 KB a second were kept, and clients
+  that read 2 KB a second were not. `Router::sending_at_least(bytes, millis)` sets
+  both numbers, and 0 for either means no limit. `Router` has two more public
+  fields, `send_least` and `send_window`.
+
+- **A client that shuts down its sending half ends its streamed response**, as one
+  that closes the connection does. See Fixed.
+
 ### Fixed
 
 - **`fold_lines` refused some valid UTF-8 files.** Each 64 KiB of the file was
@@ -210,7 +248,24 @@ write.
   read, so an answer whose read or chunk ended inside a character trapped, and
   so did an answer that was not UTF-8 at all. The first two are read whole. The
   last is `CallError::Malformed`. A chunk size of sixteen or more digits
-  trapped too, and now counts as no size.
+  trapped too, and is `Malformed`.
+
+- **`HttpClient` tells a whole answer from one that was cut.** An answer that
+  stops inside its headers, and one with no length whose connection broke rather
+  than closed, were returned as whole and are `CallError::Closed`. A
+  `Content-Length` that is not a number is `Malformed`. The answer to a `HEAD`, a
+  `204` and a `304` have no body whatever their headers say; each was an error when
+  it carried a `Content-Length`. Bytes that follow the end of an answer are not
+  added to its body.
+
+- **A stream whose client has left gives its place back within about half a
+  second.** Its producer was stopped only by a write that failed, the second one
+  after the client left at the earliest, so a server full of quiet streams stayed
+  full after their clients had gone. The producer is stopped wherever it is
+  waiting, and what it registered with `Region::defer` or `acquire` runs.
+
+- **`postgres` reports a `COMMIT` that could not be sent as `RolledBack`**, with
+  the reason. It said that the outcome was not known.
 
 - **A contained trap says where it happened.** `contain` and `Router` printed
   one line and nothing else, `KHORA_BACKTRACE=1` or not, so a trap in a request
@@ -255,6 +310,15 @@ write.
 
 ### Changed
 
+- **A server says when its last connection is taken**: one warning on standard
+  error, as JSON, at most once a minute. It said nothing while everybody else
+  waited. This is for `Router::listen`, `listen_quietly` and `listen_tls`.
+
+- **A `postgres` pool says when it cannot connect, and when it can again**: one line
+  on standard error for each, as JSON, however many attempts are made. It names
+  the server, the database and the reason, and never the password. The reason is
+  the server's own text, which can name the user.
+
 - **`khora toolchain install` and `khora toolchain update` fetch the build this
   machine can run**, by the installer's rule. A `khora` compiled from source on an
   older glibc fetched the glibc build, which failed on its first command. They read
@@ -269,6 +333,13 @@ write.
   first that it "is not cached".
 
 ### Added
+
+- **`std::net::http::is_stopping()`** says whether the program has been asked to
+  stop and its routers are finishing. A streamed response that would never end asks
+  it between events and ends itself, where it was cut off after the whole of
+  `Router::stopping_within`.
+
+- **`Method` has `Show`**: `"${request.method}"` is `GET`.
 
 - **Standard input.** `std::io` has a capability, `Stdin`, made by
   `Stdin::real()` where the program starts, with one operation that reads at
@@ -344,6 +415,13 @@ write.
 
 - **`Users::real()` is suggested only for an effect that has one.** For another,
   the message shows the handler the file has, or the shape of one to write.
+
+### Documentation
+
+- **[Put a whole service
+  together](https://khoralang.com/docs/next/cookbook/whole-service/)** is a new
+  recipe: a `Router`, a PostgreSQL pool, a background worker, a retry that cannot
+  apply a change twice, and a clean stop, in one program.
 
 ## 0.5.0-rc.4 — 2026-12-23
 

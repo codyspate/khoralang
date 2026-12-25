@@ -255,6 +255,7 @@ fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces
         PgError::Unreachable(m) => print(\"unreachable: \" + m),
         PgError::Refused(m, _) => print(\"refused: \" + m),
         PgError::Closed(m) => print(\"closed: \" + m),
+        PgError::Unanswered(m) => print(\"unanswered: \" + m),
         PgError::Unsupported(m) => print(\"unsupported: \" + m),
       }};
       1
@@ -266,6 +267,7 @@ fn pooled_main() -> Int with {{ clock: Clock, foreign: Foreign, net: Net, nonces
             PgError::Unreachable(m) => print(\"unreachable: \" + m),
             PgError::Refused(m, _) => print(\"refused: \" + m),
             PgError::Closed(m) => print(\"closed: \" + m),
+            PgError::Unanswered(m) => print(\"unanswered: \" + m),
             PgError::Unsupported(m) => print(\"unsupported: \" + m),
           }};
           close(c);
@@ -458,6 +460,7 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
         PgError::Unreachable(m) => print(\"unreachable: \" + m),
         PgError::Refused(m, _) => print(\"refused: \" + m),
         PgError::Closed(m) => print(\"closed: \" + m),
+        PgError::Unanswered(m) => print(\"unanswered: \" + m),
         PgError::Unsupported(m) => print(\"unsupported: \" + m),
       };
       1
@@ -469,6 +472,7 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
             PgError::Refused(m, _) => print(\"refused: \" + m),
             PgError::Unreachable(m) => print(\"unreachable: \" + m),
             PgError::Closed(m) => print(\"closed: \" + m),
+            PgError::Unanswered(m) => print(\"unanswered: \" + m),
             PgError::Unsupported(m) => print(\"unsupported: \" + m),
           };
           close(c);
@@ -586,6 +590,7 @@ fn say(c: Connection, sql: String, values: List<Cell>) -> () {
       PgError::Refused(m, _) => print(\"refused: \" + m),
       PgError::Unreachable(m) => print(\"unreachable: \" + m),
       PgError::Closed(m) => print(\"closed: \" + m),
+      PgError::Unanswered(m) => print(\"unanswered: \" + m),
       PgError::Unsupported(m) => print(\"unsupported: \" + m),
     },
   }
@@ -682,6 +687,7 @@ fn show(answer: Result<List<Row>, DbError>) -> String {
     Result::Err(why) => match why {
       DbError::Rejected(m, _) => \"rejected: \" + m,
       DbError::Disconnected(m) => \"disconnected: \" + m,
+      DbError::OutcomeUnknown(m) => \"outcome unknown: \" + m,
       DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     },
     Result::Ok(rows) => match rows {
@@ -1823,6 +1829,7 @@ fn ask(pool: Pool, n: Int) -> () {{
     Result::Err(_) => \"no connection\",
     Result::Ok(Result::Err(why)) => match why {{
       DbError::Disconnected(_) => \"disconnected\",
+      DbError::OutcomeUnknown(_) => \"outcome unknown\",
       DbError::Rejected(m, _) => \"rejected: \" + m,
       DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     }},
@@ -1898,7 +1905,7 @@ fn a_reply_cut_off_mid_stream_is_never_another_callers_answer() {
         assert_eq!(ran.code, Some(0), "{backend}: stderr {}", ran.stderr);
         assert_eq!(
             ran.stdout,
-            "asked 1: disconnected\n\
+            "asked 1: outcome unknown\n\
              asked 2: 2\n\
              asked 3: 3\n\
              asked 4: 4\n\
@@ -2041,6 +2048,7 @@ fn said(r: Result<Result<List<Row>, DbError>, DbError>) -> String {
     Result::Err(_) => \"no connection\",
     Result::Ok(Result::Err(why)) => match why {
       DbError::Disconnected(m) => \"disconnected: \" + m,
+      DbError::OutcomeUnknown(m) => \"outcome unknown: \" + m,
       DbError::Rejected(m, _) => \"rejected: \" + m,
       DbError::RolledBack(m) => \"rolled back: \" + m.show(),
     },
@@ -5792,6 +5800,7 @@ fn shown(answer: Result<List<Row>, DbError>) -> String {
     Result::Ok(_) => "not one row",
     Result::Err(DbError::Rejected(_, _)) => "rejected",
     Result::Err(DbError::Disconnected(_)) => "disconnected",
+    Result::Err(DbError::OutcomeUnknown(_)) => "outcome unknown",
     Result::Err(DbError::RolledBack(_)) => "rolled back",
   }
 }
@@ -5933,6 +5942,7 @@ fn failed(why: PgError) -> String {
     PgError::Unreachable(m) => "unreachable: " + m,
     PgError::Refused(m, _) => "refused: " + m,
     PgError::Closed(m) => "closed: " + m,
+    PgError::Unanswered(m) => "unanswered: " + m,
     PgError::Unsupported(m) => "unsupported: " + m,
   }
 }
@@ -6130,6 +6140,7 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
   let said = match with_db(pool, fn () => db.query("select 1", List::Nil)) {
     Result::Ok(_) => "answered",
     Result::Err(DbError::Disconnected(m)) => "disconnected: " + m,
+    Result::Err(DbError::OutcomeUnknown(m)) => "outcome unknown: " + m,
     Result::Err(DbError::Rejected(m, _)) => "rejected: " + m,
     Result::Err(DbError::RolledBack(m)) => "rolled back: " + m.show(),
   };

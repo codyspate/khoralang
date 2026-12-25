@@ -117,7 +117,8 @@ module postgres::pool;
 //! `with_db` takes the next offer. What it costs: one non-blocking read per
 //! lease. What it does not see: a connection that dies between the check and
 //! the borrower's first statement. That statement is answered
-//! `Disconnected`, and the slot reconnects when the lease ends.
+//! `OutcomeUnknown`, or a `BEGIN` `Disconnected`, and the slot reconnects when
+//! the lease ends.
 //!
 //! # Reconnecting, shrinking, and growing back
 //!
@@ -144,12 +145,14 @@ module postgres::pool;
 //!   give-back puts the token back for the next one; once a slot is live or
 //!   reconnecting again, the next caller to receive it drops it.
 
-import std::core::{Changed, Fibers, Handoff, List, Option, Region, Result, Shared};
+import std::core::{Changed, Fibers, Handoff, List, Option, Region, Result, Shared, SharedFn};
 import std::clock::{Clock};
 import std::crypto::{SecureRandom};
 import std::db::{Db, DbError};
+import std::log::{Log, Severity};
 import std::random::{Random};
 import std::resilience::{Schedule};
+import std::trace::{Attribute, number, text};
 import postgres::conn::{CancelRequest, Connection, Failed, PgError, Tls, cancel_request, forsake, in_transaction, mid_reply, send_cancel, set_statement_limit, still_open, stop_statement, usable};
 import postgres::db::{Settings, connect, direct, hang_up};
 import std::net::{Net};
@@ -176,7 +179,29 @@ pub type Pool = {
   /// How many slots are in each state, the last reason a connection failed,
   /// and whether the pool is closing.
   tally: Shared<Tally>,
+  /// Where the pool says that it cannot connect, and that it can again.
+  voice: Voice,
 };
+
+/// What the pool's log lines go through and what they name.
+///
+/// **What this prevents: an outage with no line of its own.** Every caller was
+/// told why it had no connection, one request at a time, and a service that
+/// does not log its own failures had nothing at all; nothing anywhere said
+/// that it was over.
+type Voice = {
+  /// `Log::json`, on the clock `open` was given. A `SharedFn` because a `Log`
+  /// stays on the fiber that made it, and a pool is every borrower's.
+  write: SharedFn<Line, (), {}>,
+  /// The server's host and port, and the database. Never the user or the
+  /// password, though the reason beside them is the server's own text and may
+  /// name the user.
+  server: String,
+  database: String,
+};
+
+/// One line for the log.
+type Line = { level: Severity, message: String, attributes: List<Attribute> };
 
 /// How a pool keeps its connections: when it opens a lost one again, and how
 /// long it waits for a server that does not answer.
@@ -202,11 +227,10 @@ pub type Reconnect = {
   ///
   /// **Counted here, so it holds when the server is frozen or cut off**,
   /// which `statement_timeout` set on the server does not. A statement that
-  /// runs out answers `Disconnected` saying how long it waited, or
-  /// `RolledBack` from the `transaction` it was in, or, when the statement is
-  /// the `COMMIT`, the answer that says the outcome is unknown. Unlike a
-  /// `timeout` around the call, it gives the caller an answer that says which
-  /// of those it was.
+  /// runs out answers `OutcomeUnknown` saying how long it waited, and so does
+  /// a `transaction` whose `COMMIT` ran out; a statement inside one ends it,
+  /// and the `transaction` answers `RolledBack`. Unlike a `timeout` around
+  /// the call, it gives the caller an answer that says which of those it was.
   ///
   /// **What running out costs is the connection**, as for a borrower stopped
   /// mid-statement; see the module doc.
@@ -339,6 +363,13 @@ type Tally = {
   /// How many slots' fibers have not finished. `close` gathers loans until
   /// this is 0.
   running: Int,
+  /// Every reason logged since the pool was last whole. A reason is logged
+  /// once, not once per attempt, and slots that fail for two reasons in turn
+  /// do not make each of them new again.
+  said: List<String>,
+  /// Whether a connection opened and then failed its check since the pool was
+  /// last whole. Opening the next one then proves nothing; see `whole_again`.
+  spoiled: Bool,
 };
 
 /// Where a slot is.
@@ -429,17 +460,25 @@ pub fn open_tls(crew: Fibers, settings: Settings, tls: Tls, count: Int, plan: Re
   let token_idle = Shared::of(false);
   let tally = Shared::of({
       live: 0, reconnecting: wanted, down: 0, last: Option::None,
-      closing: false, token: false, running: wanted,
+      closing: false, token: false, running: wanted, said: List::Nil, spoiled: false,
     });
+  let voice: Voice = {
+    write: SharedFn::of(fn line => {
+        let log = Log::json(Severity::Info);
+        log.record(line.level, line.message, line.attributes)
+      }),
+    server: "${settings.host}:${settings.port}",
+    database: settings.database,
+  };
   let mut slots: List<Shared<Bool>> = List::Nil;
   let mut made = 0;
   while made < wanted {
     let here = Shared::of(false);
     slots = List::Cons(here, slots);
-    Fibers::spawn(crew, fn () => slot(settings, tls, plan, idle, token_idle, here, tally));
+    Fibers::spawn(crew, fn () => slot(settings, tls, plan, idle, token_idle, here, tally, voice));
     made = made + 1
   };
-  { idle: idle, token_idle: token_idle, slots: slots, crew: crew, tally: tally }
+  { idle: idle, token_idle: token_idle, slots: slots, crew: crew, tally: tally, voice: voice }
 }
 
 /// How many slots are live, reconnecting, and shrunk out, right now, and why
@@ -542,7 +581,7 @@ fn one_try<A, 'ef, 'er>(
     Offered::Nothing => Tried::Refused(DbError::Disconnected("the pool is closed")),
     Offered::Token => answer_down(pool),
     Offered::Lent => {
-      if fit(held) {
+      if fit(held, pool) {
         Tried::Done(run(held, body)!)
       } else {
         Tried::Again
@@ -580,11 +619,13 @@ fn what(held: Held, token_idle: Shared<Bool>) -> Offered {
 /// made on the borrower's fiber. One that fails is marked broken, so its
 /// give-back sends it home to be reconnected; one that passes marks its loan
 /// served, so a later break is not taken for a failed connection attempt.
-fn fit(held: Held) -> Bool {
+fn fit(held: Held, pool: Pool) -> Bool {
   match held.got {
     Option::Some(Lendable::Ready(loan)) =>
       if !mid_reply(loan.c) && still_open(loan.c) && !in_transaction(loan.c) {
+        let first = !loan.served;
         loan.served = true;
+        if first { whole_again(pool.tally, pool.voice, proven: true) };
         true
       } else {
         forsake(loan.c);
@@ -649,7 +690,7 @@ fn answer_down<A>(pool: Pool) -> Tried<A> {
       let down = t.closing || t.live + t.reconnecting == 0;
       {
         state: { live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,
-          closing: t.closing, token: down, running: t.running },
+          closing: t.closing, token: down, running: t.running, said: t.said, spoiled: t.spoiled },
         result: down,
       }
     });
@@ -837,6 +878,7 @@ fn slot(
   token_idle: Shared<Bool>,
   here: Shared<Bool>,
   tally: Shared<Tally>,
+  voice: Voice,
 ) -> ()
   with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
@@ -851,7 +893,7 @@ fn slot(
   let tries: Tries = { began: clock.monotonic_millis(), attempts: 0, phase: Phase::Reconnecting };
   let mut going = true;
   while going {
-    let got = reconnect(settings, tls, plan, idle, token_idle, tally, tries);
+    let got = reconnect(settings, tls, plan, idle, token_idle, tally, tries, voice);
     if is_none(got) {
       going = false
     } else {
@@ -873,7 +915,7 @@ fn slot(
           // already over and take its slot straight to `down`.
           tries.began = tries.began + (clock.monotonic_millis() - opened);
           moved(tally, idle, token_idle, Phase::Live, tries.phase);
-          remember(tally, spoiled());
+          remember(tally, voice, spoiled(), afterwards: true);
           if !back_off(plan, idle, token_idle, tally, tries) { going = false }
         },
       }
@@ -919,7 +961,7 @@ fn leaver(home: Handoff<Lendable>) -> () -> () {
 fn finished(tally: Shared<Tally>) -> () {
   Shared::update(tally, fn t => {
       live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,
-      closing: t.closing, token: t.token, running: t.running - 1,
+      closing: t.closing, token: t.token, running: t.running - 1, said: t.said, spoiled: t.spoiled,
     });
   ()
 }
@@ -1026,6 +1068,7 @@ fn reconnect(
   token_idle: Shared<Bool>,
   tally: Shared<Tally>,
   tries: Tries,
+  voice: Voice,
 ) -> Option<Connection>
   with { clock: Clock, net: Net, nonces: SecureRandom, random: Random }
 {
@@ -1050,7 +1093,7 @@ fn reconnect(
           going = false
         },
         Result::Err(failed) => {
-          remember(tally, PgError::to_db(failed.why));
+          remember(tally, voice, PgError::to_db(failed.why), afterwards: false);
           // A refusal no retry can change is not waited out on the fast
           // schedule: callers hear it at once, and the slot tries again
           // on the slow interval, in case the server is reconfigured.
@@ -1063,6 +1106,7 @@ fn reconnect(
   match outcome {
     Option::Some(c) => {
       moved(tally, idle, token_idle, tries.phase, Phase::Live);
+      whole_again(tally, voice, proven: false);
       Option::Some(c)
     },
     Option::None => Option::None,
@@ -1163,19 +1207,64 @@ fn closing(tally: Shared<Tally>) -> Bool {
   Shared::get(tally).closing
 }
 
-/// Keeps `why` as the reason a pool with nothing live gives its callers.
-fn remember(tally: Shared<Tally>, why: DbError) -> () {
-  let text = match why {
+/// Keeps `why` as the reason a pool with nothing live gives its callers, and
+/// logs it if this outage has not said it yet. `afterwards` is whether the
+/// connection had opened first.
+///
+/// **At most eight reasons an outage**, so that a server that puts something
+/// new in every refusal cannot turn a line per change into one per attempt.
+fn remember(tally: Shared<Tally>, voice: Voice, why: DbError, afterwards: Bool) -> () {
+  let reason = match why {
     DbError::Disconnected(said) => said,
     DbError::Rejected(said, Option::Some(code)) => "${said} [${code}]",
     DbError::Rejected(said, Option::None) => said,
-    // Not reached: connecting runs no transaction.
+    // Not reached: connecting runs no statement and no transaction.
+    DbError::OutcomeUnknown(said) => said,
     DbError::RolledBack(cause) => cause.show(),
   };
-  Shared::update(tally, fn t => {
-      live: t.live, reconnecting: t.reconnecting, down: t.down, last: Option::Some(text),
-      closing: t.closing, token: t.token, running: t.running,
+  let news = Shared::modify(tally, fn t => {
+      let news = !t.closing && List::length(t.said) < 8 && !List::contains(t.said, reason);
+      {
+        state: { live: t.live, reconnecting: t.reconnecting, down: t.down, last: Option::Some(reason),
+          closing: t.closing, token: t.token, running: t.running,
+          said: if news { List::Cons(reason, t.said) } else { t.said }, spoiled: t.spoiled || afterwards },
+        result: news,
+      }
     });
+  if news {
+    say(tally, voice, Severity::Warn, if afterwards { "the database pool is losing its connections" } else { "the database pool cannot connect" }, reason)
+  }
+}
+
+/// Says that the pool has every connection again, if it had said that it had
+/// not.
+///
+/// **A connection that opens is not proof when the last ones opened too** and
+/// then failed their check, as through a proxy in front of a server that is
+/// down: the pool would say that it had recovered, and lost it, once per
+/// attempt. After one of those it waits for a connection to pass its check,
+/// which is what `proven` says.
+fn whole_again(tally: Shared<Tally>, voice: Voice, proven: Bool) -> () {
+  let over = Shared::modify(tally, fn t => {
+      let over = !t.closing && List::length(t.said) > 0 && t.reconnecting + t.down == 0 && (proven || !t.spoiled);
+      {
+        state: { live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,
+          closing: t.closing, token: t.token, running: t.running,
+          said: if over { List::Nil } else { t.said }, spoiled: t.spoiled && !proven },
+        result: over,
+      }
+    });
+  if over { say(tally, voice, Severity::Info, "the database pool has all its connections again", "") }
+}
+
+fn say(tally: Shared<Tally>, voice: Voice, level: Severity, message: String, reason: String) -> () {
+  let t = Shared::get(tally);
+  let rest = [
+    text("server", voice.server), text("database", voice.database),
+    number("live", t.live), number("connections", t.live + t.reconnecting + t.down),
+  ];
+  let attributes = if reason == "" { rest } else { List::Cons(text("why", reason), rest) };
+  SharedFn::call(voice.write, { level: level, message: message, attributes: attributes })
 }
 
 /// Moves one slot from `from` to `to`, and puts the down token into `idle`
@@ -1189,7 +1278,7 @@ fn moved(tally: Shared<Tally>, idle: Handoff<Lendable>, token_idle: Shared<Bool>
       {
         state: { live: live, reconnecting: reconnecting, down: down,
           last: if reconnecting + down == 0 { Option::None } else { t.last },
-          closing: t.closing, token: t.token || wanted, running: t.running },
+          closing: t.closing, token: t.token || wanted, running: t.running, said: t.said, spoiled: t.spoiled },
         result: wanted,
       }
     });
@@ -1238,7 +1327,7 @@ fn same(a: Phase, b: Phase) -> Bool {
 pub fn close(pool: Pool) -> () with { clock: Clock } {
   let put = Shared::modify(pool.tally, fn t => {
       state: { live: t.live, reconnecting: t.reconnecting, down: t.down, last: t.last,
-        closing: true, token: true, running: t.running },
+        closing: true, token: true, running: t.running, said: t.said, spoiled: t.spoiled },
       result: !t.token,
     });
   if put {

@@ -116,6 +116,11 @@ fn worth_retrying(failure: Raised<CallError + DbError>) -> Bool {
 }
 ```
 
+A write is retried on `DbError::Disconnected`, which means that it was not
+applied, and not on `DbError::OutcomeUnknown`, which means that it may have
+been. [Put a whole service together](/docs/cookbook/whole-service/#a-retry-that-is-safe)
+shows how to make the second safe as well.
+
 Context attached inside the body -- `Raised::context(failure, "fetching the quote")` -- goes with the failure through every attempt, so the one `retry_while` finally raises says where it came from.
 
 ## Poll with `repeat`

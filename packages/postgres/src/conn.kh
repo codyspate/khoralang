@@ -64,7 +64,7 @@ import std::foreign::{Foreign};
 
 /// What went wrong, before it becomes a `DbError`.
 ///
-/// Kept separate from `DbError` so the driver can say things `std::db`'s three
+/// Kept separate from `DbError` so the driver can say things `std::db`'s
 /// cases cannot — an authentication method it has not got is neither a
 /// rejected statement nor a lost connection.
 pub type PgError =
@@ -74,8 +74,12 @@ pub type PgError =
   /// and its SQLSTATE. `code` is `None` when it was this driver that said no
   /// about the server: one that does not offer TLS, say.
   | Refused(why: String, code: Option<String>)
-  /// The connection went away mid-conversation.
+  /// The connection went away, and no request was left without its answer:
+  /// it was not sent whole, or the server had already refused it.
   | Closed(String)
+  /// The connection went away, or the time for an answer ran out, after a
+  /// whole request had been sent. The server may have carried it out.
+  | Unanswered(String)
   /// Something the protocol allows and this driver has not built.
   | Unsupported(String);
 
@@ -85,10 +89,21 @@ impl PgError {
   /// `Unsupported` becomes `Rejected` rather than `Disconnected`: the
   /// connection is fine, the request is the thing that cannot be served, and
   /// a caller retrying a `Disconnected` would retry forever.
+  ///
+  /// **Two codes say that the server does not know either**: `08007`,
+  /// transaction resolution unknown, and `40003`, statement completion
+  /// unknown, which servers that spread a transaction over several machines
+  /// answer. As a `Rejected` each would read as "it did not happen".
+  ///
+  /// This does not know whether the statement was inside a transaction, where
+  /// a lost connection undoes it. `postgres::db` does, and says so.
   pub fn to_db(self) -> DbError {
     match self {
       PgError::Unreachable(why) => DbError::Disconnected(why),
       PgError::Closed(why) => DbError::Disconnected(why),
+      PgError::Unanswered(why) => DbError::OutcomeUnknown(why),
+      PgError::Refused(why, Option::Some(code)) if code == "08007" || code == "40003" =>
+        DbError::OutcomeUnknown("${why} [${code}]"),
       PgError::Refused(why, code) => DbError::Rejected(why, code),
       PgError::Unsupported(why) => DbError::rejected(why),
     }
@@ -1118,6 +1133,7 @@ fn unanswered(why: PgError, millis: Int, took: Int) -> PgError {
     } else {
       PgError::Closed(said)
     },
+    PgError::Unanswered(said) => PgError::Unanswered(said),
     PgError::Unreachable(said) => PgError::Unreachable(said),
     PgError::Refused(said, code) => PgError::Refused(said, code),
     PgError::Unsupported(said) => PgError::Unsupported(said),
@@ -1590,9 +1606,19 @@ pub fn set_transaction_depth(c: Connection, depth: Int) -> () {
 
 /// The answer to any statement on a broken connection.
 fn out_of_step() -> Result<Answer, PgError> {
-  Result::Err(PgError::Closed(
-      "an earlier reply on this connection was cut off, so it cannot be used again",
-    ))
+  Result::Err(cut_off())
+}
+
+fn cut_off() -> PgError {
+  PgError::Closed("an earlier reply on this connection was cut off, so it cannot be used again")
+}
+
+/// `why`, for a request the server may have had whole.
+fn maybe_done(why: PgError) -> PgError {
+  match why {
+    PgError::Closed(said) => PgError::Unanswered(said),
+    other => other,
+  }
 }
 
 /// Sends one request's frames, marking the connection broken unless every
@@ -1839,7 +1865,8 @@ fn again(c: Connection, sql: String, known: Prepared, values: List<Cell>) -> Res
 /// have been told.
 ///
 /// **A reply cut off marks the connection broken**, and every set after it
-/// is answered as a call on a broken connection is, without a read.
+/// is answered without a read. The sets already on the wire are
+/// `Unanswered`, whichever reply was cut: the server had them all.
 pub fn ask_many(c: Connection, sql: String, sets: List<List<Cell>>) -> List<Result<Answer, PgError>> {
   // A loop, not a call per set: a batch of five hundred on a statement that
   // keeps failing its parse would otherwise take a frame per set.
@@ -1879,16 +1906,23 @@ fn pipelined(
 ) -> List<List<Cell>> {
   c.uses = c.uses + 1;
   known.used = c.uses;
-  if !send_batch(c, run_prepared_each(c.closing, known.name, List::map(sets, fn values => to_wire(values))), List::length(sets)) {
-    // As the calls one at a time: the first is told its write failed, and
-    // the connection is broken for every one after it.
-    Vector::push(answers, Result::Err(lost(c, "the query could not be sent")));
+  // Asked before the write, so that what fails below is the write itself.
+  let ready = settle(c);
+  if !ready {
+    Vector::push(answers, out_of_step());
     match sets { List::Nil => List::Nil, List::Cons(_values, more) => more }
+  } else if !send_batch(c, run_prepared_each(c.closing, known.name, List::map(sets, fn values => to_wire(values))), List::length(sets)) {
+    // **Part of the batch may have gone**, and each set ends in a `Sync` of
+    // its own, so the server may have run and committed any of the first
+    // ones.
+    let why = maybe_done(lost(c, "the batch could not be sent whole"));
+    for _values in sets { Vector::push(answers, Result::Err(why)) };
+    List::Nil
   } else {
     c.closing = List::Nil;
     let read: Vector<Result<Answer, PgError>> = Vector::new();
     for _values in sets {
-      Vector::push(read, if c.broken { out_of_step() } else { collect_as(c, known.columns, known.names) })
+      Vector::push(read, if c.broken { Result::Err(maybe_done(cut_off())) } else { collect_as(c, known.columns, known.names) })
     };
     settled(c, sql, known, sets, read, answers)
   }
@@ -1951,6 +1985,7 @@ fn refusal_of(why: PgError) -> Bool {
   match why {
     PgError::Refused(_, _) => true,
     PgError::Closed(_) => false,
+    PgError::Unanswered(_) => false,
     PgError::Unreachable(_) => false,
     PgError::Unsupported(_) => false,
   }
@@ -2029,6 +2064,11 @@ fn collect(c: Connection) -> Result<Answer, PgError> {
 
 /// `collect`, reading rows by `columns` and `names` until a
 /// `RowDescription` says otherwise: a prepared statement's run gets none.
+///
+/// **A reply cut off is `Unanswered`, unless the server had refused the
+/// request already.** Everything here follows a request that went whole. A
+/// `CommandComplete` with nothing after it is still no answer: outside a
+/// transaction the server commits after it, at the `Sync`.
 fn collect_as(c: Connection, known: List<Column>, known_names: List<String>) -> Result<Answer, PgError> {
   let mut columns: List<Column> = known;
   // The column names every row carries, built once per reply: one list shared
@@ -2042,7 +2082,10 @@ fn collect_as(c: Connection, known: List<Column>, known_names: List<String>) -> 
   while going {
     match next_message(c) {
       Result::Err(why) => {
-        failure = Option::Some(why);
+        failure = Option::Some(match failure {
+            Option::None => maybe_done(why),
+            Option::Some(_refused) => why,
+          });
         going = false
       },
       Result::Ok(m) => {
@@ -3230,7 +3273,7 @@ fn is_refused(got: Result<Answer, PgError>) -> Bool {
 }
 
 fn is_closed(got: Result<Answer, PgError>) -> Bool {
-  match got { Result::Err(PgError::Closed(_)) => true, _ => false }
+  match got { Result::Err(PgError::Closed(_)) => true, Result::Err(PgError::Unanswered(_)) => true, _ => false }
 }
 
 /// Prepares `select $1::int4 as n` on `w` as `khora_1`, so a batch on it is
@@ -3377,7 +3420,7 @@ test "a batch whose reply is cut off answers every later set as out of step" {
         // Told the earlier reply was cut off, not that a read of its own
         // failed: it never touched the socket.
         assert_that(
-          match three { Result::Err(PgError::Closed(why)) => why == "an earlier reply on this connection was cut off, so it cannot be used again", _ => false },
+          match three { Result::Err(PgError::Unanswered(why)) => why == "an earlier reply on this connection was cut off, so it cannot be used again", _ => false },
           "the set after the cut was read for",
         );
       },

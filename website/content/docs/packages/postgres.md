@@ -145,8 +145,8 @@ let pool = open_with(crew, settings, 8, {
 | --- | --- |
 | a statement in a `transaction` | `RolledBack`: nothing was applied |
 | the `BEGIN` | `Disconnected`: nothing was applied, because the body never ran |
-| the `COMMIT` | `Disconnected`, saying it is not known whether the transaction committed |
-| a statement outside a `transaction` | `Disconnected`: a write may have happened |
+| the `COMMIT` | `OutcomeUnknown`: the transaction may have committed |
+| a statement outside a `transaction` | `OutcomeUnknown`: a write may have happened |
 
 `statement` is in milliseconds and covers one statement, from sending it to
 the last of its rows; a `query_each` batch counts as one. The program counts
@@ -219,9 +219,19 @@ fn worth_retrying(why: DbError) -> Bool {
 }
 ```
 
-A `Disconnected` has no code. From a statement outside a transaction, or from
-a `COMMIT`, it means the outcome is not known, so trying again may apply the
-work twice.
+**A lost connection says whether the work may have been done.** `Disconnected`
+means that it was not: the connection was already gone, or the statement was in a
+transaction, which is rolled back with its connection. `OutcomeUnknown` means that
+it may have been: the request had been sent, and it was a `COMMIT` or a statement
+outside a transaction, which PostgreSQL commits by itself. Trying again after
+that may apply the work twice. [When a commit's answer is
+lost](/docs/cookbook/database-transactions/#when-a-commits-answer-is-lost) has a
+retry that cannot.
+
+A query that only reads is `OutcomeUnknown` as well when its answer is lost
+outside a transaction, because the driver does not know what your SQL does.
+Trying a read again is always safe. The codes `08007` and `40003`, with which a
+server says that it does not know the outcome itself, are `OutcomeUnknown` too.
 
 ## Lost connections
 
@@ -260,6 +270,19 @@ A pool reconnects a connection it loses, and never lends one that is down.
   pool. It is not lent, and it tries again every 30 s (±20%) until it
   connects, when it rejoins. So a pool that lost its server grows back to
   full size within one retry interval of the server's return.
+- **An outage is in the log.** The pool writes one line to standard error when it
+  cannot connect and one when every connection is back, as `Log::json` writes
+  them, whatever the number of attempts. A second line follows if the reason
+  changes, from "could not reach" to "the database system is starting up" for
+  one. Neither has the password in it. The reason is the server's own text,
+  which can name the user, as `password authentication failed for user "app"`
+  does.
+
+  ```text
+  {"timestamp":1757021376817,"level":"warn","message":"the database pool cannot connect","why":"could not reach db.internal:5432","server":"db.internal:5432","database":"orders","live":0,"connections":8}
+  {"timestamp":1757021381442,"level":"info","message":"the database pool has all its connections again","server":"db.internal:5432","database":"orders","live":8,"connections":8}
+  ```
+
 - **An empty pool answers at once.** When no connection is live or
   reconnecting, `with_db` returns `Err(DbError::Disconnected(reason))` with
   the reason the last attempt failed, and so do the callers that were

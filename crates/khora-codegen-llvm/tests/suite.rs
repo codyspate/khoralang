@@ -78,6 +78,7 @@ mod http_accept;
 mod http_headers;
 mod http_layers;
 mod http_refusals;
+mod http_slow_clients;
 mod http_stopping;
 mod http_stream;
 mod http;

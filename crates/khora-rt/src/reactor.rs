@@ -685,6 +685,43 @@ fn poll_sockets(watching: &[Watch], timeout: std::time::Duration) -> Vec<Watch> 
     ready(&fds, watching, |fd| fd.revents & interesting != 0)
 }
 
+/// The places in `sockets` of those whose peer will send nothing more, or
+/// whose connection broke, as of now: it does not wait.
+///
+/// **A peer that has sent something is not one that has gone**, so what is
+/// asked for is the end and not readability. Linux says so whatever is
+/// waiting to be read; the others once nothing is.
+#[cfg(not(windows))]
+pub(crate) fn ended(sockets: &[Socket]) -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    let (asked, over) = (libc::POLLRDHUP, libc::POLLRDHUP | libc::POLLERR | libc::POLLHUP);
+    #[cfg(not(target_os = "linux"))]
+    let (asked, over) = (libc::POLLIN, libc::POLLERR | libc::POLLHUP);
+    let mut fds: Vec<libc::pollfd> =
+        sockets.iter().map(|socket| libc::pollfd { fd: *socket, events: asked, revents: 0 }).collect();
+    // SAFETY: `poll` reads `fds.len()` entries of a live array and writes
+    // `revents` into each of them.
+    let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    (0..fds.len()).filter(|at| fds[*at].revents & over != 0).collect()
+}
+
+/// The same, on Windows.
+#[cfg(windows)]
+pub(crate) fn ended(sockets: &[Socket]) -> Vec<usize> {
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLERR, POLLHUP, POLLRDNORM, WSAPOLLFD};
+    let mut fds: Vec<WSAPOLLFD> =
+        sockets.iter().map(|socket| WSAPOLLFD { fd: *socket, events: POLLRDNORM, revents: 0 }).collect();
+    // SAFETY: `fds` is a live array of `fds.len()` entries.
+    let count = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    (0..fds.len()).filter(|at| fds[*at].revents & (POLLERR | POLLHUP) != 0).collect()
+}
+
 /// A timeout as the milliseconds both calls want.
 fn millis(timeout: std::time::Duration) -> i32 {
     timeout.as_millis().min(i32::MAX as u128) as i32

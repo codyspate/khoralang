@@ -274,8 +274,8 @@ server-sent events through it. A request body is read whole, up to the limit
 above, before the handler runs. `HttpClient` accepts a response framed by
 `Transfer-Encoding: chunked` and hands the caller the whole de-chunked body,
 so a streamed answer can be called but is not read as it arrives. A streamed
-producer learns that its client has gone only when it next writes, so one that
-waits a long time between writes holds its connection that long. There is no
+producer is stopped when its client leaves, and a client that shuts down its
+sending half and goes on reading counts as one that left. There is no
 HTTP/2, no WebSocket, and no compression.
 
 **A body is framed by `Content-Length` or by `Transfer-Encoding: chunked`, and a
@@ -309,8 +309,14 @@ is slow and still moving: 1 MB needs 140 kbit/s and 10 MB needs 1.4 Mbit/s.
 `Router::reading_within(head, body)` sets both limits. The ten seconds of
 silence cannot be changed. A client still sending when it is refused may find
 the connection broken before it reads the answer; over TLS a large upload
-usually does. How long an answer takes to send is not limited, so
-a client that stops reading a large one holds its connection.
+usually does.
+
+**A client has to take at least 32 KB of its answer in every thirty seconds that
+the server waits for it**, or the connection is reset. That lets go of clients
+that read nothing, and of honest ones slower than about 5 KB a second or paused
+for longer. `Router::sending_at_least(bytes, millis)` sets both numbers. On
+Windows what counts is what the operating system takes from the server, which is
+ahead of what the client has read by the size of its buffers.
 
 **The server serves 256 connections at once unless it is told otherwise.**
 `Router::serving_at_most(n)` sets another number for `Router::listen` and the
@@ -321,7 +327,8 @@ connections served at once and the most handlers running at once. A
 connection past it is not accepted until one ends: the operating system holds
 it in the listening socket's queue, up to 511 connections or the system's own
 lower cap, and past that queue Linux drops new connections and the client
-retries. Nothing is logged when the limit is reached.
+retries. The server logs one line, at most once a minute, when the last place is
+taken.
 
 **The answers the router gives by itself cannot be observed from the
 program.** A `404`, a `405` or a refused request reaches no handler, and there

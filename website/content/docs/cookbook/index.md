@@ -29,6 +29,7 @@ Start with the recipe closest to the problem you are solving:
 - [Sign and verify a webhook](/docs/cookbook/webhook-signatures/) — sign a timestamp and the body with HMAC-SHA-256, refuse old deliveries, verify in constant time, rotate the secret without dropping deliveries, and generate it with `SecureRandom`.
 - [Stream a response](/docs/cookbook/streaming-responses/) — write a body while the client reads it with `Response::streamed`, send server-sent events with `Sse`, and stop when the client leaves.
 - [Read standard input](/docs/cookbook/reading-standard-input/) — write a filter for `cat x | prog` with `Stdin`, take a file or standard input in one function, and test it without a pipe.
+- [Put a whole service together](/docs/cookbook/whole-service/) — a `Router`, a PostgreSQL pool, a background worker, retries that cannot apply a change twice, and a clean stop, in one program.
 
 ## How to read the examples
 

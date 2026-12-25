@@ -121,6 +121,7 @@ derive(Eq)
 pub type DbError =
   | Rejected(why: String, code: Option<String>)
   | Disconnected(String)
+  | OutcomeUnknown(String)
   | RolledBack(cause: DbError);
 ```
 
@@ -150,7 +151,29 @@ which [`DbError::rejected`](#rejected-1) makes.
 | Disconnected(String)
 ```
 
-The connection is gone.
+The connection is gone, or there was none, and **what was asked for did
+not happen**: asking again on another connection cannot do it twice.
+
+#### OutcomeUnknown
+
+```khora
+| OutcomeUnknown(String)
+```
+
+The connection was lost, or its time ran out, after the request had been
+sent and before the answer came. **What was asked for may have been done
+and may not**, and nothing on this side can tell which.
+
+`transaction` answers this for a `COMMIT`, and a handler for a statement
+outside a transaction, which the engine commits by itself. Inside one,
+a lost connection takes the transaction with it, so that is
+`Disconnected`.
+
+**What a case of its own prevents: a payment taken twice.** As a
+`Disconnected` with a sentence in it, this was retried by every caller
+that retries a lost connection. A write that has to be tried again after
+this one needs a way to find out: a key written in the same transaction,
+looked for before the next attempt.
 
 #### RolledBack
 
@@ -259,6 +282,11 @@ failed transaction with a rollback when asked to commit -- PostgreSQL
 does, without an error -- has not committed, and the handler answers
 `RolledBack`.
 
+**And `RolledBack` when the `COMMIT` was never sent**, because the
+connection was gone before it. Both `Disconnected` and `OutcomeUnknown`
+from here reach the caller of `transaction` as `OutcomeUnknown`: a
+handler that cannot tell the two apart is not made to guess.
+
 #### rollback
 
 ```khora
@@ -325,14 +353,14 @@ broken: () ->()
 Says this connection's state is no longer known.
 
 **Called when a rollback fails**, and when a `BEGIN` or a `COMMIT` comes
-back `Disconnected`. A `ROLLBACK` that does not arrive leaves a
+back `Disconnected` or `OutcomeUnknown`. A `ROLLBACK` that does not arrive leaves a
 connection that may still be holding a transaction open and rows locked,
 and there is no second thing to try: another rollback would fail the same
 way, and asking the server what state it is in needs a working connection
 to ask over.
 
 The other two are the same shape from a different direction. A
-`Disconnected` from `begin` or `commit` says the exchange never
+lost connection in `begin` or `commit` says the exchange never
 completed, so nobody knows whether the statement reached the server; a
 `Rejected` says the engine answered and refused, which ends the
 transaction and leaves the connection perfectly usable, so that one does
@@ -626,9 +654,13 @@ before its reply ran on the server is unknown, and a `ROLLBACK` is right
 either way: after a commit that ran it changes nothing, and after one that
 did not it ends the transaction. The connection goes back to its pool
 outside a transaction in both cases. A commit that loses its *connection*
-is answered `Disconnected` with a message saying the outcome is unknown,
-because the transaction may have committed, and a caller who reads
-"disconnected" as "it did not happen" and retries can apply it twice.
+is answered `OutcomeUnknown`, because the transaction may have committed,
+and a caller who took it for one that did not happen and tried again could
+apply it twice. Every other failure means that nothing was applied.
+
+**A caller that is itself stopped is told nothing at all.** A `timeout`
+around this answers `None` whether it ended in the body or in the
+`COMMIT`, so its `None` is as much in doubt as `OutcomeUnknown` is.
 
 The region is **this function's own**, for the reason `postgres::pool` gives
 at greater length: a transaction that borrowed its caller's scope would end

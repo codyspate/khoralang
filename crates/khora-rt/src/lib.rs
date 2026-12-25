@@ -172,6 +172,8 @@ mod counters;
 mod current;
 mod decimal;
 #[cfg(not(target_family = "wasm"))]
+mod departure;
+#[cfg(not(target_family = "wasm"))]
 mod fiber;
 mod fibertrap;
 #[cfg(not(target_family = "wasm"))]
@@ -189,6 +191,8 @@ mod migration;
 mod net;
 #[cfg(not(target_family = "wasm"))]
 mod nursery;
+#[cfg(not(target_family = "wasm"))]
+mod places;
 #[cfg(not(target_family = "wasm"))]
 pub mod poll;
 mod print;

@@ -102,12 +102,14 @@ Read what it needs from the request first, as `stream` reads `from` above.
 
 ## When it stops
 
-**The client goes away.** The producer learns at its next write, which raises
-`StreamError::Closed`. Not always at the first write after the client left:
-the operating system can take one more write before it learns the other end
-is gone, so it may be the one after. A producer that waits a long time between
-events learns late, and the fix is to write more often — `Sse::comment` sends
-a line the browser ignores:
+**The client goes away.** The producer is stopped within about half a second,
+wherever it is waiting: in a `sleep`, for a message, for the database. If it
+writes first, the write raises `StreamError::Closed`. Either way its place is
+free for another client.
+
+A client whose machine or network vanishes says nothing, and only a write can
+find that out. A feed that is quiet for long writes something now and then.
+`Sse::comment` sends a line the browser ignores:
 
 ```khora
 fn quiet_feed(events: BodyWriter) -> () with { clock: Clock } raises StreamError {
@@ -118,21 +120,45 @@ fn quiet_feed(events: BodyWriter) -> () with { clock: Clock } raises StreamError
 }
 ```
 
+**A client that shuts down its sending half counts as gone**, even if it goes on
+reading: from the server the two look the same, and the other is every browser
+tab that is closed. `nc -N` does this at the end of its input.
+
+**The client stops reading.** A `write` waits for it, and gives up with
+`StreamError::Closed` when the client takes less than 32 KB in thirty seconds;
+see [Bound how slowly an answer may be read](/docs/cookbook/http-service/#bound-how-slowly-an-answer-may-be-read).
+
 **The server stops.** On a `SIGTERM` or `SIGINT` a producer runs on, like any
 request that has begun, for as long as `Router::stopping_within` allows: eight
-seconds unless it says otherwise. It is not told. A producer that finishes in
+seconds unless it says otherwise. A producer that finishes in
 that time sends a whole response, which is why an export or a model's answer
 survives a deploy. One still running then is canceled and stops wherever it is
 waiting — in a `sleep`, in a write to a client that is not reading — and the
 body ends without its last chunk, so an HTTP/1.1 client knows it was cut off.
 
-An endless feed therefore makes every stop take the whole of that time. If a
-service has only such feeds, give it a short one.
+An endless feed would therefore make every stop take the whole of that time. It
+asks `is_stopping()` instead, and ends with a whole body:
+
+```khora
+import std::net::http::{is_stopping};
+
+fn feed(events: BodyWriter) -> () with { clock: Clock } raises StreamError {
+  while !is_stopping() {
+    Sse::event(events, "tick", "")!;
+    clock.sleep(1000)
+  };
+  Sse::event(events, "restarting", "")!
+}
+```
+
+Ask as often as the stop may be late: a feed that waits a minute between events
+waits in shorter steps and asks between them. A browser's `EventSource`
+reconnects by itself when the body ends.
 
 A `timeout` around `listen`, or canceling the fiber it runs on, cancels the
 producer at once.
 
-Either way, what the producer registered with `Region::defer` or `acquire`
+In every case, what the producer registered with `Region::defer` or `acquire`
 runs on the way out, so a producer holding a database lease or a file gives it
 back.
 
@@ -144,10 +170,9 @@ its last chunk so that an HTTP/1.1 client knows it was cut off. A trap in a
 producer does the same, in a router that contains traps. The status has
 already gone by then, so no 500 reaches the client.
 
-**Nothing else bounds it.** A write to a client that stops reading waits for
-as long as the client holds the connection open, and a producer that never
-returns holds its connection for as long as the server runs. Wrap the work in
-a `timeout` where a stream should end by a deadline.
+**Nothing else bounds it.** A producer that never returns holds its connection
+for as long as its client stays and the server runs. Wrap the work in a
+`timeout` where a stream should end by a deadline.
 
 ## Each stream holds a connection
 

@@ -202,6 +202,219 @@ struct Limits {
     /// call came back as `Closed(nothing came back)` after thirty seconds --
     /// a timeout that named no limit.
     ran_out: bool,
+    /// The least the peer has to take while a write waits for it.
+    pace: Option<Pace>,
+    /// The window a write is, or was last, waiting in.
+    window: Option<Window>,
+}
+
+/// The slowest a peer may take what is written to it: `bytes` in every
+/// `window`, while a write is waiting for room.
+///
+/// **What this prevents: a client that asks and never reads holding its
+/// connection for as long as it likes.** A write waits while the kernel's
+/// buffer is full, nothing ended that wait, and as many such clients as a
+/// server has connections took all of them.
+///
+/// **Progress, not a total.** A deadline over a whole answer cuts an honest
+/// client downloading a large one over a slow link, and a limit on each wait
+/// alone is renewed by a client that takes a little at a time.
+#[derive(Clone, Copy)]
+struct Pace {
+    bytes: u64,
+    window: std::time::Duration,
+}
+
+/// One stretch of [`Pace::window`] and what the peer has taken in it.
+#[derive(Clone, Copy)]
+struct Window {
+    /// How long writes have waited for the peer since it began, whichever
+    /// writes they were. **Waiting, not the clock**: a producer that pauses
+    /// for a minute between writes gave its client nothing to be slow about.
+    /// And over many small writes, not one: judged by the clock, a window
+    /// that ran out as one of them went through was forgotten, and a client
+    /// of a stream of small events stayed at a third of its pace for ever.
+    spent: std::time::Duration,
+    /// When the wait going on now began, and otherwise the last one.
+    since: std::time::Instant,
+    /// Bytes the kernel has accepted since it began. **This is what the peer
+    /// has taken**, because its buffer was full when the window began: it has
+    /// room for a byte once the peer's system has acknowledged one.
+    accepted: u64,
+    /// The peer took less. **Kept until the socket is forgotten**, so that a
+    /// producer that ignores a failed write is not given another window by
+    /// the next one, and nothing more goes out behind a half-sent piece.
+    cut: bool,
+}
+
+/// How many sockets have a [`Window`].
+///
+/// **What this saves: a look at [`LIMITS`] on every write.** Only a socket
+/// whose peer has kept a write waiting has one, so on a server with no slow
+/// client a write costs one relaxed load more than it did.
+static WINDOWS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What a write that found no room is to do; see [`waiting_for_room`].
+enum Room {
+    /// Wait, until this instant at the latest, and then ask again.
+    WaitUntil(Option<std::time::Instant>),
+    /// The peer is too slow. Give up on it.
+    TooSlow,
+}
+
+/// Asked by a write that found no room, before it waits: how long it may.
+///
+/// `accepted` is what the kernel has taken of this write since it last asked,
+/// and `waited` whether this write has asked before. There is always more of
+/// it to take, or it would not ask, so a peer that has only a little left to
+/// take is let go of for not taking that.
+///
+/// **Asked again at the end of a window as well as when there is room.** A
+/// wait is over only when a good part of the buffer is free, a third of up to
+/// 4 MB on Linux, and an honest client on a slow link takes minutes to free
+/// that much. The write tries once more before it asks, so what little was
+/// freed counts.
+///
+/// **A window ends as soon as the peer has taken its share, and the next one
+/// begins there.** Left to run out, a client that took the first megabyte at
+/// once and then nothing had the rest of that window and all of the next:
+/// twice the time it was given.
+fn waiting_for_room(socket: Socket, accepted: u64, waited: bool) -> Room {
+    let now = std::time::Instant::now();
+    let mut guard = LIMITS.lock().expect("the socket limits");
+    let Some(limits) = guard.as_mut().and_then(|table| table.get_mut(&key(socket))) else {
+        return Room::WaitUntil(None);
+    };
+    let Some(pace) = limits.pace else { return Room::WaitUntil(limits.by) };
+    let window = limits.window.get_or_insert_with(|| {
+        WINDOWS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Window { spent: std::time::Duration::ZERO, since: now, accepted: 0, cut: false }
+    });
+    if window.cut {
+        return Room::TooSlow;
+    }
+    window.accepted += accepted;
+    if waited {
+        window.spent += now.saturating_duration_since(window.since);
+    }
+    window.since = now;
+    if window.accepted >= pace.bytes {
+        window.spent = std::time::Duration::ZERO;
+        window.accepted = 0;
+    } else if window.spent >= pace.window {
+        window.cut = true;
+        limits.ran_out = true;
+        reset_on_close(socket);
+        return Room::TooSlow;
+    }
+    let until = now + (pace.window - window.spent).min(pace.window / LOOKS);
+    Room::WaitUntil(Some(limits.by.map_or(until, |by| by.min(until))))
+}
+
+/// How often in a window a waiting write tries again unasked.
+///
+/// **What this prevents: a client that never read a byte given two windows.**
+/// Its system takes some 100 KB more just after the write began to wait, too
+/// little to end the wait. Found at the end of the window, that was the
+/// client's share, and it had another: 60 seconds on Linux where 30 were
+/// allowed. Found early, the window that counts begins early.
+///
+/// What it costs: a write that fails, eight times a window, for a client that
+/// is keeping the server waiting. No others.
+const LOOKS: u32 = 8;
+
+/// Has the close of `socket` drop what its peer has not taken and reset the
+/// connection.
+///
+/// **What this prevents: a megabyte or more held in the kernel for each client
+/// given up on**, and for minutes, because the kernel goes on offering it to a
+/// peer that has said it has no room. And a peer that does read again is told
+/// that the connection broke, where an ordinary close would end a body that
+/// has no length as though it were whole.
+fn reset_on_close(socket: Socket) {
+    #[cfg(unix)]
+    {
+        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: `linger` is a live `struct linger` and the length is its
+        // own. A failure leaves an ordinary close, which is only slower.
+        unsafe {
+            libc::setsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+        let linger = LINGER { l_onoff: 1, l_linger: 0 };
+        // SAFETY: as above, for Winsock's own `LINGER`.
+        unsafe {
+            setsockopt(
+                socket,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<LINGER>() as i32,
+            )
+        };
+    }
+}
+
+/// Whether `socket`'s peer has already been given up on as too slow.
+fn given_up_on(socket: Socket) -> bool {
+    WINDOWS_OPEN.load(std::sync::atomic::Ordering::Relaxed) > 0
+        && limits_of(socket).window.is_some_and(|window| window.cut)
+}
+
+/// Counts `accepted` bytes a finished write had not yet reported towards the
+/// window `socket` is in, if it is in one, and the wait it ended with if it
+/// `waited`. The window is over once the peer has taken its share.
+fn count_accepted(socket: Socket, accepted: u64, waited: bool) {
+    if WINDOWS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut guard = LIMITS.lock().expect("the socket limits");
+    let Some(limits) = guard.as_mut().and_then(|table| table.get_mut(&key(socket))) else { return };
+    let share = limits.pace.map_or(0, |pace| pace.bytes);
+    if let Some(window) = &mut limits.window {
+        window.accepted += accepted;
+        if waited {
+            window.spent += window.since.elapsed();
+        }
+        if !window.cut && window.accepted >= share {
+            limits.window = None;
+            WINDOWS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Holds the peer of `socket` to taking at least `bytes` bytes of what is
+/// written to it in every `millis` milliseconds that a write waits for it, or
+/// all there is for it to take when that is less. `millis` or `bytes` of 0 or
+/// less lifts it.
+///
+/// A write that gives up on this returns -1, [`khora_net_timed_out`] says 1
+/// from then on, and every later write on the socket fails at once. Reads are
+/// not affected.
+///
+/// **What it does not count: a peer that is slow while no write waits.** The
+/// kernel takes a small answer whole and the write returns.
+///
+/// The handle is an `i64` whatever the system's own is, because the one caller
+/// is a file of `std` compiled for all of them.
+#[unsafe(no_mangle)]
+pub extern "C" fn khora_net_set_pace(socket: i64, bytes: i64, millis: i64) {
+    #[allow(clippy::unnecessary_cast)]
+    let socket = socket as Socket;
+    let pace = (bytes > 0 && millis > 0)
+        .then(|| Pace { bytes: bytes as u64, window: std::time::Duration::from_millis(millis as u64) })
+        // A window past the end of the clock never runs out.
+        .filter(|pace| std::time::Instant::now().checked_add(pace.window).is_some());
+    change_limits(socket, |limits| limits.pace = pace);
 }
 
 /// [`Limits`], by socket.
@@ -235,7 +448,13 @@ fn change_limits(socket: Socket, change: impl FnOnce(&mut Limits)) {
     let table = guard.get_or_insert_with(std::collections::HashMap::new);
     let limits = table.entry(key(socket)).or_default();
     change(limits);
-    if limits.per_read.is_none() && limits.by.is_none() && !limits.expired && !limits.ran_out {
+    let holds_nothing = limits.per_read.is_none()
+        && limits.by.is_none()
+        && !limits.expired
+        && !limits.ran_out
+        && limits.pace.is_none()
+        && limits.window.is_none();
+    if holds_nothing {
         table.remove(&key(socket));
     }
 }
@@ -252,7 +471,9 @@ fn deadline_for(socket: Socket) -> Option<std::time::Instant> {
     }
 }
 
-/// When a write on `socket` must give up: its deadline, if it has one.
+/// When a write on `socket` must give up: its deadline, if it has one. A
+/// write asks [`waiting_for_room`], which has the peer's pace to weigh too.
+#[cfg(test)]
 fn send_deadline_for(socket: Socket) -> Option<std::time::Instant> {
     limits_of(socket).by
 }
@@ -1066,7 +1287,9 @@ pub extern "C" fn khora_net_set_timeout(socket: Socket, millis: i64) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn khora_net_forget(socket: Socket) {
     if let Some(table) = LIMITS.lock().expect("the socket limits").as_mut() {
-        table.remove(&key(socket));
+        if table.remove(&key(socket)).is_some_and(|limits| limits.window.is_some()) {
+            WINDOWS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     if let Some(open) = ACCEPTED.lock().expect("the accepted sockets").as_mut() {
         open.remove(&key(socket));
@@ -1332,16 +1555,29 @@ fn begun(read: isize) -> isize {
 /// What it costs: a caller that wanted to do something else while a slow
 /// peer drained its buffer cannot, which no caller here does.
 ///
+/// **It waits for as long as the peer keeps to the pace set for it**, and for
+/// ever where none was ([`khora_net_set_pace`]).
+///
 /// # Safety
 ///
 /// `from` must point at `length` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn khora_net_send(socket: Socket, from: *const u8, length: isize) -> isize {
+    if given_up_on(socket) {
+        return -1;
+    }
     let mut sent: isize = 0;
+    // How much of `sent` the window this write waits in has been told of.
+    let mut counted: isize = 0;
+    let mut waited = false;
     while sent < length {
+        // Winsock takes a write of any size whole while it has any room, and
+        // what it takes is what counts as the peer's progress.
+        let piece = if cfg!(windows) { (length - sent).min(64 << 10) } else { length - sent };
         // SAFETY: the caller guarantees `length` readable bytes at `from`,
-        // and `sent < length`, so `length - sent` bytes remain from here.
-        let written = unsafe { raw_send(socket, from.offset(sent), length - sent) };
+        // and `sent < length`, so `length - sent` bytes, which `piece` is at
+        // most, remain from here.
+        let written = unsafe { raw_send(socket, from.offset(sent), piece) };
         if written > 0 {
             sent += written;
             continue;
@@ -1355,18 +1591,28 @@ pub unsafe extern "C" fn khora_net_send(socket: Socket, from: *const u8, length:
         // A write that cannot proceed is back-pressure from the peer. The
         // per-read timeout is about a peer that stopped talking and does not
         // apply; a deadline over the whole connection does, because a caller
-        // that set one meant every operation on it.
-        //
+        // that set one meant every operation on it, and so does the pace the
+        // peer is held to.
+        let until = match waiting_for_room(socket, (sent - counted) as u64, waited) {
+            Room::WaitUntil(until) => until,
+            Room::TooSlow => return -1,
+        };
+        counted = sent;
+        waited = true;
         // Canceled stops here too, for the reason `accept` does below.
-        match wait(socket, Interest::Writable, send_deadline_for(socket)) {
+        match wait(socket, Interest::Writable, until) {
             Woke::Ready => {}
             Woke::Stopped => return -1,
+            // The deadline, or the end of a window: then what was taken in it
+            // decides, on the way round.
+            Woke::TimedOut if limits_of(socket).by.is_none_or(|by| std::time::Instant::now() < by) => {}
             Woke::TimedOut => {
                 note_if_expired(socket);
                 return -1;
             }
         }
     }
+    count_accepted(socket, (sent - counted) as u64, waited);
     sent
 }
 
@@ -2557,6 +2803,223 @@ mod tests {
 
         khora_net_forget(socket);
         assert!(deadline_for(socket).is_none() && send_deadline_for(socket).is_none());
+    }
+
+    /// Writes 8 MB pieces to `socket` until one fails, or 64 of them have
+    /// gone, and answers whether one failed.
+    ///
+    /// Pieces, because Windows accepts tens of megabytes on loopback before a
+    /// write waits.
+    fn write_until_it_fails(socket: Socket) -> bool {
+        let bytes = vec![0u8; 8 << 20];
+        // SAFETY: `bytes.len()` readable bytes.
+        (0..64).any(|_| unsafe { khora_net_send(socket, bytes.as_ptr(), bytes.len() as isize) } < 0)
+    }
+
+    /// **A peer that reads nothing ends the write, and so does one that reads
+    /// a trickle**. The next write fails at once, though the peer has made
+    /// room by then: what went before it was cut off partway.
+    #[test]
+    fn a_peer_slower_than_its_pace_ends_the_write() {
+        use std::io::Read;
+        for trickle in [false, true] {
+            let (client, mut peer) = a_connected_pair();
+            let socket = socket_of(&client);
+            assert_eq!(khora_net_prepare(socket), 0);
+            khora_net_set_pace(socket as i64, 4 << 20, 400);
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::spawn(move || {
+                let mut some = [0u8; 512];
+                while stopped.recv_timeout(std::time::Duration::from_millis(20))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    if trickle {
+                        let _ = peer.read(&mut some);
+                    }
+                }
+                // Everything that got here, until nothing has for a while.
+                let _ = peer.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                let mut lots = vec![0u8; 1 << 20];
+                while peer.read(&mut lots).is_ok_and(|read| read > 0) {}
+                peer
+            });
+            let failed = within_ten_seconds("a write to a peer that is too slow", move || {
+                write_until_it_fails(socket)
+            });
+            assert!(failed, "trickle {trickle}: every write went");
+            drop(stop);
+            let mut peer = reader.join().expect("the reader");
+            let byte = [0u8; 1];
+            // SAFETY: one readable byte.
+            let next = unsafe { khora_net_send(socket, byte.as_ptr(), 1) };
+            assert_eq!(next, -1, "trickle {trickle}: a write went out behind a half-sent one");
+            assert_eq!(khora_net_timed_out(socket), 1);
+            assert_eq!(khora_net_expired(socket), 0, "no deadline was set");
+            khora_net_forget(socket);
+            assert!(!given_up_on(socket), "a reused handle would inherit it");
+            drop(client);
+            let _ = peer.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut lots = vec![0u8; 1 << 20];
+            let end = loop {
+                match peer.read(&mut lots) {
+                    Ok(0) => break None,
+                    Ok(_) => {}
+                    Err(error) => break Some(error.kind()),
+                }
+            };
+            assert_eq!(end, Some(std::io::ErrorKind::ConnectionReset), "trickle {trickle}: half an answer ended like a whole one");
+        }
+    }
+
+    /// **A slow peer that keeps to its pace gets everything, however long it
+    /// takes**, and however rarely there is room enough to end a wait: at
+    /// this rate Linux wakes the write about once a second, which is more
+    /// than two windows.
+    ///
+    /// macOS has a longer window. It makes room some 256 KB at a time and
+    /// nothing in between, so asking again unasked finds nothing: up to 0.6 s
+    /// without a byte was measured there for this very reader.
+    #[test]
+    fn a_slow_peer_that_keeps_its_pace_gets_everything() {
+        use std::io::Read;
+        const SIZE: usize = 5 << 20;
+        let (client, mut peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        assert_eq!(khora_net_prepare(socket), 0);
+        // The peer takes 128 KB every 100 ms: 512 KB in a window of 400 ms.
+        let window = if cfg!(target_os = "macos") { 1500 } else { 400 };
+        khora_net_set_pace(socket as i64, 64 << 10, window);
+        let reader = std::thread::spawn(move || {
+            let mut some = vec![0u8; 128 << 10];
+            let mut total = 0;
+            // By the clock and not a sleep each time, so that a machine that
+            // wakes late does not make a slower peer.
+            let mut next = std::time::Instant::now();
+            loop {
+                match peer.read(&mut some) {
+                    Ok(0) | Err(_) => return total,
+                    Ok(n) => total += n,
+                }
+                next += std::time::Duration::from_millis(100);
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+            }
+        });
+        let sent = within_ten_seconds("a write to a slow peer", move || {
+            let bytes = vec![7u8; SIZE];
+            // SAFETY: `SIZE` readable bytes.
+            unsafe { khora_net_send(socket, bytes.as_ptr(), SIZE as isize) }
+        });
+        khora_net_forget(socket);
+        drop(client);
+        assert_eq!(sent, SIZE as isize, "a client that was reading was cut off");
+        assert_eq!(reader.join().expect("the reader"), SIZE);
+    }
+
+    /// **A window that ran out between two writes is not the peer's fault.**
+    /// The producer paused; its client had nothing to be slow about.
+    #[test]
+    fn a_pause_between_writes_is_not_held_against_the_peer() {
+        let (client, _peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        khora_net_set_pace(socket as i64, 1024, 50);
+        let Room::WaitUntil(Some(first)) = waiting_for_room(socket, 0, false) else {
+            panic!("a first wait is allowed")
+        };
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let Room::WaitUntil(Some(second)) = waiting_for_room(socket, 0, false) else {
+            panic!("a new write was refused for an old window")
+        };
+        assert!(second > first);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            matches!(waiting_for_room(socket, 0, true), Room::TooSlow),
+            "a write that waited the whole window for nothing goes on waiting"
+        );
+        khora_net_forget(socket);
+    }
+
+    /// **The time a peer has counts from when it last took its share**, not
+    /// from the end of the window it took it in.
+    #[test]
+    fn a_peer_that_stops_has_one_window_and_not_two() {
+        let (client, _peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        khora_net_set_pace(socket as i64, 1000, 60_000);
+        let asked = |accepted, waited| {
+            let began = std::time::Instant::now();
+            let Room::WaitUntil(Some(until)) = waiting_for_room(socket, accepted, waited) else {
+                panic!("the window is not over")
+            };
+            assert!(until < began + std::time::Duration::from_secs(10), "it is not looked at within the window");
+            limits_of(socket).window.expect("a window").spent
+        };
+        assert!(asked(0, false).is_zero());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!asked(999, true).is_zero(), "it has not taken its share yet");
+        assert!(asked(1, true).is_zero(), "its next window did not begin");
+        khora_net_forget(socket);
+    }
+
+    /// **A window asks for as much of many small writes as of one large
+    /// one.** TLS writes a record at a time, and a peer that took one record
+    /// a window would keep its connection at half the pace.
+    #[test]
+    fn small_writes_are_held_to_the_same_pace_as_a_large_one() {
+        let (client, _peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        khora_net_set_pace(socket as i64, 1000, 100);
+        let waits = |waited| match waiting_for_room(socket, 0, waited) {
+            Room::WaitUntil(_) => true,
+            Room::TooSlow => false,
+        };
+        assert!(waits(false), "the first write");
+        count_accepted(socket, 400, true);
+        assert!(waits(false), "the second, in the same window");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!waits(true), "400 bytes were taken where 800 were there to take");
+        khora_net_forget(socket);
+    }
+
+    /// **Small writes that go through add up to the peer's share.** Counted
+    /// only while a write waits, a client that took all of them in time was
+    /// let go of.
+    #[test]
+    fn small_writes_that_go_through_are_the_peers_progress() {
+        let (client, _peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        khora_net_set_pace(socket as i64, 1000, 60_000);
+        assert!(matches!(waiting_for_room(socket, 0, false), Room::WaitUntil(_)));
+        count_accepted(socket, 400, true);
+        count_accepted(socket, 400, false);
+        assert_eq!(limits_of(socket).window.expect("not its share yet").accepted, 800);
+        count_accepted(socket, 200, false);
+        assert!(limits_of(socket).window.is_none(), "it took its share, and the window goes on");
+        khora_net_forget(socket);
+    }
+
+    /// **A write that goes through does not end the window it waited in.** A
+    /// stream of small events has one go through whenever its client has read
+    /// a little, and a window that was over by then was forgotten: the client
+    /// began again, as often as it liked.
+    #[test]
+    fn a_small_write_that_goes_through_does_not_start_the_window_again() {
+        let (client, _peer) = a_connected_pair();
+        let socket = socket_of(&client);
+        khora_net_set_pace(socket as i64, 1000, 100);
+        for _ in 0..2 {
+            assert!(matches!(waiting_for_room(socket, 0, false), Room::WaitUntil(_)), "the window is not over");
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            count_accepted(socket, 400, true);
+            if limits_of(socket).window.expect("a window").spent >= std::time::Duration::from_millis(100) {
+                break;
+            }
+        }
+        assert!(
+            matches!(waiting_for_room(socket, 0, false), Room::TooSlow),
+            "at most 800 bytes of 1000 were taken in a whole window of waiting"
+        );
+        khora_net_forget(socket);
+        assert!(limits_of(socket).window.is_none());
     }
 
     /// **A refused connect is a refusal however late it arrives.** The cause

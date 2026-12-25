@@ -152,7 +152,7 @@ fn answer_all(c: Connection, requests: Channel<Request>) -> () {
         // again.** The rest of that reply is still on its way, and the next
         // statement would read it as its own answer -- and every caller after
         // that one would get the answer before theirs. The caller whose reply
-        // was cut off has been told `Disconnected`; closing `requests` makes
+        // was cut off has been told so; closing `requests` makes
         // this the `broken` path in `over`, so everybody after is told the
         // same, and `serve` closes the socket.
         if !usable(c) {
@@ -258,8 +258,8 @@ fn begin(c: Connection) -> Result<(), DbError> {
 /// truth.
 ///
 /// **A `COMMIT` that is never sent is `RolledBack`, not `Disconnected`.**
-/// `std::db` tells the caller of a commit that lost its connection that the
-/// outcome is unknown, which is what makes that answer worth reading; said
+/// `std::db` tells the caller of a commit that lost its connection
+/// `OutcomeUnknown`, which is what makes that answer worth reading; said
 /// about a transaction whose connection was already gone, or that got a
 /// `ROLLBACK`, it would send somebody to check for writes that cannot be
 /// there.
@@ -328,8 +328,45 @@ fn rollback(c: Connection) -> Result<(), DbError> {
 fn undone(answer: Result<Answer, PgError>) -> Result<(), DbError> {
   match answer {
     Result::Ok(_) => Result::Ok(()),
-    Result::Err(why) => Result::Err(PgError::to_db(why)),
+    Result::Err(why) => Result::Err(without_effect(why)),
   }
+}
+
+/// What to tell the caller of a request that commits nothing by itself: a
+/// statement inside a transaction, or a verb that opens or undoes one.
+/// Whether it arrived does not matter, because the server rolls back a
+/// transaction whose connection is lost.
+fn without_effect(why: PgError) -> DbError {
+  match why {
+    PgError::Unanswered(said) => DbError::Disconnected(said),
+    other => PgError::to_db(other),
+  }
+}
+
+/// What to tell the caller of the statement `sql`, which was sent with a
+/// transaction open or not.
+///
+/// **A `COMMIT` a caller sends through `execute` can be in doubt too**, open
+/// transaction or not, and so can anything behind a comment or an empty
+/// statement, which this does not read past. `ask` sends one statement at a
+/// time, so no `COMMIT` can follow another statement in `sql`.
+fn failed(sql: String, open: Bool, why: PgError) -> DbError {
+  if open && !may_commit(sql) { without_effect(why) } else { PgError::to_db(why) }
+}
+
+fn may_commit(sql: String) -> Bool {
+  // The whole of it, because a cut at a count of bytes can fall inside a
+  // character, and that stops the program.
+  let first = String::lower(String::trim(sql));
+  String::starts_with(first, "commit") || String::starts_with(first, "end") || String::starts_with(first, "prepare")
+  || String::starts_with(first, "--") || String::starts_with(first, "/*") || String::starts_with(first, ";")
+}
+
+/// Whether a transaction is open, however it was opened: by `begin` here or
+/// by a `BEGIN` through `execute`. Read before a statement is sent, because
+/// losing the connection forgets nothing but proves nothing either.
+fn open_now(c: Connection) -> Bool {
+  at(c) > 0 || in_transaction(c)
 }
 
 /// A `Db` that drives `c` on the calling fiber: each operation writes the
@@ -373,7 +410,12 @@ pub fn over(requests: Channel<Request>) -> Db {
     query: fn (sql, values) => ask_rows(requests, Work::Query(sql, values)),
     execute: fn (sql, values) => ask_count(requests, Work::Execute(sql, values)),
     begin: fn () => ask_done(requests, Work::Begin),
-    commit: fn () => ask_done(requests, Work::Commit),
+    // A connection this handler finds gone was gone before the `COMMIT`: a
+    // serving fiber that took the request and lost it says so itself.
+    commit: fn () => match ask_done(requests, Work::Commit) {
+      Result::Err(DbError::Disconnected(why)) => Result::Err(DbError::RolledBack(DbError::Disconnected(why))),
+      other => other,
+    },
     rollback: fn () => ask_done(requests, Work::Rollback),
     depth: fn () => match ask_count(requests, Work::Depth) {
       Result::Ok(level) => level,
@@ -412,13 +454,19 @@ pub fn hang_up(c: Connection) -> () {
 
 /// Sends one request and waits for its answer.
 ///
-/// `None` means the server is gone: either the channel was closed before the
-/// request could be sent, or it closed with the request unanswered. Both are
-/// the same fact to a caller, and `Disconnected` is what `std::db` calls it.
-fn exchange(requests: Channel<Request>, work: Work) -> Option<Reply> {
+/// `Err` means the server is gone. **Refused by the channel, the request was
+/// never looked at; taken and not answered, it may have been carried out**,
+/// and `std::db` has a word for each.
+fn exchange(requests: Channel<Request>, work: Work) -> Result<Reply, DbError> {
   let reply: Channel<Reply> = Channel::bounded(1);
-  let accepted = Channel::send(requests, { work: work, reply: reply });
-  if accepted { Channel::receive(reply) } else { Option::None }
+  if Channel::send(requests, { work: work, reply: reply }) {
+    match Channel::receive(reply) {
+      Option::Some(answer) => Result::Ok(answer),
+      Option::None => Result::Err(DbError::OutcomeUnknown("the connection's serving fiber stopped before it answered")),
+    }
+  } else {
+    Result::Err(gone())
+  }
 }
 
 fn gone() -> DbError {
@@ -427,9 +475,9 @@ fn gone() -> DbError {
 
 fn ask_rows(requests: Channel<Request>, work: Work) -> Result<List<Row>, DbError> {
   match exchange(requests, work) {
-    Option::Some(Reply::Rows(answer)) => answer,
-    Option::Some(_) => Result::Err(confused()),
-    Option::None => Result::Err(gone()),
+    Result::Ok(Reply::Rows(answer)) => answer,
+    Result::Ok(_) => Result::Err(confused()),
+    Result::Err(why) => Result::Err(why),
   }
 }
 
@@ -437,25 +485,25 @@ fn ask_rows(requests: Channel<Request>, work: Work) -> Result<List<Row>, DbError
 /// answers with its sets never finds one missing.
 fn ask_each(requests: Channel<Request>, sql: String, sets: List<List<Cell>>) -> List<Result<List<Row>, DbError>> {
   match exchange(requests, Work::QueryEach(sql, sets)) {
-    Option::Some(Reply::Each(answers)) => answers,
-    Option::Some(_) => List::map(sets, fn _values => Result::Err(confused())),
-    Option::None => List::map(sets, fn _values => Result::Err(gone())),
+    Result::Ok(Reply::Each(answers)) => answers,
+    Result::Ok(_) => List::map(sets, fn _values => Result::Err(confused())),
+    Result::Err(why) => List::map(sets, fn _values => Result::Err(why)),
   }
 }
 
 fn ask_count(requests: Channel<Request>, work: Work) -> Result<Int, DbError> {
   match exchange(requests, work) {
-    Option::Some(Reply::Counted(answer)) => answer,
-    Option::Some(_) => Result::Err(confused()),
-    Option::None => Result::Err(gone()),
+    Result::Ok(Reply::Counted(answer)) => answer,
+    Result::Ok(_) => Result::Err(confused()),
+    Result::Err(why) => Result::Err(why),
   }
 }
 
 fn ask_done(requests: Channel<Request>, work: Work) -> Result<(), DbError> {
   match exchange(requests, work) {
-    Option::Some(Reply::Finished(answer)) => answer,
-    Option::Some(_) => Result::Err(confused()),
-    Option::None => Result::Err(gone()),
+    Result::Ok(Reply::Finished(answer)) => answer,
+    Result::Ok(_) => Result::Err(confused()),
+    Result::Err(why) => Result::Err(why),
   }
 }
 
@@ -472,25 +520,28 @@ fn confused() -> DbError {
 // --- doing the work ---------------------------------------------------------
 
 fn rows(c: Connection, sql: String, values: List<Cell>) -> Result<List<Row>, DbError> {
+  let open = open_now(c);
   match ask(c, sql, values) {
     Result::Ok(answer) => Result::Ok(answer.rows),
-    Result::Err(why) => Result::Err(PgError::to_db(why)),
+    Result::Err(why) => Result::Err(failed(sql, open, why)),
   }
 }
 
 /// `query_each` on `c`: an answer per set, in order, pipelined where the
 /// statement is prepared. See `postgres::conn::ask_many`.
 fn each(c: Connection, sql: String, sets: List<List<Cell>>) -> List<Result<List<Row>, DbError>> {
+  let open = open_now(c);
   List::map(ask_many(c, sql, sets), fn got => match got {
       Result::Ok(answer) => Result::Ok(answer.rows),
-      Result::Err(why) => Result::Err(PgError::to_db(why)),
+      Result::Err(why) => Result::Err(failed(sql, open, why)),
     })
 }
 
 fn affected(c: Connection, sql: String, values: List<Cell>) -> Result<Int, DbError> {
+  let open = open_now(c);
   match ask(c, sql, values) {
     Result::Ok(answer) => Result::Ok(changed(answer.tag)),
-    Result::Err(why) => Result::Err(PgError::to_db(why)),
+    Result::Err(why) => Result::Err(failed(sql, open, why)),
   }
 }
 
@@ -512,6 +563,8 @@ fn commit(c: Connection) -> Result<(), DbError> {
               + " instead of committing it, because a statement in it failed",
             )))
       },
+    // The write failed, so the server never had the whole of it.
+    Result::Err(PgError::Closed(why)) => Result::Err(DbError::RolledBack(DbError::Disconnected(why))),
     Result::Err(why) => Result::Err(PgError::to_db(why)),
   }
 }
@@ -526,7 +579,7 @@ fn commit(c: Connection) -> Result<(), DbError> {
 fn moving(c: Connection, sql: String, after: Int) -> Result<(), DbError> {
   match run_moving(c, sql, after) {
     Result::Ok(_) => Result::Ok(()),
-    Result::Err(why) => Result::Err(PgError::to_db(why)),
+    Result::Err(why) => Result::Err(without_effect(why)),
   }
 }
 

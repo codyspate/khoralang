@@ -347,7 +347,8 @@ fn a_chunk_size_too_large_to_count_does_not_trap() {
         calls += &format!("    report(http.send(Call::get(\"http://127.0.0.1:{port}/\")));\n");
     }
     let out = run("client_huge_chunk", &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}"));
-    assert_eq!(out, "200\n\n200\n\n200\n\n200\nab\n");
+    let refused = "malformed: a chunk's size is not a number\n";
+    assert_eq!(out, format!("{refused}{refused}closed: the answer stopped before its last chunk\n200\nab\n"));
 }
 
 /// A chunk size may carry extensions after a `;`, and they are ignored.
@@ -512,6 +513,125 @@ fn an_answer_that_stops_short_of_its_length_is_an_error() {
         ),
     );
     assert_eq!(out, "closed: the answer stopped short of its length\n");
+}
+
+/// Asks for each of `answers` in turn and gives back what the program said of
+/// each, a line apiece. `method` is how it asks.
+fn each_answer(name: &str, method: &str, answers: &[&'static [u8]]) -> Vec<String> {
+    let mut calls = String::new();
+    for answer in answers {
+        let (port, _asked) = serving(answer);
+        calls += &format!(
+            "    match http.send(Call::of({method}, \"http://127.0.0.1:{port}/\", \"\")) {{\n      \
+             Result::Ok(got) => print(\"${{got.status}} [${{got.body}}]\"),\n      \
+             Result::Err(why) => print(said(why)),\n    }};\n"
+        );
+    }
+    run(name, &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}")).lines().map(str::to_string).collect()
+}
+
+/// **A chunked answer that was cut off is an error, wherever it was cut.**
+///
+/// What this prevents: half a document handed over as the whole of one, with
+/// status 200 and nothing to tell them apart. With a `Content-Length` the same
+/// cut has always been `Closed`.
+#[test]
+fn a_chunked_answer_cut_short_is_an_error() {
+    let said = each_answer(
+        "client_chunked_short",
+        "Method::Get",
+        &[
+            // Inside a chunk, between two, after a size, and inside the end.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n5\r\nde",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n5",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            // And one that was not.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        ],
+    );
+    let short = "closed: the answer stopped before its last chunk";
+    assert_eq!(said, [short, short, short, short, short, "200 [abc]"]);
+}
+
+/// **An answer whose framing cannot be read is `Malformed`**, and not as much
+/// of a body as could be made out.
+#[test]
+fn an_answer_whose_length_cannot_be_read_is_malformed() {
+    let said = each_answer(
+        "client_bad_framing",
+        "Method::Get",
+        &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nzz\r\nde\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabcd\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0x3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nabc",
+        ],
+    );
+    let size = "malformed: a chunk's size is not a number";
+    let length = "malformed: Content-Length is not a number";
+    assert_eq!(said, [size, size, "malformed: a chunk is longer than its size", length, length]);
+}
+
+/// **An answer cut off inside its headers is not an answer with no body.**
+#[test]
+fn an_answer_cut_inside_its_headers_is_an_error() {
+    let said = each_answer(
+        "client_short_head",
+        "Method::Get",
+        &[b"HTTP/1.1 200 OK\r\nContent-Type: text/pl", b"HTTP/1.1 200 OK\r\n"],
+    );
+    let short = "closed: the answer stopped inside its headers";
+    assert_eq!(said, [short, short]);
+}
+
+/// **An answer with no body is whole at the end of its headers, whatever they
+/// say of a length**: every answer to `HEAD`, a 204 and a 304. Read as though
+/// the body were on its way, each was a connection that closed too soon.
+#[test]
+fn an_answer_that_has_no_body_is_whole_without_one() {
+    let said = each_answer(
+        "client_head",
+        "Method::Head",
+        &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ],
+    );
+    assert_eq!(said, ["200 []", "200 []"]);
+    let said = each_answer(
+        "client_no_content",
+        "Method::Get",
+        &[
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",
+        ],
+    );
+    assert_eq!(said, ["204 []", "304 []"]);
+}
+
+/// **A body that ends only at the close is not whole when the connection
+/// broke instead.** The server here closes with the request unread, which
+/// resets the connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_ended_by_a_reset_is_an_error() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut one = [0u8; 1];
+        let _ = socket.read(&mut one);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nhalf of it");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let out = run(
+        "client_reset",
+        &format!("  with {{ http: HttpClient::real() }} {{ report(http.send(Call::get(\"http://127.0.0.1:{port}/\"))) }}"),
+    );
+    assert_eq!(out, "closed: the connection broke before the answer ended\n");
 }
 
 /// Bytes that are not an answer are named as such rather than parsed into

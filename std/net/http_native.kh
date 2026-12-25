@@ -1,12 +1,14 @@
 module std::net::http;
 
-import std::core::{Array, Channel, ChildFailed, Eq, List, Map, Nursery, Option, Ptr, Raised, Region, Result, Scope, SharedFn, Show, Split, acquire, attempt, bounded_nursery, contain_with, scoped};
+import std::core::{Array, Channel, ChildFailed, Eq, List, Map, Nursery, Option, Ptr, Raised, Region, Result, Scope, SharedFn, Show, Split, acquire, attempt, bounded_nursery, contain_with, scoped, timeout};
 import std::permissions::{may_dial};
 import std::permissions::grants::{network};
 import std::net::{Net};
 import std::net::socket::{SocketError, accept_on, connect_by, invalid_handle, listen_on, local_port, receive, set_deadline, set_receive_timeout, shut, start, timed_out, transmit};
 import std::net::tls::{TlsClient, TlsConnection, TlsError, TlsServer, client as tls_client, connect_by as tls_connect_by, receive as tls_receive, secured, server as tls_server, set_deadline as tls_set_deadline, set_receive_timeout as tls_set_receive_timeout, shut as tls_shut, timed_out as tls_timed_out, transmit as tls_transmit};
 import std::clock::{Clock};
+import std::log::{Log, Severity};
+import std::trace::{Attribute, number};
 import std::time::{Date, DateTime, Time};
 import std::schema::{Encode, json_text};
 
@@ -110,6 +112,12 @@ impl Method {
       Method::Options => 6,
     }
   }
+}
+
+/// The verb as it goes on the wire, `GET`, so that a line about a request
+/// can say `"${request.method} ${request.path}"`. [`Method::of`] reads it back.
+impl Show for Method {
+  fn show(self) -> String { method_name(self) }
 }
 
 /// The path parameters a route matched: `/analyze/:account_id` against
@@ -258,16 +266,13 @@ pub type BodyWriter = {
   /// producer is done. An empty chunk sends nothing.
   ///
   /// **Raises `StreamError::Closed` when the connection will not take it**:
-  /// the client went away, or the fiber serving the connection was
-  /// canceled. A client that disconnects while the producer is between
-  /// writes is found out at the next write, not before -- and that write can
-  /// succeed, because the operating system takes the bytes before it learns
-  /// the other end is gone, so it may be the write after that one that
-  /// raises. A producer that writes rarely learns late; one that must notice
-  /// sooner writes more often (an SSE comment is one way).
-  ///
-  /// It waits while the client is not reading, for as long as the client
-  /// holds the connection open: no deadline applies to it.
+  /// the client went away, it took less than
+  /// [`Router::sending_at_least`] asks while this waited for it, or the fiber
+  /// serving the connection was canceled. A client that disconnects while
+  /// the producer is between writes ends the producer where it is, as
+  /// [`Response::streamed`] says; one whose machine or network vanished says
+  /// nothing, and is found out by a write that fails minutes later or, once
+  /// the operating system's buffers are full, by that limit.
   pub write: (String) -> () raises StreamError,
 };
 
@@ -357,14 +362,22 @@ impl Response {
   /// sent the headers and the producer is not run, and so is every request
   /// when `status` is one that has no body: a 1xx, 204 or 304.
   ///
-  /// **Stopping.** The producer stops at its next `write` when the client
-  /// has gone (that write raises `StreamError::Closed`), and wherever it is
-  /// waiting when the fiber serving the connection is canceled, which is
-  /// what stopping the server does: at once when the program stops it, and
-  /// after the time [`Router::stopping_within`] gives when a signal does.
-  /// Either way what it registered with
-  /// `Region::defer` or `acquire` runs. Nothing bounds how long it runs
-  /// but those and a `timeout` it writes itself. A producer that raises
+  /// **Stopping.** The producer stops wherever it is waiting within about
+  /// half a second of the client leaving, or at a `write` that raises
+  /// `StreamError::Closed` if that comes first; and wherever it is waiting
+  /// when the fiber serving the connection is canceled, which is what
+  /// stopping the server does: at once when the program stops it, and after
+  /// the time [`Router::stopping_within`] gives when a signal does.
+  /// [`is_stopping`] tells it before that. Every way what it registered with
+  /// `Region::defer` or `acquire` runs. Nothing else bounds how long it runs
+  /// but a `timeout` it writes itself.
+  ///
+  /// **A client that shuts down its sending half has left**, though it may
+  /// still be reading: the two look alike from here, and the other is every
+  /// browser tab that is closed. A router notices for the connections it
+  /// accepts, and not for a transport handed to [`Router::answer_on`].
+  ///
+  /// A producer that raises
   /// `StreamError::Abandoned`, or traps in a router that contains traps,
   /// ends the body unfinished and closes the connection. Nothing reaches
   /// the client about why: the status went out before the first chunk.
@@ -1204,6 +1217,21 @@ pub fn default_head_deadline() -> Int { 10000 }
 /// they give an idle one: it is how long either can hold a connection.
 pub fn default_body_deadline() -> Int { 60000 }
 
+/// The least of an answer a client has to take in every
+/// [`default_send_window`] while the server waits for it, in bytes, unless
+/// `Router::sending_at_least` says otherwise: 32 KB.
+pub fn default_send_least() -> Int { 32768 }
+
+/// How long a client has to take [`default_send_least`] bytes in, in
+/// milliseconds, unless `Router::sending_at_least` says otherwise: thirty
+/// seconds.
+///
+/// Not shorter, because an honest client on a slow link is seen in steps. The
+/// operating systems at both ends keep what is on its way in buffers of up to
+/// several megabytes, and a client that reads 5 KB a second all the time was
+/// measured to make room here once in 26 seconds.
+pub fn default_send_window() -> Int { 30000 }
+
 /// How many connections a `Router` serves at once when
 /// `Router::serving_at_most` does not say: 256.
 ///
@@ -1690,6 +1718,10 @@ pub type Connection = {
   /// The stopping server this connection belongs to, as `Router` numbers
   /// them, or 0 when it belongs to none: see `Router::enrolled`.
   server: Int,
+  /// The socket under `transport`, for the connections a `Router` accepted
+  /// itself, and [`invalid_handle`] for one it was handed: what is watched
+  /// while a producer runs.
+  client: Int,
 };
 
 /// Before any second a clock gives, so the first answer formats its date.
@@ -1802,6 +1834,64 @@ extern fn khora_server_full_stop(server: Int) -> Int;
 extern fn khora_server_close(server: Int) -> ();
 extern fn khora_server_idle(on: Int) -> ();
 extern fn khora_server_stopping() -> Int;
+extern fn khora_server_finishing() -> Int;
+
+// The slowest a client may take an answer: see `Router::sending_at_least`.
+extern fn khora_net_set_pace(connection: Int, bytes: Int, millis: Int) -> ();
+
+// Stops the innermost `timeout` of this fiber when the client leaves: see
+// `Connection::streaming`.
+extern fn khora_client_watch(connection: Int) -> ();
+extern fn khora_client_unwatch(connection: Int) -> ();
+
+// How many of a server's connections are taken: see `Router::seated`.
+extern fn khora_places_open(most: Int) -> Int;
+extern fn khora_places_take(places: Int) -> Int;
+extern fn khora_places_give(places: Int) -> ();
+extern fn khora_places_close(places: Int) -> ();
+
+/// Whether the program has been asked to stop, by a `SIGTERM` or a `SIGINT`,
+/// and its routers are finishing the requests they have begun.
+///
+/// **For a streamed body that would never end.** Its producer is a request
+/// already begun, so the server waits for it as long as
+/// [`Router::stopping_within`] allows and then cuts it off. One that asks
+/// this between its writes ends instead, with its last event and a whole
+/// body, and the server stops sooner:
+///
+/// ```khora
+/// fn ticks(events: BodyWriter) -> () with { clock: Clock } raises StreamError {
+///   while !is_stopping() {
+///     Sse::event(events, "tick", "")!;
+///     clock.sleep(1000)
+///   };
+///   Sse::event(events, "restarting", "")!
+/// }
+/// ```
+///
+/// What it costs: one atomic read. It is false in a program that is running
+/// no router, and always on Windows, which has no such signal.
+pub fn is_stopping() -> Bool { khora_server_finishing() != 0 }
+
+/// The place of one connection among those its server may have. 0 while it
+/// has none.
+type Seat = { mut places: Int };
+
+/// Gives the place back. Built here for the reason [`closing`] is.
+fn giving(seat: Seat) -> () -> () {
+  fn () => if seat.places > 0 { khora_places_give(seat.places) } else {}
+}
+
+/// The end of the counting. Built here for the reason [`closing`] is.
+fn uncounting(places: Int) -> () -> () {
+  fn () => khora_places_close(places)
+}
+
+/// The end of the watch on a client. Built here for the reason [`closing`]
+/// is.
+fn unwatching(client: Int) -> () -> () {
+  fn () => khora_client_unwatch(client)
+}
 
 /// Marks what this fiber waits for next as only worth having while `server`
 /// goes on, or no longer so. Nothing for a connection of no server.
@@ -1871,18 +1961,20 @@ impl Connection {
       transport: transport, buffer: buffer, scratch: Array::new(chunk(), 0), taken: 0, arrived: 0,
       head_within: default_head_deadline(), body_within: default_body_deadline(), by: -1, spare: 0, over: false,
       clock: clock, second: smallest_second(), date: "", request: "", server: 0,
+      client: invalid_handle(),
     }
   }
 
   /// `holding`, for a connection of the server `server`: when that is asked
   /// to stop, a wait here for a request that has not begun ends, and the
-  /// last answer says the connection is closing.
-  fn served(transport: Transport, most: Int, server: Int) -> Connection {
+  /// last answer says the connection is closing. `client` is its socket.
+  fn served(transport: Transport, most: Int, server: Int, client: Int) -> Connection {
     let plain = Connection::holding(transport, most);
     {
       transport: plain.transport, buffer: plain.buffer, scratch: plain.scratch, taken: 0, arrived: 0,
       head_within: plain.head_within, body_within: plain.body_within, by: -1, spare: 0, over: false,
       clock: plain.clock, second: plain.second, date: plain.date, request: plain.request, server: server,
+      client: client,
     }
   }
 
@@ -2331,7 +2423,7 @@ impl Connection {
       let head = self.transport.transmit(Response::head_streaming(response, keeping, date, chunked));
       if head < 0 {
         head
-      } else if Connection::streaming(self.transport, producer, chunked, contained) && chunked {
+      } else if Connection::streaming(self, producer, chunked, contained) && chunked {
         head
       } else {
         -1
@@ -2346,21 +2438,36 @@ impl Connection {
   /// **`contain_with`, for the reason `Router::response_to` gives**: the
   /// writer holds the transport, which a trap leaves where nothing reads it
   /// again, because a body that ended unfinished ends the connection.
+  ///
+  /// **A client that leaves stops the producer where it is**, waiting for
+  /// its next event for one. What this prevents: a place held by nobody. The
+  /// producer waits on no socket, and learned that its client had gone from a
+  /// write that failed, the second after the client left at the earliest: with
+  /// a heartbeat every five seconds a server full of such streams stayed
+  /// full for eight. The runtime looks at the socket every half second and
+  /// ends the `timeout` here, whose own time never comes.
   fn streaming(
-    transport: Transport,
+    self,
     producer: SharedFn<BodyWriter, (), { StreamError: StreamError }>,
     chunked: Bool,
     contained: Bool,
   ) -> Bool {
+    let transport = self.transport;
     let writer: BodyWriter = { write: fn chunk => written(transport, chunked, chunk)! };
+    let run = fn () =>
+    if contained {
+      match contain_with(writer, fn w => produced(producer, w)) {
+        Result::Ok(done) => done,
+        Result::Err(_trapped) => false,
+      }
+    } else {
+      produced(producer, writer)
+    };
     let finished =
-      if contained {
-        match contain_with(writer, fn w => produced(producer, w)) {
-          Result::Ok(done) => done,
-          Result::Err(_trapped) => false,
-        }
+      if self.client == invalid_handle() {
+        run()
       } else {
-        produced(producer, writer)
+        Option::unwrap_or(timeout(9223372036854775807, fn () => watched(self.client, run)), false)
       };
     finished && (!chunked || transport.transmit("0\r\n\r\n") >= 0)
   }
@@ -2369,6 +2476,15 @@ impl Connection {
   pub fn shut(self) -> () {
     self.transport.shut()
   }
+}
+
+/// `run()`, stopped if `client` leaves. For the body of a `timeout`, which is
+/// what stops.
+fn watched(client: Int, run: () -> Bool) -> Bool {
+  let closes = Region::open();
+  Region::defer(closes, unwatching(client));
+  khora_client_watch(client);
+  run()
 }
 
 /// Writes one chunk of a streamed body, framed when `chunked`; raises
@@ -2531,6 +2647,11 @@ pub unstable type Router<'er> = {
   /// `Router::reading_within` sets them.
   pub head_within: Int,
   pub body_within: Int,
+  /// The bytes of an answer a client has to take in every `send_window`
+  /// milliseconds that the server waits for it. `Router::sending_at_least`
+  /// sets them.
+  pub send_least: Int,
+  pub send_window: Int,
   /// Whether each request runs inside `contain`.
   ///
   /// **What this prevents: one bad request ending every request the server
@@ -2576,6 +2697,8 @@ impl Router {
       limit: default_limit(),
       head_within: default_head_deadline(),
       body_within: default_body_deadline(),
+      send_least: default_send_least(),
+      send_window: default_send_window(),
       contained: true,
       connections: default_connections(),
       stop_within: default_stop_grace(),
@@ -2604,6 +2727,8 @@ impl Router {
       limit: most,
       head_within: router.head_within,
       body_within: router.body_within,
+      send_least: router.send_least,
+      send_window: router.send_window,
       contained: router.contained,
       connections: router.connections,
       stop_within: router.stop_within,
@@ -2638,6 +2763,61 @@ impl Router {
       limit: router.limit,
       head_within: head,
       body_within: body,
+      send_least: router.send_least,
+      send_window: router.send_window,
+      contained: router.contained,
+      connections: router.connections,
+      stop_within: router.stop_within,
+    }
+  }
+
+  /// The same router, letting go of a client that takes less than `bytes`
+  /// bytes of its answer in `millis` milliseconds.
+  ///
+  /// ```khora
+  /// Router::new()
+  ///   |> Router::sending_at_least(65536, 20000)
+  ///   |> Router::get("/export", SharedFn::of(export))
+  /// ```
+  ///
+  /// 32 KB in every thirty seconds when this is not called
+  /// ([`default_send_least`], [`default_send_window`]). **What it prevents:
+  /// clients that ask and do not read holding every connection there is**
+  /// ([`Router::serving_at_most`]), for as long as they like and at no cost
+  /// to them. Zero or less for either means no limit.
+  ///
+  /// **It is progress that is judged, not how long the answer takes.** Only
+  /// the time the server spends waiting for the client counts, and a client
+  /// that keeps taking has as long as it needs, however large the answer. A
+  /// client that has less than `bytes` left to take has to take that.
+  ///
+  /// **Which clients the default lets go of**, measured on Linux with a 4 MB
+  /// answer: those reading 5 and 10 KB a second were kept, and those reading
+  /// 2 KB a second and less were not, though 32 KB in thirty seconds is about
+  /// 1 KB a second. The operating systems at both ends say only now and then
+  /// that something was read. A server on macOS needs a faster client, about
+  /// 10 KB a second: it was seen to make room only some 256 KB at a time. A
+  /// client that stops reading for longer than thirty seconds, a paused
+  /// download, is let go of as well.
+  ///
+  /// The connection is reset with the answer unfinished, so the client can
+  /// tell that it is, and what it had not taken is dropped at once. The
+  /// producer of a streamed body sees `StreamError::Closed` from the `write`
+  /// that was waiting. A small answer, or an event on a quiet stream, fits in
+  /// the operating system's buffers whether the client reads or not, so
+  /// nothing waits and nothing is judged.
+  ///
+  /// It holds for the connections the router accepts, over TLS as well. A
+  /// caller that brings a transport of its own to [`Router::answer_on`]
+  /// bounds its writes itself.
+  pub fn sending_at_least<'er>(router: Router<'er>, bytes: Int, millis: Int) -> Router<'er> {
+    {
+      routes: router.routes,
+      limit: router.limit,
+      head_within: router.head_within,
+      body_within: router.body_within,
+      send_least: bytes,
+      send_window: millis,
       contained: router.contained,
       connections: router.connections,
       stop_within: router.stop_within,
@@ -2668,8 +2848,14 @@ impl Router {
   /// a new connection is not completed: Linux drops it and the client tries
   /// again, other systems may refuse it.
   ///
-  /// **Nothing says that the limit was reached.** The server logs nothing
-  /// while connections wait in the queue, a health check among them.
+  /// **The server says when the last place is taken**, because everything
+  /// after it waits in that queue, a health check among them. One warning on
+  /// standard error, as [`std::log::Log::json`] writes them, and at most one
+  /// a minute however often it happens:
+  ///
+  /// ```text
+  /// {"timestamp":1757021376817,"level":"warn","message":"every connection is taken: others wait until one closes","port":8080,"connections":256}
+  /// ```
   ///
   /// What it costs: a fiber per open connection, plus the request buffer
   /// `Router::holding` sizes. Each fiber is an operating system thread by
@@ -2696,6 +2882,8 @@ impl Router {
       limit: router.limit,
       head_within: router.head_within,
       body_within: router.body_within,
+      send_least: router.send_least,
+      send_window: router.send_window,
       contained: router.contained,
       connections: most,
       stop_within: router.stop_within,
@@ -2735,13 +2923,13 @@ impl Router {
   /// router runs on while requests finish, because one of them may be waiting
   /// for it, a connection pool's for one.
   ///
-  /// **A streamed response is a request like any other**, and its producer is
-  /// not told that the server is stopping. It ends whole if it finishes in
-  /// time, and is cut off without its last chunk if it does not, so an
-  /// HTTP/1.1 client can tell. Stopping producers first would cut short the
-  /// ones about to finish, an export or a model's answer, and nothing here
-  /// can tell those from a feed that never ends. What it costs: a server with
-  /// an endless stream open takes the whole of `millis` to stop.
+  /// **A streamed response is a request like any other.** It ends whole if it
+  /// finishes in time, and is cut off without its last chunk if it does not,
+  /// so an HTTP/1.1 client can tell. Stopping producers first would cut short
+  /// the ones about to finish, an export or a model's answer, and nothing
+  /// here can tell those from a feed that never ends. So a feed asks
+  /// [`is_stopping`] between its writes and ends itself. What it costs one
+  /// that does not: the server takes the whole of `millis` to stop.
   ///
   /// **Give whatever stops the program longer than this**, or it is killed
   /// before its finalizers run. With more than one router, they all have the
@@ -2755,6 +2943,8 @@ impl Router {
       limit: router.limit,
       head_within: router.head_within,
       body_within: router.body_within,
+      send_least: router.send_least,
+      send_window: router.send_window,
       contained: router.contained,
       connections: router.connections,
       stop_within: millis,
@@ -2775,6 +2965,8 @@ impl Router {
       limit: router.limit,
       head_within: router.head_within,
       body_within: router.body_within,
+      send_least: router.send_least,
+      send_window: router.send_window,
       contained: false,
       connections: router.connections,
       stop_within: router.stop_within,
@@ -2809,6 +3001,8 @@ impl Router {
       limit: router.limit,
       head_within: router.head_within,
       body_within: router.body_within,
+      send_least: router.send_least,
+      send_window: router.send_window,
       contained: router.contained,
       connections: router.connections,
       stop_within: router.stop_within,
@@ -3146,7 +3340,7 @@ impl Router {
     // Announced before the loop rather than after it, because after never
     // comes: the loop returns when the process stops.
     if announce { print("listening on ${bound_name(address, local_port(held))}") } else {};
-    bounded_nursery(router.connections, fn () => Router::serve_forever(router, held)!)!
+    bounded_nursery(router.connections, fn () => Router::serve_counted(router, held, router.connections)!)!
   }
 
   /// The same, over TLS.
@@ -3190,7 +3384,7 @@ impl Router {
     let settings = tls_server(certificate, key)!;
     let server = Router::bound(address, port)!;
     print("listening on ${bound_name(address, local_port(server))}, over TLS");
-    bounded_nursery(router.connections, fn () => Router::serve_secured(router, server, settings)!)!
+    bounded_nursery(router.connections, fn () => Router::secured_counted(router, server, settings, router.connections)!)!
   }
 
   /// A socket listening on `port` at `address`, closed when the caller's
@@ -3292,22 +3486,33 @@ impl Router {
     with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
+    Router::secured_counted(router, server, settings, 0)!
+  }
+
+  /// `serve_secured`, in a nursery with room for `most` connections, or 0
+  /// when that is the caller's to know.
+  fn secured_counted<'er>(router: Router<'er>, server: Int, settings: TlsServer, most: Int) -> ()
+    with { net: Net, nursery: Nursery }
+    raises 'er + HttpError
+  {
     // As in `serve_forever`: `acceptors()` waiting, and room for every one
     // of them to say it has taken a connection.
     let taken: Channel<Int> = Channel::bounded(Router::acceptors());
     let closes = Region::open();
     let enrolled = Router::enrolled(router, server);
     Region::defer(closes, withdrawing(enrolled));
+    let places = khora_places_open(most);
+    Region::defer(closes, uncounting(places));
     let mut started = 1;
     while started < Router::acceptors() {
       Router::one_more(enrolled);
-      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled));
+      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled, places));
       started = started + 1
     };
     let mut accepting = true;
     while accepting {
       Router::one_more(enrolled);
-      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled));
+      nursery.spawn(fn () => Router::accepting_secured(router, server, settings, taken, enrolled, places));
       let _ = Channel::receive(taken);
       accepting = !Router::full_stop(enrolled)
     };
@@ -3329,10 +3534,12 @@ impl Router {
   /// handshake is the ordinary case on a public port -- a scanner, a
   /// browser sent to `http://` -- and ends this fiber quietly.
   fn accepting_secured<'er>(
-    router: Router<'er>, server: Int, settings: TlsServer, taken: Channel<Int>, enrolled: Int,
+    router: Router<'er>, server: Int, settings: TlsServer, taken: Channel<Int>, enrolled: Int, places: Int,
   ) -> () with { net: Net } {
     let closes = Region::open();
     Region::defer(closes, leaving(enrolled));
+    let seat: Seat = { places: 0 };
+    Region::defer(closes, giving(seat));
     idling(enrolled, on: true);
     let connection = accept_on(server);
     let hand: Hand = { raw: true };
@@ -3340,11 +3547,13 @@ impl Router {
     let _ = Channel::offer(taken, connection);
     if connection == invalid_handle() {
     } else {
+      Router::seated(router, server, seat, places);
       // The limits go on the socket before anything wraps it, because a
       // handshake can hang exactly as a request can, and can be sent a byte
       // at a time exactly as one can.
       set_receive_timeout(connection, 10000);
       set_deadline(connection, deadline_after(router.head_within));
+      khora_net_set_pace(connection, router.send_least, router.send_window);
       // Still idling: a client that has sent nothing of a handshake has sent
       // nothing of a request, and the first byte of one ends that.
       hand.raw = false;
@@ -3353,7 +3562,7 @@ impl Router {
         Option::Some(held) => {
           Region::defer(closes, closing_tls(held));
           tls_set_deadline(held, -1);
-          Router::answering(router, over_tls(held), enrolled)
+          Router::answering(router, over_tls(held), enrolled, connection)
         },
       }
     }
@@ -3410,6 +3619,15 @@ impl Router {
     with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
+    Router::serve_counted(router, server, 0)!
+  }
+
+  /// `serve_forever`, in a nursery with room for `most` connections, or 0
+  /// when that is the caller's to know.
+  fn serve_counted<'er>(router: Router<'er>, server: Int, most: Int) -> ()
+    with { net: Net, nursery: Nursery }
+    raises 'er + HttpError
+  {
     // At least as many places as acceptors, so no acceptor's `offer` can
     // fail: one that did would never be replaced, and the server would run
     // one acceptor short for the rest of its life.
@@ -3417,15 +3635,17 @@ impl Router {
     let closes = Region::open();
     let enrolled = Router::enrolled(router, server);
     Region::defer(closes, withdrawing(enrolled));
+    let places = khora_places_open(most);
+    Region::defer(closes, uncounting(places));
     let mut started = 1;
     while started < Router::acceptors() {
       Router::one_more(enrolled);
-      nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled));
+      nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled, places));
       started = started + 1
     };
     let mut accepting = true;
     while accepting {
-      accepting = Router::serve_once(router, server, taken, enrolled)!
+      accepting = Router::serve_once(router, server, taken, enrolled, places)!
     };
     Router::until_canceled(taken)
   }
@@ -3444,6 +3664,28 @@ impl Router {
   /// waited for.
   fn enrolled<'er>(router: Router<'er>, server: Int) -> Int {
     khora_server_open(server, router.stop_within)
+  }
+
+  /// Counts a connection just accepted, and says so when it is the last there
+  /// is room for.
+  ///
+  /// Called once the connection's close is registered, because writing the
+  /// line can stop.
+  fn seated<'er>(router: Router<'er>, server: Int, seat: Seat, places: Int) -> () with { net: Net } {
+    if places > 0 {
+      // One after the other with nothing between that can stop, so a place
+      // that is taken is always given back.
+      let last = khora_places_take(places) != 0;
+      seat.places = places;
+      if last {
+        let log = Log::json_using(Severity::Warn, Clock::real());
+        log.record(
+          Severity::Warn,
+          "every connection is taken: others wait until one closes",
+          [number("port", local_port(server)), number("connections", router.connections)],
+        )
+      }
+    }
   }
 
   /// Counts a fiber about to be started.
@@ -3498,12 +3740,12 @@ impl Router {
   ///
   /// Answers whether to go on: false once the server has been asked to stop
   /// and has taken every connection it is going to.
-  fn serve_once<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> Bool
+  fn serve_once<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int, places: Int) -> Bool
     with { net: Net, nursery: Nursery }
     raises 'er + HttpError
   {
     Router::one_more(enrolled);
-    nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled));
+    nursery.spawn(fn () => Router::accepting(router, server, taken, enrolled, places));
     // An acceptor stopped before it took a connection says nothing, and the
     // cancel that stopped it is the one this receive gives up on.
     let _ = Channel::receive(taken);
@@ -3555,11 +3797,15 @@ impl Router {
   /// What it costs: the accept moves from the loop to the child, and the
   /// child says on `taken` that it has taken a connection, which is a
   /// channel hand-off per connection.
-  fn accepting<'er>(router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int) -> () with { net: Net } {
+  fn accepting<'er>(
+    router: Router<'er>, server: Int, taken: Channel<Int>, enrolled: Int, places: Int,
+  ) -> () with { net: Net } {
     let closes = Region::open();
     // Registered first and so run last, once the connection is closed: the
     // program may end the moment the last of these has run.
     Region::defer(closes, leaving(enrolled));
+    let seat: Seat = { places: 0 };
+    Region::defer(closes, giving(seat));
     idling(enrolled, on: true);
     let connection = accept_on(server);
     let hand: Hand = { raw: true };
@@ -3567,8 +3813,10 @@ impl Router {
     let _ = Channel::offer(taken, connection);
     if connection == invalid_handle() {
     } else {
+      Router::seated(router, server, seat, places);
       set_receive_timeout(connection, 10000);
-      Router::answering(router, over_socket(connection), enrolled)
+      khora_net_set_pace(connection, router.send_least, router.send_window);
+      Router::answering(router, over_socket(connection), enrolled, connection)
     }
   }
 
@@ -3590,14 +3838,14 @@ impl Router {
   /// connection can be canceled -- by its nursery ending, or by the server
   /// shutting down -- and cancellation unwinds without running the line below
   /// the block. The region runs on every exit.
-  fn answering<'er>(router: Router<'er>, transport: Transport, enrolled: Int) -> () {
+  fn answering<'er>(router: Router<'er>, transport: Transport, enrolled: Int, client: Int) -> () {
     // The ten-second limit on each read was set by the caller before anything
     // wrapped the socket, and is what lets go of a client that opens a
     // connection, or keeps one, and says nothing: long enough that no real
     // client notices and short enough that a half-open connection is not a
     // leak. A client that is saying something, slowly, renews it with every
     // byte, and is `head_within`'s and `body_within`'s to end.
-    Router::answer_each(router, Connection::served(transport, router.limit, enrolled)) catch {
+    Router::answer_each(router, Connection::served(transport, router.limit, enrolled, client)) catch {
       _ => {
         let failed = Response::text(500, "handler failed");
         let now = with { clock: Clock::real() } { clock.unix_seconds() };
@@ -3872,9 +4120,12 @@ pub type CallError =
   | Unreachable(String)
   /// The TLS handshake did not complete.
   | Insecure(String)
-  /// The peer went away before the answer was whole.
+  /// The peer went away before the answer was whole: inside its headers,
+  /// short of its `Content-Length`, before its last chunk, or by a connection
+  /// that broke. What had arrived is not handed over.
   | Closed(String)
-  /// Something arrived and it was not an HTTP answer this can read.
+  /// Something arrived and it was not an HTTP answer this can read, a length
+  /// or a chunk size that is not a number included.
   | Malformed(String)
   /// The answer was longer than the client was willing to hold.
   | TooLarge(Int)
@@ -4377,7 +4628,7 @@ fn converse(
       Result::Err(CallError::Closed("the request could not be sent"))
     }
   } else {
-    match read_answer(dialed, limit, millis) {
+    match read_answer(dialed, limit, millis, Method::same(call.method, Method::Head)) {
       Result::Err(why) => Result::Err(why),
       Result::Ok(bytes) => parse_answer(bytes),
     }
@@ -4443,7 +4694,8 @@ fn default_port(secure: Bool) -> Int { if secure { 443 } else { 80 } }
 // Reading an answer
 // ---------------------------------------------------------------------------
 
-/// Reads until the answer is whole, or until the peer stops talking.
+/// Reads until the answer is whole, and gives it back without anything that
+/// came after it. `bare` is whether it answers a `HEAD`, and so has no body.
 ///
 /// Three ways an answer can end and all three are here, because a client meets
 /// all three in a morning: a `Content-Length`, a chunked body ending in a
@@ -4455,52 +4707,75 @@ fn default_port(secure: Bool) -> Int { if secure { 443 } else { 80 } }
 /// short, so `cut` records it and the call is `TimedOut`. Whether the
 /// deadline ended it is the transport's own account, not the clock's.
 ///
+/// **Neither is a close anywhere but at the end.** What this prevents: half a
+/// document returned as all of it, with status 200. Only an answer that names
+/// neither a length nor chunks ends at the close, and only at one the peer
+/// meant: a connection that broke is an error there too. Over TLS a close
+/// without the `close_notify` that should come first is taken for one that
+/// was meant, because many servers never send it.
+///
 /// **Bytes, not text**, because what has arrived so far may end inside a
 /// character: see [`parse_answer`].
-fn read_answer(dialed: Dialed, limit: Int, millis: Int) -> Result<Array<U8>, CallError> {
+fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Array<U8>, CallError> {
   let transport = dialed.transport;
   let into: Array<U8> = Array::new(limit, 0);
   let scratch: Array<U8> = Array::new(chunk(), 0);
   let mut filled = 0;
-  let mut want = -1;
-  let mut closed = false;
-  let mut full = false;
-  let mut cut = false;
-  let mut going = true;
-  while going {
-    if want >= 0 && filled >= want {
-      going = false;
-    } else if filled >= Array::length(into) {
-      full = true;
-      going = false;
-    } else {
-      let read = transport.receive(scratch);
-      if read < 0 && dialed.ran_out() {
-        cut = true;
-        going = false;
-      } else if read <= 0 {
-        closed = true;
-        going = false;
-      } else {
-        let room = Array::length(into) - filled;
-        let taken = if read > room { room } else { read };
-        copy_at(scratch, into, taken, filled);
-        filled = filled + taken;
-        if want < 0 { want = answer_length(into, filled); }
-      }
+  let mut extent = Extent::InHead;
+  let mut answer = Option::None;
+  while Option::is_none(answer) {
+    answer = match extent {
+      Extent::Whole(end) if filled >= end => Option::Some(Result::Ok(byte_prefix(into, end))),
+      Extent::Unclear(why) => Option::Some(Result::Err(CallError::Malformed(why))),
+      _ if filled >= Array::length(into) => Option::Some(Result::Err(CallError::TooLarge(limit))),
+      _ => {
+        let read = transport.receive(scratch);
+        if read < 0 && dialed.ran_out() {
+          Option::Some(Result::Err(CallError::TimedOut(millis)))
+        } else if read <= 0 {
+          Option::Some(ended(extent, byte_prefix(into, filled), broke: read < 0))
+        } else {
+          let room = Array::length(into) - filled;
+          let taken = if read > room { room } else { read };
+          copy_at(scratch, into, taken, filled);
+          filled = filled + taken;
+          // An answer whose end is known has headers that were read once.
+          extent = match extent { Extent::Whole(_) => extent, _ => answer_extent(into, filled, bare) };
+          Option::None
+        }
+      },
     }
   };
-  if cut {
-    Result::Err(CallError::TimedOut(millis))
-  } else if full && (want < 0 || want > Array::length(into)) {
-    Result::Err(CallError::TooLarge(limit))
-  } else if filled == 0 {
-    Result::Err(CallError::Closed("nothing came back"))
-  } else if closed && want >= 0 && filled < want {
-    Result::Err(CallError::Closed("the answer stopped short of its length"))
-  } else {
-    Result::Ok(byte_prefix(into, filled))
+  match answer {
+    Option::Some(whole) => whole,
+    // The loop ends at an answer.
+    Option::None => Result::Err(CallError::Closed("nothing came back")),
   }
+}
+
+/// What `came` is, when the connection has ended with that much of an answer
+/// read. `broke` is whether it failed rather than closed.
+fn ended(extent: Extent, came: Array<U8>, broke: Bool) -> Result<Array<U8>, CallError> {
+  match extent {
+    _ if Array::length(came) == 0 => Result::Err(CallError::Closed("nothing came back")),
+    Extent::ToTheClose if broke => Result::Err(CallError::Closed("the connection broke before the answer ended")),
+    Extent::ToTheClose => Result::Ok(came),
+    Extent::InChunks => Result::Err(CallError::Closed("the answer stopped before its last chunk")),
+    // Something that never began as an answer is not one cut short.
+    Extent::InHead if !speaks_http(came) => Result::Err(CallError::Malformed("no status line")),
+    Extent::InHead => Result::Err(CallError::Closed("the answer stopped inside its headers")),
+    Extent::Whole(_) => Result::Err(CallError::Closed("the answer stopped short of its length")),
+    Extent::Unclear(why) => Result::Err(CallError::Malformed(why)),
+  }
+}
+
+/// Whether `bytes` begin as an answer does, as far as they go.
+fn speaks_http(bytes: Array<U8>) -> Bool {
+  let start = "HTTP/1.";
+  let length = smaller(Array::length(bytes), String::byte_length(start));
+  let mut i = 0;
+  while i < length && Array::get(bytes, i) == String::byte(start, i) { i = i + 1 };
+  i == length
 }
 
 /// Where the body starts, or negative if the blank line has not arrived.
@@ -4524,26 +4799,58 @@ fn end_of_headers(bytes: Array<U8>, filled: Int) -> Int {
   found
 }
 
-/// How long the whole answer is, or -1 while that is not yet knowable.
+/// Where an answer ends, as far as what has arrived can say.
+///
+/// **A case each, not a -1 for all of them.** With one number for "not yet",
+/// "only the close says" and "cannot be read", a close in the middle of a
+/// chunk was taken for the end of the answer.
+type Extent =
+  /// The blank line after the headers has not arrived.
+  | InHead
+  /// The last chunk has not arrived.
+  | InChunks
+  /// Nothing says but the close.
+  | ToTheClose
+  /// At this byte, which may not have arrived yet, or anywhere past what the
+  /// caller is willing to hold.
+  | Whole(Int)
+  /// The headers or a chunk say something that is no length.
+  | Unclear(String);
+
+/// Where the answer in `bytes[.. filled]` ends; `bare` when it has no body
+/// whatever its headers say.
 ///
 /// Not `request_length`, because an answer has a third way to end: one with
-/// neither a length nor chunks is framed by the close. It is also far less
-/// strict, since each answer has a connection of its own and nothing follows
-/// the one that is misread.
-fn answer_length(bytes: Array<U8>, filled: Int) -> Int {
+/// neither a length nor chunks is framed by the close.
+fn answer_extent(bytes: Array<U8>, filled: Int, bare: Bool) -> Extent {
   let after = end_of_headers(bytes, filled);
   if after < 0 {
-    -1
+    Extent::InHead
   } else {
     match text_of(byte_prefix(bytes, after)) {
       // Nothing more is worth waiting for: `parse_answer` refuses it.
-      Option::None => after,
-      Option::Some(head) if is_chunked(head) => chunked_end(bytes, filled, after),
+      Option::None => Extent::Whole(after),
+      Option::Some(head) if bare || is_bodiless(head) => Extent::Whole(after),
+      Option::Some(head) if is_chunked(head) => chunked_extent(bytes, filled, after),
       Option::Some(head) => match declared_length(head) {
-        Option::None => -1,
-        Option::Some(length) => after + length,
+        Option::None => Extent::ToTheClose,
+        Option::Some(length) if length < 0 => Extent::Unclear("Content-Length is not a number"),
+        // `after + length` can be past the largest `Int`.
+        Option::Some(length) => Extent::Whole(after + smaller(length, Array::length(bytes))),
       },
     }
+  }
+}
+
+/// Whether the head is of an answer that has no body, or is of no answer at
+/// all: a server that says something else entirely is not waited for.
+fn is_bodiless(head: String) -> Bool {
+  match String::split_once(head, "\r\n") {
+    Option::None => true,
+    Option::Some(first) => match status_of(first.head) {
+      Option::None => true,
+      Option::Some(status) => !carries_body(status),
+    },
   }
 }
 
@@ -4563,7 +4870,8 @@ fn is_chunked(head: String) -> Bool {
   }
 }
 
-/// `Content-Length`, or `None` when the head does not carry one.
+/// `Content-Length`, or `None` when the head does not carry one, or -1 when
+/// what it carries is not a number.
 ///
 /// Distinct from the server's `framing`, where a missing header is a body of
 /// zero bytes. For a *response* the difference matters: no header means
@@ -4574,7 +4882,7 @@ fn declared_length(head: String) -> Option<Int> {
     Option::None => Option::None,
     Option::Some(lines) => match Map::get(parse_headers(lines.rest), "content-length") {
       Option::None => Option::None,
-      Option::Some(value) => Option::Some(digits_of(value)),
+      Option::Some(value) => Option::Some(whole_number(String::bytes(value), 0, String::byte_length(value))),
     },
   }
 }
@@ -4584,41 +4892,55 @@ fn text_of(bytes: Array<U8>) -> Option<String> {
   if Array::is_utf8(bytes) { Option::Some(String::from_bytes(bytes)) } else { Option::None }
 }
 
-/// Where a chunked body ends, counting from the start of the whole answer, or
-/// -1 while the terminating chunk has not arrived. `filled` is how much has.
-fn chunked_end(bytes: Array<U8>, filled: Int, from: Int) -> Int {
+/// Where a chunked body that starts at `from` ends. `filled` is how much of
+/// `bytes` has arrived.
+fn chunked_extent(bytes: Array<U8>, filled: Int, from: Int) -> Extent {
   let mut at = from;
-  let mut answer = -1;
+  let mut extent = Extent::InChunks;
   let mut going = true;
   while going {
     match chunk_header(bytes, filled, at) {
-      Option::None => going = false,
-      Option::Some(header) => {
-        if header.size == 0 {
-          // The last chunk, then a trailer section ending in a blank line.
-          answer = trailer_end(bytes, filled, header.after);
-          going = false;
+      ChunkHeader::Arriving => going = false,
+      ChunkHeader::NoSize => { extent = Extent::Unclear("a chunk's size is not a number"); going = false },
+      ChunkHeader::Sized(size, after) if size == 0 => {
+        // The last chunk, then a trailer section ending in a blank line.
+        let end = trailer_end(bytes, filled, after);
+        if end >= 0 { extent = Extent::Whole(end) };
+        going = false;
+      },
+      ChunkHeader::Sized(size, after) => {
+        let next = after + size + 2;
+        if next > filled {
+          going = false
+        } else if line_break(bytes, next, next - 2) < 0 {
+          extent = Extent::Unclear("a chunk is longer than its size");
+          going = false
         } else {
-          let next = header.after + header.size + 2;
-          if next > filled { going = false } else { at = next }
+          at = next
         }
       },
     }
   };
-  answer
+  extent
 }
 
-/// One chunk's size, and where its data begins.
-type ChunkHeader = { size: Int, after: Int };
+/// What stands where a chunk begins.
+type ChunkHeader =
+  /// Not all of its first line yet.
+  | Arriving
+  /// A line that is not a size.
+  | NoSize
+  /// A chunk of `size` bytes, which begin at `after`.
+  | Sized(size: Int, after: Int);
 
 /// Reads `1a3\r\n`, or `1a3;ext=1\r\n`, at `at`.
-fn chunk_header(bytes: Array<U8>, filled: Int, at: Int) -> Option<ChunkHeader> {
+fn chunk_header(bytes: Array<U8>, filled: Int, at: Int) -> ChunkHeader {
   let line = line_break(bytes, filled, at);
   if line < 0 {
-    Option::None
+    ChunkHeader::Arriving
   } else {
     match text_of(bytes_between(bytes, at, line)) {
-      Option::None => Option::None,
+      Option::None => ChunkHeader::NoSize,
       Option::Some(raw) => {
         // A chunk size may carry extensions after a `;`. Nothing uses them and
         // ignoring them is what the specification asks for.
@@ -4627,8 +4949,8 @@ fn chunk_header(bytes: Array<U8>, filled: Int, at: Int) -> Option<ChunkHeader> {
           Option::Some(semi) => String::slice(raw, 0, semi),
         };
         match hex_of(trimmed(digits)) {
-          Option::None => Option::None,
-          Option::Some(size) => Option::Some({ size: size, after: line + 2 }),
+          Option::None => ChunkHeader::NoSize,
+          Option::Some(size) => ChunkHeader::Sized(size, line + 2),
         }
       },
     }
@@ -4737,6 +5059,7 @@ fn status_of(line: String) -> Option<Int> {
 }
 
 /// The chunked body that starts at `from`, with the framing taken back out.
+/// `bytes` is a whole answer: `read_answer` gives back no other.
 ///
 /// **Each chunk is copied once, into a buffer the size of what arrived.**
 /// Appending each to what had come before copied the whole body per chunk, so
@@ -4750,17 +5073,14 @@ fn dechunked(bytes: Array<U8>, from: Int) -> Array<U8> {
   let mut going = true;
   while going {
     match chunk_header(bytes, length, at) {
-      Option::None => going = false,
-      Option::Some(header) => {
-        let end = header.after + header.size;
-        if header.size == 0 || end > length {
-          going = false
-        } else {
-          Array::copy_into(bytes, header.after, out, written, header.size);
-          written = written + header.size;
-          at = end + 2
-        }
+      ChunkHeader::Sized(size, after) if size > 0 && after + size <= length => {
+        Array::copy_into(bytes, after, out, written, size);
+        written = written + size;
+        at = after + size + 2
       },
+      ChunkHeader::Sized(_, _) => going = false,
+      ChunkHeader::Arriving => going = false,
+      ChunkHeader::NoSize => going = false,
     }
   };
   byte_prefix(out, written)

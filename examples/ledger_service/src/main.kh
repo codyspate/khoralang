@@ -205,6 +205,12 @@ fn refused(why: DbError) -> Response {
       Map::insert(fields, "error", Json::Text("the ledger is unavailable"));
       Response::json(503, Json::Object(fields))
     },
+    // **Not the 503 above**, which a client may take for "nothing happened"
+    // and answer by sending the request again.
+    DbError::OutcomeUnknown(_) => {
+      Map::insert(fields, "error", Json::Text("the change may have been made: look before trying again"));
+      Response::json(500, Json::Object(fields))
+    },
     DbError::RolledBack(_) => {
       Map::insert(fields, "error", Json::Text("the change was rolled back"));
       Response::json(409, Json::Object(fields))

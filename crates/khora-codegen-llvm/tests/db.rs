@@ -957,33 +957,42 @@ fn a_cancel_during_the_rollback_of_a_failed_body_does_not_stop_it() {
     );
 }
 
-/// **A commit whose connection was lost says the outcome is unknown.** The
-/// `COMMIT` may have run on the server before the connection went, so a
-/// caller told only "disconnected" could reasonably retry a transaction that
-/// is already committed.
+/// **A commit whose connection was lost is `OutcomeUnknown`, and a
+/// transaction that never reached its commit is not.** The `COMMIT` may have
+/// run on the server before the connection went, so a caller told
+/// `Disconnected` and retrying it could apply a committed transaction twice.
+/// A `BEGIN` commits nothing, so losing one is `Disconnected` whatever the
+/// handler made of it.
 #[test]
-fn a_commit_lost_with_its_connection_says_the_outcome_is_unknown() {
+fn only_a_commit_lost_with_its_connection_is_in_doubt() {
+    let unsure = DYING
+        .replace("fn dying(", "fn unsure(")
+        .replace("DbError::Disconnected(\"the server went away\")", "DbError::OutcomeUnknown(\"the server went away\")");
     let out = run_with(
         "db_lost_commit_unknown",
         &format!(
             r#"{DYING}
-fn worker() -> () {{
-  with {{ db: dying("commit") }} {{
-    let answer: Result<Int, DbError> = transaction(fn () => Result::Ok(1));
+{unsure}
+fn worker(at: String, handler_knows: Bool) -> () {{
+  with {{ db: if handler_knows {{ unsure(at) }} else {{ dying(at) }} }} {{
+    let answer: Result<Int, DbError> = transaction(fn () => db.execute("update", []));
     match answer {{
-      Result::Ok(_) => print("committed, which is wrong"),
-      Result::Err(problem) => print(problem.show()),
+      Result::Ok(_) => print("= committed, which is wrong"),
+      Result::Err(problem) => print("= ${{problem}}"),
     }}
   }}
 }}
 "#
         ),
-        r#"  worker();"#,
+        r#"  worker("commit", false); worker("commit", true); worker("begin", false); worker("begin", true);
+  worker("execute", false);"#,
     );
-    assert!(
-        out.contains("disconnected: the connection was lost during the commit, so it is not known whether the transaction committed: the server went away"),
-        "the caller must be told the commit's outcome is unknown, got: {out:?}"
-    );
+    let said: Vec<&str> = out.lines().filter(|line| line.starts_with("= ")).collect();
+    let unknown = "= outcome unknown: the connection was lost during the commit: the server went away";
+    let nothing = "= disconnected: the server went away";
+    assert_eq!(said, [unknown, unknown, nothing, nothing, "= rolled back: disconnected: the server went away"], "{out}");
+    let told = out.matches("the handler was told the connection is broken").count();
+    assert_eq!(told, 5, "every one of these connections is unusable: {out}");
 }
 
 // ---------------------------------------------------------------------------

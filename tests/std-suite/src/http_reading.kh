@@ -8,8 +8,8 @@ module std_suite::http_reading;
 //! and a request whose end shares a read with the next one's start can be
 //! written down exactly, which a real socket only produces by luck.
 
-import std::core::{List, assert_that};
-import std::net::http::{Connection, Incoming, Request, Response, Router, Transport, default_stop_grace};
+import std::core::{List, Option, SharedFn, Show, assert_that};
+import std::net::http::{Connection, Incoming, Method, Request, Response, Router, Transport, default_send_least, default_send_window, default_stop_grace, is_stopping};
 
 /// Where the scripted transport is in its script.
 type Script = { mut pieces: List<String> };
@@ -94,6 +94,35 @@ test "the default grace leaves time before a container is killed" {
   assert_that(grace == 8000 && grace == default_stop_grace(), "${grace} ms");
   let set = Router::new() |> Router::stopping_within(25000) |> Router::serving_at_most(8) |> Router::holding(9000);
   assert_that(set.stop_within == 25000, "${set.stop_within} ms after another setting");
+}
+
+/// A client that does not read is let go of unless a router says otherwise,
+/// and no other setting puts that back.
+test "a router limits how slowly an answer may be read" {
+  let plain = Router::new();
+  assert_that(plain.send_least == default_send_least() && plain.send_window == default_send_window(), "the default");
+  assert_that(plain.send_least > 0 && plain.send_window > 0, "no limit by default");
+  let set = Router::new()
+    |> Router::sending_at_least(65536, 20000)
+    |> Router::reading_within(1, 2)
+    |> Router::stopping_within(3)
+    |> Router::serving_at_most(8)
+    |> Router::holding(9000)
+    |> Router::uncontained
+    |> Router::get("/", SharedFn::of(fn _r => Response::text(200, "x")));
+  assert_that(set.send_least == 65536 && set.send_window == 20000, "${set.send_least} in ${set.send_window} ms");
+}
+
+/// A producer that asks while nothing is stopping goes on.
+test "a program that was not asked to stop is not stopping" {
+  assert_that(!is_stopping(), "it says that it is");
+}
+
+/// What a line about a request says is what the client sent, for every verb.
+test "a method shows as the verb on the wire" {
+  let verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+  let shown = List::map(verbs, fn verb => match Method::of(verb) { Option::Some(method) => "${method}", Option::None => "?" });
+  assert_that(shown == verbs, String::join(shown, " "));
 }
 
 /// A read as large as the connection's read buffer, carrying more than one

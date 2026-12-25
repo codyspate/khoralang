@@ -41,6 +41,10 @@ const LARGE: &str = "a large statement";
 /// - `hold next X` is answered, and the next statement that is exactly `X`,
 ///   on any connection, is not.
 /// - `fail X` is refused with the SQLSTATE `X`.
+/// - `drop` and `drop next X` are `hold` and `hold next X`, and the server
+///   closes the connection instead of keeping it.
+/// - `stop X` is refused with the SQLSTATE `X`, and the connection closed with
+///   no `ReadyForQuery`, as an administrator's shutdown does.
 /// - `deaf` is answered, and nothing more is read on that connection for
 ///   eight seconds, so a large request behind it stops part-way.
 /// - `canceled` is answered with how many `CancelRequest`s have arrived.
@@ -63,8 +67,13 @@ struct Heard {
     /// By connection, the statements it is holding and where to answer them.
     held: BTreeMap<i32, Held>,
     withheld: Option<String>,
+    /// As `withheld`, for `drop next`.
+    dropped: Option<String>,
     /// How many more connections are refused with a wrong-password error.
     refusals: usize,
+    /// How many more are let in and ended in the same breath, before they
+    /// can be lent.
+    spoils: usize,
     /// Whether nothing is answered any more, a `CancelRequest` included, as
     /// by a server whose machine has stopped. What is said is still heard.
     frozen: bool,
@@ -195,6 +204,18 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
     let mut hello = framed(b'R', &0i32.to_be_bytes());
     hello.extend(framed(b'K', &[number.to_be_bytes(), key_of(number).to_be_bytes()].concat()));
     hello.extend(framed(b'Z', b"I"));
+    {
+        let mut heard = state.lock().expect("the log");
+        if heard.spoils > 0 {
+            heard.spoils -= 1;
+            drop(heard);
+            // In one write, so that the driver has the end of the connection
+            // as soon as it has the connection.
+            hello.extend(error_frame("57P01", "terminating connection due to administrator command"));
+            let _ = stream.write_all(&hello);
+            return say("gone");
+        }
+    }
     if stream.write_all(&hello).is_err() {
         return say("gone");
     }
@@ -233,9 +254,21 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
                 heard.withheld = None;
                 continue;
             }
+            if sql == "drop" || heard.dropped.as_deref() == Some(sql.as_str()) {
+                heard.dropped = None;
+                drop(heard);
+                return say("gone");
+            }
+            if let Some(next) = sql.strip_prefix("drop next ") {
+                heard.dropped = Some(next.to_string());
+            }
             if let Some(next) = sql.strip_prefix("hold next ") {
                 heard.withheld = Some(next.to_string());
             }
+        }
+        if let Some(code) = sql.strip_prefix("stop ") {
+            let _ = stream.write_all(&error_frame(code, "terminating connection"));
+            return say("gone");
         }
         // Read on, so what is sent behind it is heard, and answer nothing.
         if sql == "hold" || sql == "overtaken" || (sql == "hold later" && std::mem::replace(&mut later, true)) {
@@ -588,12 +621,11 @@ fn a_statement_limit_answers_what_is_known() {
         assert_eq!(
             said,
             format!(
-                "a bare statement: disconnected: {gone}, in time\n\
+                "a bare statement: outcome unknown: {gone}, in time\n\
                  in a transaction: rolled back: disconnected: {gone}, in time\n\
                  ignored by the body: rolled back: disconnected: the connection was lost before the commit was sent, \
                  so nothing was applied, in time\n\
-                 committing: disconnected: the connection was lost during the commit, so it is not known \
-                 whether the transaction committed: {gone}, in time\n\
+                 committing: outcome unknown: the connection was lost during the commit: {gone}, in time\n\
                  quick ones: Ok 42, in time\n"
             ),
             "{backend}: heard {heard:?}"
@@ -601,6 +633,167 @@ fn a_statement_limit_answers_what_is_known() {
         assert_eq!(canceled, [1, 2, 3], "{backend}: every statement that ran out, and not the COMMIT; heard {heard:?}");
         assert_eq!(heard.len(), 5, "{backend}: {heard:?}");
         assert_eq!(heard[3], "hold next COMMIT, BEGIN, select 7, COMMIT, gone", "{backend}");
+    }
+}
+
+/// **A lost connection says whether what was asked may have been done.**
+///
+/// What this prevents: a write applied twice by a caller that retries
+/// `Disconnected`, or one lost by a caller that does not dare to. In doubt
+/// are a `COMMIT` that was sent, a statement outside a transaction, which
+/// commits itself, a `COMMIT` sent through `execute`, and a server that says
+/// it does not know. Not in doubt is anything else inside a transaction, a
+/// statement the server refused on its way down, and one that was never sent.
+#[test]
+fn a_lost_connection_says_whether_the_statement_may_have_run() {
+    let runs = run(
+        "pg_deadline_doubt",
+        0,
+        0,
+        r#"fn each(sql: String) -> Result<Int, DbError> with { db: Db } {
+  let said = List::map(db.query_each(sql, [[], [], []]), fn answer =>
+    match answer { Result::Ok(_) => "ok", Result::Err(why) => why.show() });
+  Result::Err(DbError::rejected(String::join(said, "; ")))
+}
+
+fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  timed("commit", pool, 20000, 20000, fn () => {
+    let _ = ask("drop next COMMIT");
+    transaction(fn () => ask("select 7"))
+  });
+  timed("begin", pool, 20000, 20000, fn () => {
+    let _ = ask("drop next BEGIN");
+    transaction(fn () => ask("select 7"))
+  });
+  timed("alone", pool, 20000, 20000, fn () => ask("drop"));
+  timed("inside", pool, 20000, 20000, fn () => transaction(fn () => ask("drop")));
+  timed("commit by hand", pool, 20000, 20000, fn () => {
+    let _ = ask("BEGIN");
+    let _ = ask("drop next Commit");
+    ask("Commit")
+  });
+  timed("by hand, before it", pool, 20000, 20000, fn () => { let _ = ask("BEGIN"); ask("drop") });
+  timed("behind an empty statement", pool, 20000, 20000, fn () => {
+    let _ = ask("BEGIN");
+    let _ = ask("drop next ; commit");
+    ask("; commit")
+  });
+  // Byte 7 is inside a character.
+  timed("not in ASCII", pool, 20000, 20000, fn () => {
+    let _ = ask("BEGIN");
+    let _ = ask("drop next with tä as (select 1) select 1");
+    ask("with tä as (select 1) select 1")
+  });
+  timed("after it", pool, 20000, 20000, fn () => { let _ = ask("drop"); ask("select 7") });
+  timed("refused on the way down", pool, 20000, 20000, fn () => ask("stop 57P01"));
+  timed("the server's own doubt", pool, 20000, 20000, fn () => ask("fail 40003"));
+  timed("a batch", pool, 20000, 20000, fn () => { let _ = ask("select 8"); let _ = ask("drop next select 8"); each("select 8") });
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, (heard, _)) in runs {
+        let said: Vec<(&str, &str)> = said.lines().filter_map(|line| line.strip_suffix(", in time")?.split_once(": ")).collect();
+        let starts = [
+            ("commit", "outcome unknown: the connection was lost during the commit: "),
+            ("begin", "disconnected: "),
+            ("alone", "outcome unknown: "),
+            ("inside", "rolled back: disconnected: "),
+            ("commit by hand", "outcome unknown: "),
+            ("by hand, before it", "disconnected: "),
+            ("behind an empty statement", "outcome unknown: "),
+            ("not in ASCII", "disconnected: "),
+            ("after it", "disconnected: "),
+            ("refused on the way down", "disconnected: "),
+            ("the server's own doubt", "outcome unknown: refused on purpose [40003]"),
+            ("a batch", "rejected: outcome unknown: "),
+        ];
+        assert_eq!(said.len(), starts.len(), "{backend}: {said:?}; heard {heard:?}");
+        for ((name, what), (expected, start)) in said.iter().zip(starts) {
+            assert_eq!(*name, expected, "{backend}");
+            assert!(what.starts_with(start), "{backend}: {name}: {what}; heard {heard:?}");
+        }
+        let batch = said.last().expect("the batch").1;
+        assert_eq!(batch.matches("outcome unknown: ").count(), 3, "{backend}: all three were on the wire: {batch}");
+    }
+}
+
+/// **An outage is a line in the log when it begins and one when it ends**,
+/// however many attempts it takes and however many connections the pool has,
+/// and neither has the password in it.
+#[test]
+fn an_outage_is_logged_once_and_so_is_its_end() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(9);
+        let exe = build(
+            &format!("pg_deadline_outage_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let plan = { ..Reconnect::default(), fast: Schedule::UpTo(Schedule::backoff(20, 100), 30000) };
+  let pool = open_with(Fibers::open(), SETTINGS, 3, plan);
+  while health(pool).live < 3 { clock.sleep(5) };
+  timed("after it", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        assert_eq!(ran.stdout, "after it: Ok 42, in time\n", "{backend}");
+        let lines: Vec<&str> = ran.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{backend}: nine refusals, one outage: {}", ran.stderr);
+        let server = format!(r#""server":"127.0.0.1:{}","database":"khora""#, server.port);
+        assert!(
+            lines[0].contains(r#""level":"warn","message":"the database pool cannot connect","why":"password authentication failed for user \"khora\" [28P01]""#)
+                && lines[0].contains(&server),
+            "{backend}: {}", lines[0]
+        );
+        assert!(
+            lines[1].contains(r#""level":"info","message":"the database pool has all its connections again""#)
+                && lines[1].contains(&server)
+                && lines[1].ends_with(r#""live":3,"connections":3}"#),
+            "{backend}: {}", lines[1]
+        );
+        assert!(!ran.stderr.contains("correct-horse"), "{backend}: {}", ran.stderr);
+    }
+}
+
+/// **A pool whose connections open and die at once is one outage as well**,
+/// and is over when one of them has been lent, not when the next one opens.
+///
+/// What this prevents: "cannot connect" and "connected again" in turn, once
+/// per attempt, from a pool behind a proxy whose server is down.
+#[test]
+fn an_outage_of_connections_that_open_is_logged_once() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        server.state.lock().expect("the log").spoils = 5;
+        let exe = build(
+            &format!("pg_deadline_spoils_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let plan = { ..Reconnect::default(), fast: Schedule::UpTo(Schedule::backoff(20, 100), 30000) };
+  let pool = open_with(Fibers::open(), SETTINGS, 1, plan);
+  timed("after it", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        assert_eq!(ran.stdout, "after it: Ok 42, in time\n", "{backend}");
+        let lines: Vec<&str> = ran.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{backend}: {}", ran.stderr);
+        assert!(lines[0].contains(r#""message":"the database pool is losing its connections","why":"#), "{backend}: {}", lines[0]);
+        assert!(lines[1].contains(r#""message":"the database pool has all its connections again""#), "{backend}: {}", lines[1]);
     }
 }
 

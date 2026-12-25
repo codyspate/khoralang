@@ -163,6 +163,7 @@ fn a_db_error_reads_as_a_sentence() {
         "errors_db_show",
         r#"  print(DbError::rejected("duplicate key").show());
   print(DbError::Disconnected("server closed the connection").show());
+  print(DbError::OutcomeUnknown("no answer in time").show());
   print(DbError::RolledBack(DbError::Rejected("deadlock detected", Option::Some("40P01"))).show());"#,
     );
 
@@ -170,6 +171,7 @@ fn a_db_error_reads_as_a_sentence() {
         out,
         "rejected: duplicate key\n\
          disconnected: server closed the connection\n\
+         outcome unknown: no answer in time\n\
          rolled back: rejected: deadlock detected [40P01]\n"
     );
 }
