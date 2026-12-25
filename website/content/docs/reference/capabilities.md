@@ -69,6 +69,28 @@ fn run<A, 'ef>(body: () -> A with 'ef) -> A
 }
 ```
 
+## Naming a row
+
+A `row` gives a name to a set of capabilities that travel together:
+
+```khora
+row Deps = { clock: Clock, store: Store };
+
+fn create(id: Id) -> Session with Deps {
+  Session::new(store.load(id), clock.unix_seconds())
+}
+
+fn create_and_log(id: Id) -> Session with { Deps | log: Log } {
+  log.record(Severity::Info, "creating a session", []);
+  create(id)
+}
+```
+
+`with Deps` means what writing out its entries means. Inside braces the name goes
+beside a `|`, and other rows, labeled entries and a row variable may stand with
+it. A `row` lists its own entries and cannot include another `row`. An effect
+needs a label: `with { Deps | log: Log }`, not `with { Deps | Log }`.
+
 ## Handler values
 
 ```khora

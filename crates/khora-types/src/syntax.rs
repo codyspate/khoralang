@@ -65,10 +65,26 @@ pub(crate) fn row_of_ref(
     use khora_hir::body::TypeRef;
     match clause {
         // `with { ledger: Ledger | 'e }`
-        TypeRef::Row { fields, tail } => Type::row(
-            fields.iter().map(|(l, t)| (l.clone(), type_of_ref(t, generics, homes))).collect(),
-            tail.as_ref().map(|t| type_of_ref(t, generics, homes)),
-        ),
+        //
+        // **A `row` among the tails is spliced, as one written by itself is.**
+        // Read as a type it became the row's open end, a `Deps` that no caller
+        // could supply, and the labels it lists were in scope nowhere.
+        TypeRef::Row { fields, tails } => {
+            let mut all: Vec<(String, Type)> =
+                fields.iter().map(|(l, t)| (l.clone(), type_of_ref(t, generics, homes))).collect();
+            let mut open = None;
+            for tail in tails {
+                match tail {
+                    TypeRef::Named { name, .. } if homes.row(name).is_some() => {
+                        all.extend(homes.row(name).into_iter().flatten().cloned());
+                    }
+                    // The first, as ever. A second open end is
+                    // `row_merge_errors`'s to refuse.
+                    tail => open = open.or_else(|| Some(type_of_ref(tail, generics, homes))),
+                }
+            }
+            Type::row(all, open)
+        }
         // `raises DbError + ModelError`. An error row labels each entry with
         // the error's own type name: two errors of one type cannot be told
         // apart, and by name is how they are handled.

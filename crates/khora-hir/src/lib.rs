@@ -28,7 +28,7 @@ pub mod derive;
 pub use capabilities::{bound_later, missing_capability, site_of, Site};
 pub use importing::{import_from, Position};
 pub use unasked::{
-    clause_place, could_be_entry_point, handler_for, lent, trait_of, unasked, Mention, OfTrait, Receiver, Said,
+    bare_operation, clause_place, could_be_entry_point, handler_for, lent, trait_of, unasked, Mention, OfTrait, Receiver, Said,
     NOT_A_PROGRAMS_MAIN,
 };
 

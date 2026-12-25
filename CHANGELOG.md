@@ -125,6 +125,62 @@ write.
 
   For a trait you do not own, such as `Show`, keep the capability in the value.
 
+- **A method of an `impl` may not raise a failure its trait does not declare.**
+  This was accepted, and a call through the trait, an operator, a `for` or a
+  `${..}` told nobody: the program ended with exit code 130 and printed nothing,
+  or stopped in a `catch` that had an arm for every declared failure. Raising
+  less than the trait declares is allowed, as before.
+
+  Before:
+
+      trait Load { fn load(self) -> String; }
+      impl Load for Page {
+        fn load(self) -> String raises Missing { find(self.id)! }
+      }
+
+  After, with callers handling it:
+
+      trait Load { fn load(self) -> String raises Missing; }
+
+  or, for a trait you do not own, such as `Show`:
+
+      impl Show for Page {
+        fn show(self) -> String { find(self.id)! catch { Missing::Missing => "" } }
+      }
+
+- **An `impl` that gives less than its trait promises is refused where it is
+  written.** `khora check` accepted each of these, and the build failed with a
+  message about something else, or the compiler stopped:
+
+  - a bound the trait's method does not have, such as `fn wrap<A: Show>` for a
+    trait's `fn wrap<A>`;
+  - more or fewer type parameters than the trait's method has;
+  - a missing supertrait: with `trait Ord: Eq`, `impl Ord for T` needs an `impl Eq
+    for T`. For a generic type the two need the same bounds;
+  - an associated type that has the bound the trait asks for only for some of the
+    types the impl is for;
+  - a method with no body.
+
+  An `impl` whose fault nothing in the program used did build, and is refused too.
+
+- **A call through a trait needs an `impl` for exactly the types it is used
+  at.** `khora check` accepted each of these:
+
+  - with `impl<A> Convert<A> for Box<A>`, a `Box<Int>` converted to a `String`.
+    This built too, and the program read the `Int` as a `String` and died of a
+    segmentation fault;
+  - with only `impl Convert<String> for Int`, `let b: Bool = 1.convert();`;
+  - an `impl Convert<Int> for Box<Int>` used for a `Box<String>`;
+  - an `impl<A: Show> Convert<A> for Int`, or one for `Box<Option<A>>`, used
+    where `A` has no `Show`.
+
+  All but the first failed the build. A generic function that calls the method on
+  a `Box<A>`, where the `impl` is for `Box<Int>`, is refused too, and did run if
+  only a `Box<Int>` reached it.
+
+- **A row has one open end.** In `with { 'a | 'b }` the second was dropped
+  without a word. Keep the one the function passes on.
+
 - **Reading a file under `/proc` answered that it was empty.** `read_text`,
   `FsRead::read`, `fold_chunks` and `fold_lines` asked for the size and believed
   it, and those files say zero: `read_text("/proc/meminfo")` succeeded with no
@@ -183,6 +239,19 @@ write.
   for a trap where there is a note; Debugging and Linux described backtraces a
   release build does not print; the Standard library page said that almost no
   example is compiled, when all are type-checked; Types misquoted an error.
+
+- **`with { Deps | users: Users }` has what the row `Deps` lists.** Its labels were
+  not in scope in the function, and no caller could supply it. The same goes for
+  `{ users: Users | Deps }`, for several rows, and in a trait, a function type or a
+  `let`. A name there that is not a row is refused with what to write, as is one
+  label given twice with two types, and a `row` that includes another.
+
+- **An `impl` may have a type parameter that only the trait's argument uses**, as
+  in `impl<A: Show> Convert<A> for Int`. `khora check` accepted it, and the build
+  stopped on every call to it, whatever the type.
+
+- **An `impl<A: Share>` answers for a plain record.** It was refused there,
+  though a record with no `mut` field may be shared.
 
 ### Changed
 
@@ -260,6 +329,21 @@ write.
 
 - **Two letters swapped are one mistake to "did you mean"**: `usres` beside
   `users` got no suggestion.
+
+- **A type, effect, trait, `row` or `context` written where a value belongs is
+  called what it is.** `Users.find_name(id)` and `with { users: Users }` said that
+  the type "was never worked out" and might be "a gap in the compiler". The
+  message shows what to write: the operation on the function's own label, the
+  handler to install, `Desk::new(..)` for `Desk.new()`.
+
+- **An operation called by itself, `find_name(id)`, is shown on its label**,
+  `users.find_name(..)`, where the error said only that it was not found.
+
+- **A misspelled operation or method gets a "did you mean"**: `` `Users` has no
+  method `find_nmae`; did you mean `find_name`? ``
+
+- **`Users::real()` is suggested only for an effect that has one.** For another,
+  the message shows the handler the file has, or the shape of one to write.
 
 ## 0.5.0-rc.4 — 2026-12-23
 

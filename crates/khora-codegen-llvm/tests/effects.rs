@@ -138,6 +138,104 @@ fn main() -> Int {{
     assert_eq!(ran.code, Some(0));
 }
 
+/// A `row` merged into another hands its capabilities to a call, to a
+/// function value and through a trait. The callee takes them in the order of
+/// their labels, so one spliced at another place would be handed to the wrong
+/// parameter.
+#[test]
+fn a_row_merged_into_a_row_reaches_the_callee() {
+    let ran = run(
+        "row_merged",
+        &format!(
+            "{LEDGER}
+pub effect Ticks {{ now: () -> Int }}
+pub effect Audit {{ note: (Int) -> Int }}
+
+row Deps = {{ ledger: Ledger, ticks: Ticks }};
+
+fn audited(id: Int) -> Int with {{ Deps | audit: Audit }} {{ audit.note(ledger.balance(id) + ticks.now()) }}
+fn later(k: (Int) -> Int with {{ audit: Audit | Deps }}) -> Int with {{ Deps | audit: Audit }} {{ k(5) }}
+
+trait Settle {{ fn settle(self) -> Int with {{ Deps | audit: Audit }}; }}
+impl Settle for Int {{ fn settle(self) -> Int with {{ audit: Audit, ledger: Ledger }} {{ audit.note(ledger.balance(self)) }} }}
+fn through<T: Settle>(t: T) -> Int with {{ Deps | audit: Audit }} {{ t.settle() }}
+
+fn main() -> Int {{
+  let live = handler for Ledger {{ balance: fn id => id * 10 }};
+  let clock = handler for Ticks {{ now: fn () => 2 }};
+  let loud = handler for Audit {{ note: fn n => n + 100 }};
+  with {{ ledger: live, ticks: clock, audit: loud }} {{ print(audited(4)); print(later(audited)); print(through(6)); }}
+  0
+}}
+"
+        ),
+    );
+    assert_eq!(ran.stdout, "142\n152\n160\n");
+    assert_eq!(ran.code, Some(0));
+}
+
+/// **An impl may raise less than its trait declares, and a caller through the
+/// trait still expects a failure.** The two have different return types in
+/// the generated code, a value and a tagged one, so the call has to be made
+/// at the impl's and answered at the trait's.
+#[test]
+fn an_impl_that_raises_less_is_called_through_its_trait() {
+    let ran = run(
+        "raises_less",
+        &format!(
+            "{LEDGER}
+type Bad = | Bad;
+type Worse = | Worse;
+trait Load {{ fn load(self) -> Int raises Bad + Worse; }}
+impl Load for Int {{ fn load(self) -> Int {{ self }} }}
+impl Load for Bool {{ fn load(self) -> Int raises Worse {{ raise Worse::Worse }} }}
+fn through<T: Load>(t: T) -> Int raises Bad + Worse {{ t.load()! }}
+
+fn main() -> Int {{
+  print(through(7)! catch {{ Bad::Bad => 1, Worse::Worse => 2 }});
+  print(through(true)! catch {{ Bad::Bad => 1, Worse::Worse => 2 }});
+  print(3.load()! catch {{ _ => 4 }});
+  0
+}}
+"
+        ),
+    );
+    assert_eq!(ran.stdout, "7\n2\n3\n");
+    assert_eq!(ran.code, Some(0));
+}
+
+/// **An impl's parameter may be in the trait's argument and nowhere else.**
+/// The receiver says nothing of it, and it was left unsolved: every such call
+/// passed `check`, and the build stopped inside the compiler.
+#[test]
+fn an_impls_parameter_is_read_from_the_traits_argument() {
+    let ran = run(
+        "trait_argument",
+        "module app;
+fn print(value: Int);
+type Desk = { n: Int };
+type Some2<A> = { v: A };
+trait Back<A> { fn back(self, a: A) -> A; fn twice(self, a: A) -> A { self.back(self.back(a)) } }
+impl<A> Back<A> for Desk { fn back(self, a: A) -> A { a } }
+impl<A> Back<Some2<A>> for Int { fn back(self, a: Some2<A>) -> Some2<A> { { v: a.v } } }
+fn through<T: Back<Int>>(t: T) -> Int { t.back(3) }
+
+fn main() -> Int {
+  let d: Desk = { n: 1 };
+  print(d.back(1));
+  print(if d.back(true) { 2 } else { 0 });
+  print(through(d));
+  print(d.twice(4));
+  let some: Some2<Int> = { v: 5 };
+  print(7.back(some).v);
+  0
+}
+",
+    );
+    assert_eq!(ran.stdout, "1\n2\n3\n4\n5\n");
+    assert_eq!(ran.code, Some(0));
+}
+
 /// **A trait may leave its row to its implementations**, and the handler
 /// reaches the impl through it.
 ///

@@ -32,8 +32,14 @@ printf '%s\n' 'let next = String::byte_length(port);' 'print("${next}");' | bloc
 printf '%s\n' 'fn one() -> Int { 1 }' '' 'let x = nonces.fill(32);' | block wrong
 printf '%s\n' '// client is the one from above' 'match client.send(Request::get("http://a:${port}/")) {' \
     '  Result::Err(_) => eprint("${port}"),' '  Result::Ok(_) => print("up"),' '}' | block wrong
-wrong=5
+printf '%s\n' 'Clock.sleep(10);' | block wrong
+printf '%s\n' 'let now = Clock;' | block wrong
+printf '%s\n' 'let answer = client.send(HttpClient)!;' | block wrong
+wrong=8
 
+printf '%s\n' '{ db: Db, clock: Clock }' | block right
+printf '%s\n' 'DbError + ValidationError + HttpError' | block right
+printf '%s\n' '()' '(Int, String)' | block right
 printf '%s\n' 'let answer = client.send(Call::get("http://127.0.0.1:${port}/health"));' | block right
 printf '%s\n' 'let port = "eighty";' 'print(port);' | block right
 printf '%s\n' 'let (port, url) = ("eighty", 1);' 'print("${port}${url}");' | block right

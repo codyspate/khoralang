@@ -47,7 +47,7 @@ use std::collections::HashSet;
 use khora_db::{Db, SourceFile, SourceRoot};
 use khora_hir::body::{Body, Expr, ExprId};
 use khora_hir::{HirError, ItemKind, ModulePath, Resolution};
-use khora_syntax::ast;
+use khora_syntax::ast::{self, AstNode};
 
 use crate::{BodyTypes, Type};
 
@@ -163,6 +163,7 @@ pub(crate) fn unimplemented_function_errors(db: &dyn Db, file: SourceFile) -> Ve
     let checked = crate::queries::checked(db, file);
 
     let mut found = Vec::new();
+    let mut called: HashSet<String> = HashSet::new();
     for (function, body) in khora_hir::body::emitted_bodies(db, file) {
         if is_generic(db, file, function) {
             let reached = reached_generics(db, root);
@@ -187,6 +188,7 @@ pub(crate) fn unimplemented_function_errors(db: &dyn Db, file: SourceFile) -> Ve
                 // or the trait's for a call through a trait.
                 _ => match methods.iter().find(|(site, _)| *site == id) {
                     Some((_, key)) if unimplemented.iter().any(|(_, k)| k == key) => {
+                        called.insert(key.clone());
                         crate::traits::readable_key(key).to_string()
                     }
                     _ => continue,
@@ -201,6 +203,49 @@ pub(crate) fn unimplemented_function_errors(db: &dyn Db, file: SourceFile) -> Ve
                      write `extern fn` if it is a C symbol to be found at link time"
                 ),
                 range: body.range(id),
+            });
+        }
+    }
+    found.extend(empty_promises(db, file, unimplemented, &called));
+    found
+}
+
+/// The methods a trait impl in `file` declares and gives no body, less those
+/// a call above was refused for.
+///
+/// **What this prevents: a call through a bound that only the build refuses.**
+/// `fn through<T: Say>(x: T) { x.say() }` does not name an impl, so nothing at
+/// a call could be reported. The impl is what is wrong, whoever calls it: it
+/// has the method's name and not the method.
+///
+/// Not on the types whose methods code generation writes (see
+/// [`lowered_by_owner`]): which names it knows there is not known here, so
+/// `impl Say for Int { fn say(self) -> Int; }` is still left to the build.
+fn empty_promises(
+    db: &dyn Db,
+    file: SourceFile,
+    unimplemented: &HashSet<(ModulePath, String)>,
+    called: &HashSet<String>,
+) -> Vec<HirError> {
+    let Some(module) = khora_hir::item_map(db, file).module.clone() else { return Vec::new() };
+    let mut found = Vec::new();
+    for decl in khora_db::parse(db, file).source_file().decls() {
+        let ast::Decl::Impl(imp) = decl else { continue };
+        let Some(of) = imp.trait_().as_ref().and_then(khora_hir::body::trait_key) else { continue };
+        let owner = khora_hir::body::impl_key(&imp);
+        for f in imp.functions().filter(|f| f.body().is_none()) {
+            let Some(name) = f.name().and_then(|n| n.ident()) else { continue };
+            let key = format!("{owner}::{name}");
+            if called.contains(&key) || !unimplemented.contains(&(module.clone(), key.clone())) {
+                continue;
+            }
+            let shown = crate::traits::readable_key(&key);
+            let ty = shown.strip_suffix(&format!("::{name}")).unwrap_or(shown);
+            found.push(HirError {
+                message: format!(
+                    "`{shown}` has no body, so this impl does not give `{ty}` what `{of}` promises. Give it one"
+                ),
+                range: f.syntax().text_range(),
             });
         }
     }

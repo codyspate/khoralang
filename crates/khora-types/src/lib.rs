@@ -715,7 +715,12 @@ fn collect_rows(db: &dyn Db, file: SourceFile, homes: &mut TypeHomes) {
             }
             let Some(body) = r.definition() else { continue };
             let (labels, types) = crate::syntax::record_fields(&body, &[], homes);
-            homes.rows.insert(local.to_string(), labels.into_iter().zip(types).collect());
+            let mut fields: Vec<(String, Type)> = labels.into_iter().zip(types).collect();
+            for field in body.row_tail().iter().flat_map(|t| t.fields()) {
+                let Some(label) = field.name().and_then(|n| n.ident()) else { continue };
+                fields.push((label, crate::type_of_syntax(field.ty().as_ref(), &[], homes)));
+            }
+            homes.rows.insert(local.to_string(), fields);
         }
     };
 

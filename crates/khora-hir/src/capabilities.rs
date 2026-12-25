@@ -221,6 +221,28 @@ pub(crate) fn labels_in(db: &dyn Db, file: SourceFile, label: &str) -> Option<Kn
         })
 }
 
+/// The label `file` holds the effect it calls `name` under, or the module
+/// `home` that declares it does: `reads` for `FsRead`, which its name alone
+/// would not tell. `None` where neither asks for it anywhere.
+pub(crate) fn label_of(db: &dyn Db, file: SourceFile, home: &Option<ModulePath>, declared: &str) -> Option<String> {
+    let beside = home.as_ref().zip(khora_db::source_root(db)).and_then(|(home, root)| crate::module_graph(db, root).file(home));
+    [Some(file), beside].into_iter().flatten().find_map(|source| {
+        khora_db::parse(db, source)
+            .source_file()
+            .syntax()
+            .descendants()
+            .filter(|n| matches!(n.kind(), SyntaxKind::WITH_CLAUSE | SyntaxKind::ROW_DECL))
+            .flat_map(|n| n.descendants().filter_map(ast::Field::cast).collect::<Vec<_>>())
+            .find_map(|field| {
+                let ast::Type::Path(written) = field.ty()? else { return None };
+                let called = written.path()?.text_path();
+                let origin = file_scope(db, source).origins.iter().find(|o| o.local == called);
+                let is_it = origin.map_or(called == declared, |o| o.name == declared);
+                (is_it && effect_home(db, source, &called)? == *home).then(|| field.name()?.ident()).flatten()
+            })
+    })
+}
+
 /// Where `file` gets the effect it calls `name`, if `name` is an effect
 /// there: `Some(home)` for a declaration or an import, with `home` absent only
 /// for a file that declares no module.

@@ -186,6 +186,10 @@ fn select_impl_from(scope: &Traits, impls: &Traits, instance: &Instance) -> Opti
     if !unify::match_params(&imp.self_type, self_ty, &imp.generics, &mut solved) {
         return None;
     }
+    // And from the trait's arguments: in `impl<A: Show> Convert<A> for Int`
+    // the receiver says nothing of `A`. Left unsolved, the impl was compiled at
+    // no type at all, and the build stopped on every call to it.
+    solved.extend(imp.solve(&trait_args, self_ty)?);
     let mut args: Vec<Type> = imp
         .generics
         .iter()

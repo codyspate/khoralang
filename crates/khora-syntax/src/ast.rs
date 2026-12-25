@@ -774,6 +774,7 @@ impl RecordType {
 }
 
 impl RowTail {
+    /// The rows merged in: `'r`, `Self::Effects`, and any `row` named here.
     pub fn types(&self) -> impl Iterator<Item = Type> {
         children(&self.0)
     }

@@ -49,11 +49,20 @@ pub trait Named {
 
 A semicolon declares a required signature. A block supplies a default implementation.
 
-An implementation's method takes the parameters and returns the type the trait
-declares, and needs no capability the trait's `with` row does not name. A caller
-sees the trait's signature, so a capability only the implementation needed would
-reach nobody. When the trait is not yours to change, as with `Show`, keep the
-capability in the value the method is called on.
+A caller sees the trait's signature, so an implementation keeps to it. Its method
+has the type parameters, the parameters and the return type the trait declares.
+It may ask for less than the trait says, and not for more:
+
+| The trait's method | The implementation's method |
+| --- | --- |
+| `raises A + B` | raises any of `A` and `B`, or nothing |
+| `with { clock: Clock }` | needs `clock`, or nothing |
+| `<T: Show>` | asks `T` for `Show`, a supertrait of it, or nothing |
+
+A failure the trait leaves out goes into the trait's `raises`, or is handled in
+the implementation with `catch`. When the trait is not yours to change, as with
+`Show`, handle the failure there, and keep a capability in the value the method
+is called on.
 
 ## Supertraits
 
@@ -71,7 +80,10 @@ pub trait Persisted: Eq + Show {
 }
 ```
 
-An implementation of the child trait must satisfy the supertrait requirements.
+A type that implements the child trait implements its supertraits too, each in an
+`impl` of its own. An implementation for a generic type needs the bounds they
+need: where `Show for Box<A>` asks for `A: Show`, `Persisted for Box<A>` asks for
+it as well.
 
 ## Associated types
 

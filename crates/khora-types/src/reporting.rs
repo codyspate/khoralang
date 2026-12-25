@@ -165,6 +165,13 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     all.extend(shadowed_name_errors(db, file));
     all.extend(malformed_with_clause_errors(db, file));
     all.extend(row_fields_must_be_effects(db, file));
+    // `with { Users }` in a function that goes on to call `users.count()` has
+    // been told what to write there, whole.
+    let told: Vec<String> = all.iter().filter(|e| e.message.contains("without a label")).map(|e| e.message.clone()).collect();
+    all.extend(row_merge_errors(db, file).into_iter().filter(|e| {
+        let named = e.message.split_once(" is an effect, not a row").map(|(name, _)| name);
+        !named.is_some_and(|name| told.iter().any(|t| t.contains(&format!("names the effect {name} without"))))
+    }));
     all.extend(crate::unresolved::unresolved_type_errors(db, file));
     all.extend(crate::exports::export_errors(db, file));
     all.extend(crate::imports::foreign_import_errors(db, file));
@@ -544,6 +551,122 @@ pub(crate) fn row_fields_must_be_effects(db: &dyn Db, file: SourceFile) -> Vec<H
                      is something a `with` block supplies a handler for"
                 ),
                 range: field.syntax().text_range(),
+            });
+        }
+    }
+    found
+}
+
+/// What is merged into a row, `{ Deps | users: Users }`, and is not a row, or
+/// does not fit with the rest of it.
+///
+/// **Each of these was read as the row's open end**, so the function compiled
+/// and every caller was told that it "expected `Mail`, found `{}`". A label
+/// given twice kept the first type and dropped the other without a word.
+///
+/// What it leaves: a name that resolves to nothing is reported as that, and
+/// `Self::Effects` is the implementing type's to say.
+pub(crate) fn row_merge_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
+    let homes = crate::type_homes(db, file);
+    let parsed = khora_db::parse(db, file);
+    let mut found = Vec::new();
+    for record in parsed.syntax().descendants().filter_map(ast::RecordType::cast) {
+        let Some(tail) = record.row_tail() else { continue };
+        // Only where a row of capabilities is written. A type argument's may
+        // be one of failures, and `disagreement` has the words for those.
+        let place = record.syntax().parent().map(|p| p.kind());
+        let of_a_row = place == Some(khora_syntax::SyntaxKind::ROW_DECL);
+        let of_raises = place == Some(khora_syntax::SyntaxKind::RAISES_CLAUSE);
+        if !of_a_row && !of_raises && place != Some(khora_syntax::SyntaxKind::WITH_CLAUSE) {
+            continue;
+        }
+        // Each label with its type and the `row` it came from.
+        let mut held: Vec<(String, Type, Option<String>)> = Vec::new();
+        let mut open: Option<String> = None;
+        for merged in tail.types() {
+            let ast::Type::Path(path) = &merged else { continue };
+            let range = merged.syntax().text_range();
+            // Only the first is kept, so a function would promise to pass on
+            // what `'b` stands for and tell its callers nothing of it.
+            // `Self::Effects` is an open end too.
+            let written = path.path().map(|p| p.text_path());
+            let projection = || written.clone().filter(|n| n.contains("::") && homes.row(n).is_none() && homes.of(n).is_none());
+            if let Some(name) = path.row_var().map(|v| v.to_string()).or_else(projection) {
+                match &open {
+                    Some(first) if *first != name => found.push(HirError {
+                        message: format!(
+                            "a row has one open end, and this one has `{first}` and `{name}`. Keep one of them"
+                        ),
+                        range,
+                    }),
+                    _ => open = Some(name),
+                }
+                continue;
+            }
+            let Some(name) = written else { continue };
+            if let Some(fields) = homes.row(&name) {
+                if of_raises {
+                    found.push(HirError {
+                        message: format!(
+                            "`{name}` is a `row`, which lists capabilities, and `raises` names failures. Write it in \
+                             a `with` clause"
+                        ),
+                        range,
+                    });
+                    continue;
+                }
+                if of_a_row {
+                    let own = record.syntax().parent().and_then(ast::RowDecl::cast).and_then(|r| r.name()?.ident());
+                    let own = own.unwrap_or_default();
+                    found.push(HirError {
+                        message: format!(
+                            "a `row` lists its capabilities one by one and cannot include another. Write out what \
+                             `{name}` has, or name both rows where they are needed, as `with {{ {own} | {name} }}`"
+                        ),
+                        range,
+                    });
+                    continue;
+                }
+                held.extend(fields.iter().map(|(label, ty)| (label.clone(), ty.clone(), Some(name.clone()))));
+                continue;
+            }
+            let named = homes.of(&name).filter(|_| !homes.is_trait(&name) && !of_raises);
+            let Some((home, declared)) = named else { continue };
+            let is_effect = khora_db::source_root(db)
+                .and_then(|root| khora_hir::module_graph(db, root).file(&home))
+                .or_else(|| (khora_hir::item_map(db, file).module.as_ref() == Some(&home)).then_some(file))
+                .and_then(|source| khora_hir::item_map(db, source).item(&declared).map(|i| i.kind))
+                .is_some_and(|kind| kind == khora_hir::ItemKind::Effect);
+            let message = match is_effect {
+                true => format!(
+                    "`{name}` is an effect, not a row: a capability is asked for under a label. Write `{}: {name}`",
+                    crate::check::calls::lowercase_start(&name)
+                ),
+                false => format!(
+                    "`{name}` is a type, not a row, so it names no capabilities. Write each one as `label: Effect`, \
+                     or name a `row`"
+                ),
+            };
+            found.push(HirError { message, range });
+        }
+        for field in record.fields().chain(tail.fields()) {
+            let Some(label) = field.name().and_then(|n| n.ident()) else { continue };
+            held.push((label, crate::type_of_syntax(field.ty().as_ref(), &[], homes), None));
+        }
+        for (at, (label, ty, from)) in held.iter().enumerate() {
+            let first = held[..at].iter().find(|(l, t, _)| l == label && t != ty);
+            let Some((_, other, first_from)) = first else { continue };
+            let said = |ty: &Type, from: &Option<String>| match from {
+                Some(row) => format!("`{ty}` from `{row}`"),
+                None => format!("`{ty}`"),
+            };
+            found.push(HirError {
+                message: format!(
+                    "this row has `{label}` twice, as {} and as {}. Give one of them another label",
+                    said(other, first_from),
+                    said(ty, from)
+                ),
+                range: record.syntax().text_range(),
             });
         }
     }

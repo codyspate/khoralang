@@ -1100,7 +1100,7 @@ impl<'a> Checker<'a> {
     /// Whether `pat` is the `let` a `with` lowered `label`'s binding to: a
     /// plain binding of that name, and not one installed by type, which is
     /// named for its path and bound before any label.
-    fn binds_label(&self, pat: khora_hir::body::PatId, label: &str) -> bool {
+    pub(super) fn binds_label(&self, pat: khora_hir::body::PatId, label: &str) -> bool {
         let Pat::Bind(local) = self.body.pat(pat) else { return false };
         !self.body.by_type.contains(local) && self.body.local(*local).name == label
     }

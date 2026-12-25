@@ -371,9 +371,11 @@ pub enum TypeRef {
     /// `Job<Int, { Oops: Oops }>`. Echoed because collapsing it to `Opaque`
     /// made the row slot `Type::Unknown`, which `undetermined` refuses.
     ///
-    /// The tail is a whole type rather than a name because a `with` clause's
-    /// tail may be `Self::Effects`, and a name cannot say that.
-    Row { fields: Vec<(String, TypeRef)>, tail: Option<Box<TypeRef>> },
+    /// Each tail is a whole type rather than a name because a `with` clause's
+    /// tail may be `Self::Effects`, and a name cannot say that. There may be
+    /// several, `{ 'r | Deps | log: Log }`, and which of them is the open end
+    /// and which a `row` to splice is a lookup only `khora_types` can do.
+    Row { fields: Vec<(String, TypeRef)>, tails: Vec<TypeRef> },
     /// `Oops + Bang + 'er`, already flattened.
     ///
     /// **Flattened here, because `A + B + C` parses as `(A + B) + C`.** A
@@ -457,11 +459,11 @@ impl TypeRef {
                         Some((label, f.ty().as_ref().map_or(TypeRef::Opaque, TypeRef::of_syntax)))
                     })
                     .collect();
-                let tail = r
+                let tails = r
                     .row_tail()
-                    .and_then(|t| t.types().next())
-                    .map(|t| Box::new(TypeRef::of_syntax(&t)));
-                TypeRef::Row { fields, tail }
+                    .map(|t| t.types().map(|t| TypeRef::of_syntax(&t)).collect())
+                    .unwrap_or_default();
+                TypeRef::Row { fields, tails }
             }
             // Flattened, because `A + B + C` parses as `(A + B) + C` and a
             // nested union has no meaning as a row entry.
@@ -968,7 +970,10 @@ fn name_the_effects(db: &dyn Db, file: SourceFile, name: &str, body: &mut Body) 
                 None
             }
             crate::Said::Nothing if mention.near_local => None,
-            crate::Said::Nothing => crate::missing_capability(db, file, &mention.label, *site),
+            crate::Said::Nothing => crate::missing_capability(db, file, &mention.label, *site).or_else(|| {
+                let alone = mention.receiver.is_none();
+                alone.then(|| crate::bare_operation(db, file, name, &mention.label)).flatten()
+            }),
         };
         if let Some(message) = message {
             body.errors[*at].message = message;
@@ -1342,7 +1347,13 @@ fn capability_labels(row: &ast::Type, rows: &[(String, Vec<String>)]) -> Vec<Str
         ast::Type::Record(r) => {
             let nested: Vec<ast::Field> =
                 r.row_tail().map(|t| t.fields().collect()).unwrap_or_default();
-            r.fields().chain(nested).filter_map(|f| f.name().and_then(|n| n.ident())).collect()
+            // `{ Deps | users: Users }`: what `Deps` lists, beside the rest.
+            let merged: Vec<ast::Type> = r.row_tail().map(|t| t.types().collect()).unwrap_or_default();
+            r.fields()
+                .chain(nested)
+                .filter_map(|f| f.name().and_then(|n| n.ident()))
+                .chain(merged.iter().flat_map(|row| capability_labels(row, rows)))
+                .collect()
         }
         ast::Type::Path(p) if p.row_var().is_none() => {
             let Some(name) = p.path().map(|path| path.text_path()) else { return Vec::new() };
@@ -1371,8 +1382,11 @@ fn row_labels(db: &dyn Db, file: SourceFile) -> Vec<(String, Vec<String>)> {
                 continue;
             }
             let Some(body) = r.definition() else { continue };
+            // Those after a `|` too. The row merged in there is refused, and
+            // what the reader wrote out beside it is not a second mistake.
+            let after: Vec<ast::Field> = body.row_tail().map(|t| t.fields().collect()).unwrap_or_default();
             let labels =
-                body.fields().filter_map(|f| f.name().and_then(|n| n.ident())).collect();
+                body.fields().chain(after).filter_map(|f| f.name().and_then(|n| n.ident())).collect();
             out.push((local.to_string(), labels));
         }
     }

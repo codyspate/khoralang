@@ -1650,7 +1650,7 @@ impl<'a> Checker<'a> {
     /// `main` is a second error, because nothing calls `main` to supply it,
     /// so an entry point is shown the `with` that makes the real capability.
     /// Nothing for a constant, which has no clause to change.
-    fn remedy(&self, clause: Clause, owed: &Owed) -> String {
+    pub(super) fn remedy(&self, clause: Clause, owed: &Owed) -> String {
         if khora_hir::item_map(self.db, self.file).item(self.name).is_some_and(|i| i.kind == khora_hir::ItemKind::Const)
         {
             return String::new();
@@ -1932,9 +1932,9 @@ impl<'a> Checker<'a> {
 
 /// What [`Checker::owed`] found missing from each clause.
 #[derive(Default)]
-struct Owed {
-    requires: Vec<(String, Type)>,
-    raises: Vec<(String, Type)>,
+pub(super) struct Owed {
+    pub(super) requires: Vec<(String, Type)>,
+    pub(super) raises: Vec<(String, Type)>,
 }
 
 /// The note for a callee that takes one error type being handed a row of two.

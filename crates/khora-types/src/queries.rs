@@ -607,6 +607,13 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             let site = khora_hir::site_of(db, file, name);
             if let Some(better) = khora_hir::missing_capability(db, file, &label, site) {
                 reported[at].message = better;
+            } else if let Some(better) = body
+                .receiver(pat)
+                .is_none()
+                .then(|| khora_hir::bare_operation(db, file, name, &label))
+                .flatten()
+            {
+                reported[at].message = better;
             } else if let Some(from) =
                 khora_hir::import_from(db, file, &label, khora_hir::Position::Value)
             {
@@ -687,13 +694,94 @@ pub fn check_file(db: &dyn Db, file: SourceFile) -> &Vec<HirError> {
 #[salsa::tracked(returns(ref))]
 pub fn trait_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
     let types = type_map(db, file);
+    // **Asked of the file, then of the program.** An impl reaches a file with
+    // its trait or its type, and the supertrait of an imported trait need be
+    // neither: `impl Over for Int` where another module has `trait Over:
+    // Base` and `impl Base for Int`. The program is only read for a promise
+    // this file cannot see kept.
+    let lacks = |def: &traits::TraitDef, wanted: &str, imp: &traits::ImplDef, given: &dyn Fn(&str, &str) -> bool| {
+        let ty = &imp.self_type;
+        // `derive_report` asks this of a `derive`, and says it of the clause.
+        let derived = &khora_hir::derive::derived(db, file).impls;
+        if derived.iter().any(|d| d.trait_name == imp.trait_name && imp.head().as_ref() == Some(&d.type_name)) {
+            return None;
+        }
+        // A bound of the impl's gives its supertraits, and the traits between
+        // need not be imported either: `impl<A: Tall> Over for Box<A>` where
+        // another module has `trait Tall: Mid` and `trait Mid: Base`.
+        let given = |param: &str, of: &str| {
+            given(param, of)
+                || imp.bounds.iter().filter(|(p, _)| p == param).flat_map(|(_, names)| names).any(|bound| {
+                    supertraits_in_the_program(db, file, bound).contains(of)
+                })
+        };
+        // Answered by looking at the type, impl or no impl.
+        let shareable = |ty: &Type| {
+            let shared: Vec<String> = imp.generics.iter().filter(|p| given(p, crate::SHARE)).cloned().collect();
+            types.is_shareable(ty, &shared)
+        };
+        if wanted == crate::SHARE {
+            return (!shareable(ty)).then(|| wanted.to_string());
+        }
+        let root = khora_db::source_root(db);
+        // The supertrait's name means what it does beside the trait, which may
+        // have imported it under another. One that means nothing there is
+        // reported there.
+        let (home, declared) = match (&def.home, root) {
+            (Some(module), Some(root)) => {
+                let source = khora_hir::module_graph(db, root).file(module);
+                match source.and_then(|source| crate::type_homes(db, source).of(wanted)) {
+                    Some((home, declared)) => (Some(home), declared),
+                    None => return None,
+                }
+            }
+            _ if types.traits.traits.contains_key(wanted) => (types.traits.home_of_trait(wanted), wanted.to_string()),
+            _ => return None,
+        };
+        let known = |ty: &Type, of: &str| match ty {
+            Type::Param(param) => Some(given(param, of)),
+            ty if of == crate::SHARE => Some(shareable(ty)),
+            _ => None,
+        };
+        // An impl is filed under the name its own file writes, which may be
+        // the one the trait's file gave the supertrait.
+        let has = |traits: &traits::Traits| {
+            [&*declared, wanted].iter().any(|name| traits.satisfies_given(name, home.as_ref(), &[], ty, &known))
+        };
+        let kept = has(&types.traits) || root.is_some_and(|root| has(&crate::program_types(db, root).traits));
+        (!kept).then_some(declared)
+    };
     traits::check(
         &types.traits,
         &types.kinds,
         &types.signatures,
         &|ty| types.may_vouch_for(ty),
         &|ty| types.declares(ty),
+        &lacks,
     )
+}
+
+/// The trait `file` calls `name` and every supertrait above it, by the names
+/// they were declared under, each read beside the trait that lists it.
+///
+/// [`traits::with_supertraits`] stops at a trait the file did not import.
+fn supertraits_in_the_program(db: &dyn Db, file: SourceFile, name: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let Some(root) = khora_db::source_root(db) else { return found };
+    let mut queue = vec![(file, name.to_string())];
+    let mut seen = HashSet::new();
+    while let Some((source, written)) = queue.pop() {
+        let Some((home, declared)) = crate::type_homes(db, source).of(&written) else { continue };
+        if !seen.insert((home.clone(), declared.clone())) {
+            continue;
+        }
+        if let Some(beside) = khora_hir::module_graph(db, root).file(&home) {
+            let above = type_map(db, beside).traits.traits.get(&declared).map(|def| def.supertraits.clone());
+            queue.extend(above.unwrap_or_default().into_iter().map(|above| (beside, above)));
+        }
+        found.insert(declared);
+    }
+    found
 }
 
 /// Which file keeps each `impl Trait for Type` in the program.

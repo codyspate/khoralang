@@ -13,9 +13,10 @@
 use super::*;
 
 mod bounds;
-mod calls;
+pub(crate) mod calls;
 mod effects;
 mod expr;
+mod names;
 mod patterns;
 mod sharing;
 

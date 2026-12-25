@@ -643,6 +643,13 @@ impl<'a> Ctx<'a> {
             if self.scope.is_poisoned(only) {
                 return self.add_expr(Expr::Unresolved(only.clone()), range);
             }
+            // `Int`, or this function's own `A`: found, and no value. "Cannot
+            // find `Int` in this scope" is false, and sends the reader to look
+            // for an import that does not exist.
+            if crate::is_builtin_type(only) || self.generics.iter().any(|g| g == only) {
+                self.error(format!("`{only}` is a type, not a value"), range);
+                return self.add_expr(Expr::Unresolved(only.clone()), range);
+            }
             // **A name a lambda cannot resolve may be a capability it
             // requires.**
             //

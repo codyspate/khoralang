@@ -160,7 +160,7 @@ for pattern in iterable { body; }
 loop { body; }
 raise error
 handler for Effect { operation: fn () => value }
-with Context { body; }
+with AppContext { body; }
 break
 continue
 return value

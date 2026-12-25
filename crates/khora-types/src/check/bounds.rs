@@ -281,7 +281,7 @@ impl<'a> Checker<'a> {
             Some(theirs)
                 if unwritten && held.as_ref() != Some(theirs) && wanted.name != SHARE && !rigid_or_open =>
             {
-                self.types.traits.satisfies_in(&wanted.name, Some(theirs), args, ty)
+                self.has_impl(&wanted.name, Some(theirs), args, ty)
             }
             _ => self.satisfies_at(&wanted.name, args, ty),
         }
@@ -313,10 +313,22 @@ impl<'a> Checker<'a> {
                 self.bounds_answer(&declared, wanted, args)
             }
             other => {
-                self.types.traits.satisfies_at(wanted, args, other)
+                self.has_impl(wanted, self.types.traits.home_of_trait(wanted).as_ref(), args, other)
                     || wanted == ITERABLE && self.core_iterable_answers(other)
             }
         }
+    }
+
+    /// Whether an impl of the trait from `home` covers `ty`, its own bounds
+    /// included. One of those may be `Share`, which has no impl to find for a
+    /// plain record: `impl<A: Share> Kept for Box<A>` was refused at every
+    /// record a program wrote.
+    fn has_impl(&self, wanted: &str, home: Option<&khora_hir::ModulePath>, args: &[Type], ty: &Type) -> bool {
+        self.types.traits.satisfies_given(wanted, home, args, ty, &|ty, of| match ty {
+            Type::Param(_) => Some(true),
+            ty if of == SHARE => Some(self.types.is_shareable(ty, &self.shared_params())),
+            _ => None,
+        })
     }
 
     /// Whether one of `std::core`'s own `Iterable` impls covers `ty`, in a
@@ -345,7 +357,7 @@ impl<'a> Checker<'a> {
         // A bound of the same name is the direct answer, and it answers at its
         // own arguments: `T: Convert<Bool>` does not discharge a
         // `Convert<String>` it is passed to.
-        if declared.iter().any(|b| b.name == wanted && arguments_match(&b.args, args)) {
+        if declared.iter().any(|b| b.name == wanted && (b.args.is_empty() || arguments_match(&b.args, args))) {
             return true;
         }
         // Otherwise the trait can only be reached through a supertrait, and a
@@ -353,14 +365,22 @@ impl<'a> Checker<'a> {
         // `Convert` and nothing else. There is no argument information to be
         // strict with, so this stays the wide answer rather than refusing a
         // program on a fact nobody recorded.
-        let names: Vec<String> = declared.iter().map(|b| b.name.clone()).collect();
-        traits::with_supertraits(&self.types.traits, &names).iter().any(|t| t == wanted)
+        //
+        // **From the supertraits, not from the bounds themselves.** Those were
+        // asked above, and starting from them answered yes to a `T:
+        // Convert<Bool>` wanted at `Convert<String>`.
+        let above: Vec<String> = declared
+            .iter()
+            .filter_map(|b| self.types.traits.traits.get(&b.name))
+            .flat_map(|def| def.supertraits.iter().cloned())
+            .collect();
+        traits::with_supertraits(&self.types.traits, &above).iter().any(|t| t == wanted)
     }
 }
 
 /// Whether a bound's own arguments answer the ones being asked for.
 ///
-/// The rule [`crate::traits::ImplDef::answers_at`] uses, for the same reason:
+/// The rule [`crate::traits::ImplDef::solve`] uses, for the same reason:
 /// nothing asked is nothing to disagree with, and an argument inference has not
 /// solved is the absence of an answer rather than a wrong one.
 fn arguments_match(mine: &[Type], wanted: &[Type]) -> bool {

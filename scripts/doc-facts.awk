@@ -221,6 +221,20 @@ function restates_std(message,    name) {
     return name in known
 }
 
+# A block that is a type or a row, parsed as a value: `(Int, String)`, or
+# `{ db: Db, clock: Clock }`. The checker calls each name in it a type or an
+# effect and not a value, which is what the page meant.
+#
+# Only where the line it points at is nothing but names and the marks a type
+# is written with, and where the checker has nothing to write instead:
+# `Clock.sleep(10)` and `let now = Clock` are mistakes a reader would copy.
+function only_a_type(message, line) {
+    if (message !~ /^`[A-Za-z0-9_]+` is (a type|an effect), not a value/) return 0
+    if (message ~ /: write `/ || message ~ /` needs a handler for it/) return 0
+    sub(/\/\/.*$/, "", line)
+    return line !~ /[=.;]/ && line !~ /(^|[^A-Za-z0-9_])(let|with|return|raise) /
+}
+
 END {
     for (i = 1; i <= count; i++) {
         if (said[i] ~ /^nothing in this expression raises /) raises_nothing = 1
@@ -229,9 +243,7 @@ END {
     for (i = 1; i <= count; i++) {
         message = said[i]
         if (message ~ /^[0-9]+ error\(s\)/) continue
-        # A list of types parsed as a tuple of values: the block is a type,
-        # and says so by naming a builtin type where a value goes.
-        if (statements > 0 && at[i] >= statements && message ~ /^cannot find `(Int|Float|Bool|String|Char|U8|U16|U32|U64|I8|I16|I32|I64)` in this scope$/) {
+        if (statements > 0 && at[i] >= statements && only_a_type(message, program[at[i]])) {
             print "#type"
             continue
         }

@@ -201,29 +201,31 @@ impl ImplDef {
         head_of(&self.self_type)
     }
 
-    /// Whether this impl is the one for a trait used at `args`.
+    /// What this impl's parameters stand for where the trait is used at `args`
+    /// by `ty`, or `None` when it is not the impl for that.
     ///
     /// `impl Convert<String> for Int` answers at `[String]` and not at
     /// `[Bool]`. `impl<A> Convert<A> for Wrapper` answers at both, because `A`
     /// is the impl's own parameter and stands for whatever was asked for.
+    ///
+    /// **For one thing at a time.** `impl<A> Got<A> for Box<A>` was found for
+    /// a `Box<Int>` asked for a `Got<String>`, since `A` was matched against
+    /// the type and against the argument separately. That passed `check` and
+    /// `build`, and the program read an `Int` as a `String` and died.
     ///
     /// An empty `args` is a caller with nothing to say about the arguments, and
     /// every impl answers it -- see [`Traits::find_at`]. So is an argument the
     /// caller has not solved: a `Var` or an `Unknown` is the absence of an
     /// answer rather than a wrong one, and rejecting on it would report "no
     /// impl" for a program whose only problem is that inference is not finished.
-    pub fn answers_at(&self, args: &[Type]) -> bool {
-        if args.is_empty() {
-            return true;
-        }
-        self.trait_args.len() == args.len()
-            && self.trait_args.iter().zip(args).all(|(mine, wanted)| match wanted {
-                Type::Unknown | Type::Var(_) | Type::Never => true,
-                wanted => match mine {
-                    Type::Param(p) if self.generics.iter().any(|g| g == p) => true,
-                    mine => mine == wanted,
-                },
-            })
+    pub fn solve(&self, args: &[Type], ty: &Type) -> Option<HashMap<String, Type>> {
+        let mut solved = HashMap::new();
+        let is_for = |mine: &Type, wanted: &Type, solved: &mut _| stands_for(mine, wanted, &self.generics, solved);
+        let answers = is_for(&self.self_type, ty, &mut solved)
+            && (args.is_empty()
+                || self.trait_args.len() == args.len()
+                    && self.trait_args.iter().zip(args).all(|(mine, wanted)| is_for(mine, wanted, &mut solved)));
+        answers.then_some(solved)
     }
 
     /// The type this impl is *for*: its name, and the module that declared it.
@@ -242,6 +244,53 @@ impl ImplDef {
     /// another with no home, which is the old behavior and the right default.
     pub fn target(&self) -> Option<(String, Option<khora_hir::ModulePath>)> {
         Some((self.head()?, home_of(&self.self_type)))
+    }
+}
+
+/// Whether what an impl wrote may stand for `wanted`, adding to `solved` what
+/// that makes of its parameters.
+///
+/// The impl's own parameters stand for anything at any depth: `impl<A>
+/// Convert<Option<A>> for Box<A>` answers at `Option<Int>`. A hole on either
+/// side is not a disagreement, wherever it is, and neither is a type that
+/// recorded no home or an unapplied constructor, `impl Functor for Option`.
+fn stands_for(mine: &Type, wanted: &Type, generics: &[String], solved: &mut HashMap<String, Type>) -> bool {
+    let mut all = |mine: &[Type], wanted: &[Type]| {
+        mine.iter().zip(wanted).all(|(mine, wanted)| stands_for(mine, wanted, generics, solved))
+    };
+    match (mine, wanted) {
+        (Type::Unknown | Type::Var(_) | Type::Never, _) | (_, Type::Unknown | Type::Var(_) | Type::Never) => true,
+        (Type::Param(p), _) if generics.contains(p) => match solved.get(p).cloned() {
+            Some(before) => stands_for(&before, wanted, &[], &mut HashMap::new()),
+            None => {
+                solved.insert(p.clone(), wanted.clone());
+                true
+            }
+        },
+        (Type::Adt { name: a, home: x, args: p }, Type::Adt { name: b, home: y, args: q }) => {
+            a == b && (x == y || x.is_none() || y.is_none()) && (p.len() != q.len() || all(p, q))
+        }
+        (Type::Tuple(p), Type::Tuple(q)) => p.len() == q.len() && all(p, q),
+        (
+            Type::Fn { params: p, ret: r, requires: w, raises: e },
+            Type::Fn { params: q, ret: s, requires: x, raises: f },
+        ) => {
+            p.len() == q.len()
+                && all(p, q)
+                && all(&[(**r).clone(), (**w).clone(), (**e).clone()], &[(**s).clone(), (**x).clone(), (**f).clone()])
+        }
+        // A row variable is the whole row, as `match_params` reads it.
+        (Type::Row { fields, tail: Some(tail) }, _) if fields.is_empty() => stands_for(tail, wanted, generics, solved),
+        (Type::Row { fields: p, tail: None }, Type::Row { fields: q, tail: None }) => {
+            p.len() == q.len() && p.iter().zip(q).all(|((_, p), (_, q))| stands_for(p, q, generics, solved))
+        }
+        (Type::Row { .. }, Type::Row { tail: Some(tail), .. }) if matches!(**tail, Type::Unknown | Type::Var(_)) => true,
+        // A constructor not chosen yet, or one written the other way.
+        (Type::Applied { .. }, _) | (_, Type::Applied { .. }) => {
+            let (a, b) = (head_of(mine), head_of(wanted));
+            a.is_none() || b.is_none() || a == b
+        }
+        (mine, wanted) => mine == wanted,
     }
 }
 
@@ -406,7 +455,7 @@ impl Traits {
                 (Some(theirs), Some(wanted)) => theirs == wanted,
                 _ => true,
             })
-            .filter(|i| i.answers_at(args));
+            .filter(|i| i.solve(args, ty).is_some());
 
         // **The first impl whose type is the receiver's, not the first whose
         // name is.** Two modules may each declare an `Entry`, and this used to
@@ -419,20 +468,17 @@ impl Traits {
             if crate::unify::match_params(&imp.self_type, ty, &imp.generics, &mut solved) {
                 return Some(imp);
             }
-            // **Never an impl for a type known to be another one.** Two homes
-            // that are both recorded and differ are two declarations, and the
-            // impl of one does not answer for the other: a program's own
-            // `impl Iterator for Vector`, for its own `Vector`, made `std`'s
-            // `Vector` an `Iterator` as far as a `for` could tell.
-            if let (Some(theirs), Some(wanted)) = (home_of(&imp.self_type), home_of(ty)) {
-                if theirs != wanted {
-                    continue;
-                }
-            }
-            // Kept in case nothing matches. A receiver carrying no home, or a
-            // self type this cannot line up with, is the case that resolved by
-            // name before and still should: refusing here would turn a working
-            // program into `has no body`, which is the failure being fixed.
+            // Kept in case nothing matches. A receiver carrying no home, or
+            // one with a hole in it, is the case that resolved by name before
+            // and still should: refusing here would turn a working program into
+            // `has no body`, which is the failure being fixed.
+            //
+            // **Never an impl for a type known to be another one**, which
+            // `solve` has asked. Two homes that are both recorded and differ
+            // are two declarations: a program's own `impl Iterator for Vector`,
+            // for its own `Vector`, made `std`'s `Vector` an `Iterator` as far
+            // as a `for` could tell. Nor is `impl Show for Box<Int>` one for a
+            // `Box<String>`.
             fallback.get_or_insert(imp);
         }
         fallback
@@ -476,7 +522,7 @@ impl Traits {
     /// narrower answer. [`Traits::satisfies`] is the wider one, which is what a
     /// bound written as a bare name asks for.
     pub fn satisfies_at(&self, trait_name: &str, args: &[Type], ty: &Type) -> bool {
-        self.satisfied_within(trait_name, self.home_of_trait(trait_name).as_ref(), args, ty, 0)
+        self.satisfies_in(trait_name, self.home_of_trait(trait_name).as_ref(), args, ty)
     }
 
     /// The same question about the trait declared in `trait_home`; see
@@ -488,7 +534,28 @@ impl Traits {
         args: &[Type],
         ty: &Type,
     ) -> bool {
-        self.satisfied_within(trait_name, trait_home, args, ty, 0)
+        self.satisfied_within(trait_name, trait_home, args, ty, &|ty, _| matches!(ty, Type::Param(_)).then_some(true), 0)
+    }
+
+    /// The same question asked where `ty` is written over parameters of its
+    /// own, as an impl's self type is. `given` says whether a parameter is
+    /// known to implement a trait, and answers for any other type whose answer
+    /// is not an impl: a plain record is `Share` with none written. `None`
+    /// leaves the question to the impls.
+    ///
+    /// **`Option<A>` has a `Show` only where `A` has one.** Asked as
+    /// [`Traits::satisfies_in`] asks, an unbounded `A` is somebody else's
+    /// question and the answer is yes. For an impl it is nobody else's: what
+    /// the impl's own bounds do not say holds for no caller.
+    pub fn satisfies_given(
+        &self,
+        trait_name: &str,
+        trait_home: Option<&khora_hir::ModulePath>,
+        args: &[Type],
+        ty: &Type,
+        given: &Given<'_>,
+    ) -> bool {
+        given(ty, trait_name).unwrap_or_else(|| self.satisfied_within(trait_name, trait_home, args, ty, given, 0))
     }
 
     /// The same question, with a depth to stop a cycle.
@@ -503,6 +570,7 @@ impl Traits {
         trait_home: Option<&khora_hir::ModulePath>,
         args: &[Type],
         ty: &Type,
+        given: &Given<'_>,
         depth: usize,
     ) -> bool {
         const DEEPEST: usize = 32;
@@ -510,14 +578,19 @@ impl Traits {
         if depth >= DEEPEST || found.bounds.is_empty() {
             return true;
         }
-        let bindings = bind_parameters(&found.self_type, ty, &found.generics);
+        // From the self type and from the trait's own arguments, at any depth:
+        // `impl<A: Show> Convert<Option<A>> for Int` has no `A` in its self
+        // type, so a `Convert<Option<Mute>>` was found, its bound never asked,
+        // and the build given a `show` that nobody wrote.
+        let bindings = found.solve(args, ty).unwrap_or_default();
         found.bounds.iter().all(|(parameter, wanted)| {
             let Some(actual) = bindings.get(parameter.as_str()) else { return true };
             wanted.iter().all(|w| match actual {
-                // Not settled, still rigid, or downstream of an error already
-                // reported: the caller's own `satisfies` answers for these, and
-                // guessing here would blame the wrong expression.
-                Type::Unknown | Type::Var(_) | Type::Never | Type::Param(_) => true,
+                // Not settled, or downstream of an error already reported:
+                // the caller's own `satisfies` answers for these, and guessing
+                // here would blame the wrong expression.
+                Type::Unknown | Type::Var(_) | Type::Never => true,
+                actual if given(actual, w).is_some() => given(actual, w) == Some(true),
                 // A bound on an impl's parameter is written as a bare trait
                 // name, so there are no arguments to carry into the recursion.
                 // The impl's own trait, named again in its bounds, is the one
@@ -529,7 +602,7 @@ impl Traits {
                     } else {
                         self.home_of_trait(w)
                     };
-                    self.satisfied_within(w, home.as_ref(), &[], settled, depth + 1)
+                    self.satisfied_within(w, home.as_ref(), &[], settled, given, depth + 1)
                 }
             })
         })
@@ -882,30 +955,6 @@ pub fn bound_list(
         .unwrap_or_default()
 }
 
-/// What an impl's parameters stand for, given the type it was found for.
-///
-/// `Result<A, E>` against `Result<Int, UserError>` gives `A = Int`,
-/// `E = UserError`. Positional and shallow, which is all a nominal resolution
-/// needs: the head has already matched, so only the arguments are in question.
-fn bind_parameters<'a>(
-    pattern: &Type,
-    concrete: &'a Type,
-    generics: &[String],
-) -> std::collections::HashMap<String, &'a Type> {
-    let mut out = std::collections::HashMap::new();
-    let (Type::Adt { args: from, .. }, Type::Adt { args: to, .. }) = (pattern, concrete) else {
-        return out;
-    };
-    for (slot, value) in from.iter().zip(to) {
-        if let Type::Param(name) = slot {
-            if generics.iter().any(|g| g == name) {
-                out.insert(name.clone(), value);
-            }
-        }
-    }
-    out
-}
-
 /// The type arguments of a written type: `[Int]` for `Option<Int>`.
 ///
 /// Read straight off the path rather than by converting the whole type, because
@@ -992,7 +1041,13 @@ pub fn impl_signatures(
             // another of the trait's functions on `self`. Stating it here means
             // the ordinary bound machinery discharges it, with no special case
             // anywhere else.
-            let mut bounds = vec![vec![Bound::bare(name.clone())]];
+            //
+            // **At the trait's own parameters.** A bare `Convert` is met by
+            // any impl of it, so `let b: Bool = 1.convert();` passed `check`
+            // where only a `Convert<String>` exists, and the build found no
+            // body to call.
+            let own_args: Vec<Type> = own.iter().map(|p| Type::Param(p.clone())).collect();
+            let mut bounds = vec![vec![Bound { args: own_args, ..Bound::bare(name.clone()) }]];
             let mut trait_bounds = crate::bound_lists(t.type_params().as_ref(), &scope, homes);
             trait_bounds.resize(own.len(), Vec::new());
             bounds.extend(trait_bounds);
@@ -1185,6 +1240,7 @@ pub fn check(
     signatures: &HashMap<String, Signature>,
     may_vouch_for: &dyn Fn(&Type) -> bool,
     declares: &dyn Fn(&Type) -> bool,
+    lacks: &Lacks<'_>,
 ) -> Vec<HirError> {
     let mut errors = Vec::new();
 
@@ -1320,8 +1376,9 @@ pub fn check(
 
         check_kind(imp, def, kinds, &mut errors);
         check_methods(imp, def, &mut errors);
+        check_supertraits(imp, def, traits, lacks, &mut errors);
         check_assoc_types(imp, def, traits, &mut errors);
-        check_signatures(imp, traits, signatures, &mut errors);
+        check_signatures(imp, def, traits, signatures, &mut errors);
     }
 
     errors
@@ -1421,12 +1478,58 @@ fn check_methods(imp: &ImplDef, def: &TraitDef, errors: &mut Vec<HirError>) {
     }
 }
 
-/// A trait's own type parameters, or none for a name that is not a trait here.
+/// What is known of a type without looking for an impl; see
+/// [`Traits::satisfies_given`].
+pub type Given<'a> = dyn Fn(&Type, &str) -> Option<bool> + 'a;
+
+/// The name of the supertrait that the type of an impl does not implement
+/// anywhere in the program, as its own module spells it, or `None` when it
+/// does. The last argument says what each of the impl's parameters implements.
+pub type Lacks<'a> = dyn Fn(&TraitDef, &str, &ImplDef, &dyn Fn(&str, &str) -> bool) -> Option<String> + 'a;
+
+/// Whether an impl requires `param` to implement `wanted`, by a bound of its
+/// own or a supertrait of one.
+fn impl_requires(imp: &ImplDef, traits: &Traits, param: &str, wanted: &str) -> bool {
+    imp.bounds
+        .iter()
+        .filter(|(p, _)| p == param)
+        .any(|(_, names)| with_supertraits(traits, names).iter().any(|t| t == wanted))
+}
+
+/// `impl Ord for T` needs an `impl Eq for T`, where `trait Ord: Eq`.
 ///
-/// An unknown trait is reported by [`check`] before anything reaches this, so
-/// the empty answer only ever feeds a check that is already going to be quiet.
-fn trait_params<'a>(traits: &'a Traits, name: &str) -> &'a [String] {
-    traits.traits.get(name).map(|d| d.type_params.as_slice()).unwrap_or(&[])
+/// **What this prevents: a promise that only the build can break.** `T: Ord`
+/// lets a function compare with `==`, so an `Ord` type with no `Eq` passed
+/// `check` and failed the build, which said that `Eq::eq` has no body.
+/// `derive` has always asked. `lacks` answers, since the impl may be in a file
+/// this one does not import.
+fn check_supertraits(
+    imp: &ImplDef,
+    def: &TraitDef,
+    traits: &Traits,
+    lacks: &Lacks<'_>,
+    errors: &mut Vec<HirError>,
+) {
+    for wanted in &def.supertraits {
+        // There for some of the types this impl is for, and not for all.
+        let for_some = lacks(def, wanted, imp, &|_, _| true).is_none();
+        let Some(wanted) = lacks(def, wanted, imp, &|param, of| impl_requires(imp, traits, param, of)) else {
+            continue;
+        };
+        let ty = &imp.self_type;
+        let rest = match for_some {
+            true => format!(
+                "for every type this impl is for. Give this impl's type parameters the bounds that the impl of \
+                 `{wanted}` has"
+            ),
+            false => format!(". Write `impl {wanted} for {ty}` as well"),
+        };
+        let gap = if for_some { " " } else { "" };
+        errors.push(HirError {
+            message: format!("`{}` requires `{wanted}`, and `{ty}` does not implement it{gap}{rest}", def.name),
+            range: imp.range,
+        });
+    }
 }
 
 /// Every method an impl declares must have the signature the trait promised.
@@ -1437,6 +1540,7 @@ fn trait_params<'a>(traits: &'a Traits, name: &str) -> &'a [String] {
 /// impl returning `Int` surfaces as invalid LLVM IR blamed on the compiler.
 fn check_signatures(
     imp: &ImplDef,
+    def: &TraitDef,
     traits: &Traits,
     signatures: &HashMap<String, Signature>,
     errors: &mut Vec<HirError>,
@@ -1465,7 +1569,7 @@ fn check_signatures(
         // the parameter it already was.
         let mut mapping: HashMap<&str, Type> = HashMap::new();
         mapping.insert("Self", imp.self_type.clone());
-        let params = trait_params(traits, &imp.trait_name);
+        let params = &def.type_params;
         for (param, arg) in params.iter().zip(&imp.trait_args) {
             mapping.insert(param.as_str(), arg.clone());
         }
@@ -1473,6 +1577,31 @@ fn check_signatures(
         // order `impl_signatures` writes them in.
         let trait_own = declared.generics.get(1 + params.len()..).unwrap_or(&[]);
         let impl_own = written.generics.get(imp.generics.len()..).unwrap_or(&[]);
+        // **They are matched by position, here and by the build.** With one
+        // left out the rest shifted: the impl's `B` was compiled as the type
+        // the caller had given the trait's `A`. One too many is chosen by
+        // nobody. A row variable where the trait has a type is the same.
+        let is_row = |p: &String| p.starts_with('\'');
+        if !trait_own.iter().map(is_row).eq(impl_own.iter().map(is_row)) {
+            let written = |own: &[String]| match own {
+                [] => "no type parameters".to_string(),
+                own => format!("the type parameters `<{}>`", own.join(", ")),
+            };
+            let remedy = match trait_own {
+                [] => format!("`{method}` with none"),
+                own => format!("`{method}<{}>`", own.join(", ")),
+            };
+            errors.push(HirError {
+                message: format!(
+                    "`{method}` has {} in `{}`, and {} in this impl. Write {remedy}, as the trait does",
+                    written(trait_own),
+                    imp.trait_name,
+                    written(impl_own)
+                ),
+                range: imp.range,
+            });
+            continue;
+        }
         for (from, to) in trait_own.iter().zip(impl_own) {
             mapping.insert(from.as_str(), Type::Param(to.clone()));
         }
@@ -1521,6 +1650,62 @@ fn check_signatures(
             });
         }
 
+        for (at, param) in impl_own.iter().enumerate() {
+            let declared = declared.bounds.get(1 + params.len() + at).map_or(&[][..], Vec::as_slice);
+            let written = written.bounds.get(imp.generics.len() + at).map_or(&[][..], Vec::as_slice);
+            for bound in written.iter().filter(|b| !bound_is_declared(b, declared, traits, &expect)) {
+                let unpromised = format!("{param}: {bound}");
+                errors.push(HirError {
+                    message: format!(
+                        "`{method}` needs `{unpromised}` here, but `{0}` does not declare it, so a caller of \
+                         `{method}` would not be told. {1}",
+                        imp.trait_name,
+                        match of_std(imp, def) {
+                            Some(home) => format!("`{home}` declares `{}`, so write this impl without it", def.name),
+                            None => format!("Put the bound on `{method}` in the trait, or write this impl without it"),
+                        }
+                    ),
+                    range: imp.range,
+                });
+            }
+        }
+
+        let (promised, open) = failures(expect(&declared.raises));
+        let (raised, rest) = failures(normalizer.zonk(&written.raises));
+        let mut unpromised: Vec<String> = raised
+            .iter()
+            .filter(|ty| !matches!(ty, Type::Unknown))
+            .filter(|ty| !promised.iter().any(|p| p == *ty || matches!(p, Type::Unknown) || is_unimported(p, ty)))
+            // Another module's `Bad` is declared and this one's is not:
+            // "raises `Bad`, but the trait does not declare it" is no help.
+            .map(|ty| match promised.iter().any(|p| p.to_string() == ty.to_string()) {
+                true => ty.qualified(),
+                false => ty.to_string(),
+            })
+            .collect();
+        unpromised.extend(rest.filter(|rest| Some(rest) != open.as_ref()).map(|rest| rest.to_string()));
+        if !unpromised.is_empty() {
+            errors.push(HirError {
+                message: format!(
+                    "`{method}` raises `{}` here, but `{}` does not declare it, so a caller of `{method}` would not \
+                     be told. {}",
+                    unpromised.join(" + "),
+                    imp.trait_name,
+                    match of_std(imp, def) {
+                        Some(home) => format!(
+                            "`{home}` declares `{}`, so handle it in this impl with `catch {{ .. }}`",
+                            def.name
+                        ),
+                        None => format!(
+                            "Put it in the `raises` of `{method}` in the trait, or handle it in this impl with \
+                             `catch {{ .. }}`"
+                        ),
+                    }
+                ),
+                range: imp.range,
+            });
+        }
+
         let (promised, open) = row_entries(expect(&declared.requires));
         let (needed, rest) = row_entries(normalizer.zonk(&written.requires));
         let mut unpromised: Vec<String> = needed
@@ -1528,9 +1713,8 @@ fn check_signatures(
             .filter(|entry| !promised.contains(entry))
             .map(|(label, ty)| format!("{label}: {ty}"))
             .collect();
-        if open.is_none() {
-            unpromised.extend(rest.map(|rest| rest.to_string()));
-        }
+        // The trait's own open end, and not another of the method's.
+        unpromised.extend(rest.filter(|rest| Some(rest) != open.as_ref()).map(|rest| rest.to_string()));
         if !unpromised.is_empty() {
             errors.push(HirError {
                 message: format!(
@@ -1546,7 +1730,65 @@ fn check_signatures(
     }
 }
 
-/// The labels of a capability row, and what is left open at its end.
+/// Whether a trait's method declares `bound` on the type parameter an impl
+/// wrote it on: the bound itself, or one whose supertrait it is.
+///
+/// `expect` puts what the trait wrote in the impl's names.
+fn bound_is_declared(bound: &Bound, declared: &[Bound], traits: &Traits, expect: &dyn Fn(&Type) -> Type) -> bool {
+    let same_trait = |d: &Bound| d.name == bound.name && (d.home.is_none() || bound.home.is_none() || d.home == bound.home);
+    if declared.iter().any(|d| same_trait(d) && d.args.iter().map(expect).eq(bound.args.iter().cloned())) {
+        return true;
+    }
+    // A bound whose trait this file does not hold may have any supertrait. An
+    // import is not what is wrong here, so it is not refused.
+    if declared.iter().any(|d| !traits.traits.contains_key(&d.name)) {
+        return true;
+    }
+    // A supertrait is recorded by its bare name, so there are no arguments
+    // to compare and a disagreement in them is not found here.
+    let above: Vec<String> = declared
+        .iter()
+        .filter_map(|d| traits.traits.get(&d.name))
+        .flat_map(|def| def.supertraits.iter().cloned())
+        .collect();
+    with_supertraits(traits, &above).contains(&bound.name)
+}
+
+/// The module of `std` that declares the trait of an impl outside `std`:
+/// nobody writing that impl can change the trait.
+fn of_std(imp: &ImplDef, def: &TraitDef) -> Option<String> {
+    let std = |m: &khora_hir::ModulePath| m.segments().first().is_some_and(|first| first == "std");
+    if imp.written_in.as_ref().is_some_and(std) {
+        return None;
+    }
+    def.home.as_ref().filter(|home| std(home)).map(|home| home.segments().join("::"))
+}
+
+/// Whether two types are one name, which this file wrote without importing.
+/// That is an error of its own, and the difference is not a second.
+fn is_unimported(promised: &Type, written: &Type) -> bool {
+    head_of(promised) == head_of(written) && crate::unify::unresolved_against_resolved(promised, written).is_some()
+}
+
+/// The types an error row names, and what is left open at its end.
+///
+/// By the type alone: a failure is caught by its type, and one written
+/// `Self::Err` is filed under that label. Its `Err` may also be a whole row,
+/// `type Err = { Bad: Bad }`. What stands for no type stays `Unknown`: that
+/// has been reported where it is written, and hides what the trait promises.
+fn failures(row: Type) -> (Vec<Type>, Option<Type>) {
+    let (entries, open) = row_entries(row);
+    let mut types = Vec::new();
+    for (_, ty) in entries {
+        match ty {
+            Type::Row { .. } => types.extend(row_entries(ty).0.into_iter().map(|(_, ty)| ty)),
+            ty => types.push(ty),
+        }
+    }
+    (types, open)
+}
+
+/// The labels of a row, and what is left open at its end.
 ///
 /// **What this prevents: a capability needed by an impl and asked of nobody.**
 /// A call is checked against the trait's row, so `impl Show for T` whose
@@ -1634,14 +1876,16 @@ fn check_assoc_types(
             // what this impl required of them.
             let satisfied = match chosen {
                 Type::Unknown | Type::Var(_) | Type::Never => true,
-                Type::Param(p) => imp
-                    .bounds
-                    .iter()
-                    .find(|(g, _)| g == p)
-                    .is_some_and(|(_, names)| {
-                        with_supertraits(traits, names).iter().any(|t| t == &wanted.name)
-                    }),
-                chosen => traits.satisfies_at(&wanted.name, &wanted.args, chosen),
+                chosen => traits.satisfies_given(
+                    &wanted.name,
+                    traits.home_of_trait(&wanted.name).as_ref(),
+                    &wanted.args,
+                    chosen,
+                    &|ty, of| match ty {
+                        Type::Param(param) => Some(impl_requires(imp, traits, param, of)),
+                        _ => None,
+                    },
+                ),
             };
             if !satisfied {
                 errors.push(HirError {

@@ -20,7 +20,7 @@
 use khora_db::{Db, SourceFile};
 use khora_syntax::ast::{self, AstNode};
 
-use crate::capabilities::{effect_home, has_real, known_label, labels_in};
+use crate::capabilities::{effect_home, has_real, known_label, label_of, labels_in};
 use crate::{file_scope, item_map, module_api, ItemKind, ModulePath};
 
 /// A name that did not resolve and was written in front of a `.`.
@@ -129,6 +129,44 @@ pub fn unasked(db: &dyn Db, file: SourceFile, key: &str, mentions: &[Mention]) -
         });
     }
     out
+}
+
+/// What to say about `name`, which the body `key` of `file` used by itself
+/// and could not resolve, when it is an operation of an effect.
+///
+/// **`count()` for `users.count()` was "cannot find `count`"**, and the page
+/// that lists `count` under the effect does not show the label. An effect the
+/// function holds answers first. Any other has to be the only one in the file
+/// with the operation, and is not suggested over a function of that name that
+/// some module exports.
+pub fn bare_operation(db: &dyn Db, file: SourceFile, key: &str, name: &str) -> Option<String> {
+    let asker = asker(db, file, key)?;
+    let having: Vec<Effect> = in_scope(db, file)
+        .into_iter()
+        .filter(|(_, declares)| declares.iter().any(|d| d == name))
+        .map(|(effect, _)| effect)
+        .collect();
+    let start = |effect: &Effect| {
+        format!("cannot find `{name}` in this scope; it is an operation of the effect `{}`", effect.name)
+    };
+    if let Asker::Function { name: function, .. } = &asker {
+        if let Some((effect, label)) = having.iter().find_map(|e| Some((e, asker.holds(e)?))) {
+            return Some(format!(
+                "{}, which `{function}` has as `{label}`: write `{label}.{name}(..)`",
+                start(effect)
+            ));
+        }
+    }
+    let [effect] = having.as_slice() else { return None };
+    if crate::import_from(db, file, name, crate::Position::Value).is_some() {
+        return None;
+    }
+    // Nothing asks for it yet, so the label is the reader's to choose.
+    let label = label_of(db, file, &effect.home, &effect.declared).unwrap_or_else(|| {
+        let mut letters = effect.name.chars();
+        letters.next().map(|first| first.to_lowercase().chain(letters).collect()).unwrap_or_default()
+    });
+    Some(format!("{}, called on the name that holds one, as `{label}.{name}(..)`", start(effect)))
 }
 
 /// An effect with the operation that was called.

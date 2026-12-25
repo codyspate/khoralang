@@ -775,7 +775,7 @@ impl<'a> Checker<'a> {
     /// Falls back to [`lowercase_start`] when nothing in scope requires the
     /// effect at all, which is the only case where there is no declared label
     /// to read.
-    fn label_for(&self, effect: &str) -> String {
+    pub(super) fn label_for(&self, effect: &str) -> String {
         let mut keys: Vec<&String> = self.types.signatures.keys().collect();
         keys.sort();
         keys.into_iter()
@@ -835,7 +835,10 @@ impl<'a> Checker<'a> {
                  capability arrives with its type without the name being in scope, and \
                  calling a method on it needs the name"
             ),
-            _ => format!("`{self_ty}` has no method `{method}`"),
+            _ => {
+                let near = self.near_method(self_ty, method);
+                format!("`{self_ty}` has no method `{method}`{near}")
+            }
         }
     }
 
@@ -1329,36 +1332,7 @@ impl<'a> Checker<'a> {
             let range = self.body.range(at);
             self.error(
                 if self.types.effects.contains(owner) {
-                    // **An operation is called on the binding, not on the
-                    // effect.** `Env::arguments()` is the shape every generated
-                    // API page invites -- it lists `arguments` under
-                    // `pub effect Env` and the binding's name appears nowhere
-                    // on it -- and the message here used to be
-                    // "`Env` has no constructor or function named `arguments`",
-                    // which is true and tells nobody what to write instead.
-                    // Every other "you wrote it wrong" message in this compiler
-                    // names the fix.
-                    //
-                    // **The label has to be the one `std` declares, not one
-                    // derived from the type.** Lowercasing the effect's name
-                    // gives `fsRead` for `FsRead`, and `std::fs` spells that
-                    // binding `reads` -- so a newcomer who followed this
-                    // message wrote `with { fsRead: FsRead::real() }` and then
-                    // found `read_text` would not accept it. The label is
-                    // chosen by the callee and `reference/capabilities.md`
-                    // calls it "effectively part of `std`'s public API", so
-                    // guessing it is guessing at somebody else's API.
-                    // `label_for` reads it off a real signature and only falls
-                    // back to the lowercased name when nothing in scope
-                    // requires this effect.
-                    let label = self.label_for(owner);
-                    format!(
-                        "`{owner}` is an effect, and `{name}` is reached through the \
-                         binding that supplies it rather than through the type: write \
-                         `{label}.{name}(..)` inside a \
-                         `with {{ {label}: {owner}::real() }}`, or take \
-                         `with {{ {label}: {owner} }}` in this function's signature"
-                    )
+                    self.through_the_effect(at, owner, name)
                 } else if self.types.adts.contains_key(owner) {
                     // `Fruit::Red` where `Red` is `Color`'s is the common way
                     // to get here, and naming the type that does have it is
@@ -1415,7 +1389,10 @@ impl<'a> Checker<'a> {
                 let (owner, name) = (owner.clone(), name.clone());
                 self.type_of_trait_item(at, &owner, &name)
             }
-            khora_hir::Resolution::Item { name, .. } => {
+            khora_hir::Resolution::Item { name, kind, .. } => {
+                if self.refuse_a_name_with_no_value(at, name, *kind) {
+                    return Type::Unknown;
+                }
                 self.refuse_guarded_as_a_value(at);
                 // Each mention gets its own copy of the signature, so two calls
                 // to the same generic function do not constrain each other.
@@ -1486,7 +1463,7 @@ fn label_in_row(row: &Type, effect: &str) -> Option<String> {
 /// **Prefer [`Check::label_for`], which asks the signatures first.** This is
 /// the fallback for an effect nothing in scope requires, where there is no
 /// declared label to read.
-fn lowercase_start(name: &str) -> String {
+pub(crate) fn lowercase_start(name: &str) -> String {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
