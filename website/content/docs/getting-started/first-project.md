@@ -30,7 +30,8 @@ hello_khora/
     └── main.kh
 ```
 
-`khora new --lib` writes a library instead. Creating the same files by hand
+`khora new --lib` writes a library instead, and `khora new --service` [an HTTP
+service](/docs/getting-started/service/). Creating the same files by hand
 works too; `khora new` only saves the typing and writes the `[toolchain]` pin
 for the compiler that ran it.
 
@@ -65,6 +66,10 @@ version = "0.1.0"
 [toolchain]
 version = "0.5.0"
 
+# What the program may reach: no file, host, port, variable or other program until it is listed here.
+[permissions]
+default = "deny"
+
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
 [lints]
 discarded-result = "deny"
@@ -73,7 +78,8 @@ discarded-result = "deny"
 The `[toolchain]` version is required, and it is what makes a project build the
 same way on the next machine: run any command here with a different Khora on
 your path and it hands the command over to the one this project asks for.
-`[lints]` makes a statement that drops a `Result` an error rather than a
+`[permissions]` says what the program may reach, which is nothing until an entry
+is added. `[lints]` makes a statement that drops a `Result` an error rather than a
 warning. Every key is in [the manifest reference](/docs/reference/manifest/).
 
 ## Write some Khora

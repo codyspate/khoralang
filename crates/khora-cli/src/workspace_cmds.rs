@@ -42,6 +42,42 @@ fn pinned_above(directory: &Path) -> bool {
     khora_toolchain::pinned_version(above).is_some()
 }
 
+/// What `khora new` writes.
+///
+/// One value rather than two flags, so that a service that is also a library
+/// is not a thing the code below can be asked for; clap refuses the pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// An empty `main`.
+    Program,
+    /// `--lib`: a `src/lib.kh`, and `publish = true`.
+    Library,
+    /// `--service`: the HTTP service in [`crate::service`].
+    Service,
+}
+
+/// The package name for a directory called `spelled`.
+///
+/// **A hyphen becomes an underscore, and nothing else is changed.** `my-api`
+/// was refused, which is how most directories and repositories are spelled,
+/// and it has one obvious identifier. A dot, a space or a letter outside ASCII
+/// does not, and a name somebody has to be told about twice is better chosen
+/// by them. What the replacement gives is held to the same rule as any name,
+/// so `9-lives` is refused, and so is a name with nothing but hyphens in it.
+fn package_name(spelled: &str) -> Result<String> {
+    let name = spelled.replace('-', "_");
+    let problem = khora_manifest::package_name_problem(&name).or_else(|| {
+        let empty = name.chars().all(|c| c == '_');
+        empty.then(|| format!("`{spelled}` has no letter in it to make a package name of"))
+    });
+    match problem {
+        Some(why) => {
+            bail!("{why}. `khora new` names the package after its directory, so name the directory for the package")
+        }
+        None => Ok(name),
+    }
+}
+
 /// Scaffolds a package at `directory`.
 ///
 /// **The manifest it writes depends on where it lands.** Inside a workspace
@@ -49,18 +85,16 @@ fn pinned_above(directory: &Path) -> bool {
 /// true`, because a scaffold that writes `version = "0.1.0"` into a monorepo
 /// where every other member inherits one has quietly created the drift the
 /// inheritance existed to prevent.
-pub fn new(directory: &Path, library: bool) -> Result<()> {
+pub fn new(directory: &Path, kind: Kind) -> Result<()> {
     if directory.exists() && std::fs::read_dir(directory).is_ok_and(|mut d| d.next().is_some()) {
         bail!("{} already exists and is not empty", directory.display());
     }
-    let name = directory
+    let spelled = directory
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty() && n != ".")
         .with_context(|| format!("{} does not name a package", directory.display()))?;
-    if let Some(why) = khora_manifest::package_name_problem(&name) {
-        bail!("{why}. `khora new` names the package after its directory, so name the directory for the package");
-    }
+    let name = package_name(&spelled)?;
 
     std::fs::create_dir_all(directory.join("src"))
         .with_context(|| format!("creating {}", directory.display()))?;
@@ -74,7 +108,7 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
     let shared = shared_fields(directory);
     let mut manifest = format!("[package]\nname = \"{name}\"\n");
     manifest.push_str(if shared.version { "version.workspace = true\n" } else { "version = \"0.1.0\"\n" });
-    if library {
+    if kind == Kind::Library {
         manifest.push_str(
             "# Offered for other people to depend on. Absent means no.\npublish = true\n",
         );
@@ -94,11 +128,27 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
             khora_toolchain::RUNNING,
         ));
     }
+    // **Nothing is reachable until a line says so.** A manifest with no
+    // `[permissions]` allows everything, so a new project that left it out
+    // told its reader nothing and refused nothing. What it costs is one
+    // refusal on the first file or variable; the refusal names the line.
+    if kind == Kind::Service {
+        manifest.push_str(crate::service::PERMISSIONS);
+    } else if shared.permissions {
+        manifest.push_str("\n[permissions]\nworkspace = true\n");
+    } else {
+        manifest.push_str(
+            "\n# What the program may reach: no file, host, port, variable or other program until it is \
+             listed here.\n[permissions]\ndefault = \"deny\"\n",
+        );
+    }
     if shared.fmt {
         manifest.push_str("\n[fmt]\nworkspace = true\n");
     }
     if shared.lints {
         manifest.push_str("\n[lints]\nworkspace = true\n");
+    } else if kind == Kind::Service {
+        manifest.push_str(crate::service::LINTS);
     } else {
         // **A dropped `Result` is a failure nobody hears about, so a new
         // project refuses one.** `warn` is the default for code that predates
@@ -113,9 +163,13 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
     std::fs::write(directory.join("khora.toml"), manifest)
         .with_context(|| format!("writing {}", directory.join("khora.toml").display()))?;
 
-    let (file, source) = if library {
-        (
-            "lib.kh",
+    // The two ways a service depends on a `khora.toml` above it. A package in
+    // a workspace that does not list it is no member, and leaves the pin out
+    // of its own manifest all the same, so its Dockerfile would read no version.
+    let nested = pinned_above(directory) || enclosing_root(directory).is_some_and(|root| lists(&root, directory));
+    let mut files: Vec<(&str, String)> = match kind {
+        Kind::Library => vec![(
+            "src/lib.kh",
             // **The package's own name, not `name::lib`.** The module path is
             // what a consumer writes, and `module semver::lib` makes them
             // write `import semver::lib::{..}` -- naming a file that is an
@@ -125,15 +179,12 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
             // Both forms check clean, so nothing enforced this and the
             // generated one was simply the worse default.
             format!("module {name};\n\n/// What this package offers.\npub fn hello() -> String {{\n  \"hello from {name}\"\n}}\n"),
-        )
-    } else {
-        (
-            "main.kh",
-            format!("module {name}::main;\n\npub fn main() -> Int {{\n  0\n}}\n"),
-        )
+        )],
+        Kind::Program => {
+            vec![("src/main.kh", format!("module {name}::main;\n\npub fn main() -> Int {{\n  0\n}}\n"))]
+        }
+        Kind::Service => crate::service::files(&name, nested),
     };
-    std::fs::write(directory.join("src").join(file), source)
-        .with_context(|| format!("writing src/{file}"))?;
 
     // **What a build leaves beside the source, which nothing told anybody.**
     // **One line, because the output has one home.** This used to be four
@@ -148,21 +199,41 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
     // directory belongs in a file rather than in a paragraph somebody has to
     // find and copy.
     //
-    // Not overwritten if one is already there: `khora new` refuses a directory
-    // that is not empty, so there cannot be one -- but that is `new`'s rule to
-    // change and not this line's to depend on.
-    let ignore = "# Where `khora build`, `khora test` and `khora bench` put what they make.\n\
-                  build/\n";
-    let ignore_path = directory.join(".gitignore");
-    if !ignore_path.exists() {
-        std::fs::write(&ignore_path, ignore)
-            .with_context(|| format!("writing {}", ignore_path.display()))?;
+    files.push((
+        ".gitignore",
+        "# Where `khora build`, `khora test` and `khora bench` put what they make.\nbuild/\n".to_string(),
+    ));
+
+    // **In the workspace's style where it has one.** The templates are written
+    // in the default one, and a member whose first `khora fmt --check` fails
+    // on files nobody has touched is a scaffold nobody trusts. A manifest that
+    // does not load yet is reported below, and leaves them as they are.
+    let style = if shared.fmt { crate::fmt_options(Some(directory)).ok() } else { None };
+    for (file, text) in &files {
+        let styled = style
+            .as_ref()
+            .filter(|_| file.ends_with(".kh"))
+            .and_then(|options| khora_fmt::format_with(text, options).ok());
+        let at = directory.join(file);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&at, styled.as_ref().unwrap_or(text)).with_context(|| format!("writing {}", at.display()))?;
     }
 
-    println!("created {} ({})", directory.display(), if library { "library" } else { "program" });
+    let what = match kind {
+        Kind::Program => "program",
+        Kind::Library => "library",
+        Kind::Service => "service",
+    };
+    println!("created {} ({what})", directory.display());
+    if name != spelled {
+        println!("  the package is `{name}`, because a package name cannot have a hyphen in it");
+    }
     println!("  khora.toml");
-    println!("  src/{file}");
-    println!("  .gitignore");
+    for (file, _) in &files {
+        println!("  {file}");
+    }
     // **A note about what listing buys, not a warning that something is
     // wrong.** The old wording -- "does not list this directory. Add it to
     // `members`." -- read as an error, and the first thing a newcomer did was
@@ -182,6 +253,21 @@ pub fn new(directory: &Path, library: bool) -> Result<()> {
         Some(_) => println!("\nAlready covered by the workspace's `members`."),
         None => {}
     }
+    if kind == Kind::Service {
+        if nested {
+            println!(
+                "It has no workflow or Dockerfile: GitHub reads workflows at the repository's root only, and \n\
+                 an image needs the khora.toml above this one."
+            );
+        }
+        // A `[workspace.policy]` caps who may listen by naming members, and
+        // refuses a name that is no member yet, so nobody could have listed
+        // this one before now.
+        match Manifest::load(&directory.join("khora.toml")) {
+            Err(why) => println!("\nIt does not build yet: {why}"),
+            Ok(_) => println!("\nNext:\n  cd {}\n  khora test\n  khora run", directory.display()),
+        }
+    }
     Ok(())
 }
 
@@ -190,10 +276,11 @@ struct Shared {
     version: bool,
     fmt: bool,
     lints: bool,
+    permissions: bool,
 }
 
 fn shared_fields(directory: &Path) -> Shared {
-    let none = Shared { version: false, fmt: false, lints: false };
+    let none = Shared { version: false, fmt: false, lints: false, permissions: false };
     let Some(root) = enclosing_root(directory) else { return none };
     let Ok(parsed) = Manifest::load(&root.join("khora.toml")) else { return none };
     let Some(table) = parsed.manifest.workspace else { return none };
@@ -209,6 +296,7 @@ fn shared_fields(directory: &Path) -> Shared {
 
         fmt: table.fmt.is_some(),
         lints: !table.lints.is_empty(),
+        permissions: table.permissions.is_some(),
     }
 }
 

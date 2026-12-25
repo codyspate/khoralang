@@ -136,6 +136,27 @@ impl<'ctx> Backend<'ctx> {
                 self.builder
                     .build_call(self.rt.unhandled_value, &[what_bytes.into(), what_len.into()], "")
                     .expect("showing an unhandled error");
+                // `std`'s own only: a refusal by the manifest is one of these
+                // types, and a program's `IoError` is not.
+                if let Type::Adt { name, home: Some(home), .. } = ty {
+                    let path = home.segments().join("::");
+                    if path.starts_with("std::") {
+                        let path = format!("{path}::{name}");
+                        let text = self
+                            .builder
+                            .build_global_string_ptr(&path, "escaped.path")
+                            .expect("naming the error type's module")
+                            .as_pointer_value();
+                        let len = self.ctx.i64_type().const_int(path.len() as u64, false);
+                        self.builder
+                            .build_call(
+                                self.rt.unhandled_denied,
+                                &[text.into(), len.into(), what_bytes.into(), what_len.into()],
+                                "",
+                            )
+                            .expect("naming the grant");
+                    }
+                }
             }
             self.builder.build_unconditional_branch(note_line).expect("on");
             self.builder.position_at_end(note_line);

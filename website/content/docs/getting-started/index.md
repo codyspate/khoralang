@@ -16,10 +16,10 @@ problem; reading them is usually faster than searching these pages.
 
 The installer selects the newest **published stable** version. These `next`
 pages describe 0.5.0, and until 0.5.0 is on the release page the newest stable
-release is 0.4.0. A few things below are not in 0.4.0 — the `[lints]` table
-`khora new` writes, for one — and a project it creates pins `0.4.0` where these
-examples say `0.5.0`. The v0.4 pages, in the version menu, describe 0.4.0
-exactly. To try a 0.5.0 release candidate (`0.5.0-rc.4`) once one is on the
+release is 0.4.0. A few things below are not in 0.4.0, among them
+`khora new --service` and the `[permissions]` and `[lints]` tables `khora new`
+writes, and a project it creates pins `0.4.0` where these examples say `0.5.0`.
+The v0.4 pages, in the version menu, describe 0.4.0 exactly. To try a 0.5.0 release candidate (`0.5.0-rc.4`) once one is on the
 release page, use the [release-candidate installer](/docs/getting-started/installation/#release-candidates).
 
 On macOS or Linux:
@@ -70,6 +70,10 @@ version = "0.1.0"
 [toolchain]
 version = "0.5.0"
 
+# What the program may reach: no file, host, port, variable or other program until it is listed here.
+[permissions]
+default = "deny"
+
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
 [lints]
 discarded-result = "deny"
@@ -80,6 +84,12 @@ same way on your machine" true by default rather than by convention, so a
 project without one stops with the two lines to add. `khora new` writes it for
 you with the version you are running, a release candidate's full name included
 (`0.5.0-rc.4`).
+
+`[permissions]` lists what the program may reach. With `default = "deny"` that
+is nothing until you add an entry, such as `env = ["HOME"]`, and a refusal names
+the entry to add. Leaving the table out allows everything; [the manifest
+reference](/docs/reference/manifest/#permissions--what-the-code-may-reach) has
+the keys.
 
 `[lints]` is optional. The scaffold turns a dropped `Result` into an error, because a failure
 nobody looks at is a failure nobody hears about; [Lints](/docs/reference/lints/)
@@ -96,11 +106,14 @@ pub fn main() -> Int {
 ```
 
 A package name is a module path segment, so it is letters, digits and
-underscores — `hello_khora`, not `hello-khora` — and not a word of the language
-such as `match`. `khora new` says so rather than
-creating something that will not compile.
+underscores, and not a word of the language such as `match`. A directory may
+have hyphens in its name: `khora new hello-khora` makes the directory
+`hello-khora` and the package `hello_khora`, and says so. Any other name that is
+not a package name is refused.
 
-Add `khora new --lib` for a library, which writes `src/lib.kh` and no `main`.
+Add `khora new --lib` for a library, which writes `src/lib.kh` and no `main`, or
+`khora new --service` for an HTTP service with tests, a CI workflow and a
+Dockerfile, which [Build a service](/docs/getting-started/service/) walks through.
 
 Make it print something:
 
@@ -238,6 +251,7 @@ See [Editor setup](/docs/getting-started/editor/) for configuration and the comp
 ## Where to go next
 
 - [Installation](/docs/getting-started/installation/) — toolchains, version pinning, source builds, and optional release candidates.
+- [Build a service](/docs/getting-started/service/) — an HTTP service, from `khora new --service` to a change of your own.
 - [Your first Khora project](/docs/getting-started/first-project/) — work through the normal package workflow.
 - [Language Reference](/docs/reference/) — every construct, one page per topic. Its first section is a reading order, from values and functions through effects and structured concurrency.
 - [Standard Library](/docs/stdlib/) — find the APIs available once you start building real programs.

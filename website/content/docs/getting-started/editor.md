@@ -1,7 +1,7 @@
 ---
 title: Editor setup
 sidebar:
-  order: 3
+  order: 4
 ---
 
 Khora ships one language server as part of the compiler toolchain: `khora lsp`. It is backed by the same compiler queries used by `khora check`, so the diagnostics and type information you see in your editor come from the compiler itself.

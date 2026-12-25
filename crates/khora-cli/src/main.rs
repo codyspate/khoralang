@@ -23,6 +23,7 @@ mod cache;
 mod dependencies;
 mod publish;
 mod release;
+mod service;
 mod task;
 // Without the LLVM backend `khora test` can't run, so nothing builds a report.
 #[cfg_attr(not(feature = "llvm"), allow(dead_code))]
@@ -392,11 +393,17 @@ enum Command {
     /// monorepo where everything else inherits has quietly created the drift
     /// the inheritance existed to prevent.
     New {
-        /// The directory to create. Its name is the package's name.
+        /// The directory to create. The package is named after it, with `_`
+        /// for each `-`.
         path: PathBuf,
         /// Offer it as a library: `publish = true` and a `src/lib.kh`.
         #[arg(long)]
         lib: bool,
+        /// Write an HTTP service: routes, a validated body, typed errors, a
+        /// store behind a capability, settings from the environment, tests, a
+        /// Dockerfile and a GitHub workflow.
+        #[arg(long, conflicts_with = "lib")]
+        service: bool,
     },
     /// Explain why a package is in the build.
     ///
@@ -946,7 +953,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             }
             None => task::list(&path).map(|()| true),
         },
-        Command::New { path, lib } => workspace_cmds::new(&path, lib).map(|()| true),
+        Command::New { path, lib, service } => {
+            let kind = match (lib, service) {
+                (_, true) => workspace_cmds::Kind::Service,
+                (true, false) => workspace_cmds::Kind::Library,
+                (false, false) => workspace_cmds::Kind::Program,
+            };
+            workspace_cmds::new(&path, kind).map(|()| true)
+        }
         Command::Why { name, path, locked: _ } => workspace_cmds::why(&path, &name).map(|()| true),
         Command::Graph { path, dot, locked: _ } => {
             workspace_cmds::graph(&path, dot).map(|()| true)

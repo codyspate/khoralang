@@ -17,12 +17,20 @@ It takes orders over HTTP and ships them in the background:
 
 ## Complete example
 
-The project depends on the [`postgres` package](/docs/packages/postgres/), and
-says once that it accepts the previews it uses:
+The project depends on the [`postgres` package](/docs/packages/postgres/), says
+once that it accepts the previews it uses, and grants what it reaches. A project
+from `khora new` refuses the rest:
 
 ```toml
 [lints]
 preview-api = "allow"
+
+[permissions]
+default = "deny"
+listen = ["8080"]
+network = ["127.0.0.1:5432"] # `PGHOST` and `PGPORT`, as they are spelled there
+env = ["PG*"]
+extern = ["postgres"]
 ```
 
 <!-- package: postgres -->

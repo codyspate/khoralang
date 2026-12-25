@@ -82,8 +82,10 @@ deployment script:
 env = ["LISTEN_HOST", "LISTEN_PORT", "DB_PASSWORD"]
 ```
 
-A manifest with no `env` list grants every variable. Tightening is opt-in and
-each category is independent — naming `network` says nothing about `env`.
+With no `env` list, `default` decides: every variable under `allow`, which is also
+what a manifest with no `[permissions]` table means, and none under `deny`, which
+is what `khora new` writes. Each category is independent, so naming `network` says
+nothing about `env`.
 
 ## The declaration is the schema
 

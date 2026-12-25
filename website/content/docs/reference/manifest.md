@@ -14,6 +14,14 @@ version = "0.1.0"
 # Which Khora builds this project. Required.
 [toolchain]
 version = "0.5.0"
+
+# What the program may reach: no file, host, port, variable or other program until it is listed here.
+[permissions]
+default = "deny"
+
+# A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
+[lints]
+discarded-result = "deny"
 ```
 
 Tables may appear in any order. A key the compiler does not recognize is a warning rather than an error, so a manifest written for a newer Khora still builds with an older one — you are told what was ignored instead of being stopped.
@@ -67,7 +75,7 @@ publish = true
 
 | Key | Value |
 | --- | --- |
-| `name` | Required. The package's name, and the first segment of every module path in it, so it is an identifier: letters, digits and underscores, not starting with a digit. Not hyphens. Not a keyword (`match`), a word held for a later Khora (`yield`), `std` or `khora`. |
+| `name` | Required. The package's name, and the first segment of every module path in it, so it is an identifier: letters, digits and underscores, not starting with a digit. Not hyphens: `khora new my-api` makes the directory `my-api` and the package `my_api`. Not a keyword (`match`), a word held for a later Khora (`yield`), `std` or `khora`. |
 | `version` | Required. A semantic version, such as `0.1.0`. |
 | `authors` | A list. Defaults to empty. |
 | `publish` | Whether the package is offered for others to depend on. Absent means no. |
@@ -211,7 +219,7 @@ write = ["logs/**"]
 | Key | Value |
 | --- | --- |
 | `workspace` | `true` to take the root's table whole. |
-| `default` | What a category nobody wrote down grants: `allow` or `deny`. `allow` is the default, so a program that has never heard of permissions compiles. `deny` is the strict posture: one line, set once, and every capability after it is a deliberate edit. |
+| `default` | What a category nobody wrote down grants: `allow` or `deny`. `allow` is the default, so a program that has never heard of permissions compiles; `khora new` writes `deny`. `deny` is the strict posture: one line, set once, and every capability after it is a deliberate edit. |
 | `network` | Hosts the program may **connect out to**, as `name` or `name:port`, checked by `HttpClient::send`, `std::net::socket::connect_to` and `connect_by`, and `std::net::tls::connect` and `connect_by`, each of which refuses a host it does not grant with its own error's `Denied` case: `CallError::Denied`, `SocketError::Denied`, `TlsError::Denied`. `*` spans dots, so `*.internal` covers `db.eu.internal`; a grant with no port covers every port. An IPv6 address goes in brackets, as in a URL: `[::1]:5432`, `[::1]:*`, `[::1]`. **Outbound only**: a port the program *binds* is not a host it reaches, and `listen` is that grant. |
 | `listen` | Addresses and ports the program may **listen on**, checked by `std::net::socket::listen_on` before anything is bound, and so by `Router::listen`, `Router::listen_quietly`, `Router::listen_tls` and `Router::bound`, which all bind through it. A refusal is `SocketError::Denied` from `listen_on` and `HttpError::Denied` from a `Router`, naming the address as bound: `127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`, with `localhost` as `127.0.0.1`. An entry is a port (`8080`), a range (`8000-8099`, starting at 1), `0`, or `*`, **alone or after an address**: `127.0.0.1:8080`, `127.0.0.1:8000-8099`, `127.0.0.1:*`, and an IPv6 address in brackets, as for `network`: `[::1]:9000`, `[::]:*`. An entry with no address covers every address; an entry with one covers that address only. The address is compared as an address, so `[::1]` and `[0:0::1]` are one entry, and an entry whose address is not exactly one -- a name such as `localhost`, `127.0.0.1.nip.io`, `0.0.0.00`, an IPv4 address in brackets, a zone -- is refused when the manifest loads, as is any other entry that is none of these shapes, naming it. **Binding every interface takes a grant for every interface**: `0.0.0.0` and `::` are covered by an entry naming that wildcard or by one with no address, never by an entry for one address, and `0.0.0.0` and `::` do not cover each other. **A listener on `::` answers IPv4 as well only when IPv4 on every interface is granted too**: by an entry with no address or one naming `0.0.0.0`, for that port. Under `[::]:8080` alone it answers IPv6 only, which is all that entry names; with `0.0.0.0:8080` or `8080` beside it, or with no `listen` check at all, it answers both families. An entry naming an IPv4-mapped address (`[::ffff:127.0.0.1]:8080`) is refused when the manifest loads, with the IPv4 entry to write instead: a listener on such an address is bound IPv6 only, so the entry could never be used. **Port `0`**, which lets the operating system choose, is granted by `0` or by `*` and never by a specific port or a range. A program whose port is the operator's choice grants the range they may choose from, such as `1024-65535`. |
 | `fs` | **A table, not a list**: `[permissions.fs]` with `read` and `write`. `*` stops at a separator and `**` crosses one, and neither covers the directory being described. `["."]` alone names the working directory and no file in it, so `khora check` and every command that builds refuse it: `"./**"` covers every file below it. A path is checked where its symbolic links lead as well as as written. |

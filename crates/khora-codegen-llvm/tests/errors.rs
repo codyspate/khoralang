@@ -315,7 +315,9 @@ pub fn main() -> () raises SocketError {
             err,
             format!(
                 "khora: `SocketError` reached the entry point and nothing handled it\n  \
-                 value: SocketError::Denied(0.0.0.0:80)\n{note}"
+                 value: SocketError::Denied(0.0.0.0:80)\n  \
+                 fix: khora.toml does not allow this. Under `[permissions]`, add \"0.0.0.0:80\" to `network`, \
+                 as in `network = [\"0.0.0.0:80\"]`, or to `listen` if the program was listening\n{note}"
             ),
             "`{backend}`"
         );
@@ -369,6 +371,44 @@ pub fn main() -> () raises ShipError {
             ),
             "`{backend}`"
         );
+    }
+}
+
+/// **A refusal by the manifest names the line that would allow it.**
+///
+/// A program under `default = "deny"` ended with `value:
+/// IoError::Denied(/etc/hostname)`, and nothing said that `khora.toml` had
+/// refused it. A program's own type with the same name and case is not the
+/// manifest's word, and gets no such line.
+#[test]
+fn a_denied_error_at_main_names_the_grant() {
+    let raised = |module: &str, ty: &str, value: &str| {
+        format!(
+            "module demo::main;\nimport {module}::{{{ty}}};\n\npub fn main() -> () raises {ty} {{\n  \
+             raise {ty}::Denied(\"{value}\")\n}}\n"
+        )
+    };
+    for (module, ty, value, fix) in [
+        ("std::fs", "IoError", "/etc/hostname", "`[permissions.fs]`, add \"/etc/hostname\" to `read`"),
+        ("std::env", "EnvError", "HOME", "`[permissions]`, add \"HOME\" to `env`"),
+        ("std::process", "ProcessError", "git", "`[permissions]`, add \"git\" to `process`"),
+        ("std::net::http", "HttpError", "0.0.0.0:80", "`[permissions]`, add \"0.0.0.0:80\" to `listen`"),
+        ("std::net::http", "CallError", "a.example:443", "`[permissions]`, add \"a.example:443\" to `network`"),
+        ("std::net::tls", "TlsError", "a.example:443", "`[permissions]`, add \"a.example:443\" to `network`"),
+    ] {
+        for (backend, code, err) in escaped(&format!("escaped_denied_{ty}"), &raised(module, ty, value)) {
+            assert_eq!(code, Some(1), "`{backend}`: {err}");
+            let line = format!("  fix: khora.toml does not allow this. Under {fix}");
+            assert!(err.lines().any(|l| l.starts_with(&line)), "`{backend}`: {err}");
+        }
+    }
+
+    let own = "module demo::main;\nimport std::core::{Show};\n\nderive(Show)\n\
+               pub type IoError = | Denied(path: String);\n\n\
+               pub fn main() -> () raises IoError {\n  raise IoError::Denied(\"x\")\n}\n";
+    for (backend, _, err) in escaped("escaped_denied_own", own) {
+        assert!(err.contains("value: IoError::Denied(x)"), "`{backend}`: {err}");
+        assert!(!err.contains("khora.toml"), "`{backend}`: {err}");
     }
 }
 

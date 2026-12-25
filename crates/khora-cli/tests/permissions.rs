@@ -1023,6 +1023,25 @@ fn run_with_table(name: &str, table: &str, source: &str) -> (bool, String) {
     (out.status.success(), text)
 }
 
+/// **The `fix:` line for a refused `read_dir(".")` is a list the manifest
+/// accepts, and the program then runs.** `read = ["."]` alone is refused
+/// before anything is built, so a line that suggested it sent the reader from
+/// one error to another.
+#[cfg(feature = "llvm")]
+#[test]
+fn what_a_refused_listing_says_to_write_is_accepted() {
+    let source = "module app::main;\n\nimport std::core::{List, print};\nimport std::fs::{FsRead, IoError};\n\n\
+                  pub fn main() -> () raises IoError {\n  with { reads: FsRead::real() } {\n    \
+                  print(\"listed ${List::length(reads.read_dir(\".\")!) > 0}\")\n  }\n}\n";
+    let table = |read: &str| format!("[permissions]\ndefault = \"deny\"\n\n[permissions.fs]\n{read}\n");
+    let (ok, said) = run_with_table("perm_listing_refused", &table("read = [\"data/**\"]"), source);
+    assert!(!ok && said.contains("value: IoError::Denied(.)"), "{said}");
+    let advice = said.split_once("as in `").and_then(|(_, rest)| rest.split_once('`')).map(|(list, _)| list);
+    let advice = advice.unwrap_or_else(|| panic!("no list to write: {said}"));
+    let (ok, said) = run_with_table("perm_listing_advised", &table(advice), source);
+    assert!(ok && said.contains("listed true"), "with `{advice}`: {said}");
+}
+
 /// **A thousand entries in every list key build, and the last one is
 /// granted.** Each list was written into std's grants module as one nested
 /// expression, one level per entry, and the parser refuses anything nested

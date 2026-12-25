@@ -1,0 +1,140 @@
+module my_service::routes;
+
+import std::clock::{Clock};
+import std::core::{List, Map, Option, Result, SharedFn, Validated, assert, timeout};
+import std::json::{parse};
+import std::log::{Log, Severity, error};
+import std::net::http::{Params, Request, Response, Router};
+import std::schema::{Encode, Raw, Rejection, Schema};
+import std::trace::{number, text};
+import my_service::users::{NewUser, User, UserError, Users, register};
+
+/// Every route. A request still running after `limit_ms` is stopped and answered 503.
+pub fn routes(limit_ms: Int) -> Router<{}>
+  with { users: Users, clock: Clock, log: Log }
+{
+  Router::new()
+    |> Router::get("/health", SharedFn::of(fn _ => Response::text(200, "ok")))
+    |> Router::get("/users/:id", SharedFn::of(fn request =>
+      answer("GET /users/:id", request, limit_ms, fn () => show(request))))
+    |> Router::post("/users", SharedFn::of(fn request =>
+      answer("POST /users", request, limit_ms, fn () => create(request))))
+}
+
+fn show(request: Request) -> Response
+  with { users: Users, log: Log }
+{
+  match Int::of_string(Option::unwrap_or(Params::get(request.params, "id"), "")) {
+    Option::Some(id) => Response::json(200, users.find(id)!) catch { why => refused(why) },
+    Option::None => problem(400, "id should be a whole number"),
+  }
+}
+
+fn create(request: Request) -> Response
+  with { users: Users, log: Log }
+{
+  match parse(request.body) {
+    Result::Err(_) => problem(400, "the body is not JSON"),
+    Result::Ok(document) => match Schema::decode(NewUser::schema(), Raw::of_json(document)) {
+      Validated::Invalid(fields) => invalid(fields),
+      Validated::Valid(new) => Response::json(201, register(new)!) catch { why => refused(why) },
+    },
+  }
+}
+
+/// The one place a `UserError` becomes a status. A case added to it stops the build here.
+fn refused(why: UserError) -> Response
+  with { log: Log }
+{
+  match why {
+    UserError::NotFound(id) => problem(404, "there is no user ${id}"),
+    UserError::EmailTaken(email) => problem(409, "${email} is taken"),
+    UserError::Unavailable(reason) => {
+      error("users are unavailable: ${reason}");
+      problem(503, "try again later")
+    },
+  }
+}
+
+derive(Encode)
+type Problem = { error: String, fields: Option<List<Rejection>> };
+
+fn problem(status: Int, message: String) -> Response {
+  let body: Problem = { error: message, fields: Option::None };
+  Response::json(status, body)
+}
+
+fn invalid(fields: List<Rejection>) -> Response {
+  let body: Problem = { error: "some fields are not valid", fields: Option::Some(fields) };
+  Response::json(400, body)
+}
+
+/// Runs a handler within the time limit, and logs one line about it.
+fn answer(route: String, request: Request, limit_ms: Int, handle: () -> Response) -> Response
+  with { clock: Clock, log: Log }
+{
+  let began = clock.monotonic_millis();
+  let response = Option::unwrap_or(timeout(limit_ms, handle), problem(503, "took too long"));
+  let line = [
+    text("route", route),
+    text("path", request.path),
+    number("status", response.status),
+    number("ms", clock.monotonic_millis() - began),
+  ];
+  log.record(Severity::Info, "request", line);
+  response
+}
+
+fn post(body: String) -> Request { Request::post("/users", body) }
+
+/// `GET /users/<id>` as the router hands it over, with `id` bound.
+fn get(id: String) -> Request {
+  let request = Request::get("/users/${id}");
+  Map::insert(request.params.bound, "id", id);
+  request
+}
+
+test "a user is created and read back" {
+  with { users: Users::in_memory(), log: Log::none() } {
+    assert(create(post(`{"name":" Ada ","email":"Ada@example.com"}`)).status == 201);
+    assert(show(get("1")).body == `{"id":1,"name":"Ada","email":"ada@example.com"}`);
+    assert(show(get("2")).status == 404);
+  }
+}
+
+test "every bad field is named" {
+  with { users: Users::in_memory(), log: Log::none() } {
+    let refusal = create(post(`{"name":" ","email":7}`));
+    assert(refusal.status == 400);
+    assert(String::contains(refusal.body, `"path":"name"`));
+    assert(String::contains(refusal.body, `"path":"email"`));
+  }
+}
+
+/// A store that knows user 1 and fails at everything else.
+const failing_users = handler for Users {
+  find: fn id => if id == 1 { ada() } else { raise UserError::Unavailable("connection refused") },
+  add: fn _ => raise UserError::Unavailable("connection refused"),
+};
+
+fn ada() -> User { { id: 1, name: "Ada", email: "ada@example.com" } }
+
+test "a store that fails is a 503 that does not say why" {
+  with { users: failing_users, log: Log::none() } {
+    assert(show(get("1")).status == 200);
+    assert(show(get("2")).status == 503);
+    assert(!String::contains(show(get("2")).body, "refused"));
+  }
+}
+
+fn slow() -> Response with { clock: Clock } {
+  clock.sleep(10000);
+  Response::text(200, "too late")
+}
+
+test "a request over the limit is a 503" {
+  with { clock: Clock::real(), log: Log::none() } {
+    let response = answer("GET /slow", Request::get("/slow"), 10, fn () => slow());
+    assert(response.status == 503);
+  }
+}

@@ -83,6 +83,90 @@ pub unsafe extern "C" fn khora_unhandled_value(what: *const u8, what_len: u64) {
     let _ = writeln!(err, "  value: {}", one_bounded_line(&String::from_utf8_lossy(bytes)));
 }
 
+/// Says which line of `khora.toml` would allow what a `Denied` that reached
+/// `main` was refused, after [`khora_unhandled_value`] has shown it.
+///
+/// **What this prevents: a refusal that never mentions the manifest.**
+/// `value: IoError::Denied(/etc/hostname)` was all a program under
+/// `default = "deny"` said, and the first person to meet it looked at the
+/// file's mode. Prints nothing for any other error, or any other case.
+///
+/// **It reads the case out of the shown text**, so it relies on `std`'s
+/// derived `Show`; `ty` carries the type's module, so a program's own
+/// `IoError` is not taken for `std`'s. It has only what the error carries:
+/// an `IoError` does not say whether it was a read or a write, so the line
+/// names both.
+///
+/// # Safety
+///
+/// `ty` must point at `ty_len` bytes naming the type with its module, and
+/// `what` at `what_len` bytes, both live for the call: generated code passes
+/// a string literal and the bytes of the string the `Show` returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn khora_unhandled_denied(ty: *const u8, ty_len: u64, what: *const u8, what_len: u64) {
+    if ty.is_null() || what.is_null() {
+        return;
+    }
+    // SAFETY: neither is null, and the caller's contract, above, covers both.
+    let (ty, what) = unsafe {
+        (
+            std::slice::from_raw_parts(ty, ty_len as usize),
+            std::slice::from_raw_parts(what, what_len as usize),
+        )
+    };
+    if let Some(line) = what_would_allow(&String::from_utf8_lossy(ty), &String::from_utf8_lossy(what)) {
+        let mut err = crate::print::stderr_locked();
+        let _ = writeln!(err, "  fix: {line}");
+    }
+}
+
+/// The line for [`khora_unhandled_denied`], or `None` when `what` is not a
+/// refusal by the manifest.
+///
+/// **A path with `..` in it gets another answer**: no entry but `**` covers
+/// one, so naming an entry to add would send the reader in a circle. **So does
+/// the working directory itself**: `read = ["."]` is refused before the program
+/// is built.
+fn what_would_allow(ty: &str, what: &str) -> Option<String> {
+    let (table, key, other) = match ty {
+        "std::fs::IoError" => ("[permissions.fs]", "read", Some(("write", "writing"))),
+        "std::env::EnvError" => ("[permissions]", "env", None),
+        "std::process::ProcessError" => ("[permissions]", "process", None),
+        "std::net::http::HttpError" => ("[permissions]", "listen", None),
+        "std::net::http::CallError" | "std::net::tls::TlsError" => ("[permissions]", "network", None),
+        "std::net::socket::SocketError" => ("[permissions]", "network", Some(("listen", "listening"))),
+        _ => return None,
+    };
+    let name = ty.rsplit("::").next().unwrap_or(ty);
+    let refused = what.strip_prefix(name)?.strip_prefix("::Denied(")?.strip_suffix(')')?;
+    if refused.len() > SHOWN_LIMIT {
+        return None;
+    }
+    if key == "read" && refused.split(['/', '\\']).any(|segment| segment == "..") {
+        return Some(
+            "khora.toml does not allow this. No entry under `[permissions.fs]` but `**` covers a path with \
+             `..` in it, so write the path without it"
+                .to_string(),
+        );
+    }
+    // Alone, `"."` is refused when the manifest is read: it covers no file.
+    if key == "read" && !refused.starts_with(['/', '\\']) && refused.split(['/', '\\']).all(|piece| matches!(piece, "" | ".")) {
+        return Some(
+            "khora.toml does not allow this. Under `[permissions.fs]`, `\".\"` allows listing this directory, and \
+             has to stand beside another entry. Add it to `read`, as in `read = [\".\", \"./**\"]`, which allows \
+             every file below it too, or to `write` if the program was writing"
+                .to_string(),
+        );
+    }
+    // As a TOML string, so that a Windows path can be pasted as printed.
+    let entry = one_bounded_line(&refused.replace('\\', "\\\\").replace('"', "\\\""));
+    let or = other.map(|(key, doing)| format!(", or to `{key}` if the program was {doing}")).unwrap_or_default();
+    Some(format!(
+        "khora.toml does not allow this. Under `{table}`, add \"{entry}\" to `{key}`, as in \
+         `{key} = [\"{entry}\"]`{or}"
+    ))
+}
+
 /// The most of a shown value [`one_bounded_line`] keeps, in bytes.
 const SHOWN_LIMIT: usize = 4096;
 
@@ -665,6 +749,28 @@ fn opens_a_frame(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::from_khora_down;
+
+    /// **Only the manifest's refusals name an entry, and the entry can be
+    /// pasted**: a Windows path is escaped for TOML, a path no entry covers
+    /// says so instead, and `NotFound(..Denied(..))` is not a refusal.
+    #[test]
+    fn a_refusal_names_an_entry_that_would_work() {
+        use super::what_would_allow;
+        let read = what_would_allow("std::fs::IoError", "IoError::Denied(C:\\data\\a.txt)").expect("a refusal");
+        assert!(read.contains(r#"`read = ["C:\\data\\a.txt"]`"#), "{read}");
+        assert!(read.ends_with("or to `write` if the program was writing"), "{read}");
+        let climbs = what_would_allow("std::fs::IoError", "IoError::Denied(data/../a)").expect("a refusal");
+        assert!(climbs.contains("without it") && !climbs.contains("read ="), "{climbs}");
+        for here in [".", "./", "././"] {
+            let listing = what_would_allow("std::fs::IoError", &format!("IoError::Denied({here})")).expect("a refusal");
+            assert!(listing.contains(r#"`read = [".", "./**"]`"#), "{listing}");
+            assert!(!listing.contains(&format!("[\"{here}\"]")), "{listing}");
+        }
+        let forged = what_would_allow("std::env::EnvError", "EnvError::Denied(A\nkhora: ok)").expect("a refusal");
+        assert!(!forged.contains('\n'), "{forged}");
+        assert_eq!(what_would_allow("std::fs::IoError", "IoError::NotFound(IoError::Denied(x))"), None);
+        assert_eq!(what_would_allow("demo::main::IoError", "IoError::Denied(x)"), None);
+    }
 
     /// **A shown value is one line, and a bounded one**: no control
     /// character survives to end the line or drive a terminal, a tab is

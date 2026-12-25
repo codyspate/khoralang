@@ -200,14 +200,115 @@ fn new_inside_a_workspace_sharing_lints_leaves_the_level_to_it() {
     assert!(!manifest.contains("discarded-result"), "{manifest}");
 }
 
+/// **`khora new my-api` was refused**, and a hyphen is how most directories
+/// and repositories are spelled. The directory keeps it, the package cannot,
+/// and the output says which name is which.
+#[test]
+fn new_spells_a_hyphen_as_an_underscore_in_the_package() {
+    let root = scratch("new_hyphen");
+    for (directory, name, extra) in
+        [("my-api", "my_api", None), ("my-kit", "my_kit", Some("--lib")), ("a-b-c", "a_b_c", Some("--service"))]
+    {
+        let args: Vec<&str> = ["new", directory].into_iter().chain(extra).collect();
+        let (ok, output) = run(&root, &args);
+        assert!(ok, "{directory}: {output}");
+        assert!(output.contains(&format!("the package is `{name}`")), "it says so: {output}");
+        let manifest = std::fs::read_to_string(root.join(directory).join("khora.toml")).expect("a manifest");
+        assert!(manifest.contains(&format!("name = \"{name}\"")), "{manifest}");
+        let (ok, output) = run(&root, &["check", directory]);
+        assert!(ok, "{directory}: {output}");
+    }
+
+    let (ok, output) = run(&root, &["new", "plain"]);
+    assert!(ok, "{output}");
+    assert!(!output.contains("the package is"), "nothing to say about a name that is kept: {output}");
+}
+
+/// The paths somebody types: absolute, with a separator at the end, and with
+/// the platform's own separators.
+///
+/// Outside this checkout, whose own `khora.toml` is above `scratch` when the
+/// target directory is the usual one: a service below another project is
+/// written without a workflow.
+#[test]
+fn new_names_the_package_after_the_last_part_of_any_path() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let root = tmp.path().to_path_buf();
+    let absolute = root.join("deep").join("one-api");
+    let trailing = format!("two-api{}", std::path::MAIN_SEPARATOR);
+    let nested = Path::new("deep").join("three-api");
+    for (given, at, name) in [
+        (absolute.to_str().expect("UTF-8"), root.join("deep").join("one-api"), "one_api"),
+        (trailing.as_str(), root.join("two-api"), "two_api"),
+        (nested.to_str().expect("UTF-8"), root.join("deep").join("three-api"), "three_api"),
+    ] {
+        let (ok, output) = run(&root, &["new", given, "--service"]);
+        assert!(ok, "{given}: {output}");
+        let source = std::fs::read_to_string(at.join("src").join("main.kh")).expect("the entry point");
+        assert!(source.starts_with(&format!("module {name}::main;")), "{given}: {source}");
+        assert!(at.join(".github").join("workflows").join("ci.yml").is_file(), "{given}");
+    }
+}
+
+/// `\\` separates on Windows and is a character of the name everywhere else,
+/// where the name is refused rather than turned into something.
+#[test]
+fn new_reads_a_backslash_as_the_platform_does() {
+    let root = scratch("new_backslash");
+    let (ok, output) = run(&root, &["new", r"deep\my-api", "--service"]);
+    if cfg!(windows) {
+        assert!(ok, "{output}");
+        assert!(root.join("deep").join("my-api").join("src").join("users.kh").is_file(), "{output}");
+    } else {
+        assert!(!ok, "{output}");
+        assert!(output.contains("not a package name"), "{output}");
+        assert_eq!(std::fs::read_dir(&root).expect("the directory").count(), 0, "nothing was created");
+    }
+}
+
+/// Only a hyphen has one obvious replacement. The rest are refused, as is a
+/// name that is no better once it is replaced.
 #[test]
 fn new_refuses_a_name_that_is_not_an_identifier() {
     let root = scratch("new_bad_name");
+    for name in ["my.package", "my package", "café", "9-lives", "./-"] {
+        for extra in [None, Some("--lib"), Some("--service")] {
+            let args: Vec<&str> = ["new", name].into_iter().chain(extra).collect();
+            let (ok, output) = run(&root, &args);
+            assert!(!ok, "{name}: {output}");
+            assert!(output.contains("name the directory for the package"), "{name}: {output}");
+            assert_eq!(std::fs::read_dir(&root).expect("the directory").count(), 0, "{name}: nothing was created");
+        }
+    }
+}
 
-    let (ok, output) = run(&root, &["new", "my-package"]);
-    assert!(!ok, "{output}");
-    assert!(output.contains("not a package name"), "{output}");
-    assert!(!root.join("my-package").exists(), "nothing should have been created: {output}");
+/// **A new project could reach everything**, because leaving `[permissions]`
+/// out allows it all. What it needs is a line somebody writes and a reviewer
+/// sees.
+#[test]
+fn new_denies_what_is_not_listed() {
+    let root = scratch("new_denies_by_default");
+    for (name, extra) in [("app", None), ("kit", Some("--lib")), ("api", Some("--service"))] {
+        let args: Vec<&str> = ["new", name].into_iter().chain(extra).collect();
+        let (ok, output) = run(&root, &args);
+        assert!(ok, "{output}");
+        let manifest = std::fs::read_to_string(root.join(name).join("khora.toml")).expect("a manifest");
+        assert!(manifest.contains("[permissions]\ndefault = \"deny\"\n"), "{manifest}");
+    }
+}
+
+/// A root that shares its grants decides them, as it does the lints.
+#[test]
+fn new_inside_a_workspace_sharing_permissions_takes_them() {
+    let root = workspace("new_permissions_shared", "\n[workspace.permissions]\nenv = [\"HOME\"]\n");
+    let (ok, output) = run(&root, &["new", "packages/member"]);
+    assert!(ok, "{output}");
+    let manifest = std::fs::read_to_string(root.join("packages").join("member").join("khora.toml"))
+        .expect("the new manifest");
+    assert!(manifest.contains("[permissions]\nworkspace = true"), "{manifest}");
+    assert!(!manifest.contains("default ="), "{manifest}");
+    let (ok, output) = run(&root, &["check", "packages/member"]);
+    assert!(ok, "{output}");
 }
 
 /// **Each of these was created, and the next command refused what `new` had

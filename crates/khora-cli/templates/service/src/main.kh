@@ -1,0 +1,61 @@
+module my_service::main;
+
+import std::clock::{Clock};
+import std::config::{read, report};
+import std::core::{ChildFailed, List, Option, Validated, assert};
+import std::env::{Env};
+import std::log::{Log, Severity, eprint};
+import std::net::{Net};
+import std::net::http::{HttpError, Router};
+import std::schema::{Decode, Schema, between, default, int, string, struct};
+import my_service::routes::{routes};
+import my_service::users::{Users};
+
+/// Read from `PORT`, `LOG_LEVEL` and `REQUEST_LIMIT_MS`.
+type Settings = { port: Int, log_level: Severity, request_limit_ms: Int };
+
+impl Decode for Settings {
+  fn schema() -> Schema<Settings> {
+    let level = Schema::try_map(string(), "trace, debug, info, warn or error", Severity::of_name);
+    let port = default(between(int(), 1024, 65535), 8080);
+    let log_level = default(level, Severity::Info);
+    let request_limit_ms = default(between(int(), 1, 60000), 5000);
+    struct({ port: port, log_level: log_level, request_limit_ms: request_limit_ms })
+  }
+}
+
+pub fn main() -> Int raises HttpError + ChildFailed {
+  with { env: Env::real() } {
+    match read(Settings::schema()) {
+      Validated::Invalid(problems) => {
+        eprint(report(problems));
+        1
+      },
+      Validated::Valid(settings) => {
+        with {
+          net: Net::real(),
+          clock: Clock::real(),
+          log: Log::json(settings.log_level),
+          users: Users::in_memory(),
+        } {
+          // On SIGTERM this finishes the requests it has begun, then the program stops.
+          Router::listen(routes(settings.request_limit_ms), "0.0.0.0", settings.port)!
+        };
+        0
+      },
+    }
+  }
+}
+
+const bad_port = handler for Env {
+  variable: fn name => if name == "PORT" { Option::Some("eighty") } else { Option::None },
+  arguments: fn () => [],
+};
+
+test "a bad setting is named, and the others have defaults" {
+  let said = match read(Settings::schema()) with { env: bad_port } {
+    Validated::Valid(_) => "nothing",
+    Validated::Invalid(problems) => report(problems),
+  };
+  assert(said == `PORT should be a whole number, and is "eighty"`);
+}

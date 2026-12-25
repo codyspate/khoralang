@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the toolchain khora.toml pins
+        run: |
+          version=$(sed -n '/^\[toolchain\]/,/^version/s/^version = "\(.*\)"$/\1/p' khora.toml)
+          curl -fsSL https://raw.githubusercontent.com/codyspate/khoralang/main/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version" --no-modify-path
+          echo "$HOME/.khora/bin" >> "$GITHUB_PATH"
+
+      - run: khora check .
+      - run: khora fmt . --check
+      - run: khora test .
+      - run: khora build . --release
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build --tag my-service .

@@ -446,6 +446,10 @@ pub struct Runtime<'ctx> {
     /// `void khora_unhandled_value(const uint8_t *what, size_t)` -- the
     /// shown value of what [`Runtime::unhandled`] named, escaped and cut.
     pub unhandled_value: FunctionValue<'ctx>,
+    /// `void khora_unhandled_denied(const uint8_t *ty, size_t, const uint8_t
+    /// *what, size_t)` -- the manifest entry that would allow what a `Denied`
+    /// was refused, given the type with its module and its shown value.
+    pub unhandled_denied: FunctionValue<'ctx>,
     /// `void khora_unhandled_note(void)` -- the line that ends the account
     /// of an error at `main`.
     pub unhandled_note: FunctionValue<'ctx>,
@@ -769,6 +773,10 @@ impl<'ctx> Runtime<'ctx> {
                 void.fn_type(&[ptr.into(), i64t.into()], false),
             ),
             unhandled_value: declare("khora_unhandled_value", void.fn_type(&[ptr.into(), i64t.into()], false)),
+            unhandled_denied: declare(
+                "khora_unhandled_denied",
+                void.fn_type(&[ptr.into(), i64t.into(), ptr.into(), i64t.into()], false),
+            ),
             unhandled_note: declare("khora_unhandled_note", void.fn_type(&[], false)),
             unhandled_context: declare(
                 "khora_unhandled_context",

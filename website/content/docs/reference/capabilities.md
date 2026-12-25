@@ -712,8 +712,18 @@ Router::listen(router, "0.0.0.0", port)! catch {
 }
 ```
 
-Left uncaught, the refusal ends the program with status 1 and says what was
-refused: `value: HttpError::Denied(0.0.0.0:8080)`.
+Left uncaught, a refusal ends the program with status 1, says what was refused,
+and names the entry that would allow it:
+
+```text
+khora: `HttpError` reached the entry point and nothing handled it
+  value: HttpError::Denied(0.0.0.0:8080)
+  fix: khora.toml does not allow this. Under `[permissions]`, add "0.0.0.0:8080" to `listen`, as in `listen = ["0.0.0.0:8080"]`
+```
+
+`IoError` does not say whether the program was reading or writing, nor
+`SocketError` whether it was connecting or listening, so for those the line names
+both keys. A test that a refusal escapes from does not print it.
 
 **A path grant is checked against where the path leads.** `std::fs` follows
 the symbolic links on a path and matches the result as well as the path as

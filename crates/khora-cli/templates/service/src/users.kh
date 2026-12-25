@@ -1,0 +1,91 @@
+module my_service::users;
+
+import std::core::{Changed, List, Option, Shared, assert};
+import std::schema::{Decode, Encode, Schema, max_length, min_length, refine, string, struct};
+
+/// A user, as stored and as sent.
+derive(Encode)
+pub type User = { pub id: Int, pub name: String, pub email: String };
+
+/// What a client sends to add one.
+pub type NewUser = { pub name: String, pub email: String };
+
+impl Decode for NewUser {
+  fn schema() -> Schema<NewUser> {
+    let trimmed = Schema::map(string(), String::trim);
+    let name = max_length(min_length(trimmed, 1), 100);
+    let email = refine(trimmed, "contain an @", fn text => String::contains(text, "@"));
+    struct({ name: name, email: email })
+  }
+}
+
+/// Every way a call on `Users` fails.
+pub type UserError =
+  | NotFound(id: Int)
+  | EmailTaken(email: String)
+  /// The store did not answer. A database raises it; `Users::in_memory` never does.
+  | Unavailable(reason: String);
+
+/// Where users are kept.
+pub effect Users {
+  find: Int -> User raises UserError,
+  add: NewUser -> User raises UserError,
+}
+
+/// Adds a user. `Ada@Example.com` and `ada@example.com` are one address.
+pub fn register(new: NewUser) -> User
+  with { users: Users }
+  raises UserError
+{
+  users.add({ name: new.name, email: String::lower(new.email) })!
+}
+
+impl Users {
+  /// Keeps users until the program stops.
+  pub fn in_memory() -> Users {
+    let stored: Shared<List<User>> = Shared::of([]);
+    handler for Users {
+      find: fn id => {
+        match List::find(Shared::get(stored), fn user => user.id == id) {
+          Option::Some(user) => user,
+          Option::None => raise UserError::NotFound(id),
+        }
+      },
+      add: fn new => {
+        // Checked and stored in one step, so two requests cannot take one address.
+        let added = Shared::modify(stored, fn users => with_new(users, new));
+        match added {
+          Option::Some(user) => user,
+          Option::None => raise UserError::EmailTaken(new.email),
+        }
+      },
+    }
+  }
+}
+
+fn with_new(users: List<User>, new: NewUser) -> Changed<List<User>, Option<User>> {
+  if List::any(users, fn user => user.email == new.email) {
+    { state: users, result: Option::None }
+  } else {
+    let user: User = { id: List::length(users) + 1, name: new.name, email: new.email };
+    { state: List::Cons(user, users), result: Option::Some(user) }
+  }
+}
+
+test "a registered user can be found" {
+  with { users: Users::in_memory() } {
+    let ada = register({ name: "Ada", email: "ada@example.com" })!;
+    assert(users.find(ada.id)!.name == "Ada");
+  }
+}
+
+test "an email address is taken once, however it is written" {
+  with { users: Users::in_memory() } {
+    let _ = register({ name: "Ada", email: "ada@example.com" })!;
+    let second = register({ name: "Eve", email: "ADA@example.com" })!.name catch {
+      UserError::EmailTaken(email) => "taken: ${email}",
+      _ => "another error",
+    };
+    assert(second == "taken: ada@example.com");
+  }
+}

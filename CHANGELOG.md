@@ -227,6 +227,7 @@ write.
 
 - **A client that shuts down its sending half ends its streamed response**, as one
   that closes the connection does. See Fixed.
+
 - **`read = ["."]` under `[permissions.fs]` is refused**, and so is
   `write = ["."]`. It reads as the directory the program runs in and covered no
   file there, so every read was `IoError::Denied` while the program ran. Write
@@ -363,6 +364,16 @@ write.
   the server, the database and the reason, and never the password. The reason is
   the server's own text, which can name the user.
 
+- **A new project refuses what its `khora.toml` does not list.** `khora new` writes
+  `[permissions] default = "deny"`, for a program, a library and a service. It wrote
+  no table, which allows everything. A member of a workspace with
+  `[workspace.permissions]` takes that table instead. Projects that exist are not
+  changed.
+
+- **`khora new my-api` makes the directory `my-api` and the package `my_api`**, and
+  says so. It was refused, because a package name cannot have a hyphen in it. Other
+  names that are not package names are refused as before.
+
 - **`khora toolchain install` and `khora toolchain update` fetch the build this
   machine can run**, by the installer's rule. A `khora` compiled from source on an
   older glibc fetched the glibc build, which failed on its first command. They read
@@ -385,6 +396,18 @@ write.
 
 - **`Method` has `Show`**: `"${request.method}"` is `GET`.
 
+- **`khora new my-api --service` writes an HTTP service** that `khora test` and
+  `khora run` accept as it is, with no database and nothing to download: a route
+  that adds a user and one that reads it back, a body checked by a schema with every
+  bad field named in the 400, typed errors turned into statuses in one place, a store
+  behind an effect with tests that replace it, settings from the environment, JSON
+  logs, a time limit on each request, strict lints, a GitHub workflow and a
+  Dockerfile for an image with one static program in it. [Build a
+  service](https://khoralang.com/docs/next/getting-started/service/) walks through
+  it. `--service` does not combine with `--lib`. In a workspace, or anywhere below a
+  `khora.toml` that pins the compiler, the workflow and the Dockerfile are left
+  out, because both belong to the root.
+
 - **Standard input.** `std::io` has a capability, `Stdin`, made by
   `Stdin::real()` where the program starts, with one operation that reads at
   most so many bytes, and two functions over it: `read_stdin_text` and
@@ -404,6 +427,13 @@ write.
   have no musl build and are still refused.
 
 ### Diagnostics
+
+- **A refusal by the manifest names the entry that would allow it.** A program that
+  read a file it was not granted ended with `value: IoError::Denied(/etc/hostname)`,
+  which does not mention `khora.toml`. The next line does: ``fix: khora.toml does not
+  allow this. Under `[permissions.fs]`, add "/etc/hostname" to `read` ``. The same
+  goes for an environment variable, a program, a host and a port, when nothing
+  catches the error.
 
 - **A missing `with` line is explained as one.** A function that calls
   `users.find_name(id)` and does not ask for `users` was told ``cannot find

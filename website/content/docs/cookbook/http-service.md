@@ -52,6 +52,17 @@ pub fn main()
 }
 ```
 
+A project from `khora new` refuses to listen until `khora.toml` grants the port:
+
+```toml
+[permissions]
+default = "deny"
+listen = ["8080"]
+```
+
+[`khora new --service`](/docs/getting-started/service/) writes a larger service
+than this one, with that line, validation, tests and a Dockerfile.
+
 `Net` is the [capability](/docs/reference/capabilities/#the-network-needs-net) to
 use the network. Listening needs it, so a function that starts a server says
 `with { net: Net }` in its signature, and `main` makes the real one. The shorter

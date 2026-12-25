@@ -34,3 +34,9 @@ scripts/*.txt text eol=lf
 # gets CRLF, the comparison fails on every `.kh` file in `std`, and a new
 # contributor's first `cargo test` fails on code they have not touched.
 *.kh text eol=lf
+
+# **What `khora new --service` writes is compiled into `khora` from these.** A
+# Windows checkout would build a `khora` whose Dockerfile, workflow and README
+# end their lines with a carriage return, and `sh` reads that as part of the
+# command.
+crates/khora-cli/templates/** text eol=lf
