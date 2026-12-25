@@ -84,6 +84,7 @@ pub fn files(name: &str, nested: bool) -> Vec<(&'static str, String)> {
         ("src/routes.kh", named(include_str!("../templates/service/src/routes.kh"))),
         ("src/users.kh", named(include_str!("../templates/service/src/users.kh"))),
         ("README.md", named(readme)),
+        ("AGENTS.md", named(include_str!("../templates/service/AGENTS.md"))),
     ];
     if !nested {
         files.extend([

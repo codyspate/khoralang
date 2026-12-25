@@ -451,8 +451,9 @@ write.
   that adds a user and one that reads it back, a body checked by a schema with every
   bad field named in the 400, typed errors turned into statuses in one place, a store
   behind an effect with tests that replace it, settings from the environment, JSON
-  logs, a time limit on each request, strict lints, a GitHub workflow and a
-  Dockerfile for an image with one static program in it. [Build a
+  logs, a time limit on each request, strict lints, an `AGENTS.md` for coding
+  agents, a GitHub workflow and a Dockerfile for an image with one static program
+  in it. [Build a
   service](https://khoralang.com/docs/next/getting-started/service/) walks through
   it. `--service` does not combine with `--lib`. In a workspace, or anywhere below a
   `khora.toml` that pins the compiler, the workflow and the Dockerfile are left

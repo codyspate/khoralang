@@ -50,7 +50,7 @@ fn cites(text: &str) -> Option<&'static str> {
 }
 
 /// Skipped on purpose, as `(file under crates/, a substring of the literal)`.
-const ALLOWED: [(&str, &str, &str); 4] = [
+const ALLOWED: [(&str, &str, &str); 5] = [
     (
         "khora-mcp/src/tools.rs",
         "docs/",
@@ -64,6 +64,11 @@ const ALLOWED: [(&str, &str, &str); 4] = [
     (
         "khora-cli/src/service.rs",
         "../templates/service/readme.md",
+        "an `include_str!`, read when `khora` is compiled and never shown",
+    ),
+    (
+        "khora-cli/src/service.rs",
+        "../templates/service/agents.md",
         "an `include_str!`, read when `khora` is compiled and never shown",
     ),
     (

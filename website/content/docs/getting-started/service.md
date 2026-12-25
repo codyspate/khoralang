@@ -7,8 +7,9 @@ sidebar:
 `khora new --service` writes a small HTTP service with the setup a production
 one needs already in place: validated input, typed errors, a store you can
 replace in a test, settings from the environment, logs, a time limit on each
-request, strict lints, a CI workflow and a Dockerfile. This page takes it from
-nothing to a running service with a change of your own in it.
+request, strict lints, a CI workflow and a Dockerfile. An `AGENTS.md` tells
+coding agents the commands, the layout and the mistakes to avoid. This page takes
+it from nothing to a running service with a change of your own in it.
 
 ## Create it
 

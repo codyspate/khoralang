@@ -86,6 +86,25 @@ fn a_new_service_carries_its_own_name_everywhere() {
     assert!(read(at.join("src").join("routes.kh")).contains("import my_api::users::"));
 }
 
+/// An agent believes this file, so what it names has to be there: each source
+/// file, the type and the function it sends a reader to, and the functions of
+/// `std` it recommends.
+#[test]
+fn what_agents_are_told_is_true_of_the_service() {
+    let tmp = outside();
+    let at = service(tmp.path(), "my-api");
+    let told = read(at.join("AGENTS.md"));
+    for (file, holds) in [("users.kh", "type UserError"), ("routes.kh", "fn refused("), ("main.kh", "Clock::real()")] {
+        assert!(told.contains(&format!("`src/{file}`")), "{file} is not in:\n{told}");
+        assert!(read(at.join("src").join(file)).contains(holds), "{file} has no `{holds}`");
+    }
+    for name in ["`UserError`", "`refused`", "`Clock::real()`", "`Int::checked_add`"] {
+        assert!(told.contains(name), "{name} is not in:\n{told}");
+    }
+    let (ok, output) = khora(&at, &["std", "search", "checked_add"]);
+    assert!(ok && output.contains("Int::checked_add"), "{output}");
+}
+
 /// **Docker takes fewer names than Khora does**: no uppercase letter, no `_`
 /// at either end, no three in a row. The README's and the workflow's `docker
 /// build` stopped at the tag for a package called `MyApi`.
@@ -186,7 +205,7 @@ fn a_service_in_a_workspace_leaves_shipping_to_the_root() {
     let at = tmp.path().join("services").join("my-api");
     assert_eq!(
         files(&at),
-        [".gitignore", "README.md", "khora.toml", "src/main.kh", "src/routes.kh", "src/users.kh"]
+        [".gitignore", "AGENTS.md", "README.md", "khora.toml", "src/main.kh", "src/routes.kh", "src/users.kh"]
     );
     let readme = read(at.join("README.md"));
     assert!(!readme.contains("docker") && !readme.contains("ci.yml"), "{readme}");
@@ -212,7 +231,7 @@ fn a_service_below_a_pin_leaves_shipping_to_it() {
     assert!(output.contains("no workflow or Dockerfile"), "{output}");
     assert_eq!(
         files(&at),
-        [".gitignore", "README.md", "khora.toml", "src/main.kh", "src/routes.kh", "src/users.kh"]
+        [".gitignore", "AGENTS.md", "README.md", "khora.toml", "src/main.kh", "src/routes.kh", "src/users.kh"]
     );
     assert!(!read(at.join("README.md")).contains("docker"));
 }
