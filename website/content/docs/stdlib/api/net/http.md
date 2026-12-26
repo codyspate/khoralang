@@ -184,6 +184,11 @@ a piece is a different header.
 To refuse such text with a status of your own, check it before it goes
 in a header.
 
+**A 1xx, 204 or 304 is sent without a body**, whatever `body` holds, and
+without a `Content-Length` or a `Transfer-Encoding`, one in `headers`
+included. A client reads no body after these, so text sent there would be
+read as the next answer on the connection.
+
 #### headers
 
 ```khora
@@ -1386,10 +1391,10 @@ handshake, the teardown and the port churn were the whole cost; the
 server was never the bottleneck. That is also why comparing this to a
 server benchmarked with keep-alive was comparing two different questions.
 
-`Content-Length` is on every response but a streamed one, which is what
-makes this safe: a client knows where the body ends and where the next
-answer begins without the connection closing to tell it. A streamed
-body's chunks say the same.
+`Content-Length` is on every response with a body but a streamed one,
+which is what makes this safe: a client knows where the body ends and
+where the next answer begins without the connection closing to tell it. A
+streamed body's chunks say the same.
 
 #### head_keeping
 

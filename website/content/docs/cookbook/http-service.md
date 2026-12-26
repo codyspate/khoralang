@@ -135,9 +135,9 @@ fn remove(_request: Request) -> Response {
 }
 ```
 
-**Leave the body empty.** A client reads no body after a `204` or a `304`,
-whatever its headers say, and the router sends the text it is given. Text in one
-of these is taken for the start of the next answer on the same connection.
+**A `204` or a `304` is sent without a body, whatever text it is given**, and
+without a `Content-Length`. A client reads no body after either, so text sent
+there would be taken for the start of the next answer on the same connection.
 
 ## Two verbs the router answers without being mounted
 

@@ -75,6 +75,7 @@ mod hashmap;
 mod http_client;
 mod http_deadline;
 mod http_accept;
+mod http_bodiless;
 mod http_headers;
 mod http_layers;
 mod http_refusals;

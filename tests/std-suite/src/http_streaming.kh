@@ -9,7 +9,7 @@ module std_suite::http_streaming;
 //! cannot. A transport can also be told to refuse writes after a number of
 //! them, which is a client that went away.
 
-import std::core::{Channel, List, Option, Region, Shared, SharedFn, Split, assert_that};
+import std::core::{Channel, Iterator, List, Option, Region, Shared, SharedFn, Split, Step, assert_that};
 import std::net::http::{BodyWriter, Connection, Header, Incoming, Response, Router, Sse, StreamError, Transport};
 
 /// What a scripted connection has written, newest first, and how many more
@@ -395,4 +395,22 @@ test "a streamed 204 or 304 is sent without a body and keeps the connection usab
   assert_that(String::contains(all, "\r\n\r\nHTTP/1.1 304 Not Modified\r\n"), "the 304 straight after its head: ${all}");
   assert_that(String::contains(all, "\r\n\r\nHTTP/1.1 200 OK\r\n"), "then the plain answer: ${all}");
   assert_that(String::ends_with(all, "plain"), "which ends the conversation: ${all}");
+}
+
+/// The same for text in a plain response, which is where a stranger's could
+/// forge an answer. Neither has a `Content-Length`: a 204 may not, and a
+/// 304's would be the length of what a 200 would have carried, which the
+/// text beside it does not say. A `HEAD` of anything else keeps its length.
+test "a plain 1xx, 204 or 304 is its head alone" {
+  for status in [101, 204, 304] {
+    let response = Response::text(status, "forged") |> Response::with_header("Content-Length", "6");
+    let whole = Response::rendered(response);
+    assert_that(header_count(whole, "content-length") == 0, "no length: ${whole}");
+    assert_that(String::ends_with(whole, "\r\n\r\n"), "nothing after the head: ${whole}");
+    let w = wire([GET11], -1);
+    reply_to_one(Connection::over(scripted(w)), response);
+    assert_that(body_of(sent(w)) == "", "no body on a connection: ${sent(w)}");
+  };
+  let head = Response::head_keeping(Response::text(200, "plain"), keep: true);
+  assert_that(String::contains(head, "\r\nContent-Length: 5\r\n"), "the length of the body left out: ${head}");
 }

@@ -78,6 +78,9 @@ keeps its state in a file should use `save_text`, which is new.
 - **`Settings.host` in the postgres package is refused when it is a connection
   string**, a URL or `host=.. password=..`. One put there was looked up as a host
   name, and written to the log with its password.
+- **A plain response with status 204, 304 or 1xx sends no body and no
+  `Content-Length`**, whatever text and headers it was given, as a streamed one
+  already did. `Response::rendered` gives the shorter text too.
 
 ### Fixed
 
@@ -163,6 +166,11 @@ keeps its state in a file should use `save_text`, which is new.
   server that refuses a connection in Latin-1 trapped the driver.
 - **A service from `khora new --service` logs the request that trapped**, with its
   500. It logged every request but that one.
+
+- **Text in a 204 or a 304 is not read as the next answer.** A client reads no
+  body after either. `Response::text(204, text)` sent the text all the same, so
+  on a connection that stays open it was taken for the answer to the next
+  request, and whoever chose the text chose that answer.
 
 - **Renaming a `const` in the editor left its declaration**, so the program did
   not compile. A rename edits the declaration, the imports and every use.

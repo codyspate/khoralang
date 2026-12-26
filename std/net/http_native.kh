@@ -234,6 +234,11 @@ pub type Header = {
 ///
 /// To refuse such text with a status of your own, check it before it goes
 /// in a header.
+///
+/// **A 1xx, 204 or 304 is sent without a body**, whatever `body` holds, and
+/// without a `Content-Length` or a `Transfer-Encoding`, one in `headers`
+/// included. A client reads no body after these, so text sent there would be
+/// read as the next answer on the connection.
 pub type Response = {
   pub status: Int,
   pub body: String,
@@ -441,13 +446,19 @@ impl Response {
   /// server was never the bottleneck. That is also why comparing this to a
   /// server benchmarked with keep-alive was comparing two different questions.
   ///
-  /// `Content-Length` is on every response but a streamed one, which is what
-  /// makes this safe: a client knows where the body ends and where the next
-  /// answer begins without the connection closing to tell it. A streamed
-  /// body's chunks say the same.
+  /// `Content-Length` is on every response with a body but a streamed one,
+  /// which is what makes this safe: a client knows where the body ends and
+  /// where the next answer begins without the connection closing to tell it. A
+  /// streamed body's chunks say the same.
   pub fn rendered_keeping(self, keep: Bool) -> String {
     let sent = Response::sendable(self);
-    Response::head_dated(sent, keep, "") + sent.body
+    Response::head_dated(sent, keep, "") + Response::content(sent)
+  }
+
+  /// What follows the head: the body, or nothing where `status` has none.
+  /// [`carries_body`] says what a body sent there would be taken for.
+  fn content(self) -> String {
+    if carries_body(self.status) { self.body } else { "" }
   }
 
   /// Everything up to the blank line, and nothing after it.
@@ -484,9 +495,13 @@ impl Response {
   /// [`Connection`] sends; see [`Connection::reply`].
   ///
   /// A streamed response's head is framed for an HTTP/1.1 client here; a
-  /// connection framing one for an older client calls `head_streaming`.
+  /// connection framing one for an older client calls `head_streaming`. One
+  /// whose status has no body says nothing of a length either: a 204 may not
+  /// (RFC 9110, section 8.6), and a 304 may only give the length a 200 would
+  /// have had, which nothing here knows.
   fn head_dated(self, keep: Bool, date: String) -> String {
     match self.stream {
+      _ if !carries_body(self.status) => Response::head_streaming(self, keep, date, chunked: false),
       Option::None =>
         "HTTP/1.1 " + Int::to_string(self.status) + " " + Response::reason(self.status) + "\r\n"
         + "Content-Type: " + self.content_type + "\r\n"
@@ -499,9 +514,10 @@ impl Response {
     }
   }
 
-  /// A streamed response's head: no `Content-Length`, a `Content-Type` only
-  /// when the caller's headers carry one, and `Transfer-Encoding: chunked`
-  /// when `chunked`.
+  /// The head of a streamed response, and of one whose status has no body: no
+  /// `Content-Length`, a `Content-Type` only when there is one to name (a
+  /// streamed response's is among the caller's headers), and
+  /// `Transfer-Encoding: chunked` when `chunked`.
   ///
   /// **Without `chunked` the body ends at the close**, which is the only
   /// framing an HTTP/1.0 client can read, so `keep` must be false then: a
@@ -1731,10 +1747,10 @@ fn smallest_second() -> Int { -9223372036854775807 - 1 }
 /// 204 or a 304, after which a client reads the next answer's status line
 /// straight after the head (RFC 9112, section 6.3).
 ///
-/// **What this prevents: a streamed body read as the next answer.** A
-/// producer's chunks sent after a 204 are where the client expects the
-/// next status line, so a streamed response with one of these statuses is
-/// sent as `HEAD` is, its producer not run.
+/// **What this prevents: a body read as the next answer.** Text or a
+/// producer's chunks sent after a 204 are where the client expects the next
+/// status line, so whoever chose the text writes that answer. A response with
+/// one of these statuses is sent as `HEAD` is, a producer not run.
 fn carries_body(status: Int) -> Bool {
   status >= 200 && status != 204 && status != 304
 }
@@ -2421,7 +2437,7 @@ impl Connection {
         if headless {
           self.transport.transmit(Response::head_dated(response, keep, date))
         } else {
-          self.transport.transmit(Response::head_dated(response, keep, date) + response.body)
+          self.transport.transmit(Response::head_dated(response, keep, date) + Response::content(response))
         }
       },
       Option::Some(producer) => Connection::answer_streamed(self, response, producer, keep, headless, contained),
