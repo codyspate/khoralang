@@ -695,11 +695,29 @@ fn param(p: &mut Parser<'_>) {
     m.complete(p, PARAM);
 }
 
+/// At `var n =` or `val n:`, a `let` in another language's words.
+///
+/// All three tokens, because `var` is an ordinary name here: `var = 1` assigns
+/// to a binding called that.
+pub(super) fn at_foreign_let(p: &Parser<'_>) -> bool {
+    p.at(IDENT) && matches!(p.nth_text(0), "var" | "val") && p.nth_at(1, IDENT) && (p.nth_at(2, EQ) || p.nth_at(2, COLON))
+}
+
 /// `let mut? Pattern (":" Type)? "=" Expr ";"`
 pub(super) fn let_decl(p: &mut Parser<'_>) {
     let m = p.start();
     p.eat(PUB_KW);
-    p.bump(LET_KW);
+    if at_foreign_let(p) {
+        let (word, name) = (p.nth_text(0), p.nth_text(1));
+        p.error(if word == "var" {
+            format!("Khora has no `var`: write `let mut {name}`, or `let {name}` if it is never assigned again")
+        } else {
+            format!("Khora has no `val`: write `let {name}`")
+        });
+        p.bump(IDENT);
+    } else {
+        p.bump(LET_KW);
+    }
     p.eat(MUT_KW);
     pattern(p);
     if p.eat(COLON) {

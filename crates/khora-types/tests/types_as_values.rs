@@ -190,6 +190,71 @@ fn a_misspelled_operation_or_method_is_suggested() {
     );
 }
 
+/// A field is suggested as a method is, wherever its label is written.
+#[test]
+fn a_misspelled_field_is_suggested() {
+    let near = "`Card` has no field `nmae`; did you mean `name`?";
+    let card = |rest: &str| format!("type Card = {{ name: String, age: Int }};\n{rest}");
+    says(&card("fn f(c: Card) -> String { c.nmae }"), &[near]);
+    says(&card("fn f(c: Card) -> String { let Card { nmae } = c; nmae }"), &[near]);
+    says(
+        &card("fn f() -> Card { { nmae: \"\", age: 1 } }"),
+        &[near, "this `Card` is missing `name`"],
+    );
+    // `name` is written already, so it is not what the other was meant to be.
+    says(&card("fn f() -> Card { { name: \"\", nmae: \"\", age: 1 } }"), &["`Card` has no field `nmae`"]);
+    says(&card("fn f(c: Card) -> String { c.zebra }"), &["`Card` has no field `zebra`"]);
+}
+
+/// A method read as a field is told how it is called.
+#[test]
+fn a_method_read_as_a_field_is_shown_called() {
+    says("fn f(d: Desk) -> Int { d.width }", &["`Desk` has no field `width`; `width` is a method, and is called: `.width(..)`"]);
+    says("fn f(d: Desk) -> Int { d.widht }", &["`Desk` has no field `widht`; did you mean the method `.width(..)`?"]);
+}
+
+/// `len` and `size` are no nearer to `length` than any word is, and are what a
+/// reader of another language writes.
+#[test]
+fn a_count_by_another_name_is_suggested() {
+    let list = "`List<Int>` has no method";
+    for name in ["len", "size"] {
+        let body = format!("import std::core::{{List}};\nfn f(xs: List<Int>) -> Int {{ xs.{name}() }}");
+        says(&body, &[&format!("{list} `{name}`; did you mean `length`?")]);
+    }
+    says(
+        "import std::core::{Map};\nfn f(m: Map<String, Int>) -> Int { m.size() }",
+        &["`Map<String, Int>` has no method `size`; did you mean `len`?"],
+    );
+    says(
+        "import std::core::{List};\nfn f(xs: List<Int>) -> Int { xs.len }",
+        &["`List<Int>` has no field `len`; did you mean `.length()`?"],
+    );
+    says(
+        "fn f(s: String) -> Int { s.len() }",
+        &["`String` has no method `len`; `char_length` counts its characters, and `byte_length` its bytes"],
+    );
+    says("fn f(d: Desk) -> Int { d.len() }", &["`Desk` has no method `len`"]);
+}
+
+#[test]
+fn a_misspelled_function_of_a_type_is_suggested() {
+    says(
+        "import std::core::{List};\nfn f(xs: List<Int>) -> List<Int> { List::sorted(xs) }",
+        &["`List` has no constructor or function named `sorted`; did you mean `sort`?"],
+    );
+    says(
+        "fn f(s: String) -> String { String::trimm(s) }",
+        &["`String` has no function named `trimm`; did you mean `trim`?"],
+    );
+    // `to_list` is near, and converts the other way.
+    says(
+        "import std::core::{Array, List};\nfn f(xs: List<Int>) -> Array<Int> { Array::from_list(xs) }",
+        &["`Array` has no constructor or function named `from_list`"],
+    );
+    says("fn f() -> Color { Color::Rde }", &["`Color` has no constructor or function named `Rde`; did you mean `Red`?"]);
+}
+
 // --- the other names that are not values -------------------------------------
 
 #[test]

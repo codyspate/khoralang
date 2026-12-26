@@ -1343,7 +1343,8 @@ impl<'a> Checker<'a> {
                             elsewhere.type_name, elsewhere.type_name
                         ),
                         None => format!(
-                            "`{owner}` has no constructor or function named `{name}`"
+                            "`{owner}` has no constructor or function named `{name}`{}",
+                            self.near_function(owner, name)
                         ),
                     }
                 } else if bounds.is_empty() && self.names_a_type(owner) {
@@ -1351,7 +1352,7 @@ impl<'a> Checker<'a> {
                     // "is not a trait" answers a question the caller did not
                     // ask -- and for a builtin it is the only thing they were
                     // told.
-                    format!("`{owner}` has no function named `{name}`")
+                    format!("`{owner}` has no function named `{name}`{}", self.near_function(owner, name))
                 } else if bounds.is_empty() {
                     format!("`{owner}` is not a trait with a function named `{name}`")
                 } else {

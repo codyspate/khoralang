@@ -1294,6 +1294,7 @@ impl<'a> Checker<'a> {
         let borrowed: HashMap<&str, Type> =
             mapping.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
 
+        let written: Vec<&str> = fields.iter().map(|(l, _)| l.as_str()).collect();
         for (label, value) in fields {
             match record.field(label) {
                 Some((_, declared)) => {
@@ -1303,8 +1304,9 @@ impl<'a> Checker<'a> {
                 None => {
                     self.infer(*value);
                     let range = self.body.range(*value);
+                    let near = self.near_label(&record, label, &written);
                     self.error(
-                        format!("`{}` has no field `{label}`", record.type_name),
+                        format!("`{}` has no field `{label}`{near}", record.type_name),
                         range,
                     );
                 }
@@ -1362,6 +1364,7 @@ impl<'a> Checker<'a> {
             .map(|(p, a)| (p.as_str(), a.clone()))
             .collect();
 
+        let written: Vec<&str> = fields.iter().map(|(l, _)| l.as_str()).collect();
         for (label, value) in fields {
             match record.field(label) {
                 Some((_, declared)) => {
@@ -1371,8 +1374,9 @@ impl<'a> Checker<'a> {
                 None => {
                     self.infer(*value);
                     let at = self.body.range(*value);
+                    let near = self.near_label(record, label, &written);
                     self.error(
-                        format!("`{}` has no field `{label}`", record.type_name),
+                        format!("`{}` has no field `{label}`{near}", record.type_name),
                         at,
                     );
                 }
@@ -1521,6 +1525,7 @@ impl<'a> Checker<'a> {
             .map(|(p, a)| (p.as_str(), a.clone()))
             .collect();
 
+        let written: Vec<&str> = fields.iter().map(|(l, _)| l.as_str()).collect();
         for (label, value) in fields {
             let context = format!("field `{label}`");
             match (record.field(label), values) {
@@ -1542,7 +1547,8 @@ impl<'a> Checker<'a> {
                         Values::Inferred => {}
                     }
                     let at = self.body.range(*value);
-                    self.error(format!("`{}` has no field `{label}`", record.type_name), at);
+                    let near = self.near_label(record, label, &written);
+                    self.error(format!("`{}` has no field `{label}`{near}", record.type_name), at);
                 }
             }
         }

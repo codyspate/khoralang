@@ -109,3 +109,54 @@ fn a_field_named_like_a_foreign_keyword_is_left_alone() {
     let source = "module m;\n\npub type Row = { class: Int, package: Int };\n";
     assert!(errors(source).is_empty(), "{:?}", errors(source));
 }
+
+// --- the same, inside a function ---------------------------------------------
+
+fn in_a_body(body: &str) -> Vec<String> {
+    errors(&format!("module m;\n\nfn go(xs: List<Int>, n: Int) -> Int {{ {body} }}\n"))
+}
+
+/// The whole list each time: `xs[0]` as an argument was "expected `)`", "this
+/// `{` is never closed" and "expected a declaration", none of them true.
+#[test]
+fn indexing_is_answered_with_the_method_and_nothing_else() {
+    let read = "Khora has no `xs[0]`. An element is read with a method: `xs.nth(0)` on a `List`, and `xs.get(0)` on \
+                an `Array`, a `Vector` or a `Map`";
+    for body in ["xs[0]", "let a = xs[0]; a", "go(xs[0], n)", "go(xs, n)[n + 1]", "xs[0][1]", "xs[0] + 1"] {
+        let found = in_a_body(body);
+        assert!(!found.is_empty() && found.iter().all(|e| e == read), "{body}: {found:?}");
+    }
+    let write = "Khora has no `xs[0] = x`. An element is written with a method: `xs.set(0, x)` on an `Array` or a \
+                 `Vector`, and `xs.insert(key, x)` on a `Map`";
+    assert_eq!(in_a_body("xs[0] = 3; 1"), [write]);
+}
+
+/// A `[` that does not touch what is before it begins a list, and there the
+/// `;` is what is missing.
+#[test]
+fn a_list_on_the_next_line_is_not_indexing() {
+    assert_eq!(in_a_body("let a = xs\n  [1, 2]"), ["expected `;`"]);
+    assert!(in_a_body("if n < 1 { () }[1]").is_empty());
+}
+
+#[test]
+fn a_third_equals_sign_is_answered_with_two() {
+    assert_eq!(in_a_body("if n === 3 { 1 } else { 2 }"), [
+        "Khora has no `===`: write `==`, which compares two values"
+    ]);
+    assert_eq!(in_a_body("if n !== 3 { 1 } else { 2 }"), [
+        "Khora has no `!==`: write `!=`, which compares two values"
+    ]);
+    // Not three signs, so not that habit.
+    assert_eq!(in_a_body("if n == = 3 { 1 } else { 2 }"), ["expected an expression after the operator"]);
+}
+
+#[test]
+fn var_in_a_function_is_answered_with_let() {
+    let var = "Khora has no `var`: write `let mut a`, or `let a` if it is never assigned again";
+    assert_eq!(in_a_body("var a = 0; a"), [var]);
+    assert_eq!(in_a_body("let b = 1; var a: Int = 0; a"), [var]);
+    assert_eq!(in_a_body("val a = 0; a"), ["Khora has no `val`: write `let a`"]);
+    // A binding that is called `var` is read and assigned like any other.
+    assert!(in_a_body("let mut var = 0; var = 1; var").is_empty());
+}

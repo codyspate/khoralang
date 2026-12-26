@@ -41,7 +41,7 @@ The server currently provides:
 - go to the *type* of an expression, and to every `impl` of a type or trait;
 - folding, and expand-selection through the tree;
 - inlay hints: the capability and failure rows a call needs, and the inferred type of a binding that does not say its own;
-- rename, across every file that names the thing, when the declaration and its uses belong to the opened project. Files in the package store or another project's dependency directory cannot be edited this way.
+- rename, for every kind of name and across every file of the opened project that uses it, or a message saying why not;
 
 Quick fixes are offered only where a diagnostic's own message names one edit and there is nothing to choose, because an action is applied by somebody who read four words of it. Eight qualify today: adding the `!` a call needs; writing the `with` row of a function that uses an effect its signature does not ask for; writing out the trait members an impl has not, with their signatures copied from the trait and `Self` swapped for the type being implemented; writing every missing `match` or `catch` arm at once, qualified the way the arms already there are, with `todo()` for a body; removing an unused import together with one separating comma; renaming an unused binding to `_name`; taking the spelling a "did you mean" suggests; and adding a record's missing field, again with `todo()`. The message that says a call needs a capability the function does not require offers the signature edit and nothing beside it, because propagating the requirement outwards is one of two answers and only that one is spelled out.
 
@@ -73,7 +73,25 @@ The rewrites are listed in [Lints](/docs/reference/lints/#fixing-what-they-find)
 
 A code lens marks what a function absorbs rather than passes on: `installs { db } · catches DbError` above a function whose signature mentions neither. Rows are transitive, so a lens repeating a signature would be noise; a `with` block and a `catch` are the two places that stops being true, and they are what the type system deliberately hides.
 
-Rename edits the declaration, every use, and the import that brings the name into each file when those files belong to the opened project. This includes path dependencies inside the opened folder. The server refuses renames that would edit files in the shared package store or another project's dependency directory, including private modules outside a package's published API. Where a file imports under an alias, the import's original name is renamed and the alias is left alone, because the alias is that file's own word for it. Renaming a function's parameter also renames every [labeled argument](/docs/reference/expressions/#labeled-arguments) written against it, in every file; for a trait method that happens when the parameter is renamed in the trait's declaration, and a parameter renamed in an `impl` changes only that body, because callers label with the trait's names. A rename whose new name is not an identifier, is `_`, `self` or a reserved word, or is already bound in the same function is refused with a message saying which, and no file is changed: a name already bound there would be captured, so the renamed uses would read the other binding and the program would still compile. A trait member and a constructor are still refused, each with a sentence saying why: a trait member's name belongs to the trait and to every impl of it, and a constructor has no recorded range to edit.
+Rename works from any place the name is written, and on any kind of name: functions, constants, types, constructors, fields, methods, trait members, effects and their operations, capability labels, rows, contexts, type parameters, parameters and locals. It edits the declaration, every use, and the import that brings the name into each file. That includes names inside `"${..}"` and in the code of a `///` comment.
+
+- **An import alias is a name of its own.** Where a file imports under an alias, renaming the original leaves the alias alone, and renaming the alias changes only that file.
+- **A parameter's labels go with it.** Renaming a parameter also renames every [labeled argument](/docs/reference/expressions/#labeled-arguments) written against it, in every file. For a trait method that happens when the parameter is renamed in the trait's declaration. A parameter renamed in an `impl` changes only that body, because callers label with the trait's names.
+- **A capability label is one name across the project.** Renaming `db` in one `with` clause renames it in every function that asks for the same effect under that label, and wherever it is supplied.
+
+Before it offers any edit, the server checks the program as the rename would leave it. A rename is refused, with a message saying why and no file changed, when:
+
+- the new name is not an identifier, is `self` or a reserved word, or is taken, so that a use would mean something else or the program would not compile;
+- the name is also text the program reads or writes. A derived `Show`, `Encode` or `Decode` writes out the names of fields and cases, and a `struct({ .. })` schema reads its fields' names as keys;
+- the name is one the compiler or the linker looks for, such as `main`, `Show` or an `extern fn`;
+- it is a module. Move the file, then change its `module` line and its imports;
+- it would edit the standard library, a package in the shared store, or another project's dependency directory. Path dependencies inside the opened folder can be edited;
+- a file for another platform, such as `net_windows.kh` on Linux, uses the name. That file is not checked, so the rename could leave it behind;
+- the name appears where an error hides what it means, or two files declare its module. Fix the error first.
+
+**Renaming an error type changes the text that names it.** `Raised::type_name` answers the type's declared name, and so do `describe` and `show` for a type without `Show`, and the message for a failure that reaches `main`. The rename is made all the same: look for code or a log search that compares that text.
+
+The server knows only the opened folder. Another project that depends on this one has to be changed by hand.
 
 The server loads the opened project's source files, the standard library, and the dependencies declared in its manifest: git dependencies from the lockfile and the local package store, path dependencies from their directories. It never fetches a package or changes the manifest or lockfile. If a dependency is not installed, it shows a message naming the command to run (`khora check` or `khora install`) and keeps checking everything that does not need it. Restart the server after installing a dependency.
 

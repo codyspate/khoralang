@@ -119,9 +119,70 @@ impl<'a> Checker<'a> {
     }
 
     /// `` ; did you mean `count`? `` for a method `ty` does not have, when it
-    /// has one spelled nearly so.
+    /// has one spelled nearly so, or one that counts under another name.
     pub(super) fn near_method(&self, ty: &Type, method: &str) -> String {
-        let Some(head) = traits::head_of(ty) else { return String::new() };
+        let has = self.methods_of(ty);
+        let has = || has.iter().map(String::as_str);
+        counting(method, has(), "", "").unwrap_or_else(|| suggestion(method, has()))
+    }
+
+    /// The end of a message about a field `ty` does not have: the method of
+    /// that name, or the field or method it is nearly spelled like. Only
+    /// fields this file may read, since advice to read another is refused.
+    pub(super) fn near_field(&self, ty: &Type, name: &str) -> String {
+        let has = self.methods_of(ty);
+        if has.iter().any(|m| m == name) {
+            return format!("; `{name}` is a method, and is called: `.{name}(..)`");
+        }
+        let has = || has.iter().map(String::as_str);
+        if let Some(counts) = counting(name, has(), ".", "()") {
+            return counts;
+        }
+        let near = match self.types.record_of(ty) {
+            Some(record) => self.near_label(record, name, &[]),
+            None => String::new(),
+        };
+        if near.is_empty() {
+            return khora_hir::did_you_mean(name, has())
+                .map(|near| format!("; did you mean the method `.{near}(..)`?"))
+                .unwrap_or_default();
+        }
+        near
+    }
+
+    /// `` ; did you mean `name`? `` for a label `record` does not have.
+    /// `written` are the labels beside it, which it was not meant to repeat.
+    pub(super) fn near_label(&self, record: &VariantInfo, label: &str, written: &[&str]) -> String {
+        let here = self.types.module.as_ref();
+        let labels = record.labels.iter().enumerate().filter(|(i, _)| record.field_visible_from(*i, here));
+        suggestion(label, labels.map(|(_, l)| l.as_str()).filter(|l| !written.contains(l)))
+    }
+
+    /// `` ; did you mean `sort`? `` for `owner::name`, among the cases and the
+    /// functions `owner` has of its own.
+    pub(super) fn near_function(&self, owner: &str, name: &str) -> String {
+        let (home, declared) = match self.types.homes.of(owner) {
+            Some((home, declared)) => (Some(home), declared),
+            None => (None, owner.to_string()),
+        };
+        let mut has: Vec<&str> = Vec::new();
+        for own in &self.types.traits.inherent {
+            if own.head == declared && traits::home_of(&own.self_type) == home {
+                has.extend(own.methods.iter().filter(|m| own.visible(m)).map(String::as_str));
+            }
+        }
+        if let Some(counts) = counting(name, has.iter().copied(), "", "") {
+            return counts;
+        }
+        if home.is_some() {
+            has.extend(self.types.variants_of(home.as_ref(), &declared).iter().map(|v| v.name.as_str()));
+        }
+        suggestion(name, has.into_iter())
+    }
+
+    /// The methods that can be called on a value of `ty` here.
+    fn methods_of(&self, ty: &Type) -> Vec<String> {
+        let Some(head) = traits::head_of(ty) else { return Vec::new() };
         let table = &self.types.traits;
         let mut has: Vec<&str> = Vec::new();
         if self.types.effects.contains(&head) {
@@ -134,7 +195,7 @@ impl<'a> Checker<'a> {
         for def in table.traits.values().filter(|def| table.find(&def.name, ty).is_some()) {
             has.extend(def.methods.iter().map(|m| m.name.as_str()));
         }
-        suggestion(method, has.into_iter())
+        has.into_iter().map(str::to_string).collect()
     }
 
     fn written(&self, at: ExprId) -> Written {
@@ -255,6 +316,33 @@ impl<'a> Checker<'a> {
 fn written_case(owner: &str, case: &VariantInfo) -> String {
     let holds = if case.fields.is_empty() { "" } else { "(..)" };
     format!("{owner}::{}{holds}", case.name)
+}
+
+/// The end of a message about `len`, `size` and the other names a count goes
+/// by, for a type that has one of them. Spelling says nothing here: `len` is as
+/// far from `length` as from any word, and it is what most languages call it.
+///
+/// `std` itself has three, so there is no one word to learn: a `Map` has `len`,
+/// a `Dict` has `size`, and a `String` counts characters or bytes.
+///
+/// `before` and `after` are what is written around it: `.length()`, where a
+/// field was read.
+fn counting<'n>(name: &str, has: impl Iterator<Item = &'n str>, before: &str, after: &str) -> Option<String> {
+    const COUNTS: [&str; 3] = ["length", "len", "size"];
+    if !COUNTS.contains(&name) && name != "count" {
+        return None;
+    }
+    let all: Vec<&str> = has.collect();
+    if all.contains(&"char_length") && all.contains(&"byte_length") {
+        return Some(format!(
+            "; `{before}char_length{after}` counts its characters, and `{before}byte_length{after}` its bytes"
+        ));
+    }
+    let mut found = COUNTS.iter().filter(|c| all.contains(*c));
+    match (found.next(), found.next()) {
+        (Some(only), None) => Some(format!("; did you mean `{before}{only}{after}`?")),
+        _ => None,
+    }
 }
 
 /// The end of a message about `name`, when one of `names` is nearly it.

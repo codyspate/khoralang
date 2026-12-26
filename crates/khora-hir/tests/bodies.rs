@@ -447,6 +447,16 @@ fn an_escaped_quote_in_a_hole_names_the_backslash() {
     );
 }
 
+/// A hole holding another language's spelling gets the advice that spelling
+/// gets outside one.
+#[test]
+fn a_hole_with_a_foreign_spelling_says_what_to_write() {
+    let db = KhoraDatabase::new();
+    let body = only_body(&db, "module m;\nfn f(xs: List<Int>) -> String { \"a ${xs[0]}\" }\n");
+    let found = errors(&body);
+    assert!(found.len() == 1 && found[0].starts_with("Khora has no `xs[0]`"), "{found:?}");
+}
+
 /// A hole that is broken some other way keeps the general message, even when
 /// it holds an escape — the backslash is named only when it is the reason.
 #[test]

@@ -267,19 +267,7 @@ impl<'a> Ctx<'a> {
     /// digging a tail expression out of a function body would be more code for
     /// the same result.
     pub(super) fn lower_fragment(&mut self, source: &str, at: u32) -> ExprId {
-        let wrapped = format!("{FRAGMENT_PREFIX}{source};\n");
-        let parsed = khora_syntax::parse(&wrapped);
-
-        let found = parsed
-            .source_file()
-            .decls()
-            .find_map(|item| match item {
-                ast::Decl::Const(c) => c.initializer(),
-                _ => None,
-            })
-            .filter(|_| parsed.errors().is_empty());
-
-        let Some(expr) = found else {
+        let Some((expr, shift)) = parse_fragment(source, at) else {
             let width = source.len().max(1) as u32;
             let span = TextRange::at(TextSize::from(at), TextSize::from(width));
             // A hole is scanned as source, not as string content, so a `\"` in
@@ -299,16 +287,15 @@ impl<'a> Ctx<'a> {
             } else {
                 "this `${..}` does not contain an expression"
             };
-            self.error(message, span);
+            // Where the parser has advice about what was written, that is the
+            // answer: `"${xs[0]}"` holds an expression, in another language.
+            let advice = fragment_errors(source).into_iter().find(|e| e.starts_with("Khora has no `"));
+            self.error(advice.unwrap_or_else(|| message.to_string()), span);
             return self.add_expr(Expr::Missing, span);
         };
 
-        // The fragment's ranges are measured from the start of `wrapped`, and
-        // the expression begins right after the prefix — so moving them by
-        // `at - FRAGMENT_PREFIX.len()` puts them exactly where the source text
-        // is.
         let outer = self.range_shift;
-        self.range_shift = at.wrapping_sub(FRAGMENT_PREFIX.len() as u32);
+        self.range_shift = shift;
         let lowered = self.lower_expr(&expr);
         self.range_shift = outer;
         lowered
@@ -667,6 +654,28 @@ impl<'a> Ctx<'a> {
             None => crate::Resolution::Unsupported(STEP_IS_MISSING),
         }
     }
+}
+
+/// The expression in the hole text `source`, which starts at `at` in the file,
+/// and what moves its ranges to the file's. `None` when it does not parse.
+///
+/// The ranges are measured from the start of the wrapping, and the expression
+/// begins right after the prefix, so moving them by
+/// `at - FRAGMENT_PREFIX.len()` puts them exactly where the source text is.
+pub(super) fn parse_fragment(source: &str, at: u32) -> Option<(ast::Expr, u32)> {
+    let parsed = khora_syntax::parse(&format!("{FRAGMENT_PREFIX}{source};\n"));
+    let expr = parsed.source_file().decls().find_map(|item| match item {
+        ast::Decl::Const(c) => c.initializer(),
+        _ => None,
+    });
+    let expr = expr.filter(|_| parsed.errors().is_empty())?;
+    Some((expr, at.wrapping_sub(FRAGMENT_PREFIX.len() as u32)))
+}
+
+/// What the parser says of a hole that does not parse.
+fn fragment_errors(source: &str) -> Vec<String> {
+    let parsed = khora_syntax::parse(&format!("{FRAGMENT_PREFIX}{source};\n"));
+    parsed.errors().iter().map(|e| e.message.clone()).collect()
 }
 
 /// Whether this text is a whole expression, by the same wrapping

@@ -645,6 +645,13 @@ pub struct Body {
     /// The callees of calls lowered from a constant's initializer, at a
     /// mention of it. See [`Body::in_constant`].
     in_constant: std::collections::HashMap<ExprId, ConstantPart>,
+    /// Where this body names a constant of its own file, and which.
+    ///
+    /// **Kept because the mention leaves nothing else.** It is lowered into
+    /// the constant's initializer, whose expressions point at the
+    /// declaration, so an editor asked about `limit` in `limit * 2` found no
+    /// expression there and renamed the use without the declaration.
+    pub constants_named: Vec<(TextRange, String)>,
 }
 
 /// Where in an expanded constant an expression sits.
@@ -1835,6 +1842,50 @@ pub fn interpolation_holes(literal: &str) -> Vec<String> {
         .filter_map(|part| match part {
             Part::Hole(piece) => Some(piece.text),
             Part::Text(_) => None,
+        })
+        .collect()
+}
+
+/// One `${..}` hole of a literal, parsed.
+#[derive(Debug, Clone)]
+pub struct Hole {
+    /// The expression in it, or `None` where the text does not parse. Lowering
+    /// reports that one.
+    pub expr: Option<ast::Expr>,
+    /// Its text, as written.
+    pub text: String,
+    /// Where that text is in the file.
+    pub range: TextRange,
+    /// What to add to an offset in `expr`'s own tree to get the offset in the
+    /// file. Wrapping: near the top of a file the distance is negative.
+    pub shift: u32,
+}
+
+/// Every hole of the string literal `token` at `start`, as lowering reads it.
+///
+/// **For whoever answers about a place in the source.** The file's own tree
+/// ends at the literal, so a walk of it finds no names in a hole, and an
+/// editor that stopped there renamed `double` everywhere but in
+/// `"${double(4)}"`. The parse and the arithmetic are `lower_fragment`'s, so
+/// an offset here is the offset a lowered expression carries.
+///
+/// Costs one parse per hole per call.
+pub fn holes(token: &str, start: TextSize) -> Vec<Hole> {
+    if !has_interpolation(token) {
+        return Vec::new();
+    }
+    let body_at = u32::from(start) + 1;
+    split_interpolation(strip_quotes(token))
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Hole(piece) => Some(piece),
+            Part::Text(_) => None,
+        })
+        .map(|piece| {
+            let at = body_at + piece.at;
+            let (expr, shift) = desugar::parse_fragment(&piece.text, at).unzip();
+            let range = TextRange::at(TextSize::from(at), TextSize::of(piece.text.as_str()));
+            Hole { expr, shift: shift.unwrap_or_default(), text: piece.text, range }
         })
         .collect()
 }

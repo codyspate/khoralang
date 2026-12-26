@@ -1909,11 +1909,10 @@ fn a_type_path_finds_its_declaration() {
     assert_eq!(found.pointer("/range/start/line"), Some(&json!(2)), "{found}");
 }
 
-/// **A constructor lands on the type that declares it.** `khora_hir::Variant`
-/// records a name and a type and no range, so there is nothing narrower to jump
-/// to — and the type is where a reader wants to end up anyway.
+/// **A constructor lands on its own case**, on the line it is written, and not
+/// at the top of a type that may have forty of them.
 #[test]
-fn a_constructor_finds_the_type_that_declares_it() {
+fn a_constructor_finds_the_case_that_declares_it() {
     let level = "module level;\n\npub type Risk =\n  | Low\n  | High;\n";
     let main = "module main;\n\nimport level::{Risk};\n\nfn go() -> Risk { level::Risk::Low }\n";
     let w = workspace(&[("src/level.kh", level), ("src/main.kh", main)]);
@@ -1932,6 +1931,7 @@ fn a_constructor_finds_the_type_that_declares_it() {
         found.get("uri").and_then(Value::as_str).is_some_and(|u| u.ends_with("level.kh")),
         "{found}"
     );
+    assert_eq!(found.pointer("/range/start/line"), Some(&json!(3)), "{found}");
 }
 
 /// Nothing under the cursor is a null result rather than a guess.

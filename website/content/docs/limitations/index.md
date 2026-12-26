@@ -190,12 +190,7 @@ for WebAssembly.
 
 `khora lsp` provides compiler-backed diagnostics, hover, formatting, completion, signature help, go-to-definition, references, document/workspace symbols, semantic tokens, code actions, code lenses, and inlay hints.
 
-Rename covers a declaration and every file that names it, including the import that brings the name into each file, within the opened project; it does not edit dependency code outside the opened folder or in the package store. It renames the original rather than a file's own alias. A parameter's rename covers the labeled arguments written against it; a method's labels are found by its type and method name, so two modules that each declare a type (or a trait) and a method of the same names can have each other's labels renamed. It refuses a **trait member**, whose name belongs to the trait and to every impl of it, and a **constructor**, which has no recorded range to edit. It also refuses a new name that is not a usable identifier or that is already bound anywhere in the same function, even where that binding is in a separate `match` arm and could not have been captured. Further refactoring operations are editor-tooling work.
-
-**A record field has no go-to-definition, references or rename**, inside or
-outside the module that declares it. Renaming a field is a search and an edit
-by hand, and since a field is private to its module unless it is marked
-`pub`, the search can usually stop at that module's edges.
+[Rename](/docs/getting-started/editor/) covers every kind of name except a module, across the files of the opened folder, or says why it cannot. It does not edit dependency code outside the opened folder or in the package store, and it does not know about another project that depends on this one. It refuses a field or a case that a derived `Show`, `Encode` or `Decode` writes out, and a name used in a file for another platform. It also refuses a new name for a local or a parameter that is already bound anywhere in the same function, even where that binding is in a separate `match` arm and could not have been captured. Further refactoring operations are editor-tooling work.
 
 **The language server reads lint and formatter settings and dependencies once, when it
 starts**, from the `khora.toml` at the root of the folder the editor opened.

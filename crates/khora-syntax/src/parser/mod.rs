@@ -191,6 +191,18 @@ impl<'a> Parser<'a> {
         kinds.contains(&self.current())
     }
 
+    /// Whether nothing, not even a space, stands between the token before and
+    /// this one: what tells `===` from `== =`, and `xs[0]` from a `[0]` on the
+    /// next line.
+    pub(crate) fn touches_previous(&self) -> bool {
+        self.pos > 0 && self.previous_range().end() == self.current_range().start()
+    }
+
+    /// The last token consumed.
+    pub(crate) fn previous_range(&self) -> TextRange {
+        self.ranges[self.pos.saturating_sub(1).min(self.ranges.len() - 1)]
+    }
+
     pub(crate) fn current_range(&self) -> TextRange {
         self.ranges[self.pos.min(self.ranges.len() - 1)]
     }

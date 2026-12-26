@@ -64,6 +64,8 @@ impl<'a> Ctx<'a> {
     /// the right answer anyway: two `with` blocks should get two handlers.
     pub(super) fn expand_constant(&mut self, name: &str, range: TextRange) -> Option<ExprId> {
         let decl = self.constants.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())?;
+        let at = self.shifted(range);
+        self.body.constants_named.push((at, name.to_string()));
 
         // `const a = b; const b = a;` would otherwise be a stack overflow, and a
         // stack overflow is not a diagnostic.

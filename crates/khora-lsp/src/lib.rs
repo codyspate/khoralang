@@ -44,9 +44,11 @@ mod explain;
 mod fixes;
 mod imports;
 mod hints;
+mod names;
 mod position;
 mod reach;
 mod references;
+mod rename;
 mod semantic;
 mod signature;
 mod structure;
@@ -1067,13 +1069,12 @@ impl Server {
 
     /// Every mention of the thing under the cursor, in this file only.
     ///
-    /// The same search `references` runs, narrowed to the document asking
-    /// and answered as highlights. An editor asks for this on every cursor
-    /// move, so it must not be the cross-file walk.
+    /// The search `references` runs, over the document asking and no other: an
+    /// editor asks for this on every cursor move.
     fn document_highlights(&self, params: &Value) -> Option<Value> {
         let (file, offset) = self.locate(params)?;
         let root = khora_db::source_root(&self.db)?;
-        let found = references::at(&self.db, root, file, offset, true)?;
+        let found = references::at(&self.db, root, file, offset, true, Some(file))?;
         let index = LineIndex::new(file.text(&self.db));
         let mut out = Vec::new();
         for (each, ranges) in found.sites {
@@ -1163,7 +1164,7 @@ impl Server {
         let offset = index.offset(position, self.encoding);
 
         let root = khora_db::source_root(&self.db)?;
-        let found = definition::at(&self.db, root, file, offset)?;
+        let found = definition::of_name(&self.db, root, file, offset)?;
 
         let target_path = found.file.path(&self.db).clone();
         let target_url = Url::from_file_path(&target_path).ok()?;
@@ -1765,7 +1766,7 @@ impl Server {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let found = references::at(&self.db, root, file, offset, include)?;
+        let found = references::at(&self.db, root, file, offset, include, None)?;
         let mut out = Vec::new();
         for (each, ranges) in found.sites {
             let index = LineIndex::new(each.text(&self.db));
@@ -1827,151 +1828,128 @@ impl Server {
         self.dependency_roots.iter().any(|root| canonical.starts_with(root))
     }
 
-    /// A rename cannot change even one file from a dependency's published tree.
-    fn refuse_dependency_rename(
-        &self,
-        file: SourceFile,
-        renaming: &references::Renameable,
-    ) -> Result<(), String> {
-        if self.is_dependency(file.path(&self.db)) {
+    /// Why a file may not be edited, for one that is not the project's own.
+    ///
+    /// **The standard library's too**, unless it is the folder that is open:
+    /// it is every project's, and an edit to it is lost with the toolchain.
+    fn read_only(&self, file: SourceFile) -> Option<&'static str> {
+        let path = file.path(&self.db);
+        let canonical = canonical_with_missing_tail(path);
+        let opened = self.owned_roots.iter().any(|root| canonical.starts_with(root));
+        // Asked first: with a manifest `std` is among the dependencies too,
+        // and calling it one names the wrong thing.
+        let std = khora_db::standard_library().map(|std| canonical_with_missing_tail(&std));
+        if !opened && std.is_some_and(|std| canonical.starts_with(std)) {
+            return Some("cannot rename an item in the standard library");
+        }
+        self.is_dependency(path).then_some("cannot rename an item in a dependency")
+    }
+
+    /// The opened folder's files that are for another platform, from disk.
+    ///
+    /// Nothing loads them, so a rename that ignored them would break the build
+    /// for a platform the reader is not on.
+    fn elsewhere(&self) -> Vec<(PathBuf, String)> {
+        let store = self.store_root.as_deref().map(canonical_with_missing_tail);
+        let mut paths = Vec::new();
+        for root in &self.owned_roots {
+            walk(root, &mut paths, store.as_deref());
+        }
+        paths.retain(|p| !khora_db::selected_for_target(p, khora_db::host_target()) && !self.is_dependency(p));
+        paths.sort();
+        paths.into_iter().filter_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text))).collect()
+    }
+
+    /// What the rename a request asks for would edit, or why it may not.
+    fn plan_rename(&self, params: &Value) -> Result<Option<(rename::Plan, SourceFile, SourceRoot)>, String> {
+        if url_of(params)
+            .and_then(|url| url.to_file_path().ok())
+            .is_some_and(|path| self.is_dependency(&path))
+        {
             return Err("cannot rename an item in a dependency".to_string());
         }
-        match renaming {
-            references::Renameable::Item { sites, .. } => {
-                if sites
-                    .iter()
-                    .any(|(each, _)| self.is_dependency(each.path(&self.db)))
-                {
-                    return Err("cannot rename an item in a dependency".to_string());
-                }
-            }
-            references::Renameable::Local { .. }
-            | references::Renameable::Refused(_)
-            | references::Renameable::Nothing => {}
+        let Some((file, offset)) = self.locate(params) else { return Ok(None) };
+        let Some(root) = khora_db::source_root(&self.db) else { return Ok(None) };
+        let read_only = |file| self.read_only(file);
+        let project = rename::Project { elsewhere: self.elsewhere(), ..self.project(root, &read_only) };
+        Ok(rename::plan(&project, file, offset)?.map(|plan| (plan, file, root)))
+    }
+
+    /// The project as a rename reads it, without the files for other platforms.
+    fn project<'a>(
+        &'a self,
+        root: SourceRoot,
+        read_only: &'a dyn Fn(SourceFile) -> Option<&'static str>,
+    ) -> rename::Project<'a> {
+        rename::Project {
+            db: &self.db,
+            names: names::Names::new(&self.db, root),
+            files: root.files(&self.db).to_vec(),
+            read_only,
+            elsewhere: Vec::new(),
         }
-        Ok(())
     }
 
     /// Whether a rename may proceed, and over what.
     fn prepare_rename(&self, params: &Value) -> Result<Value, String> {
-        if url_of(params)
-            .and_then(|url| url.to_file_path().ok())
-            .is_some_and(|path| self.is_dependency(&path))
-        {
-            return Err("cannot rename an item in a dependency".to_string());
-        }
-        let Some((file, offset)) = self.locate(params) else {
-            return Ok(Value::Null);
-        };
-        let Some(root) = khora_db::source_root(&self.db) else { return Ok(Value::Null) };
-        let url = url_of(params).ok_or_else(|| "no document".to_string())?;
-        let index = self.lines.get(&url).ok_or_else(|| "that file is not open".to_string())?;
-
-        let renaming = references::renameable(&self.db, root, file, offset);
-        self.refuse_dependency_rename(file, &renaming)?;
-        match renaming {
-            references::Renameable::Local { name, ranges } => {
-                // The range under the cursor is what the editor pre-fills.
-                let here = ranges
-                    .iter()
-                    .find(|r| r.contains_inclusive(offset))
-                    .copied()
-                    .unwrap_or_else(|| ranges[0]);
-                Ok(json!({
-                    "range": Range {
-                        start: index.position(here.start(), self.encoding),
-                        end: index.position(here.end(), self.encoding),
-                    },
-                    "placeholder": name,
-                }))
-            }
-            references::Renameable::Item { name, sites } => {
-                // The occurrence under the cursor, which is the one the editor
-                // highlights and pre-fills.
-                let here = sites
-                    .iter()
-                    .find(|(each, _)| *each == file)
-                    .and_then(|(_, ranges)| ranges.iter().find(|r| r.contains_inclusive(offset)))
-                    .copied();
-                match here {
-                    Some(here) => Ok(json!({
-                        "range": Range {
-                            start: index.position(here.start(), self.encoding),
-                            end: index.position(here.end(), self.encoding),
-                        },
-                        "placeholder": name,
-                    })),
-                    None => Ok(Value::Null),
-                }
-            }
-            references::Renameable::Refused(why) => Err(why.to_string()),
-            references::Renameable::Nothing => Ok(Value::Null),
-        }
+        let Some((plan, file, _)) = self.plan_rename(params)? else { return Ok(Value::Null) };
+        let index = LineIndex::new(file.text(&self.db));
+        Ok(json!({ "range": index.range(plan.here, self.encoding), "placeholder": plan.name }))
     }
 
-    /// The edits a rename would make.
-    fn rename(&self, params: &Value) -> Result<Value, String> {
-        if url_of(params)
-            .and_then(|url| url.to_file_path().ok())
-            .is_some_and(|path| self.is_dependency(&path))
-        {
-            return Err("cannot rename an item in a dependency".to_string());
-        }
-        let new_name =
-            params.get("newName").and_then(Value::as_str).ok_or("no new name given")?;
-        let Some((file, offset)) = self.locate(params) else { return Ok(Value::Null) };
-        let Some(root) = khora_db::source_root(&self.db) else { return Ok(Value::Null) };
-        let url = url_of(params).ok_or_else(|| "no document".to_string())?;
-        let index = self.lines.get(&url).ok_or_else(|| "that file is not open".to_string())?;
-        let renaming = references::renameable(&self.db, root, file, offset);
-        self.refuse_dependency_rename(file, &renaming)?;
-        // Refused as an error, so the editor shows the sentence and edits
-        // nothing: see `new_name_refused` for what a bad name would do.
-        if let Some(why) = references::new_name_refused(&self.db, file, offset, &renaming, new_name) {
-            return Err(why);
-        }
-        match renaming {
-            references::Renameable::Local { ranges, .. } => {
-                let edits: Vec<Value> = ranges
-                    .iter()
-                    .map(|range| {
-                        json!({
-                            "range": Range {
-                                start: index.position(range.start(), self.encoding),
-                                end: index.position(range.end(), self.encoding),
-                            },
-                            "newText": new_name,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "changes": { url.as_str(): edits } }))
+    /// The edits a rename would make: every file that names it, in one edit,
+    /// or the reason there is none. See [`rename`] for what is checked first.
+    ///
+    /// **The edits are made here and taken back before this returns.** Checked
+    /// in a database of their own, the whole of `std` was checked again for
+    /// every rename; here it is not touched. The client applies the edits, and
+    /// its `didChange` is what makes them last.
+    fn rename(&mut self, params: &Value) -> Result<Value, String> {
+        let new_name = params.get("newName").and_then(Value::as_str).ok_or("no new name given")?;
+        let Some((plan, _, root)) = self.plan_rename(params)? else { return Ok(Value::Null) };
+        let kept = {
+            let read_only = |file| self.read_only(file);
+            let project = self.project(root, &read_only);
+            if let Some(why) = plan.refuses(&project, new_name) {
+                return Err(why);
             }
-            references::Renameable::Item { sites, .. } => {
-                // **Every file that names it, in one edit.** A rename that
-                // reached the uses and not the import, or the declaration and
-                // not the uses, would leave a repository that does not
-                // compile -- which is why this refused to leave a body until
-                // the import list and the declaration's own name token were
-                // both accounted for.
-                let mut changes = serde_json::Map::new();
-                for (each, ranges) in sites {
-                    let Ok(uri) = Url::from_file_path(each.path(&self.db)) else { continue };
-                    let lines = LineIndex::new(each.text(&self.db));
-                    let edits: Vec<Value> = ranges
-                        .iter()
-                        .map(|range| {
-                            json!({
-                                "range": lines.range(*range, self.encoding),
-                                "newText": new_name,
-                            })
-                        })
-                        .collect();
-                    changes.insert(uri.to_string(), Value::Array(edits));
-                }
-                Ok(json!({ "changes": changes }))
+            if new_name == plan.name {
+                return Ok(json!({ "changes": {} }));
             }
-            references::Renameable::Refused(why) => Err(why.to_string()),
-            references::Renameable::Nothing => Ok(Value::Null),
+            rename::kept(&project, &plan, new_name)
+        };
+
+        let edits = plan.edits(new_name);
+        let mut changes = serde_json::Map::new();
+        for (each, edits) in &edits {
+            let path = each.path(&self.db);
+            // Every file or none: one left out is a rename done in part.
+            let uri = Url::from_file_path(path)
+                .map_err(|()| format!("`{}` has no address an editor can open", path.display()))?;
+            let lines = LineIndex::new(each.text(&self.db));
+            let edits: Vec<Value> = edits
+                .iter()
+                .map(|(range, with)| json!({ "range": lines.range(*range, self.encoding), "newText": with }))
+                .collect();
+            changes.insert(uri.to_string(), Value::Array(edits));
+        }
+
+        let texts: Vec<(SourceFile, String)> =
+            edits.iter().map(|(file, _)| (*file, file.text(&self.db).to_string())).collect();
+        for ((file, text), (_, edits)) in texts.iter().zip(&edits) {
+            let mut text = text.clone();
+            for (range, with) in edits.iter().rev() {
+                text.replace_range(usize::from(range.start())..usize::from(range.end()), with);
+            }
+            file.set_text(&mut self.db).to(text);
+        }
+        let broken = kept.broken_by(&self.project(root, &|_| None));
+        for (file, text) in texts {
+            file.set_text(&mut self.db).to(text);
+        }
+        match broken {
+            Some(why) => Err(why),
+            None => Ok(json!({ "changes": changes })),
         }
     }
 
@@ -2086,161 +2064,65 @@ impl Server {
         }])
     }
 
-    /// The type of the smallest expression covering the cursor.
+    /// What is under the cursor: a name's declaration, or an expression's type.
     ///
-    /// Smallest because a cursor inside `f(x)` is more usefully told about `x`
-    /// than about the call — the innermost thing under a cursor is the thing
-    /// being pointed at.
+    /// **A name first.** A type answers "what is this" and a signature with
+    /// its `///` answers "what is it for", which is the question somebody
+    /// hovering a name they have not used before is asking. What names no
+    /// declaration -- an arithmetic subexpression -- has its type, and the
+    /// smallest expression wins, because a cursor inside `f(x)` is more
+    /// usefully told about `x` than about the call.
     fn hover(&self, params: &Value) -> Option<Hover> {
-        let url = url_of(params)?;
-        let path = url.to_file_path().ok()?;
-        let file = self.files.get(&path).copied()?;
-        let index = self.lines.get(&url)?;
+        let (file, offset) = self.locate(params)?;
+        let index = LineIndex::new(file.text(&self.db));
+        let root = khora_db::source_root(&self.db)?;
+        let markdown = |value: String, range| Hover {
+            contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }),
+            range: Some(index.range(range, self.encoding)),
+        };
 
-        let position: lsp_types::Position =
-            serde_json::from_value(params.get("position")?.clone()).ok()?;
-        let offset = index.offset(position, self.encoding);
+        let names = names::Names::new(&self.db, root);
+        let named = names.at(file, offset);
+        if let Some((word, names::Reading::Names(mentions))) = &named {
+            let here = self.type_covering(file, word.range).map(|(_, ty)| ty);
+            let said = mentions.first().and_then(|m| explain::name(&self.db, &names, word, m, here.as_deref()));
+            if let Some(said) = said {
+                return Some(markdown(said, word.range));
+            }
+        }
+        // A comment has no expression in it, only one around it.
+        if named.as_ref().is_some_and(|(word, _)| word.is_doc()) {
+            return None;
+        }
+        let (range, ty) = self.type_covering(file, text_size::TextRange::empty(offset))?;
+        Some(markdown(format!("```khora\n{ty}\n```"), range))
+    }
 
+    /// The type of the smallest expression covering `at`, with its range.
+    fn type_covering(&self, file: SourceFile, at: text_size::TextRange) -> Option<(text_size::TextRange, String)> {
         let checked = khora_types::checked(&self.db, file);
         let mut best: Option<(text_size::TextRange, String)> = None;
-
-        // **A binding's own name first.** A `let`, a pattern, a parameter or
-        // a `for` item binds a name that is not an expression, so the
-        // smallest expression covering it is whatever contains the binding:
-        // the block, the lambda, the loop's own iterator state. Hover answered
-        // with that -- `let s = "hi"` inside `fn f() -> Int` said `Int` over
-        // the whole block. The binding's type is recorded per local, so the
-        // name under the cursor is looked up as one before any expression is.
-        if let Some((range, ty)) = self.binding_type_at(file, offset, checked) {
-            return Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: format!("```khora\n{ty}\n```"),
-                }),
-                range: Some(index.range(range, self.encoding)),
-            });
-        }
-
         for (name, body) in khora_hir::body::bodies(&self.db, file) {
-            let Some(types) = checked.bodies.iter().find(|(n, _)| n == name).map(|(_, t)| t)
-            else {
+            let Some(types) = checked.bodies.iter().find(|(n, _)| n == name).map(|(_, t)| t) else {
                 continue;
             };
             for (id, _) in body.exprs() {
                 let range = body.range(id);
-                if !range.contains(offset) {
+                // Up to its end and not at it: past the last byte is whatever
+                // comes next.
+                if !range.contains_range(at) || (at.is_empty() && !range.contains(at.start())) {
                     continue;
                 }
                 let ty = types.of(id);
                 if matches!(ty, khora_types::Type::Unknown) {
                     continue;
                 }
-                let smaller = best.as_ref().is_none_or(|(seen, _)| range.len() < seen.len());
-                if smaller {
+                if best.as_ref().is_none_or(|(seen, _)| range.len() < seen.len()) {
                     best = Some((range, ty.to_string()));
                 }
             }
         }
-
-        // **The declaration first, and the type only if there is none.**
-        // A type answers "what is this" and a signature with its `///`
-        // answers "what is it for", which is the question somebody hovering a
-        // name they have not used before is actually asking. Falling back to
-        // the type keeps every expression hoverable: an arithmetic
-        // subexpression names no declaration and its type is the whole of
-        // what can be said about it.
-        if let Some(explained) = self.explain_at(file, offset) {
-            // **The declaration, and what it is here.** A generic signature
-            // says `A`; at a call site `A` is something in particular, and
-            // which one cannot be read off the declaration. That is the half
-            // the old type-only hover had and this one would otherwise have
-            // lost.
-            let here = best.as_ref().map(|(_, ty)| ty.as_str());
-            return Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: explained.markdown_at(here),
-                }),
-                range: best.map(|(range, _)| index.range(range, self.encoding)),
-            });
-        }
-
-        let (range, ty) = best?;
-        Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: format!("```khora\n{ty}\n```"),
-            }),
-            range: Some(index.range(range, self.encoding)),
-        })
-    }
-
-    /// The type of the binding whose name is under the cursor, with the
-    /// name's range.
-    ///
-    /// **The token has to be the name itself**, not merely inside the
-    /// binding's range: a parameter's range covers its annotation, and the
-    /// `String` in `x: String` is a question about the type `String`, which
-    /// the expression and declaration lookups after this answer.
-    ///
-    /// `None` where the checker recorded no type for the binding, so hover
-    /// falls back to what it said before rather than printing `Unknown`.
-    fn binding_type_at(
-        &self,
-        file: SourceFile,
-        offset: text_size::TextSize,
-        checked: &khora_types::Checked,
-    ) -> Option<(text_size::TextRange, String)> {
-        let tree = khora_db::parse(&self.db, file).syntax();
-        let token = definition::token_at(&tree, offset)?;
-        if token.kind() != khora_syntax::SyntaxKind::IDENT {
-            return None;
-        }
-        let name_range = token.text_range();
-        // A use is already an expression with the right type. Asking the
-        // bindings about it instead could answer for the wrong one: some
-        // bindings -- a context's labels -- span the whole declaration, so a
-        // `let` shadowing one would have its uses claimed by the label.
-        if definition::local_use_at(&self.db, file, offset).is_some() {
-            return None;
-        }
-        for (name, body) in khora_hir::body::bodies(&self.db, file) {
-            let Some(types) = checked.bodies.iter().find(|(n, _)| n == name).map(|(_, t)| t)
-            else {
-                continue;
-            };
-            let found = body
-                .locals()
-                .filter(|(_, local)| {
-                    local.name == token.text() && local.range.contains_range(name_range)
-                })
-                .min_by_key(|(_, local)| local.range.len());
-            if let Some((id, _)) = found {
-                let ty = types.local(id);
-                if matches!(ty, khora_types::Type::Unknown) {
-                    return None;
-                }
-                return Some((name_range, ty.to_string()));
-            }
-        }
-        None
-    }
-
-    /// The declaration the cursor names, explained.
-    ///
-    /// Resolution is `definition::at`'s, so hovering a name and jumping to it
-    /// agree about what it refers to. A local binding is deliberately not
-    /// explained here: it has no `///` and its signature is its `let`, so the
-    /// inferred type below is the better answer for one.
-    fn explain_at(&self, file: SourceFile, offset: text_size::TextSize) -> Option<explain::Explained> {
-        let root = khora_db::source_root(&self.db)?;
-        if definition::local_use_at(&self.db, file, offset).is_some()
-            || definition::local_binding_at(&self.db, file, offset).is_some()
-        {
-            return None;
-        }
-        let found = definition::at(&self.db, root, file, offset)?;
-        explain::at(&self.db, found.file, found.range)
+        best
     }
 }
 
@@ -2387,6 +2269,13 @@ fn packages_under(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
 /// Every `.kh` file under a directory, skipping what a build skips and the
 /// immutable store. An opened home can be a project; its store cannot.
 fn gather(root: &Path, out: &mut Vec<PathBuf>, store: Option<&Path>) {
+    let mut found = Vec::new();
+    walk(root, &mut found, store);
+    out.extend(found.into_iter().filter(|p| khora_db::selected_for_target(p, khora_db::host_target())));
+}
+
+/// The same, with the files for other platforms.
+fn walk(root: &Path, out: &mut Vec<PathBuf>, store: Option<&Path>) {
     if store.is_some_and(|store| root.canonicalize().is_ok_and(|root| root.starts_with(store))) {
         return;
     }
@@ -2397,10 +2286,8 @@ fn gather(root: &Path, out: &mut Vec<PathBuf>, store: Option<&Path>) {
             if path.file_name().is_some_and(|n| n == "target" || n == ".git") || khora_manifest::leads_out(&path) {
                 continue;
             }
-            gather(&path, out, store);
-        } else if path.extension().is_some_and(|e| e == "kh")
-            && khora_db::selected_for_target(&path, khora_db::host_target())
-        {
+            walk(&path, out, store);
+        } else if path.extension().is_some_and(|e| e == "kh") {
             out.push(path);
         }
     }

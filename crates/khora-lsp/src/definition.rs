@@ -1,61 +1,21 @@
 //! Go to definition: a cursor, and the declaration it names.
 //!
-//! **The index the roadmap asked for is not here, and that is the finding.**
-//! 14.3 assumed a position → resolution map had to be built and stored. It does
-//! not: `khora_hir::resolve_path` already answers the hard half, and the
-//! syntax tree already answers "what is under this offset" — rowan keeps every
-//! byte, so the path a cursor sits in is a node lookup rather than something to
-//! be recorded during lowering.
+//! [`of_name`] is the answer, and `crate::names` is what finds it: the same
+//! reading that rename and find-references use, so the three cannot disagree
+//! about what a name is.
 //!
-//! So this is a walk from a token up to the nearest [`Path`], and a resolution
-//! into [`khora_hir::Resolution`], which the name resolver was producing all
-//! along and nothing was asking for by position.
+//! **A file with an error in it is the one place that is not enough.** A
+//! rename has to refuse there, and a jump does not: a wrong one costs a
+//! keystroke. So [`at`] guesses from the tree alone, in an order that matters:
 //!
-//! # What it can and cannot answer
-//!
-//! A `::` path is a declaration somewhere, and that is what this handles:
-//! functions, types, traits, effects, contexts, constants, and a constructor
-//! by way of the type that declares it.
-//!
-//! **Locals are here too**, and are a different question with a different
-//! answer. A local resolves in a body rather than in the module, so
-//! `resolve_path` never sees it — but `Body` already records a range per
-//! binding and an `Expr::Local(id)` per use, which is everything a definition,
-//! a reference list and a rename need. [`local_at`] is that lookup, and it is
-//! shared: 14.8 asks it the same question with a different answer in mind.
-//!
-//! # The order the three lookups run in, which is load-bearing
-//!
-//! 1. A **use** of a local: `Expr::Local` carries the binding's id, and its
-//!    range is one name.
+//! 1. A **use** of a local, whose range is one name.
 //! 2. A **path**, resolved against the module graph.
-//! 3. A **binding**: a `let`, or a parameter.
+//! 3. A **binding**: a `let`, or a parameter. Last, because a parameter's
+//!    range covers its annotation, and a cursor on `Point` in
+//!    `p: shapes::Point` would be told about `p`.
 //!
-//! Binding last, and that is not arbitrary. A parameter's range covers its
-//! annotation as well as its name — `p: shapes::Point` entire — so a binding
-//! check that ran first would answer "the parameter `p`" for a cursor on
-//! `Point`, and go-to-definition on a type in a signature would land three
-//! characters to the left instead of in another file. Paths are narrower and
-//! go first.
-//!
-//! Within that, **a local shadows an item**, which is what shadowing means
-//! everywhere else in the language.
-//!
-//! **A method is answered by its trait, not by its `impl`.** `khora_hir` does
-//! not collect impl members — `collect_decl` returns early on `Decl::Impl`,
-//! which is the same absence `khora-doc` had to read the syntax tree to work
-//! around — so `Show::show` lands on `trait Show`. Better than nothing and
-//! honest about which thing it found.
-//!
-//! **A local answers from both ends, because a rename is asked for from
-//! either.** Somebody renaming `total` is as likely to have the cursor on
-//! the `let` as on one of the uses, and a lookup that only understood uses
-//! would refuse the more natural of the two. So [`local_use_at`] and
-//! [`local_binding_at`] are a pair, and [`at`] tries them in that order.
-//!
-//! Bodies are searched in order and the first hit wins. A body's ranges do
-//! not overlap another's — a function is one body — so there is no
-//! ambiguity to resolve, only a scan to stop early.
+//! [`type_at`] and [`implementations`] answer other questions: what type a
+//! value has, and who implements a trait.
 
 use khora_db::{Db, SourceFile, SourceRoot};
 use khora_hir::{ItemMap, ModulePath, Resolution};
@@ -63,41 +23,15 @@ use khora_syntax::ast::{AstNode, Path};
 use khora_syntax::{SyntaxNode, SyntaxToken};
 use text_size::{TextRange, TextSize};
 
-/// Where a declaration is: the file that holds it, and the range of its name.
+use crate::names::{Names, Reading};
+
+/// Where a declaration is: the file that holds it, and its range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     /// The file the declaration is in, which is often not the one asked about.
     pub file: SourceFile,
     /// The declaration's own range.
     pub range: TextRange,
-}
-
-/// A local binding, and every place in its body that names it.
-///
-/// One structure for definition, references and rename, because all three want
-/// the same set: for a definition it is `binding`, for references it is `uses`,
-/// and for a rename it is both — a rename that edited the uses and left the
-/// `let` alone would produce a program that does not compile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalBinding {
-    /// What it is called, which a rename has to be given a new value for.
-    pub name: String,
-    /// Where it was introduced: a `let`, a parameter, or a pattern binding.
-    pub binding: TextRange,
-    /// Every `Expr::Local` naming it, in the order they were lowered.
-    pub uses: Vec<TextRange>,
-}
-
-impl LocalBinding {
-    /// The binding and its uses together, which is what a rename edits.
-    pub fn everywhere(&self) -> Vec<TextRange> {
-        let mut all = Vec::with_capacity(self.uses.len() + 1);
-        all.push(self.binding);
-        all.extend(self.uses.iter().copied());
-        all.sort_by_key(|r| r.start());
-        all.dedup();
-        all
-    }
 }
 
 /// A local named by a *use* at `offset`.
@@ -111,12 +45,10 @@ impl LocalBinding {
 /// in `for r in rows { r + 1 }` is inside a use of the state as well, and
 /// lowering order put that one first. Definition went to the `for` keyword.
 ///
-/// **And never one of those made-up locals.** Narrowest is not enough where
-/// the made-up local is the *only* one under the cursor -- a field name, an
-/// operator -- and a rename there replaced the whole `for` or the whole
-/// literal with the new name. Each is named with a character no identifier
+/// **And never one of those made-up locals**, which can be the only one under
+/// the cursor: on a field name, or an operator. Each is named with a character no identifier
 /// can hold (`$iter`, `list so far`), which is what tells them apart.
-pub fn local_use_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<LocalBinding> {
+fn local_use_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<TextRange> {
     for (_, body) in khora_hir::body::bodies(db, file) {
         let found = body
             .exprs()
@@ -132,7 +64,7 @@ pub fn local_use_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<L
             .min_by_key(|(len, _)| *len)
             .map(|(_, local)| local);
         if let Some(local) = found {
-            return Some(gather(body, local));
+            return Some(body.local(local).range);
         }
     }
     None
@@ -147,7 +79,7 @@ pub fn local_use_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<L
 ///
 /// A desugaring's own locals are skipped here too, for the reason
 /// [`local_use_at`] skips them: their binding is the whole construct.
-pub fn local_binding_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<LocalBinding> {
+fn local_binding_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<TextRange> {
     for (_, body) in khora_hir::body::bodies(db, file) {
         // The narrowest, so an annotation mentioning a type does not beat a
         // binding written inside it.
@@ -159,7 +91,7 @@ pub fn local_binding_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Opti
             .min_by_key(|(_, local)| local.range.len())
             .map(|(id, _)| id);
         if let Some(local) = found {
-            return Some(gather(body, local));
+            return Some(body.local(local).range);
         }
     }
     None
@@ -171,22 +103,32 @@ fn is_writable_name(name: &str) -> bool {
     name.chars().all(|c| c == '_' || c.is_alphanumeric())
 }
 
-/// The binding and every use of one local.
-fn gather(body: &khora_hir::body::Body, local: khora_hir::body::LocalId) -> LocalBinding {
-    let declared = body.local(local);
-    let uses = body
-        .exprs()
-        .filter(|(_, expr)| matches!(expr, khora_hir::body::Expr::Local(l) if *l == local))
-        .map(|(id, _)| body.range(id))
-        .collect();
-    LocalBinding { name: declared.name.clone(), binding: declared.range, uses }
+/// The declaration of the name at `offset`, wherever the name is written: in
+/// a string's hole and in a comment's code too.
+///
+/// **A trait's function called on a known type goes to that type's impl**,
+/// which is the code that will run. A capability goes to the clause, the
+/// `with` or the `row` that gives it its label. [`at`] answers only where the
+/// file has an error and nothing is known for sure: a jump that is wrong costs
+/// a keystroke, where a rename that is wrong costs a program.
+pub fn of_name(db: &dyn Db, root: SourceRoot, file: SourceFile, offset: TextSize) -> Option<Definition> {
+    let names = Names::new(db, root);
+    let (word, reading) = names.at(file, offset)?;
+    let mentions = match reading {
+        Reading::Names(mentions) => mentions,
+        Reading::Nothing => return None,
+        Reading::Unclear => return at(db, root, file, offset),
+    };
+    let found = names.goes_to(&word, mentions.first()?)?;
+    Some(Definition { file: found.file, range: found.range })
 }
 
-/// The declaration named by whatever is at `offset`, if that is a path.
-pub fn at(db: &dyn Db, root: SourceRoot, file: SourceFile, offset: TextSize) -> Option<Definition> {
+/// The declaration named by whatever is at `offset`, if that is a path, read
+/// from the tree alone.
+fn at(db: &dyn Db, root: SourceRoot, file: SourceFile, offset: TextSize) -> Option<Definition> {
     // A use of a local shadows an item, and is narrower than either.
     if let Some(local) = local_use_at(db, file, offset) {
-        return Some(Definition { file, range: local.binding });
+        return Some(Definition { file, range: local });
     }
 
     let tree = khora_db::parse(db, file).syntax();
@@ -194,7 +136,7 @@ pub fn at(db: &dyn Db, root: SourceRoot, file: SourceFile, offset: TextSize) -> 
         // No path: a binding is the remaining reading, and the cursor may be
         // sitting on the `let` or the parameter name itself.
         return local_binding_at(db, file, offset)
-            .map(|local| Definition { file, range: local.binding });
+            .map(|local| Definition { file, range: local });
     };
 
     // **Up to and including the segment under the cursor**, not the whole path.
@@ -210,7 +152,7 @@ pub fn at(db: &dyn Db, root: SourceRoot, file: SourceFile, offset: TextSize) -> 
     by_path
         .or_else(|| segments.as_deref().and_then(|segments| method_by_name(db, root, segments)))
         .or_else(|| {
-            local_binding_at(db, file, offset).map(|local| Definition { file, range: local.binding })
+            local_binding_at(db, file, offset).map(|local| Definition { file, range: local })
         })
 }
 

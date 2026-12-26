@@ -1,0 +1,84 @@
+module atlas::parts;
+
+import std::core::{assert};
+
+/// How far off a bolt may be. `slack` is what `fits(1)` allows.
+pub const slack: Int = 3;
+
+/// A bolt, made with `Bolt::sized(4)` and read as `Bolt { width }`.
+pub type Bolt = { pub width: Int, pub mut turns: Int };
+
+/// What went wrong: `Fault::Loose(gap: 2)` or `Fault::Broken`.
+///
+/// ```khora
+/// raise Fault::Loose(1)
+/// ```
+pub type Fault =
+  | Loose(gap: Int)
+  | Broken;
+
+/// A wrapped number: `Grade(7)`.
+pub type Grade = pub Int;
+
+/// Reads a gauge at a depth: `Gauge` has the one operation `read_at`.
+pub effect Gauge {
+  /// The reading at a depth.
+  read_at: (Int) -> Int,
+}
+
+/// What `probe` needs.
+pub row Tools = { gauge: Gauge };
+
+/// Anything with a size, as `Bolt` has: see `Measured::extent`.
+pub trait Measured {
+  /// What it is measured in.
+  type Scale;
+  /// The size, times `factor`.
+  fn extent(self, factor: Int) -> Int;
+  fn scale_of(self) -> Self::Scale;
+}
+
+impl Measured for Bolt {
+  type Scale = Grade;
+  fn extent(self, factor: Int) -> Int { self.width * factor }
+  fn scale_of(self) -> Grade { Grade(self.width) }
+}
+
+impl Bolt {
+  /// A bolt of this `size`.
+  pub fn sized(size: Int) -> Bolt { { width: size, turns: 0 } }
+  /// Turns it once more.
+  pub fn tighten(self) -> Int {
+    self.turns = self.turns + 1;
+    self.turns
+  }
+}
+
+/// Whether `offset` is within `slack`.
+pub fn fits(offset: Int) -> Bool { offset < slack }
+
+/// Fails for a bolt that is off by more than `slack`.
+pub fn inspect(bolt: Bolt, offset: Int) -> Int raises Fault {
+  if fits(offset) { bolt.width } else { raise Fault::Loose(gap: offset) }
+}
+
+/// The reading at `depth`.
+pub fn probe(depth: Int) -> Int with Tools { gauge.read_at(depth) }
+
+/// The first of two values.
+pub fn first_of<Left, Right>(one: Left, _other: Right) -> Left { one }
+
+/// Runs `work` and passes on what it raises.
+pub fn passing<'why>(work: () -> Int raises 'why) -> Int raises 'why { work()! }
+
+/// The size of anything that has one.
+pub fn size_of<Thing: Measured>(thing: Thing) -> Int { thing.extent(factor: 1) }
+
+/// Its own scale, such as `Grade`.
+pub fn scaled<Whole: Measured>(whole: Whole) -> Whole::Scale { whole.scale_of() }
+
+test "a bolt fits" {
+  let bolt = Bolt::sized(size: 4);
+  assert(fits(offset: slack - 1));
+  assert(bolt.extent(factor: 2) == 8);
+}

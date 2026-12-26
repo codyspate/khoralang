@@ -80,6 +80,7 @@ impl<'a> Checker<'a> {
                 let borrowed: HashMap<&str, Type> =
                     mapping.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
 
+                let written: Vec<&str> = fields.iter().map(|(l, _)| l.as_str()).collect();
                 for (at, (label, field)) in fields.iter().enumerate() {
                     // **A field named twice is two tests of one value**, and
                     // coverage reads one pattern per field: `P { y: true, y:
@@ -109,8 +110,9 @@ impl<'a> Checker<'a> {
                         Some(declared) => unify::substitute(declared, &borrowed),
                         None => {
                             if let Some(v) = variant.as_ref() {
+                                let near = self.near_label(v, label, &written);
                                 self.error(
-                                    format!("`{}` has no field `{label}`", v.name),
+                                    format!("`{}` has no field `{label}`{near}", v.name),
                                     self.body.pat_range(*field),
                                 );
                             }

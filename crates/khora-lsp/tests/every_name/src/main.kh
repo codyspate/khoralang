@@ -1,0 +1,73 @@
+module atlas::main;
+
+import std::core::{Iterator, List, Option, Show, Step, assert, print};
+import atlas::parts::{Bolt, Fault, Gauge, Grade, Measured, Tools, first_of, fits, inspect, passing, probe, size_of, slack};
+import atlas::parts::{fits as within};
+
+/// Handlers for a run with no gauge.
+context Bench { gauge: handler for Gauge { read_at: fn deep => deep + 1 } }
+
+/// What `describe` starts with.
+const lead: String = "bolt";
+
+fn describe(bolt: Bolt) -> String {
+  let Bolt { width, turns: spun } = bolt;
+  "${lead} ${width} ${spun} ${bolt.width} ${fits(slack)} ${within(1)}"
+}
+
+fn explain(fault: Fault) -> String {
+  match fault {
+    Fault::Loose(play) => "loose by ${play}",
+    Fault::Broken => "broken",
+  }
+}
+
+fn graded(grade: Grade) -> Int { match grade { Grade(points) => points } }
+
+fn both() -> Int with { gauge: Gauge } { probe(1) + gauge.read_at(2) }
+
+fn also_both() -> Int with Tools { both() }
+
+fn sum(numbers: List<Int>) -> Int {
+  let mut total = 0;
+  for number in numbers { total = total + number };
+  total
+}
+
+fn count_down(from: Int) -> Int {
+  let down = fn n => if n < 1 { 0 } else { down(n - 1) };
+  down(from)
+}
+
+fn careful(bolt: Bolt, offset: Int) -> String {
+  let got = inspect(bolt, offset)! catch { Fault::Loose(gap) => 0 - gap, Fault::Broken => 0 };
+  "fine ${got}"
+}
+
+fn wrap<Inner>(inner: Inner) -> Option<Inner> {
+  let kept: Option<Inner> = Option::Some(inner);
+  kept
+}
+
+pub fn main() -> Int {
+  let bolt: Bolt = Bolt::sized(size: 4);
+  let turned = bolt.tighten();
+  print(describe(bolt));
+  print("${turned} ${bolt.extent(factor: 2)} ${Measured::extent(bolt, 3)} ${size_of(bolt)}");
+  print("${careful(bolt, offset: 1)}, ${careful(bolt, slack + 1)}, ${explain(Fault::Broken)}");
+  print("${graded(bolt.scale_of())} ${graded(Grade(9))} ${first_of(1, true)} ${count_down(3)}");
+  let read = with Bench { also_both() };
+  let again = with { gauge: handler for Gauge { read_at: fn deep => deep * 10 } } { both() };
+  print("${read} ${again} ${sum([1, 2, 3])}");
+  print("${passing(fn () => 5)} ${match wrap(slack) { Option::Some(kept) => kept, Option::None => 0 }}");
+  0
+}
+
+test "main's own" {
+  let bolt = Bolt::sized(2);
+  assert(describe(bolt) == "bolt 2 0 2 false true");
+  assert(size_of(thing: bolt) == 2);
+  assert(explain(Fault::Loose(gap: 5)) == "loose by 5");
+  let read = both() with Bench;
+  assert(read == 5);
+}

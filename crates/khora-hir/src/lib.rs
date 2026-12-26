@@ -1396,6 +1396,9 @@ fn resolve_through_imports(
 ///
 /// Case is ignored while comparing, so `Print` is offered for `print`, which
 /// is a mistake people make constantly between a type and a function.
+///
+/// `to_list` is never offered for `from_list`, near as it is spelled: it
+/// converts the other way.
 pub fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
     if name.chars().count() < 3 {
         return None;
@@ -1405,7 +1408,10 @@ pub fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -
 
     let mut best: Option<(usize, &str)> = None;
     let mut tied = false;
-    for candidate in candidates {
+    let is_opposite = |other: &str| {
+        name.starts_with("from_") && other.starts_with("to_") || name.starts_with("to_") && other.starts_with("from_")
+    };
+    for candidate in candidates.filter(|c| !is_opposite(c)) {
         if candidate == name {
             // The name is in reach after all, so whatever went wrong here is
             // not a spelling.

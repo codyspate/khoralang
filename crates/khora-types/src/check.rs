@@ -1021,7 +1021,7 @@ impl<'a> Checker<'a> {
                  — add it to an `import`"
             );
         }
-        format!("`{owner}` has no field `{name}`")
+        format!("`{owner}` has no field `{name}`{}", self.near_field(owner, name))
     }
 
     /// What to write for `failure.name`, where `failure` is a `Raised`.

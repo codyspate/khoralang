@@ -62,6 +62,14 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
         }
         let m = lhs.precede(p);
         p.bump(op);
+        // `===` and `!==`, whose third character left "expected an expression
+        // after the operator" about an expression that is there.
+        if matches!(op, EQ_EQ | BANG_EQ) && p.at(EQ) && p.touches_previous() {
+            let khora = if op == EQ_EQ { "==" } else { "!=" };
+            let written = p.previous_range().cover(p.current_range());
+            p.error_at(written, format!("Khora has no `{khora}=`: write `{khora}`, which compares two values"));
+            p.bump(EQ);
+        }
         let kind = match op {
             PIPE_GT => PIPE_EXPR,
             EQ => ASSIGN_EXPR,
@@ -169,6 +177,14 @@ fn postfix_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
                 p.bump(BANG);
                 m.complete(p, TRY_EXPR)
             }
+            // `xs[0]`. Only where the bracket touches what it indexes: on a
+            // line of its own a `[` begins a list, and the `;` before it is
+            // what is missing.
+            L_BRACK if p.touches_previous() && !is_block_like(lhs.kind()) => {
+                let m = lhs.precede(p);
+                index(p);
+                m.complete(p, ERROR)
+            }
             CATCH_KW => {
                 let m = lhs.precede(p);
                 p.bump(CATCH_KW);
@@ -199,6 +215,32 @@ fn postfix_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         };
     }
     Some(lhs)
+}
+
+/// The `[0]` of `xs[0]`, which Khora does not have.
+///
+/// **Read to its end and reported once.** Stopped at, it was "expected `;`",
+/// which sent the reader to add one, and inside a call it was three errors
+/// about brackets that match. The parser does not know what `xs` is, so the
+/// message says which method each of `std`'s types has.
+fn index(p: &mut Parser<'_>) {
+    let start = p.current_range();
+    p.bump(L_BRACK);
+    p.with_record_literals(|p| {
+        expr(p);
+    });
+    p.expect(R_BRACK);
+    let written = start.cover(p.previous_range());
+    p.error_at(
+        written,
+        if p.at(EQ) {
+            "Khora has no `xs[0] = x`. An element is written with a method: `xs.set(0, x)` on an `Array` or a \
+             `Vector`, and `xs.insert(key, x)` on a `Map`"
+        } else {
+            "Khora has no `xs[0]`. An element is read with a method: `xs.nth(0)` on a `List`, and `xs.get(0)` on \
+             an `Array`, a `Vector` or a `Map`"
+        },
+    );
 }
 
 fn arg_list(p: &mut Parser<'_>) {
@@ -836,7 +878,7 @@ pub(super) fn block(p: &mut Parser<'_>) -> CompletedMarker {
             if p.at(R_BRACE) || p.at(EOF) || at_contextual_decl(p) || !p.tick() {
                 break;
             }
-            if p.at(LET_KW) {
+            if p.at(LET_KW) || super::decls::at_foreign_let(p) {
                 super::decls::let_decl(p);
                 continue;
             }

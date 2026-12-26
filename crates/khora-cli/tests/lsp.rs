@@ -325,6 +325,142 @@ fn the_interpolation_assist_writes_a_program_that_prints_the_same() {
     }
 }
 
+/// **A program with everything in it renamed prints what it printed.**
+///
+/// `khora-lsp/tests/every_name.rs` compares a rename's edits with a table and
+/// asks the checker about the result. Neither says that the program still does
+/// the same thing, which is what a captured name changes and nothing reports.
+/// So one name of each kind is renamed here, each in the program the last one
+/// left, and the result is run and its tests are too.
+#[cfg(feature = "llvm")]
+#[test]
+fn a_program_with_everything_renamed_prints_the_same() {
+    // The file, the text around the name, the name, and what to call it.
+    let renames = [
+        ("parts", "const slack", "slack", "leeway"),
+        ("parts", "type Bolt", "Bolt", "Screw"),
+        ("parts", "type Fault", "Fault", "Trouble"),
+        ("parts", "type Grade", "Grade", "Mark"),
+        ("parts", "| Loose", "Loose", "Slipping"),
+        ("parts", "| Broken", "Broken", "Snapped"),
+        ("parts", "pub width", "width", "breadth"),
+        ("parts", "mut turns", "turns", "rounds"),
+        ("parts", "Slipping(gap", "gap", "space"),
+        ("parts", "effect Gauge", "Gauge", "Meter"),
+        ("parts", "  read_at", "read_at", "sample_at"),
+        ("parts", "row Tools", "Tools", "Kit"),
+        ("parts", "{ gauge", "gauge", "meter"),
+        ("parts", "trait Measured", "Measured", "Sized"),
+        ("parts", "fn extent", "extent", "reach"),
+        ("parts", "type Scale", "Scale", "Unit"),
+        ("parts", "fn sized", "sized", "of_size"),
+        ("parts", "fn tighten", "tighten", "turn"),
+        ("parts", "fn first_of<Left", "Left", "First"),
+        ("parts", "passing<'why", "'why", "'reason"),
+        ("parts", "of_size(size", "size", "wide"),
+        ("parts", "fn fits", "fits", "is_close"),
+        ("main", "const lead", "lead", "opening"),
+        ("main", "context Bench", "Bench", "Table"),
+        ("main", "as within", "within", "near"),
+        ("main", "fn describe", "describe", "portray"),
+        ("main", ": spun", "spun", "wound"),
+        ("main", "mut total", "total", "running"),
+        ("main", "for number", "number", "each"),
+        ("main", "let down", "down", "step"),
+        ("main", "let bolt", "bolt", "screw"),
+    ];
+    let mut texts = [
+        ("parts", include_str!("../../khora-lsp/tests/every_name/src/parts.kh").to_string()),
+        ("main", include_str!("../../khora-lsp/tests/every_name/src/main.kh").to_string()),
+    ];
+    let manifest = format!(
+        "[package]\nname = \"atlas\"\nversion = \"0.1.0\"\n\n[toolchain]\nversion = \"{}\"\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let tmp = project(&[("khora.toml", &manifest), ("src/parts.kh", &texts[0].1), ("src/main.kh", &texts[1].1)]);
+    let path = |name: &str| tmp.path().join("src").join(format!("{name}.kh"));
+    let printed = |command: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args([command, "."])
+            .current_dir(tmp.path())
+            .env("KHORA_HOME", tmp.path().join("empty-home"))
+            .output()
+            .expect("running `khora`");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "khora {command}: {said}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = (printed("run"), printed("test"));
+    assert!(before.0.contains("bolt 4 1 4"), "the program should print something to compare: {}", before.0);
+
+    let mut server = Server::start(tmp.path());
+    server.send(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": { "rootUri": url_of(tmp.path()),
+                    "capabilities": { "general": { "positionEncodings": ["utf-8"] } } }
+    }));
+    for (name, text) in &texts {
+        server.send(&serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": {
+                "uri": url_of(&path(name)), "languageId": "khora", "version": 1, "text": text
+            }}
+        }));
+    }
+    for (id, (file, around, word, to)) in renames.iter().enumerate() {
+        let text = &texts.iter().find(|(name, _)| name == file).expect("a file").1;
+        let at = text.find(around).unwrap_or_else(|| panic!("`{around}` is not in {file}"));
+        let at = at + around.find(word).expect("the name in what is around it");
+        let line = text[..at].matches('\n').count();
+        let column = at - text[..at].rfind('\n').map_or(0, |i| i + 1);
+        server.send(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id + 1, "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": url_of(&path(file)) },
+                "position": { "line": line, "character": column }, "newName": to
+            }
+        }));
+        let answer = loop {
+            let message = server.recv().expect("an answer to the rename");
+            if message["id"] == serde_json::json!(id + 1) {
+                break message;
+            }
+        };
+        let changes = answer.pointer("/result/changes").and_then(serde_json::Value::as_object);
+        let changes = changes.unwrap_or_else(|| panic!("`{word}` to `{to}`: {answer}"));
+        for (name, text) in &mut texts {
+            let Some(edits) = changes.get(&url_of(&path(name))).and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            let starts: Vec<usize> =
+                std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+            let offset = |edit: &serde_json::Value, end: &str| {
+                let number = |of: &str| edit["range"][end][of].as_u64().expect("a position") as usize;
+                starts[number("line")] + number("character")
+            };
+            // Last first, so an edit does not move the ones still to make.
+            for edit in edits.iter().rev() {
+                let with = edit["newText"].as_str().expect("new text");
+                text.replace_range(offset(edit, "start")..offset(edit, "end"), with);
+            }
+            server.send(&serde_json::json!({
+                "jsonrpc": "2.0", "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": url_of(&path(name)), "version": id + 2 },
+                    "contentChanges": [{ "text": text }]
+                }
+            }));
+        }
+    }
+    server.send(&serde_json::json!({ "jsonrpc": "2.0", "method": "exit" }));
+    server.drain();
+
+    for (name, text) in &texts {
+        std::fs::write(path(name), text).expect("writing");
+    }
+    assert_eq!((printed("run"), printed("test")), before, "{}\n{}", texts[0].1, texts[1].1);
+}
+
 /// `exit` ends the process, so closing an editor does not leave a compiler
 /// running with the whole standard library in memory.
 #[test]

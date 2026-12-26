@@ -46,8 +46,8 @@ It covers what needs resolution: locals, parameters, fields, methods, modules
 and what a path resolves to. Keywords and literals are not in it.
 
 `vim.lsp.buf.definition()`, `references()`, `document_symbol()` and completion
-all work. `vim.lsp.buf.rename()` works on a local and refuses a declaration with
-a reason.
+all work. `vim.lsp.buf.rename()` works on every kind of name but a module's, across
+the project, and gives a reason when it refuses.
 
 ## Checking it
 

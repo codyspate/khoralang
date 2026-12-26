@@ -24,8 +24,12 @@
 //! from the source and stopped where the body begins.
 
 use khora_db::{Db, SourceFile};
+use khora_hir::ItemKind;
+use khora_syntax::ast::{self, AstNode};
 use khora_syntax::{SyntaxKind, SyntaxNode};
 use text_size::TextRange;
+
+use crate::names::{Mention, Names, Symbol, Word};
 
 /// A declaration, as a reader wants it explained.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +105,47 @@ pub fn at(db: &dyn Db, file: SourceFile, range: TextRange) -> Option<Explained> 
         generic: is_generic(&node),
         preview: is_marked(&node) || is_method_of_marked_type(&node),
     })
+}
+
+/// What a hover says of a name: its declaration and prose, or the type of a
+/// binding. `here` is the type of the expression the name is, where it is one.
+pub fn name(db: &dyn Db, names: &Names<'_>, word: &Word, mention: &Mention, here: Option<&str>) -> Option<String> {
+    let code = |text: &str| format!("```khora\n{text}\n```");
+    match &mention.symbol {
+        Symbol::Local { file, at, .. } => {
+            let recorded = names.type_of_binding(*file, *at);
+            // A trait's function has no body to check, and its parameter says
+            // its type.
+            let written = || {
+                let node = names.declared(&mention.symbol).into_iter().next()?.node;
+                Some(ast::Param::cast(node)?.ty()?.syntax().text().to_string())
+            };
+            recorded.or_else(written).or_else(|| here.map(str::to_string)).map(|ty| code(&ty))
+        }
+        Symbol::TypeParam { name, .. } => {
+            let node = names.declared(&mention.symbol).into_iter().next()?.node;
+            let is_param = node.kind() == SyntaxKind::TYPE_PARAM;
+            Some(code(&if is_param { node.text().to_string() } else { name.clone() }))
+        }
+        Symbol::Module(path) => Some(code(&format!("module {}", path.segments().join("::")))),
+        Symbol::Capability { label, effect } => {
+            let kind = ItemKind::Effect;
+            let effect_item = Symbol::Item { module: effect.0.clone()?, name: effect.1.clone(), kind };
+            let declared = names.declared(&effect_item).into_iter().next()?;
+            let docs = at(db, declared.file, declared.range).and_then(|e| e.docs);
+            let prose = docs.map(|d| format!("\n\n{d}")).unwrap_or_default();
+            Some(format!("{}{prose}", code(&format!("{label}: {}", effect.1))))
+        }
+        Symbol::Item { .. }
+        | Symbol::Case { .. }
+        | Symbol::Field { .. }
+        | Symbol::Method { .. }
+        | Symbol::Member { .. } => {
+            let declared = names.goes_to(word, mention)?;
+            let explained = at(db, declared.file, declared.range)?;
+            Some(explained.markdown_at(here.filter(|_| !mention.declares)))
+        }
+    }
 }
 
 /// Whether the declaration itself is written `pub unstable`.
@@ -179,6 +224,9 @@ fn is_declaration(kind: SyntaxKind) -> bool {
             | SyntaxKind::CONTEXT_DECL
             | SyntaxKind::CONST_DECL
             | SyntaxKind::ASSOC_TYPE_DECL
+            | SyntaxKind::ROW_DECL
+            | SyntaxKind::VARIANT_CASE
+            | SyntaxKind::FIELD
     )
 }
 
@@ -214,7 +262,7 @@ fn signature_of(node: &SyntaxNode) -> String {
             // which is why the next character is looked at.
             '=' if depth == 0
                 && !matches!(chars.peek(), Some((_, '=')))
-                && matches!(node.kind(), SyntaxKind::TYPE_DECL | SyntaxKind::CONST_DECL) =>
+                && matches!(node.kind(), SyntaxKind::TYPE_DECL | SyntaxKind::CONST_DECL | SyntaxKind::ROW_DECL) =>
             {
                 end = at;
                 break;

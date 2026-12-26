@@ -164,6 +164,17 @@ keeps its state in a file should use `save_text`, which is new.
 - **A service from `khora new --service` logs the request that trapped**, with its
   500. It logged every request but that one.
 
+- **Renaming a `const` in the editor left its declaration**, so the program did
+  not compile. A rename edits the declaration, the imports and every use.
+- **Rename and find-references missed names inside `"${..}"`.** They are found
+  there, and go-to-definition and hover answer there too.
+- **A rename could change what the program does.** Renaming a function to a name
+  that a caller has as a parameter compiled, and called the parameter. The server
+  checks the renamed program before it offers the edits, and refuses one that
+  would capture or collide with another name.
+- Hover on a declaration's own name was empty. It shows the signature and the
+  documentation.
+
 ### Changed
 
 - `khora fmt` and the other commands above need permission to make a file in the
@@ -194,6 +205,25 @@ keeps its state in a file should use `save_text`, which is new.
   of the URLs in a text.
 - **`health(pool).lent` and `.waiting`**: how many connections callers hold, and how
   many callers wait for one. A full pool could not be seen.
+
+- **Every kind of name can be renamed**: constructors, fields, methods, trait
+  members with every `impl` of them, effects and their operations, capability
+  labels, rows, contexts, type parameters and import aliases. The code in a `///`
+  comment is renamed too.
+- **What cannot be renamed in full is refused, with the reason.** Examples are a
+  field or a case that a derived `Show`, `Encode` or `Decode` writes out, a
+  module, a name used in a file for another platform, a name in a file with an
+  error that hides what it means, and a name in a module that two files declare.
+- `xs[0]`, `var n` and `===` are answered with what Khora writes instead.
+- A misspelled field, and a misspelled function after `Type::`, get a
+  suggestion. So do `len` and `size` on a type that calls it something else, and
+  a method read without its parentheses.
+
+### Editor
+
+- Go-to-definition, find-references and hover answer for fields, operations,
+  labels, type parameters and the names in a `///` comment's code.
+- Go-to-definition on a constructor goes to the case, and not to the type.
 
 ### Documentation
 
