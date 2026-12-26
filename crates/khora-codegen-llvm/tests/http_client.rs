@@ -57,12 +57,17 @@ fn said(why: CallError) -> String {{
     CallError::BadHeader(m) => "bad header: " + m,
     CallError::Unreachable(m) => "unreachable: " + m,
     CallError::Insecure(m) => "insecure: " + m,
-    CallError::Closed(m) => "closed: " + m,
-    CallError::Malformed(m) => "malformed: " + m,
-    CallError::TooLarge(n) => "too large: " + Int::to_string(n),
+    CallError::Closed(m, s) => "closed: " + m + after(s),
+    CallError::Malformed(m, s) => "malformed: " + m + after(s),
+    CallError::TooLarge(n, s) => "too large: " + Int::to_string(n) + after(s),
     CallError::Denied(m) => "denied: " + m,
-    CallError::TimedOut(n) => "timed out: " + Int::to_string(n),
+    CallError::TimedOut(n, s) => "timed out: " + Int::to_string(n) + after(s),
   }}
+}}
+
+/// What the call had been told when it ended.
+fn after(status: Option<Int>) -> String {{
+  match status {{ Option::None => "", Option::Some(n) => " after ${{n}}" }}
 }}
 
 /// Status, then body, then whichever headers a test asked about.
@@ -198,6 +203,7 @@ fn a_url_is_taken_apart_the_way_a_dialer_needs_it() {
   shown("HTTP://Example.com/X");
   shown("http://[::1]:9000/v1");
   shown("http://[::1]");
+  shown("http://example.com?key=a/b@c");
   shown("ftp://example.com/");
   shown("example.com/things");
   shown("http:///things");
@@ -208,8 +214,10 @@ fn a_url_is_taken_apart_the_way_a_dialer_needs_it() {
     assert_eq!(
         out,
         // The default port comes from the scheme, a missing path is `/`, the
-        // scheme folds case and the host does not, and everything that is not
-        // a URL this can dial is refused rather than guessed at.
+        // scheme folds case and the host does not, a query ends the host as a
+        // path does (it was dialed, and named in the error, as part of the
+        // host), and everything that is not a URL this can dial is refused
+        // rather than guessed at.
         "http example.com 80 /things?a=1\n\
          https example.com 443 /things\n\
          http example.com 8080 /\n\
@@ -217,6 +225,7 @@ fn a_url_is_taken_apart_the_way_a_dialer_needs_it() {
          http Example.com 80 /X\n\
          http ::1 9000 /v1\n\
          http ::1 80 /\n\
+         http example.com 80 /?key=a/b@c\n\
          no\nno\nno\nno\nno\nno\n"
     );
 }
@@ -326,7 +335,7 @@ fn an_answer_that_is_not_text_is_malformed() {
     );
     assert_eq!(
         out,
-        "malformed: the body is not text\nmalformed: the body is not text\nmalformed: the headers are not text\n"
+        "malformed: the body is not text after 200\nmalformed: the body is not text after 200\nmalformed: the headers are not text after 200\n"
     );
 }
 
@@ -347,8 +356,8 @@ fn a_chunk_size_too_large_to_count_does_not_trap() {
         calls += &format!("    report(http.send(Call::get(\"http://127.0.0.1:{port}/\")));\n");
     }
     let out = run("client_huge_chunk", &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}"));
-    let refused = "malformed: a chunk's size is not a number\n";
-    assert_eq!(out, format!("{refused}{refused}closed: the answer stopped before its last chunk\n200\nab\n"));
+    let refused = "malformed: a chunk's size is not a number after 200\n";
+    assert_eq!(out, format!("{refused}{refused}closed: the answer stopped before its last chunk after 200\n200\nab\n"));
 }
 
 /// A chunk size may carry extensions after a `;`, and they are ignored.
@@ -512,7 +521,7 @@ fn an_answer_that_stops_short_of_its_length_is_an_error() {
   }}"#
         ),
     );
-    assert_eq!(out, "closed: the answer stopped short of its length\n");
+    assert_eq!(out, "closed: the answer stopped short of its length after 200\n");
 }
 
 /// Asks for each of `answers` in turn and gives back what the program said of
@@ -551,7 +560,7 @@ fn a_chunked_answer_cut_short_is_an_error() {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         ],
     );
-    let short = "closed: the answer stopped before its last chunk";
+    let short = "closed: the answer stopped before its last chunk after 200";
     assert_eq!(said, [short, short, short, short, short, "200 [abc]"]);
 }
 
@@ -570,9 +579,9 @@ fn an_answer_whose_length_cannot_be_read_is_malformed() {
             b"HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nabc",
         ],
     );
-    let size = "malformed: a chunk's size is not a number";
-    let length = "malformed: Content-Length is not a number";
-    assert_eq!(said, [size, size, "malformed: a chunk is longer than its size", length, length]);
+    let size = "malformed: a chunk's size is not a number after 200";
+    let length = "malformed: Content-Length is not a number after 200";
+    assert_eq!(said, [size, size, "malformed: a chunk is longer than its size after 200", length, length]);
 }
 
 /// **An answer cut off inside its headers is not an answer with no body.**
@@ -581,10 +590,12 @@ fn an_answer_cut_inside_its_headers_is_an_error() {
     let said = each_answer(
         "client_short_head",
         "Method::Get",
-        &[b"HTTP/1.1 200 OK\r\nContent-Type: text/pl", b"HTTP/1.1 200 OK\r\n"],
+        &[b"HTTP/1.1 200 OK\r\nContent-Type: text/pl", b"HTTP/1.1 200 OK\r\n", b"HTTP/1.1 103 Early Hints\r\nLink: a"],
     );
-    let short = "closed: the answer stopped inside its headers";
-    assert_eq!(said, [short, short]);
+    let short = "closed: the answer stopped inside its headers after 200";
+    // An interim answer is not what became of the call, so its status is not
+    // the call's.
+    assert_eq!(said, [short, short, "closed: the answer stopped inside its headers"]);
 }
 
 /// **An answer with no body is whole at the end of its headers, whatever they
@@ -668,7 +679,7 @@ fn an_interim_answer_may_arrive_in_pieces_or_alone() {
     );
     assert_eq!(
         out,
-        "200\nok\nclosed: only an interim answer came back\nclosed: the answer stopped inside its headers\n"
+        "200\nok\nclosed: only an interim answer came back\nclosed: the answer stopped inside its headers after 200\n"
     );
 }
 
@@ -710,7 +721,7 @@ fn an_interim_answer_takes_no_room_from_the_answer() {
   asked({short}, {over});"#
         ),
     );
-    assert_eq!(out, format!("200 400\n200 400\ntoo large: {short}\n"));
+    assert_eq!(out, format!("200 400\n200 400\ntoo large: {short} after 200\n"));
 }
 
 /// **A server cannot hold a caller with interim answers**: together they may
@@ -766,7 +777,7 @@ fn an_answer_ended_by_a_reset_is_an_error() {
         "client_reset",
         &format!("  with {{ http: HttpClient::real() }} {{ report(http.send(Call::get(\"http://127.0.0.1:{port}/\"))) }}"),
     );
-    assert_eq!(out, "closed: the connection broke before the answer ended\n");
+    assert_eq!(out, "closed: the connection broke before the answer ended after 200\n");
 }
 
 /// Bytes that are not an answer are named as such rather than parsed into
@@ -784,6 +795,69 @@ fn something_that_is_not_http_is_malformed() {
         ),
     );
     assert!(out.starts_with("malformed: "), "{out}");
+}
+
+/// **What another server says cannot write a line of this program's log**, or
+/// fill it: the line that was no status line is one line, cut after 200 bytes,
+/// with its NUL and its terminal escape written out. The caller here logs the
+/// text itself, without `show`.
+#[test]
+fn what_a_peer_said_is_one_short_line() {
+    let long: &'static [u8] = format!("{}\r\n\r\n", "y".repeat(5000)).into_bytes().leak();
+    let said = each_answer(
+        "client_rude",
+        "Method::Get",
+        &[b"a\0b\x1b[2Jc\nd\re\r\n\r\n", b"HTTP/1.1 \x1b[31m\r\n\r\n", long],
+    );
+    assert_eq!(
+        said,
+        ["malformed: a\\u{0}b\\u{1b}[2Jc\\nd\\re", "malformed: HTTP/1.1 \\u{1b}[31m", &format!("malformed: {}...", "y".repeat(200))]
+    );
+}
+
+/// **No status line ends the program, and one without a phrase is read.** The
+/// first answer here did end it: its ninth byte is inside a character. The
+/// second and third lost their `200`, because no space follows it.
+#[test]
+fn a_strange_status_line_is_read_or_refused() {
+    let said = each_answer(
+        "client_status_line",
+        "Method::Get",
+        &[
+            b"HTTP/1.1\xc3\xa9 200 OK\r\n\r\n",
+            b"HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 200\r\nContent-Length: 9\r\n\r\nok",
+            b"HTTP/1.1 2000\r\n\r\n",
+            b"HTTP/1.\r\n\r\n",
+        ],
+    );
+    assert_eq!(
+        said,
+        [
+            "malformed: HTTP/1.1\u{e9} 200 OK",
+            "200 [ok]",
+            "closed: the answer stopped short of its length after 200",
+            "malformed: HTTP/1.1 2000",
+            "malformed: HTTP/1."
+        ]
+    );
+}
+
+/// **A URL's user is never dialed and never said**, however the URL is wrong:
+/// a password, a token by itself, a password with a `/` in it, and one in a
+/// query.
+#[test]
+fn a_password_in_a_url_is_not_in_the_error() {
+    let urls = [
+        "http://ann:hunter2@127.0.0.1:1/x",
+        "https://hunter2@127.0.0.1:1/x",
+        "http://ann:hun/ter2@127.0.0.1:1/x",
+        "http://127.0.0.1:one/x?key=hunter2",
+    ];
+    let calls: String = urls.iter().map(|url| format!("    report(http.send(Call::get(\"{url}\")));\n")).collect();
+    let out = run("client_password", &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}"));
+    let hidden = "bad url: http://***@127.0.0.1:1/x\n";
+    assert_eq!(out, format!("{hidden}{}{hidden}bad url: http://127.0.0.1:one/x?***\n", hidden.replace("http:", "https:")));
 }
 
 /// The limit is the caller's, and exceeding it is an error rather than a body
@@ -804,7 +878,7 @@ fn an_answer_over_the_limit_is_refused() {
   }}"#
         ),
     );
-    assert_eq!(out, "too large: 512\n");
+    assert_eq!(out, "too large: 512 after 200\n");
 }
 
 // --- the capability is the point --------------------------------------------
@@ -818,7 +892,7 @@ fn a_double_needs_no_network() {
         r#"  let canned = handler for HttpClient {
     send: fn call => match call.method {
       Method::Get => Result::Ok({ status: 200, headers: Map::new(), body: "from the double" }),
-      _ => Result::Err(CallError::Malformed("this double only answers GET")),
+      _ => Result::Err(CallError::Malformed("this double only answers GET", Option::None)),
     },
   };
   with { http: canned } {

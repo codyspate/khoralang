@@ -99,7 +99,7 @@ anything is looked up, and the reason, in `health` and in what `with_db`
 answers, names the entry to add.
 
 With `default = "deny"` the package has to be listed as well, because it
-declares two of the runtime's functions, a clock and a counter its tests use:
+declares one of the runtime's functions, a counter that its tests use:
 
 ```toml
 [permissions]
@@ -271,12 +271,12 @@ A pool reconnects a connection it loses, and never lends one that is down.
   connects, when it rejoins. So a pool that lost its server grows back to
   full size within one retry interval of the server's return.
 - **An outage is in the log.** The pool writes one line to standard error when it
-  cannot connect and one when every connection is back, as `Log::json` writes
-  them, whatever the number of attempts. A second line follows if the reason
-  changes, from "could not reach" to "the database system is starting up" for
-  one. Neither has the password in it. The reason is the server's own text,
-  which can name the user, as `password authentication failed for user "app"`
-  does.
+  cannot connect or loses the connections it has, and one when every connection
+  is back, as `Log::json` writes them, whatever the number of attempts. A second
+  line follows if the reason changes, from "could not reach" to "the database
+  system is starting up" for one. Neither has the password in it. The reason can
+  be the server's own text, which can name the user, as `password authentication
+  failed for user "app"` does.
 
   ```text
   {"timestamp":1757021376817,"level":"warn","message":"the database pool cannot connect","why":"could not reach db.internal:5432","server":"db.internal:5432","database":"orders","live":0,"connections":8}
@@ -300,7 +300,7 @@ let plan: Reconnect = {
   statement: Option::None,
 };
 let pool = open_with(crew, settings, 8, plan);
-let now = health(pool);   // { live, reconnecting, down, why }
+let now = health(pool);   // { live, reconnecting, down, lent, waiting, why }
 ```
 
 `Reconnect::default()` is what `open` uses. `Reconnect::never()` makes one
@@ -314,10 +314,38 @@ limit described under [Deadlines](#deadlines).
 
 `health` is for a readiness check, a log line or a test: a pool with `live`
 and `reconnecting` both 0 is failing its callers. While any connection is
-reconnecting or down, `why` is the reason the last attempt failed, such as
-`password authentication failed for user "app" [28P01]`, so a wrong password
-shows at once rather than when the backoff runs out. It never contains the
-password. It is `None` when every connection is live.
+reconnecting or down, `why` is why one was last given up, or why the last
+attempt to open one failed, such as `password authentication failed for user
+"app" [28P01]`, so a wrong password shows at once rather than when the backoff
+runs out. It never contains the password. It is `None` when every connection is
+live, and in a new pool until an attempt has failed. `lent` is how many
+connections callers of `with_db` hold, and `waiting` how many callers wait for
+one.
+
+### Which of three things is wrong
+
+Requests that wait for the database look the same from outside whether a row is
+locked, the server has stopped, or the pool is too small. `health` and the log
+tell them apart. They do it best with a `statement` limit set, because without
+one a statement that waits is given up only when its caller is stopped.
+
+| | `health` | in the log |
+| --- | --- | --- |
+| **The pool is too small** | `lent` equals `live`, `waiting` above 0, `reconnecting` 0 | nothing, and statements succeed |
+| **A row is locked** | the same, with `reconnecting` above 0 for a moment each time a statement is given up | nothing from the pool; statements answer `the server did not answer within .. ms` |
+| **The server is frozen or cut off** | `reconnecting` climbs to the size of the pool and stays, with a `why` | `the database pool is losing its connections` |
+
+The pool can tell the last two apart because it asks the server to stop a
+statement it gives up on. A server with a locked row does that at once. One that
+has not after two seconds is an outage, and the line is written then. The line is
+wrong where the request does not reach the server, as behind a pooler that does not
+pass it on: a locked row is logged as an outage there. A
+connection that the server closes while a statement is on it is logged at once.
+
+A pool that is too small and a locked row can look alike for as long as no
+statement reaches its limit. The server knows the difference:
+`select pid, query from pg_stat_activity where wait_event_type = 'Lock'` lists
+the statements that wait for a lock.
 
 `open` returns before any connection has opened, and a pool lends nothing
 until one does. A pool whose server is unreachable answers its first callers

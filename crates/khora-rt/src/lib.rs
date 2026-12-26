@@ -208,6 +208,8 @@ mod reactor;
 #[cfg(not(target_family = "wasm"))]
 mod region;
 #[cfg(not(target_family = "wasm"))]
+mod request;
+#[cfg(not(target_family = "wasm"))]
 mod scheduler;
 mod share;
 mod shared;

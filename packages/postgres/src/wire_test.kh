@@ -413,6 +413,25 @@ test "digits reads what Int::of_string reads, and declines the rest" {
   assert(Reader::digits(two, 3) == Option::None);
 }
 
+/// What a server says in an error is read whatever bytes it is, and goes into
+/// a log: one line, no escapes, no more than asked for, and no trap on Latin-1.
+test "a server's words are read as one safe line" {
+  let of = fn values => Reader::of(bytes_of(values));
+  // "é", LF, ESC, "x" in UTF-8, then what follows the zero.
+  let read = of([195, 169, 10, 27, 120, 0, 65, 0]);
+  assert(Reader::said(read, 100) == "é\\n\\u{1b}x");
+  assert(Reader::said(read, 100) == "A");
+  // The same letter in Latin-1.
+  assert(Reader::said(of([99, 233, 0]), 100) == "c?");
+  // Cut, and still past the zero.
+  let long = of([97, 98, 99, 0, 100, 0]);
+  assert(Reader::said(long, 2) == "ab...");
+  assert(Reader::said(long, 2) == "d");
+  // No zero at all.
+  assert(Reader::said(of([97, 98]), 100) == "ab");
+  assert(Reader::rest_as_text(of([114, 61, 233])) == "r=?");
+}
+
 /// The five messages in one buffer, which is one write and one chance to fail.
 test "an extended query is Parse, Bind, Describe, Execute, Sync" {
   let none: List<Option<String>> = List::Nil;

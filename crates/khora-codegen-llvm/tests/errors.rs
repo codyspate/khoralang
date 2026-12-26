@@ -92,13 +92,13 @@ fn main() -> () {{
 /// Derived, so the case name is there — which is what a reader of a log needs
 /// to tell `Unreachable` (DNS, a firewall, a service that is down) from
 /// `Denied` (a line in `khora.toml`), the distinction `CallError`'s own doc
-/// comment exists to draw. `CallError`'s is written out, to say more about a
-/// `TimedOut`, and must print every other case exactly as the derive did.
+/// comment exists to draw. `CallError`'s is written out, to leave out a status
+/// that is not there and to say what a `TimedOut` waited for.
 #[test]
 fn every_std_error_can_say_what_it_is() {
     let out = run(
         "errors_show",
-        r#"  print(CallError::TooLarge(4096).show());
+        r#"  print(CallError::TooLarge(4096, Option::Some(200)).show());
   print(CallError::Denied("db.internal:5432").show());
   print(HttpError::BindFailed("0.0.0.0:8080").show());
   print(HttpError::MalformedRequest("no request line").show());
@@ -106,47 +106,21 @@ fn every_std_error_can_say_what_it_is() {
   print(IoError::NotFound("data/rates.csv").show());
   print(IoError::Denied("/etc/shadow").show());
   // The line an interpolated log actually writes.
-  print("call failed: ${CallError::Closed("api.example.com")}");"#,
+  print("call failed: ${CallError::Closed("api.example.com", Option::None)}");
+  print(CallError::TimedOut(1500, Option::None).show());"#,
     );
 
     assert_eq!(
         out,
-        "CallError::TooLarge(4096)\n\
+        "CallError::TooLarge(4096, status 200)\n\
          CallError::Denied(db.internal:5432)\n\
          HttpError::BindFailed(0.0.0.0:8080)\n\
          HttpError::MalformedRequest(no request line)\n\
          EnvError::Denied(DATABASE_URL)\n\
          IoError::NotFound(data/rates.csv)\n\
          IoError::Denied(/etc/shadow)\n\
-         call failed: CallError::Closed(api.example.com)\n"
-    );
-}
-
-/// **A `CallError::TimedOut` says what its number can be, in words true for
-/// whoever reads it.** The value cannot say whether the call had a deadline:
-/// `real()`, `bounded(limit)` and `within(30000)` end at a 30000 ms deadline,
-/// and a `within(0)` client, which has none, ends at 30000 ms of silence
-/// between reads, and all four are `TimedOut(30000)`. So the line names both
-/// readings, and at 30000 says that number is the default for each. Any
-/// other number is the caller's own deadline and gets no parenthesis.
-#[test]
-fn a_timeout_at_the_default_deadline_says_so() {
-    let out = run(
-        "errors_timed_out_show",
-        r#"  print(CallError::TimedOut(30000).show());
-  print(CallError::TimedOut(1500).show());"#,
-    );
-
-    assert_eq!(
-        out,
-        "CallError::TimedOut(30000): no answer within 30000 ms \
-         (30000 ms is the default deadline `HttpClient::real()` and `HttpClient::bounded` give, \
-         and what `default_answer_timeout` returns). That is the call's deadline, or, for a client \
-         with no deadline (`HttpClient::within(0)`), the limit on silence between reads; \
-         `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets the deadline\n\
-         CallError::TimedOut(1500): no answer within 1500 ms. That is the call's deadline, or, for \
-         a client with no deadline (`HttpClient::within(0)`), the limit on silence between reads; \
-         `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets the deadline\n"
+         call failed: CallError::Closed(api.example.com)\n\
+         CallError::TimedOut(1500): no answer within 1500 ms\n"
     );
 }
 
@@ -185,8 +159,8 @@ fn a_db_error_reads_as_a_sentence() {
 fn two_errors_can_be_compared() {
     let out = run(
         "errors_eq",
-        r#"  print(same(CallError::TooLarge(1) == CallError::TooLarge(1)));
-  print(same(CallError::TooLarge(1) == CallError::TooLarge(2)));
+        r#"  print(same(CallError::TooLarge(1, Option::None) == CallError::TooLarge(1, Option::None)));
+  print(same(CallError::TooLarge(1, Option::None) == CallError::TooLarge(2, Option::None)));
   print(same(CallError::BadUrl("x") == CallError::Unreachable("x")));
   print(same(IoError::NotFound("a") == IoError::NotFound("a")));
   print(same(IoError::NotFound("a") == IoError::Denied("a")));

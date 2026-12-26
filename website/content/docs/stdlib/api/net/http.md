@@ -921,11 +921,11 @@ pub type CallError =
   | BadHeader(String)
   | Unreachable(String)
   | Insecure(String)
-  | Closed(String)
-  | Malformed(String)
-  | TooLarge(Int)
+  | Closed(why: String, status: Option<Int>)
+  | Malformed(why: String, status: Option<Int>)
+  | TooLarge(limit: Int, status: Option<Int>)
   | Denied(String)
-  | TimedOut(Int);
+  | TimedOut(millis: Int, status: Option<Int>);
 ```
 
 What can go wrong reaching somebody else.
@@ -934,13 +934,35 @@ Separate from `HttpError`, which is what goes wrong *being* a server —
 a port that would not bind, a request that could not be read. Nothing that
 matches one has any use for the cases of the other.
 
+**Four cases can come after the other side has answered**, and those carry
+the status it gave, if it had been read: a body that was too large, cut
+off, too slow or not text does not undo the `200` ahead of it. `status`
+asks any case for it. None of them carries the part of the body that did
+arrive, so half an answer cannot be taken for a whole one. An answer whose
+status is all you want is one to read here as well:
+
+```khora
+/// What the receiver said, whatever became of the page it said it with.
+fn delivered(call: Call) -> Option<Int> with { client: HttpClient } {
+  match client.send(call) {
+    Result::Ok(answer) => Option::Some(answer.status),
+    Result::Err(why) => why.status(),
+  }
+}
+```
+
+**The text in a case may be the peer's.** `Malformed` can hold the line
+that came where a status line should have, on one line and cut after 200
+bytes, as `String::printable` writes it. Treat it as you would a request.
+
 #### BadUrl
 
 ```khora
 | BadUrl(String)
 ```
 
-The URL could not be read, or has a line break or a NUL in it.
+The URL could not be read, has a line break or a NUL in it, or names a
+user. Holds the URL without the user, the password and the query.
 
 #### BadHeader
 
@@ -974,7 +996,7 @@ The TLS handshake did not complete.
 #### Closed
 
 ```khora
-| Closed(String)
+| Closed(why: String, status: Option<Int>)
 ```
 
 The peer went away before the answer was whole: inside its headers,
@@ -984,20 +1006,21 @@ that broke. What had arrived is not handed over.
 #### Malformed
 
 ```khora
-| Malformed(String)
+| Malformed(why: String, status: Option<Int>)
 ```
 
 Something arrived and it was not an HTTP answer this can read, a length
-or a chunk size that is not a number included.
+or a chunk size that is not a number, or a body that is not text,
+included.
 
 #### TooLarge
 
 ```khora
-| TooLarge(Int)
+| TooLarge(limit: Int, status: Option<Int>)
 ```
 
 The answer was longer than the client was willing to hold, or the
-interim answers ahead of it were, together.
+interim answers ahead of it were, together. `limit` is in bytes.
 
 #### Denied
 
@@ -1016,18 +1039,24 @@ message.
 #### TimedOut
 
 ```khora
-| TimedOut(Int)
+| TimedOut(millis: Int, status: Option<Int>)
 ```
 
 The call's whole deadline passed, in milliseconds, before the answer
 was whole: the lookup, the connect, the handshake, the request or the
 answer, whichever it was in. A call with no deadline carries the limit
-that ended it instead, `default_answer_timeout`.
+that ended it instead, `default_answer_timeout`: that much silence
+between two reads.
 
 **Its own case, not `Closed`**, because the two want different things
 from a caller. A peer that hung up may answer the next call; a call that
 ran out of time against a slow service mostly wants a longer budget or
 fewer retries, and a retry loop that cannot tell them apart retries both.
+
+`HttpClient::real()` and `HttpClient::bounded` give a call 30000 ms, which
+is also what `default_answer_timeout` returns, so that number alone does
+not say which of the two ended it. `HttpClient::within(ms)` and
+`HttpClient::bounded_within(limit, ms)` set the deadline.
 
 ## Effects
 
@@ -1047,6 +1076,12 @@ recording double in a test, a client that only reaches one host, or one
 wrapped for tracing — and every caller above is unchanged, because a
 capability *is* an interception point. [The observability design note](https://github.com/codyspate/khoralang/blob/main/docs/design/observability.md) shows
 the wrapper.
+
+**Each call opens a connection of its own and closes it.** Nothing is kept
+open between calls, so a hundred calls to one `https` host are a hundred
+TCP connections and a hundred TLS handshakes. Where that is too much, put
+several things in one request, or a proxy that keeps connections beside the
+program.
 
 One operation. `Call` carries everything a request is, so a second would
 only be a shorter way to build one, and `Call::get` is already that.
@@ -2209,7 +2244,8 @@ thread running `main`, and an 8 MB stack holds about 130,000 of them.
 **A trap inside a handler is that request's 500.** Each request runs
 inside `contain`, so an overflow, an index out of range or a division
 by zero in a handler answers `500 Internal Server Error`, prints the
-trap to stderr with `(contained; the fiber continues)`, and leaves every
+trap to stderr with the method, the route and `(contained; the fiber
+continues)`, and leaves every
 other request -- in flight beside it, or arriving after -- to be
 answered. Past the process's trap budget (1,000 in 60 seconds by
 default, `KHORA_TRAP_BUDGET`) the next trap ends the process with 134,
@@ -2254,6 +2290,21 @@ form had to abandon the router and write its own accept loop, and nothing
 said so. The default is unchanged -- 8 KB is the right answer to "how much
 may an unauthenticated client make a server hold" -- and it is now an
 answer a caller can disagree with.
+
+### CallError
+
+```khora
+impl CallError
+```
+
+#### status
+
+```khora
+pub fn status(self) -> Option<Int>
+```
+
+The status the other side had answered when the call ended, or `None`
+when it had not got that far or no answer came.
 
 ### Call
 
@@ -2387,11 +2438,10 @@ and on each read, renewed by every byte. **Writing the request has no
 bound then**: a body larger than the socket buffers, sent to a server
 that never reads, waits until the server goes away.
 
-Either way a call that runs out is `CallError::TimedOut(millis)`,
-carrying the limit that ended it: the deadline, or with none,
-`default_answer_timeout` (`TimedOut(30000)`, the same value a `real()`
-call that ran out of its deadline gives). Its `show()` says so in
-those words, true of either. A failure that merely
+Either way a call that runs out is `CallError::TimedOut`, carrying the
+limit that ended it: the deadline, or with none,
+`default_answer_timeout`, which is 30000, the same value a `real()`
+call that ran out of its deadline gives. A failure that merely
 happened late -- a refusal, a reset, a bad certificate arriving in the
 last millisecond -- is reported as what it was.
 
@@ -2450,27 +2500,14 @@ impl Show for CallError
 fn show(self) -> String
 ```
 
-The case and what it carries, as a derived `Show` writes them, and for
-`TimedOut` a sentence after it saying what the number can be and what
-sets the deadline.
+The case and what it carries, on one line, with `status` only when there
+is one.
 
-**What this prevents: a timeout nobody can trace to a setting.**
-`CallError::TimedOut(30000)` names a number, and a reader whose client
-is `HttpClient::real()` never wrote that number down; nothing in the
-line says it was a default or that `HttpClient::within` changes it.
+**Short, because it is in the log once per failed call.** What sets the
+number in a `TimedOut` is in that case's documentation.
 
-Written out rather than derived for that one case, so every arm is here
-and a case added later has to say how it reads. **The number alone does
-not say what it measured**: a client with a deadline ends at it, and a
-`within(0)` client, which has none, ends at `default_answer_timeout` of
-silence between reads -- and at the defaults both are 30000, the same
-value. So the text says only what is true of every one of them: that
-the number is the deadline, or for a client with none, the silence
-limit; and at 30000, that it is the default for each. The note is
-given only while the two defaults are the same number, so changing one
-drops it rather than leaving it wrong. It names
-`bounded_within` beside `within` because a `bounded` client that
-switched to `within` would lose its answer limit.
+The text is made safe here as well as where it is taken in, because a
+`CallError` can also be made by a caller's own `HttpClient`.
 
 ## Functions
 
@@ -2801,8 +2838,10 @@ Reads `https://host:port/path?query`.
 **Only what a client needs to dial and ask.** No fragment, because a
 fragment never leaves the browser; no userinfo, because credentials in a
 URL are deprecated and accepting them would mean deciding how to encode
-them; and no normalization of the path, because a server may have signed
-exactly the bytes it was given.
+them, so a URL that has any is `None` rather than a host called
+`ann@example.com`, to be dialed and named in the error; and no
+normalization of the path, because a server may have signed exactly the
+bytes it was given.
 
 **A URL with a line break or a NUL in it is `None`**, because the path goes
 on the request line and the host in a header as they are: a break in

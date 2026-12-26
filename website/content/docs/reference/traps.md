@@ -318,7 +318,8 @@ Inside a program, [`contain`](#containing-a-trap-with-contain) contains a trap o
 request inside a `contain`, so a handler that overflows, indexes outside an
 array or divides by zero answers `500 Internal Server Error`, and the requests
 beside it and after it are answered as usual. The trap is printed to standard
-error with the fiber and `(contained; the fiber continues)`, and with where it
+error with the fiber, the method and the route, and `(contained; the fiber
+continues)`, and with where it
 happened [when asked](#containing-a-trap-with-contain); the client is told
 nothing about it, because the sentence can name an index or a value.
 

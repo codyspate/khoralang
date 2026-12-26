@@ -53,7 +53,7 @@ text has `run`.
 ### ProcessError
 
 ```khora
-derive(Show, Eq)
+derive(Eq)
 pub type ProcessError =
   | NotStarted(command: String)
   | NotText(command: String)
@@ -81,6 +81,10 @@ output -- [`Process::output`](#output) and [`Process::shell`](#shell) -- can rai
 Note what is *not* here: a command that ran and exited non-zero. It ran.
 Its status is the answer, and a caller who wanted that to be a failure says
 so by calling [`checked_output`](#checked_output).
+
+A command keeps the URLs in it without their users and passwords, as
+`String::hide_userinfo` has it: `Process::shell` takes a whole line, and an
+error goes to a log.
 
 #### Denied
 
@@ -227,6 +231,23 @@ pub fn real() -> Process
 ```
 
 The real machine.
+
+## Trait implementations
+
+### Show for ProcessError
+
+```khora
+impl Show for ProcessError
+```
+
+#### show
+
+```khora
+fn show(self) -> String
+```
+
+The case and what it carries. Hides the users in URLs here too, because
+a caller's own `Process` can make one of these.
 
 ## Functions
 

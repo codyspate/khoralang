@@ -266,6 +266,20 @@ fn write_parse(out: Writer, name: String, sql: String) -> () {
   Writer::close(out, at)
 }
 
+/// `bytes` as text, with a `?` for each byte outside ASCII when they are not
+/// UTF-8.
+fn readable(bytes: Array<U8>) -> String {
+  if !Array::is_utf8(bytes) {
+    let length = Array::length(bytes);
+    let mut at = 0;
+    while at < length {
+      if U8::to_int(Array::get(bytes, at)) > 127 { Array::set(bytes, at, 63) };
+      at = at + 1
+    }
+  };
+  String::from_bytes(bytes)
+}
+
 /// `Bind`: the values, in order, for a parsed statement.
 pub fn bind(portal: String, statement: String, values: List<Option<String>>) -> Array<U8> {
   let out = Writer::new();
@@ -608,6 +622,29 @@ impl Reader {
     // message has none to skip.
     if self.at < end { self.at = self.at + 1 };
     String::from_bytes(bytes)
+  }
+
+  /// `cstring`, for text of the server's that goes into an error: on one
+  /// line, cut after `most` bytes, as `String::printable` writes it.
+  ///
+  /// **Bytes that are not UTF-8 do not stop it.** A server refuses a
+  /// connection before the encoding is agreed on, so a server set to another
+  /// language can say why in Latin-1, and `cstring` traps on that: the
+  /// refusal took the program with it instead of being read. Each byte
+  /// outside ASCII is a `?` then.
+  pub fn said(self, most: Int) -> String {
+    let from = self.at;
+    let mut stop = from;
+    while stop < self.end && U8::to_int(Array::get(self.bytes, stop)) != 0 { stop = stop + 1 };
+    let bytes = Reader::take(self, stop - from);
+    if self.at < self.end { self.at = self.at + 1 };
+    String::printable(readable(bytes), most)
+  }
+
+  /// `rest`, as `said` has it but whole and as it came: for an answer that is
+  /// to be read by this driver, in a protocol that is ASCII throughout.
+  pub fn rest_as_text(self) -> String {
+    readable(Reader::rest(self))
   }
 
   /// `count` bytes, as their own array, or fewer if fewer are left.

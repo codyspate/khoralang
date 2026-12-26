@@ -461,6 +461,9 @@ pub type Connection = {
   /// What it costs: one failed read ends the connection, including a read
   /// that timed out on a server that was only slow.
   mut broken: Bool,
+  /// Why this connection was given up, by whoever noticed first. See
+  /// `given_up`.
+  mut fault: Option<Fault>,
   /// Whether a request is being written.
   ///
   /// **What this prevents: a `ROLLBACK` written into the middle of another
@@ -563,6 +566,16 @@ pub type Connection = {
   /// as `Close` messages at the head of the next `ask`'s write, which costs
   /// no round trip of its own.
   mut closing: List<String>,
+};
+
+/// Why a connection was given up.
+pub type Fault = {
+  /// In the driver's words. Never holds the password.
+  pub why: String,
+  /// Whether this alone shows that the server is at fault. A statement that
+  /// ran out of time does not: it may be waiting for a row somebody else has
+  /// locked, on a server that is well.
+  pub proves: Bool,
 };
 
 /// A statement parsed once on a connection, and what its rows look like.
@@ -685,10 +698,35 @@ fn hold_to(c: Connection, millis: Int) -> () {
 /// `why`, unless running out of time is what happened, which says so.
 fn lost(c: Connection, why: String) -> PgError {
   if c.bound > 0 && ran_out(c) {
-    PgError::Closed("the server did not answer within ${Int::to_string(c.bound)} ms, so the connection was given up")
+    let said = "the server did not answer within ${Int::to_string(c.bound)} ms, so the connection was given up";
+    // A transaction verb waits for nobody's row, a request half read was
+    // never waiting for one, and a statement that cannot be stopped from
+    // here will get no better evidence than this.
+    blame(c, said, proves: !c.stoppable || c.sending || no_backend(c));
+    PgError::Closed(said)
   } else {
+    blame(c, why, proves: true);
     PgError::Closed(why)
   }
+}
+
+fn no_backend(c: Connection) -> Bool {
+  match c.backend { Option::None => true, Option::Some(_) => false }
+}
+
+/// Records why `c` was given up, unless that is already known: what comes
+/// after the first failure is about a connection that was lost already.
+fn blame(c: Connection, why: String, proves: Bool) -> () {
+  match c.fault {
+    Option::None => c.fault = Option::Some({ why: why, proves: proves }),
+    Option::Some(_) => (),
+  }
+}
+
+/// Why this connection was given up, or `None` when nothing went wrong on it
+/// that it saw: a caller stopped while it waited says so nowhere.
+pub fn given_up(c: Connection) -> Option<Fault> {
+  c.fault
 }
 
 /// Closes the session if there is one, which closes the socket, and the
@@ -778,6 +816,10 @@ fn ready(c: Connection, m: Message) -> () {
 /// `M` is the human-readable message and `C` the SQLSTATE, which is what a
 /// program decides by; the rest are severity, and where in the server's own
 /// source it came from, which nobody debugging their own SQL wants first.
+///
+/// **The text is the server's, and can hold a value that a stranger sent**:
+/// PostgreSQL quotes what it could not read. So it is taken on one line and
+/// cut after 1000 bytes; see `Reader::said`.
 fn server_error(m: Message) -> PgError {
   let read = Reader::over(m);
   let mut message = "";
@@ -788,7 +830,7 @@ fn server_error(m: Message) -> PgError {
     if field == 0 {
       going = false
     } else {
-      let value = Reader::cstring(read);
+      let value = Reader::said(read, if field == 67 { 16 } else { 1000 });
       if field == 77 { message = value } else if field == 67 { code = value } else { () }
     }
   };
@@ -896,6 +938,17 @@ fn passing(why: PgError) -> Failed { { why: why, lasting: false } }
 
 fn lasting(why: PgError) -> Failed { { why: why, lasting: true } }
 
+/// Whether `host` is a connection string or part of one, a URL or
+/// `host=.. password=..`, where a host name was asked for.
+///
+/// **What this prevents: the password of a connection string in the log.**
+/// `Settings` has a field for each part, and a whole `postgres://ann:secret@db`
+/// put in `host` does not resolve, so the pool wrote it out as the server it
+/// could not reach.
+pub fn is_a_connection_string(host: String) -> Bool {
+  String::contains(host, "://") || String::contains(host, "@") || String::contains(host, "=")
+}
+
 /// `open_tls`, saying whether the failure is one a retry could change. For
 /// a pool, which retries.
 pub fn dial_tls(
@@ -911,6 +964,10 @@ pub fn dial_tls(
 {
   if !start() {
     Result::Err(passing(PgError::Unreachable("the socket layer would not start")))
+  } else if is_a_connection_string(host) {
+    Result::Err(lasting(PgError::Unreachable(
+          "the host is a connection string, and has to be the host name alone: the user, the password and the database go in fields of their own",
+        )))
   } else {
     let began = deadline_clock();
     let by = if millis > 0 { began + millis } else { 0 - 1 };
@@ -993,7 +1050,7 @@ fn opening(held: Dialing) -> (() -> ()) with { net: Net } {
 fn connection(handle: Int, session: Option<TlsConnection>, server: Server) -> Connection {
   {
     handle: handle, server: server, backend: Option::None, tls: session, pending: Array::new(0, 0), start: 0,
-    scram: Option::None, broken: false, sending: false, stoppable: false, limit: 0, bound: 0,
+    scram: Option::None, broken: false, fault: Option::None, sending: false, stoppable: false, limit: 0, bound: 0,
     replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 0),
     prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
   }
@@ -1250,7 +1307,7 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
       Option::None => Result::Err(refused(
           "the server sent a SASL challenge before this client began one")),
       Option::Some(session) => {
-        let challenge = String::from_bytes(Reader::rest(read));
+        let challenge = Reader::rest_as_text(read);
         match finish(session, challenge, secret) {
           Result::Err(why) => Result::Err(refused(match why {
                 ScramError::Malformed(m) => "the server's SASL challenge is malformed: ${m}",
@@ -1273,7 +1330,7 @@ fn authenticate(c: Connection, m: Message, secret: String) -> Result<Bool, PgErr
       Option::None => Result::Err(refused(
           "the server sent a SASL conclusion before this client began one")),
       Option::Some(session) => {
-        let shown = String::from_bytes(Reader::rest(read));
+        let shown = Reader::rest_as_text(read);
         c.scram = Option::None;
         match verify(session, shown) {
           Result::Ok(_) => Result::Ok(true),
@@ -1431,9 +1488,13 @@ fn deliver(request: CancelRequest, millis: Int) -> () with { net: Net } {
 /// What it costs: on a server that answers, one round trip more. On one that
 /// does not, all of `millis`, and a connection attempt each time it asks,
 /// which is after 50 ms and then twice as long each time.
-pub fn stop_statement(c: Connection, millis: Int) -> () {
+///
+/// **`false` means that the server was asked and did not answer**, which is
+/// what tells a frozen server from a locked row: the statement on a locked row
+/// ends as soon as the server is asked to stop it.
+pub fn stop_statement(c: Connection, millis: Int) -> Bool {
   match cancel_request(c) {
-    Option::None => (),
+    Option::None => true,
     Option::Some(request) => {
       // Whatever it answers: a request still on its way would stop the next
       // statement sent here.
@@ -1448,7 +1509,8 @@ pub fn stop_statement(c: Connection, millis: Int) -> () {
         // A request that never finished going out has no reply to wait for;
         // closing the connection ends it.
         asking = !c.sending && !answered_by(c, if next < by { next } else { by }) && now(c) < by
-      }
+      };
+      c.sending || c.replying == 0
     },
   }
 }
@@ -1536,7 +1598,10 @@ pub fn still_open(c: Connection) -> Bool {
       }
     };
     if open && !only_unasked(c.pending, c.start) { open = false };
-    if !open { c.broken = true };
+    if !open {
+      c.broken = true;
+      blame(c, "the server closed the connection while it was idle", proves: false)
+    };
     open
   }
 }
@@ -1733,10 +1798,16 @@ pub fn run_moving(c: Connection, sql: String, after: Int) -> Result<Answer, PgEr
 pub fn run_undo(c: Connection, sql: String, after: Int) -> Result<Answer, PgError> {
   if mid_reply(c) {
     c.broken = true;
-    Result::Err(PgError::Closed("a statement on this connection was stopped before its answer came, so the connection was given up"))
+    blame(c, stopped_waiting(), proves: false);
+    Result::Err(PgError::Closed(stopped_waiting()))
   } else {
     verb(c, sql, after, undo_limit(c))
   }
+}
+
+/// What a connection was given up for when its caller left before the reply.
+pub fn stopped_waiting() -> String {
+  "a statement on this connection was stopped before its answer came, so the connection was given up"
 }
 
 fn verb(c: Connection, sql: String, after: Int, millis: Int) -> Result<Answer, PgError> {

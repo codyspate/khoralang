@@ -34,7 +34,7 @@ use khora_db::{KhoraDatabase, SourceFile, SourceRoot};
 /// to bind and reporting a connection reset -- a server bug that is not one.
 ///
 /// The ports in use, so the next one is chosen by looking in one place:
-/// 18732 `http`, 18733 `http_layers`, 18734 and 18740 to 18742 here, 18736 and 18737
+/// 18732 `http`, 18733 `http_layers`, 18734, 18740 to 18742, 18745 and 18746 here, 18736 and 18737
 /// `http_accept`, 18738 and 18739 `long_inputs`, 18743 and 18744
 /// `prometheus`, 18847 `tls_cancel`, 18961 and 18962 `net_cancel`, 18971 and
 /// 18972 `tls`, 47821 `reference`.
@@ -46,6 +46,9 @@ const UNCONTAINED_PORT: u16 = 18740;
 
 /// The load test's, one per fiber backend.
 const LOAD_PORTS: [(&str, u16); 2] = [("threads", 18741), ("scheduler", 18742)];
+
+/// The naming test's, one per fiber backend.
+const NAMING_PORTS: [(&str, u16); 2] = [("threads", 18745), ("scheduler", 18746)];
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -80,9 +83,9 @@ fn sources(db: &KhoraDatabase, dir: &std::path::Path, main: &str) -> Vec<SourceF
 /// wrong in general. `@ROUTER@` is `Router::new()` or, for the opt-out,
 /// `Router::new() |> Router::uncontained`.
 const SERVER: &str = "module demo::main;
-import std::core::{ChildFailed, Option, SharedFn};
+import std::core::{ChildFailed, List, Option, SharedFn};
 import std::clock::{Clock};
-import std::net::http::{HttpError, Request, Response, Router};
+import std::net::http::{BodyWriter, HttpError, Request, Response, Router};
 import std::net::{Net};
 
 fn print(value: String);
@@ -118,6 +121,15 @@ fn trapping(req: Request) -> Response {
 
 pub fn main() raises HttpError + ChildFailed { with { clock: Clock::real(), net: Net::real() } {
   @ROUTER@
+    |> Router::get(\"/items/:id\", SharedFn::of(trapping))
+    |> Router::get(\"/feed\", SharedFn::of(fn req => {
+        let step = String::byte_length(req.path);
+        Response::streamed(200, [], SharedFn::of(fn body => {
+          body.write(\"begun\")!;
+          let n = 9223372036854775807 + step;
+          body.write(Int::to_string(n))!
+        }))
+      }))
     |> Router::get(\"/fine\", SharedFn::of(fine))
     |> Router::get(\"/slow\", SharedFn::of(fn req => slow(req)))
     |> Router::get(\"/raise\", SharedFn::of(fn req => raising(req)! catch { _ => Response::text(500, \"raised\") }))
@@ -270,6 +282,51 @@ fn a_trap_in_a_handler_answers_500_and_the_server_goes_on() {
     );
 }
 
+/// **What this guards: a trap that cannot be found from the log.** The line
+/// said which fiber, which is a number nobody can look up, and the request had
+/// already happened by the time somebody read "re-run with KHORA_BACKTRACE=1".
+///
+/// It names the method the client sent and the route as it was mounted. Not
+/// the path, which holds what the client chose, and not the query. A `HEAD`
+/// that a `GET` route answers is a `HEAD`, and a streamed body's producer,
+/// which runs after its handler has returned, is part of its request. After
+/// that the name is gone: the second request of the connection has its own.
+#[test]
+fn a_trap_names_the_request_it_was_in() {
+    for (fibers, port) in NAMING_PORTS {
+        let mut server = start_on("Router::new()", port, fibers);
+        let mut socket = connect(port).expect("a connection");
+        let asked = "GET /items/s3cret?token=hunter2 HTTP/1.1\r\nHost: x\r\n\r\n\
+                     HEAD /items/s3cret HTTP/1.1\r\nHost: x\r\n\r\n\
+                     GET /feed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        socket.write_all(asked.as_bytes()).expect("asking");
+        let mut answers = String::new();
+        let _ = socket.read_to_string(&mut answers);
+        assert_eq!(answers.matches("HTTP/1.1 500").count(), 2, "{fibers}: {answers:?}");
+        assert_eq!(answers.matches("HTTP/1.1 200").count(), 1, "{fibers}: {answers:?}");
+
+        let _ = server.child.kill();
+        let _ = server.child.wait();
+        let mut said = String::new();
+        server.child.stderr.take().expect("piped").read_to_string(&mut said).expect("what it said");
+        let named: Vec<&str> = said
+            .lines()
+            .filter(|line| line.starts_with("khora: Int addition overflowed on fiber "))
+            .map(|line| line.split_once(" in ").map_or("no request", |(_, rest)| rest))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "GET /items/:id (contained; the fiber continues)",
+                "HEAD /items/:id (contained; the fiber continues)",
+                "GET /feed (contained; the fiber continues)",
+            ],
+            "{fibers}: {said}"
+        );
+        assert!(!said.contains("s3cret") && !said.contains("hunter2"), "{fibers}: {said}");
+    }
+}
+
 /// `Router::uncontained` is the opt-out: the first trap ends the process with
 /// a trap's status, as it does with no `contain` anywhere.
 #[test]
@@ -292,6 +349,7 @@ fn an_uncontained_router_ends_the_server_on_a_trap() {
         let _ = stderr.read_to_string(&mut said);
     }
     assert!(said.contains("overflowed"), "and says what happened: {said:?}");
+    assert!(said.contains(" in GET /trap\n"), "and in which request: {said:?}");
     assert!(!said.contains("contained;"), "and did not contain it: {said:?}");
 }
 

@@ -1,12 +1,12 @@
 module my_service::routes;
 
 import std::clock::{Clock};
-import std::core::{List, Map, Option, Result, SharedFn, Validated, assert, timeout};
+import std::core::{List, Map, Option, Result, Shared, SharedFn, Validated, acquire, assert, contain, scoped, timeout, todo};
 import std::json::{parse};
 import std::log::{Log, Severity, error};
 import std::net::http::{Params, Request, Response, Router};
 import std::schema::{Encode, Raw, Rejection, Schema};
-import std::trace::{number, text};
+import std::trace::{Attribute, Value, number, text};
 import my_service::users::{NewUser, User, UserError, Users, register};
 
 /// Every route. A request still running after `limit_ms` is stopped and answered 503.
@@ -70,19 +70,28 @@ fn invalid(fields: List<Rejection>) -> Response {
 }
 
 /// Runs a handler within the time limit, and logs one line about it.
+///
+/// The line is written as the scope ends, so a handler that traps has one too, with the 500 that
+/// the router answers. So has a request that is cut off when the service stops, which gets no answer.
 fn answer(route: String, request: Request, limit_ms: Int, handle: () -> Response) -> Response
   with { clock: Clock, log: Log }
 {
+  let path = request.path;
   let began = clock.monotonic_millis();
-  let response = Option::unwrap_or(timeout(limit_ms, handle), problem(503, "took too long"));
-  let line = [
-    text("route", route),
-    text("path", request.path),
-    number("status", response.status),
-    number("ms", clock.monotonic_millis() - began),
-  ];
-  log.record(Severity::Info, "request", line);
-  response
+  scoped(fn () => {
+      let status = acquire(Shared::of(500), fn status => {
+          let line = [
+            text("route", route),
+            text("path", path),
+            number("status", Shared::get(status)),
+            number("ms", clock.monotonic_millis() - began),
+          ];
+          log.record(Severity::Info, "request", line)
+        });
+      let response = Option::unwrap_or(timeout(limit_ms, handle), problem(503, "took too long"));
+      Shared::set(status, response.status);
+      response
+    })
 }
 
 fn post(body: String) -> Request { Request::post("/users", body) }
@@ -130,6 +139,19 @@ test "a store that fails is a 503 that does not say why" {
 fn slow() -> Response with { clock: Clock } {
   clock.sleep(10000);
   Response::text(200, "too late")
+}
+
+test "a request that traps is logged with its 500" {
+  let logged = Shared::of(false);
+  let seen = handler for Log {
+    record: fn (_level, _message, fields) =>
+    Shared::set(logged, List::any(fields, fn field => match field.value { Value::Number(500) => field.name == "status", _ => false })),
+  };
+  let ended = contain(fn () => with { clock: Clock::real(), log: seen } {
+      answer("GET /trap", Request::get("/trap"), 1000, fn () => todo())
+    });
+  assert(Result::is_err(ended));
+  assert(Shared::get(logged));
 }
 
 test "a request over the limit is a 503" {

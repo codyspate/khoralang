@@ -138,7 +138,7 @@ extern fn khora_monotonic_millis() -> Int;
 fn ask(url: String) -> Int with {{ http: HttpClient }} {{
   match http.send(Call::get(url)) {{
     Result::Ok(answer) => answer.status,
-    Result::Err(CallError::TimedOut(200)) => -1,
+    Result::Err(CallError::TimedOut(200, _)) => -1,
     Result::Err(why) => {{ print(\"failed ${{why.show()}}\"); -2 }},
   }}
 }}
@@ -214,15 +214,13 @@ pub fn main() -> Int {{ with {{ foreign: Foreign::real(), http: HttpClient::with
     }
 }
 
-/// **A timed-out call says which deadline ran out and how to set another.**
-/// `CallError::TimedOut(200)` alone names a number and not what it measured,
-/// and a reader meeting it in a log from a client built with
-/// `HttpClient::real()` has no way to learn that thirty seconds was a default
-/// they never chose, or which call changes it.
+/// **A timed-out call says how long it waited, on one short line**, because the
+/// line is in the log once per call: it used to explain the client's settings
+/// each time, in 270 characters. The type's documentation has that.
 ///
 /// The server accepts and never answers, so the 200 ms run out in the read.
 #[test]
-fn a_timed_out_call_names_its_deadline_and_within() {
+fn a_timed_out_call_says_its_limit_in_one_line() {
     for backend in ["threads", "scheduler"] {
         let (silent, _closed) = slow_server(None);
         let exe = build(
@@ -236,7 +234,7 @@ pub fn main() -> Int {{
   with {{ http: HttpClient::within(200) }} {{
     match http.send(Call::get("http://127.0.0.1:{silent}/")) {{
       Result::Ok(_) => print("answered"),
-      Result::Err(CallError::TimedOut(millis)) => print("timed out ${{millis}}: ${{CallError::TimedOut(millis).show()}}"),
+      Result::Err(CallError::TimedOut(millis, status)) => print("timed out ${{millis}}: ${{CallError::TimedOut(millis, status).show()}}"),
       Result::Err(why) => print("failed ${{why.show()}}"),
     }}
   }};
@@ -249,10 +247,10 @@ pub fn main() -> Int {{
         let (said, mut child) = heard_until(&exe, backend, "done", Duration::from_secs(30));
         let _ = child.kill();
         let _ = child.wait();
-        assert!(said.starts_with("timed out 200: "), "`{backend}`: {said:?}");
-        assert!(said.contains("no answer within 200 ms"), "`{backend}`: the shown text does not name 200 ms: {said:?}");
-        assert!(said.contains("HttpClient::within"), "`{backend}`: the shown text does not name `within`: {said:?}");
-        assert!(!said.contains("default"), "`{backend}`: 200 ms is not the default: {said:?}");
+        assert!(
+            said.starts_with("timed out 200: CallError::TimedOut(200): no answer within 200 ms\n"),
+            "`{backend}`: {said:?}"
+        );
         assert!(said.ends_with("done\n"), "`{backend}`: {said:?}");
     }
 }
@@ -397,16 +395,14 @@ pub fn main() -> Int {{
 /// two schemes, two backends) go at once against one silent server, so the
 /// test takes that long once. Two `real()` runs go beside them, against a
 /// server that drips a byte a second: each byte renews the read limit, so
-/// what ends those is the 30 s deadline. **All ten show the same sentence**,
-/// because the two are the same value, `TimedOut(30000)`, and the text has to
-/// be true of a deadline and of a silence limit alike.
+/// what ends those is the 30 s deadline, and **those two say `status 200`**,
+/// which the server had sent before it went slow. The value cannot say whether
+/// it was a deadline or a limit on silence that ended a call: both are
+/// `TimedOut(30000)`, and the type's documentation says so.
 #[test]
 fn a_call_with_no_deadline_times_out_naming_its_limit() {
-    let sentence = "CallError::TimedOut(30000): no answer within 30000 ms \
-                    (30000 ms is the default deadline `HttpClient::real()` and `HttpClient::bounded` give, \
-                    and what `default_answer_timeout` returns). That is the call's deadline, or, for a client \
-                    with no deadline (`HttpClient::within(0)`), the limit on silence between reads; \
-                    `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets the deadline";
+    let silent = "CallError::TimedOut(30000): no answer within 30000 ms";
+    let slow = "CallError::TimedOut(30000, status 200): the answer was not whole within 30000 ms";
     // Accepts every connection and never writes, for all eight runs.
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
     let port = listener.local_addr().expect("an address").port();
@@ -435,7 +431,7 @@ pub fn main() -> Int {{
   with {{ http: {client} }} {{
     match http.send(Call::get("{scheme}://127.0.0.1:{port}/")) {{
       Result::Ok(_) => print("answered"),
-      Result::Err(CallError::TimedOut(limit)) => print("timed out ${{limit}}: ${{CallError::TimedOut(limit).show()}}"),
+      Result::Err(CallError::TimedOut(limit, status)) => print("timed out ${{limit}}: ${{CallError::TimedOut(limit, status).show()}}"),
       Result::Err(why) => print("failed ${{why.show()}}"),
     }}
   }};
@@ -469,7 +465,7 @@ pub fn main() -> Int {{
   with {{ http: HttpClient::real() }} {{
     match http.send(Call::get("http://127.0.0.1:{dripping}/")) {{
       Result::Ok(_) => print("answered"),
-      Result::Err(CallError::TimedOut(limit)) => print("timed out ${{limit}}: ${{CallError::TimedOut(limit).show()}}"),
+      Result::Err(CallError::TimedOut(limit, status)) => print("timed out ${{limit}}: ${{CallError::TimedOut(limit, status).show()}}"),
       Result::Err(why) => print("failed ${{why.show()}}"),
     }}
   }};
@@ -488,6 +484,7 @@ pub fn main() -> Int {{
     }
     for run in runs {
         let (client, scheme, backend, said) = run.join().expect("a run");
+        let sentence = if scheme == "http (dripping)" { slow } else { silent };
         assert_eq!(said, format!("timed out 30000: {sentence}\ndone\n"), "`{client}` over {scheme} on `{backend}`");
     }
 }

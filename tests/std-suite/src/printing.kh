@@ -1,0 +1,99 @@
+module std_suite::printing;
+
+//! `String::printable` and `String::hide_userinfo`, text made safe to log.
+
+import std::core::{Eq, Iterator, List, Option, Show, Step, assert};
+import std::net::http::{CallError, parse_url};
+import std::process::{ProcessError};
+
+type Case = { text: String, want: String };
+
+fn same(got: String, want: String) -> Bool {
+  got == want
+}
+
+test "printable writes out what a terminal or a log would act on" {
+  let cases: List<Case> = [
+    { text: "", want: "" },
+    { text: "plain, with a \\ and a \"quote\"", want: "plain, with a \\ and a \"quote\"" },
+    { text: "two\nlines\r\n", want: "two\\nlines\\r\\n" },
+    { text: "\ta", want: "\\ta" },
+    { text: "a\u{0}b", want: "a\\u{0}b" },
+    { text: "\u{1b}[2J", want: "\\u{1b}[2J" },
+    { text: "\u{7f}\u{80}\u{9f}\u{a0}", want: "\\u{7f}\\u{80}\\u{9f}\u{a0}" },
+    { text: "é日本🎉", want: "é日本🎉" },
+    { text: "a\u{2028}b\u{202e}c\u{2066}d\u{200f}e\u{61c}", want: "a\\u{2028}b\\u{202e}c\\u{2066}d\\u{200f}e\\u{61c}" },
+  ];
+  for case in cases { assert(same(String::printable(case.text, 1000), case.want)) }
+}
+
+test "printable keeps to its length, and never cuts a character" {
+  assert(same(String::printable("abcdef", 6), "abcdef"));
+  assert(same(String::printable("abcdef", 5), "abcde..."));
+  assert(same(String::printable("abcdef", 0), "..."));
+  assert(same(String::printable("", 0), ""));
+  assert(same(String::printable("ééé", 5), "éé..."));
+  assert(same(String::printable("a\nb", 2), "a..."));
+  assert(same(String::printable("a\nb", 3), "a\\n..."));
+  assert(same(String::printable("\u{0}\u{0}", 5), "\\u{0}..."));
+}
+
+test "hide_userinfo takes the user out of every URL and leaves the rest" {
+  let cases: List<Case> = [
+    { text: "", want: "" },
+    { text: "no address here, but ann@example.com", want: "no address here, but ann@example.com" },
+    { text: "https://ann:secret@example.com/a?b=c", want: "https://***@example.com/a?b=c" },
+    { text: "https://token@example.com", want: "https://***@example.com" },
+    { text: "https://ann:p@ss@example.com/", want: "https://***@example.com/" },
+    { text: "https://example.com/@ann", want: "https://example.com/@ann" },
+    { text: "https://example.com?to=a@b", want: "https://example.com?to=a@b" },
+    { text: "postgres://a:b@one/x and \"http://c:d@two\" end", want: "postgres://***@one/x and \"http://***@two\" end" },
+    { text: "http://https://token@h/", want: "http://https://***@h/" },
+    { text: "://@", want: "://***@" },
+    { text: "https://", want: "https://" },
+  ];
+  for case in cases { assert(same(String::hide_userinfo(case.text), case.want)) }
+}
+
+test "a URL with a user in it is refused, however it is written" {
+  let refused: List<String> = ["http://ann:secret@h/", "http://ann@h/", "https://ann@h:8443/x", "http://ann:80@h/"];
+  for url in refused { assert(Option::is_none(parse_url(url))) };
+  // An `@` anywhere else is an ordinary character.
+  assert(Option::is_some(parse_url("https://h/@ann?to=a@b")));
+}
+
+test "a shell command in an error does not show a URL's password" {
+  assert(same(ProcessError::NotText("curl https://ann:secret@h/x.png").show(), "ProcessError::NotText(curl https://***@h/x.png)"));
+  assert(same(ProcessError::NotStarted("curl https://ann:secret@h/").show(), "ProcessError::NotStarted(curl https://***@h/)"));
+  assert(same(ProcessError::Failed("git", 128).show(), "ProcessError::Failed(git, 128)"));
+  assert(same(ProcessError::Denied("git").show(), "ProcessError::Denied(git)"));
+}
+
+test "a call that ended early has the status it had read, if it had one" {
+  assert(CallError::Closed("x", Option::Some(200)).status() == Option::Some(200));
+  assert(CallError::Malformed("x", Option::Some(201)).status() == Option::Some(201));
+  assert(CallError::TooLarge(1, Option::Some(202)).status() == Option::Some(202));
+  assert(CallError::TimedOut(1, Option::Some(204)).status() == Option::Some(204));
+  assert(CallError::Closed("x", Option::None).status() == Option::None);
+  assert(CallError::BadUrl("x").status() == Option::None);
+  assert(CallError::Unreachable("x").status() == Option::None);
+}
+
+test "an error of a call is one short line" {
+  // A password with a `/` in it ends the host too soon, and the query is where
+  // the other kind of secret is.
+  assert(same(CallError::BadUrl("http://ann:se/cr?t@h/").show(), "CallError::BadUrl(http://***@h/)"));
+  assert(same(CallError::BadUrl("ann:secret@h").show(), "CallError::BadUrl(***@h)"));
+  assert(same(CallError::BadUrl("http://h:x/?key=secret").show(), "CallError::BadUrl(http://h:x/?***)"));
+  assert(same(CallError::TimedOut(30000, Option::None).show(), "CallError::TimedOut(30000): no answer within 30000 ms"));
+  assert(same(
+      CallError::TimedOut(1500, Option::Some(200)).show(),
+      "CallError::TimedOut(1500, status 200): the answer was not whole within 1500 ms",
+    ));
+  assert(same(CallError::TooLarge(64, Option::Some(200)).show(), "CallError::TooLarge(64, status 200)"));
+  assert(same(CallError::TooLarge(64, Option::None).show(), "CallError::TooLarge(64)"));
+  assert(same(CallError::Closed("cut", Option::Some(200)).show(), "CallError::Closed(cut, status 200)"));
+  // Made by a caller's double, say: `Show` is where every one of them passes.
+  assert(same(CallError::Malformed("a\nb\u{0}", Option::None).show(), "CallError::Malformed(a\\nb\\u{0})"));
+  assert(same(CallError::BadUrl("http://ann:secret@h/").show(), "CallError::BadUrl(http://***@h/)"));
+}

@@ -1851,6 +1851,17 @@ extern fn khora_net_set_pace(connection: Int, bytes: Int, millis: Int) -> ();
 extern fn khora_client_watch(connection: Int) -> ();
 extern fn khora_client_unwatch(connection: Int) -> ();
 
+// The method and the route that a trap's line names, on the fiber answering
+// the request: see `Router::response_to`.
+extern fn khora_request_begin(method: Ptr, length: Int) -> ();
+extern fn khora_request_route(route: Ptr, length: Int) -> ();
+extern fn khora_request_end() -> ();
+
+/// The end of a request's name. Built here for the reason [`closing`] is.
+fn request_over() -> () -> () {
+  fn () => khora_request_end()
+}
+
 // How many of a server's connections are taken: see `Router::seated`.
 extern fn khora_places_open(most: Int) -> Int;
 extern fn khora_places_take(places: Int) -> Int;
@@ -3618,7 +3629,8 @@ impl Router {
   /// **A trap inside a handler is that request's 500.** Each request runs
   /// inside `contain`, so an overflow, an index out of range or a division
   /// by zero in a handler answers `500 Internal Server Error`, prints the
-  /// trap to stderr with `(contained; the fiber continues)`, and leaves every
+  /// trap to stderr with the method, the route and `(contained; the fiber
+  /// continues)`, and leaves every
   /// other request -- in flight beside it, or arriving after -- to be
   /// answered. Past the process's trap budget (1,000 in 60 seconds by
   /// default, `KHORA_TRAP_BUDGET`) the next trap ends the process with 134,
@@ -3906,6 +3918,10 @@ impl Router {
     raises 'er
   {
     let connection = Connection::reading_within(connection, router.head_within, router.body_within);
+    // On every way out, a raise's included, or the next trap on this fiber
+    // would be laid on a request that is over.
+    let ends = Region::open();
+    Region::defer(ends, request_over());
     let mut going = true;
     while going {
       match Connection::next(connection) {
@@ -3916,8 +3932,10 @@ impl Router {
         },
         Incoming::Arrived(request, keep) => {
           let headless = Method::same(request.method, Method::Head);
+          String::with_data(method_name(request.method), fn (from, n) => khora_request_begin(from, n));
           let response = Router::response_to(router, request)!;
           let sent = Connection::answer(connection, response, keep, headless, router.contained);
+          khora_request_end();
           going = keep && sent >= 0
         },
       }
@@ -3929,8 +3947,9 @@ impl Router {
   ///
   /// The request, not the connection, is the unit: a keep-alive connection
   /// whose third request traps has answered the first two and goes on to the
-  /// fourth. A trap is printed to stderr with the fiber and `(contained; the
-  /// fiber continues)` and answered with a plain 500 that says nothing of what
+  /// fourth. A trap is printed to stderr with the fiber, the method and the
+  /// route as it was mounted, and `(contained; the fiber continues)`, and
+  /// answered with a plain 500 that says nothing of what
   /// went wrong -- the sentence can name an index or a value, which is not
   /// the client's business.
   ///
@@ -4047,7 +4066,8 @@ impl Router {
       List::Cons(route, rest) =>
         if Method::same(route.method, request.method) {
           match matches(route.pattern, request.path) {
-            Option::Some(params) =>
+            Option::Some(params) => {
+              String::with_data(route.pattern, fn (from, n) => khora_request_route(from, n));
               SharedFn::call(route.handler, {
                   method: request.method,
                   path: request.path,
@@ -4055,7 +4075,8 @@ impl Router {
                   queries: request.queries,
                   headers: request.headers,
                   body: request.body,
-                })!,
+                })!
+            },
             Option::None => Router::taking(rest, all, request)!,
           }
         } else {
@@ -4118,9 +4139,31 @@ pub type Answer = {
 /// Separate from `HttpError`, which is what goes wrong *being* a server —
 /// a port that would not bind, a request that could not be read. Nothing that
 /// matches one has any use for the cases of the other.
+///
+/// **Four cases can come after the other side has answered**, and those carry
+/// the status it gave, if it had been read: a body that was too large, cut
+/// off, too slow or not text does not undo the `200` ahead of it. `status`
+/// asks any case for it. None of them carries the part of the body that did
+/// arrive, so half an answer cannot be taken for a whole one. An answer whose
+/// status is all you want is one to read here as well:
+///
+/// ```khora
+/// /// What the receiver said, whatever became of the page it said it with.
+/// fn delivered(call: Call) -> Option<Int> with { client: HttpClient } {
+///   match client.send(call) {
+///     Result::Ok(answer) => Option::Some(answer.status),
+///     Result::Err(why) => why.status(),
+///   }
+/// }
+/// ```
+///
+/// **The text in a case may be the peer's.** `Malformed` can hold the line
+/// that came where a status line should have, on one line and cut after 200
+/// bytes, as `String::printable` writes it. Treat it as you would a request.
 derive(Eq)
 pub type CallError =
-  /// The URL could not be read, or has a line break or a NUL in it.
+  /// The URL could not be read, has a line break or a NUL in it, or names a
+  /// user. Holds the URL without the user, the password and the query.
   | BadUrl(String)
   /// A header of the call is not one line, so nothing was dialed: a carriage
   /// return, a line feed or a NUL in its value, or a name that is not a
@@ -4136,13 +4179,14 @@ pub type CallError =
   /// The peer went away before the answer was whole: inside its headers,
   /// short of its `Content-Length`, before its last chunk, or by a connection
   /// that broke. What had arrived is not handed over.
-  | Closed(String)
+  | Closed(why: String, status: Option<Int>)
   /// Something arrived and it was not an HTTP answer this can read, a length
-  /// or a chunk size that is not a number included.
-  | Malformed(String)
+  /// or a chunk size that is not a number, or a body that is not text,
+  /// included.
+  | Malformed(why: String, status: Option<Int>)
   /// The answer was longer than the client was willing to hold, or the
-  /// interim answers ahead of it were, together.
-  | TooLarge(Int)
+  /// interim answers ahead of it were, together. `limit` is in bytes.
+  | TooLarge(limit: Int, status: Option<Int>)
   /// The manifest does not grant this host.
   ///
   /// **Its own case, not `Unreachable`.** The two send a reader to different
@@ -4154,55 +4198,101 @@ pub type CallError =
   /// The call's whole deadline passed, in milliseconds, before the answer
   /// was whole: the lookup, the connect, the handshake, the request or the
   /// answer, whichever it was in. A call with no deadline carries the limit
-  /// that ended it instead, `default_answer_timeout`.
+  /// that ended it instead, `default_answer_timeout`: that much silence
+  /// between two reads.
   ///
   /// **Its own case, not `Closed`**, because the two want different things
   /// from a caller. A peer that hung up may answer the next call; a call that
   /// ran out of time against a slow service mostly wants a longer budget or
   /// fewer retries, and a retry loop that cannot tell them apart retries both.
-  | TimedOut(Int);
+  ///
+  /// `HttpClient::real()` and `HttpClient::bounded` give a call 30000 ms, which
+  /// is also what `default_answer_timeout` returns, so that number alone does
+  /// not say which of the two ended it. `HttpClient::within(ms)` and
+  /// `HttpClient::bounded_within(limit, ms)` set the deadline.
+  | TimedOut(millis: Int, status: Option<Int>);
+
+impl CallError {
+  /// The status the other side had answered when the call ended, or `None`
+  /// when it had not got that far or no answer came.
+  pub fn status(self) -> Option<Int> {
+    match self {
+      CallError::Closed(_, status) => status,
+      CallError::Malformed(_, status) => status,
+      CallError::TooLarge(_, status) => status,
+      CallError::TimedOut(_, status) => status,
+      CallError::BadUrl(_) => Option::None,
+      CallError::BadHeader(_) => Option::None,
+      CallError::Unreachable(_) => Option::None,
+      CallError::Insecure(_) => Option::None,
+      CallError::Denied(_) => Option::None,
+    }
+  }
+}
 
 impl Show for CallError {
-  /// The case and what it carries, as a derived `Show` writes them, and for
-  /// `TimedOut` a sentence after it saying what the number can be and what
-  /// sets the deadline.
+  /// The case and what it carries, on one line, with `status` only when there
+  /// is one.
   ///
-  /// **What this prevents: a timeout nobody can trace to a setting.**
-  /// `CallError::TimedOut(30000)` names a number, and a reader whose client
-  /// is `HttpClient::real()` never wrote that number down; nothing in the
-  /// line says it was a default or that `HttpClient::within` changes it.
+  /// **Short, because it is in the log once per failed call.** What sets the
+  /// number in a `TimedOut` is in that case's documentation.
   ///
-  /// Written out rather than derived for that one case, so every arm is here
-  /// and a case added later has to say how it reads. **The number alone does
-  /// not say what it measured**: a client with a deadline ends at it, and a
-  /// `within(0)` client, which has none, ends at `default_answer_timeout` of
-  /// silence between reads -- and at the defaults both are 30000, the same
-  /// value. So the text says only what is true of every one of them: that
-  /// the number is the deadline, or for a client with none, the silence
-  /// limit; and at 30000, that it is the default for each. The note is
-  /// given only while the two defaults are the same number, so changing one
-  /// drops it rather than leaving it wrong. It names
-  /// `bounded_within` beside `within` because a `bounded` client that
-  /// switched to `within` would lose its answer limit.
+  /// The text is made safe here as well as where it is taken in, because a
+  /// `CallError` can also be made by a caller's own `HttpClient`.
   fn show(self) -> String {
     match self {
-      CallError::BadUrl(url) => "CallError::BadUrl(${url})",
+      CallError::BadUrl(url) => "CallError::BadUrl(${shown_url(url)})",
       CallError::BadHeader(why) => "CallError::BadHeader(${why})",
       CallError::Unreachable(at) => "CallError::Unreachable(${at})",
       CallError::Insecure(why) => "CallError::Insecure(${why})",
-      CallError::Closed(why) => "CallError::Closed(${why})",
-      CallError::Malformed(why) => "CallError::Malformed(${why})",
-      CallError::TooLarge(limit) => "CallError::TooLarge(${Int::to_string(limit)})",
+      CallError::Closed(why, status) => "CallError::Closed(${shown_text(why)}${after(status)})",
+      CallError::Malformed(why, status) => "CallError::Malformed(${shown_text(why)}${after(status)})",
+      CallError::TooLarge(limit, status) => "CallError::TooLarge(${limit}${after(status)})",
       CallError::Denied(at) => "CallError::Denied(${at})",
-      CallError::TimedOut(millis) => {
-        let shown = Int::to_string(millis);
-        let whose = if millis == default_call_deadline() && millis == default_answer_timeout() {
-          " (${shown} ms is the default deadline `HttpClient::real()` and `HttpClient::bounded` give, and what `default_answer_timeout` returns)"
-        } else { "" };
-        "CallError::TimedOut(${shown}): no answer within ${shown} ms${whose}. That is the call's deadline, or, for a client with no deadline (`HttpClient::within(0)`), the limit on silence between reads; `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets the deadline"
-      },
+      CallError::TimedOut(millis, Option::None) => "CallError::TimedOut(${millis}): no answer within ${millis} ms",
+      CallError::TimedOut(millis, status) =>
+        "CallError::TimedOut(${millis}${after(status)}): the answer was not whole within ${millis} ms",
     }
   }
+}
+
+fn after(status: Option<Int>) -> String {
+  match status { Option::None => "", Option::Some(n) => ", status ${n}" }
+}
+
+/// How much of what a peer said goes into an error, in bytes.
+fn most_said() -> Int { 200 }
+
+/// `why`, safe in a log. Longer than `most_said`, so that text which has been
+/// cut once is not cut again.
+fn shown_text(why: String) -> String { String::printable(why, 2 * most_said()) }
+
+/// A URL that could not be read, fit for a message.
+///
+/// **What this prevents: a password in the log because of a typing mistake.**
+/// `String::hide_userinfo` looks where a URL has its user, and this text is
+/// here because it is not a readable URL: a password with a `/` in it ends the
+/// host too soon. So everything up to the last `@` goes, and so does a query,
+/// which is where the other kind of secret is. What that costs is the host of
+/// an unreadable URL that has an `@` in its path.
+fn shown_url(url: String) -> String {
+  let mark = String::find(url, "://", 0);
+  let mut user_ends = -1;
+  let mut found = String::find(url, "@", 0);
+  while found >= 0 {
+    user_ends = found;
+    found = String::find(url, "@", found + 1)
+  };
+  let from = if mark >= 0 && mark < user_ends { mark + 3 } else { 0 };
+  let kept = if user_ends < 0 {
+    url
+  } else {
+    "${String::slice(url, 0, from)}***${String::slice(url, user_ends, String::byte_length(url))}"
+  };
+  shown_text(match String::split_once(kept, "?") {
+      Option::None => kept,
+      Option::Some(split) => "${split.head}?***",
+    })
 }
 
 /// Making requests, as a capability.
@@ -4213,6 +4303,12 @@ impl Show for CallError {
 /// wrapped for tracing — and every caller above is unchanged, because a
 /// capability *is* an interception point. [The observability design note](https://github.com/codyspate/khoralang/blob/main/docs/design/observability.md) shows
 /// the wrapper.
+///
+/// **Each call opens a connection of its own and closes it.** Nothing is kept
+/// open between calls, so a hundred calls to one `https` host are a hundred
+/// TCP connections and a hundred TLS handshakes. Where that is too much, put
+/// several things in one request, or a proxy that keeps connections beside the
+/// program.
 ///
 /// One operation. `Call` carries everything a request is, so a second would
 /// only be a shorter way to build one, and `Call::get` is already that.
@@ -4365,11 +4461,10 @@ impl HttpClient {
   /// bound then**: a body larger than the socket buffers, sent to a server
   /// that never reads, waits until the server goes away.
   ///
-  /// Either way a call that runs out is `CallError::TimedOut(millis)`,
-  /// carrying the limit that ended it: the deadline, or with none,
-  /// `default_answer_timeout` (`TimedOut(30000)`, the same value a `real()`
-  /// call that ran out of its deadline gives). Its `show()` says so in
-  /// those words, true of either. A failure that merely
+  /// Either way a call that runs out is `CallError::TimedOut`, carrying the
+  /// limit that ended it: the deadline, or with none,
+  /// `default_answer_timeout`, which is 30000, the same value a `real()`
+  /// call that ran out of its deadline gives. A failure that merely
   /// happened late -- a refusal, a reset, a bad certificate arriving in the
   /// last millisecond -- is reported as what it was.
   ///
@@ -4446,7 +4541,7 @@ fn dialing(call: Call, limit: Int, millis: Int) -> Result<Answer, CallError> wit
   // each step that holds the call instead.
   let named = if millis > 0 { millis } else { default_answer_timeout() };
   match parse_url(call.url) {
-    Option::None => Result::Err(CallError::BadUrl(call.url)),
+    Option::None => Result::Err(CallError::BadUrl(shown_url(call.url))),
     // **Checked after the URL is parsed and before anything is dialed.**
     // After, because the host is not known until then and a grant is about the
     // host rather than the text somebody wrote; before, because the point of
@@ -4565,7 +4660,7 @@ fn dialed_plain(url: Url, deadline: Int) -> Result<Int, SocketError> with { net:
 /// The `CallError` for a plain connection that was not made.
 fn refused_socket(why: SocketError, millis: Int) -> CallError {
   match why {
-    SocketError::TimedOut(_) => CallError::TimedOut(millis),
+    SocketError::TimedOut(_) => CallError::TimedOut(millis, Option::None),
     // `perform` has already checked the same grant against the same
     // `host:port`, so this is only reached if the two ever disagree -- and
     // then the answer is still a denial.
@@ -4611,7 +4706,7 @@ fn closing_raw(hand: Hand, socket: Int) -> (() -> ()) with { net: Net } {
 /// The `CallError` for a secured connection that was not made.
 fn refused_tls(why: TlsError, millis: Int) -> CallError {
   match why {
-    TlsError::TimedOut => CallError::TimedOut(millis),
+    TlsError::TimedOut => CallError::TimedOut(millis, Option::None),
     // `perform` has already checked the same grant against the same
     // `host:port`, so this is only reached if the two ever disagree -- and
     // then the answer is still a denial rather than a security failure.
@@ -4641,9 +4736,9 @@ fn converse(
 ) -> Result<Answer, CallError> {
   if dialed.transport.transmit(render(call, url)) < 0 {
     if dialed.ran_out() {
-      Result::Err(CallError::TimedOut(millis))
+      Result::Err(CallError::TimedOut(millis, Option::None))
     } else {
-      Result::Err(CallError::Closed("the request could not be sent"))
+      Result::Err(CallError::Closed("the request could not be sent", Option::None))
     }
   } else {
     match read_answer(dialed, limit, millis, Method::same(call.method, Method::Head)) {
@@ -4755,12 +4850,12 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Ar
   while Option::is_none(answer) {
     answer = match extent {
       Extent::Whole(end) if filled >= end && end <= limit => Option::Some(Result::Ok(byte_prefix(into, end))),
-      Extent::Unclear(why) => Option::Some(Result::Err(CallError::Malformed(why))),
-      _ if filled >= limit || interim > limit => Option::Some(Result::Err(CallError::TooLarge(limit))),
+      Extent::Unclear(why) => Option::Some(Result::Err(CallError::Malformed(why, status_in(into, filled)))),
+      _ if filled >= limit || interim > limit => Option::Some(Result::Err(CallError::TooLarge(limit, status_in(into, filled)))),
       _ => {
         let read = transport.receive(scratch);
         if read < 0 && dialed.ran_out() {
-          Option::Some(Result::Err(CallError::TimedOut(millis)))
+          Option::Some(Result::Err(CallError::TimedOut(millis, status_in(into, filled))))
         } else if read <= 0 {
           Option::Some(ended(extent, byte_prefix(into, filled), broke: read < 0, after_interim: interim > 0))
         } else {
@@ -4788,7 +4883,7 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Ar
   match answer {
     Option::Some(whole) => whole,
     // The loop ends at an answer.
-    Option::None => Result::Err(CallError::Closed("nothing came back")),
+    Option::None => Result::Err(CallError::Closed("nothing came back", Option::None)),
   }
 }
 
@@ -4820,18 +4915,19 @@ fn interim_end(bytes: Array<U8>, filled: Int) -> Int {
 /// read. `broke` is whether it failed rather than closed, and `after_interim`
 /// whether an interim answer came before it.
 fn ended(extent: Extent, came: Array<U8>, broke: Bool, after_interim: Bool) -> Result<Array<U8>, CallError> {
+  let status = status_in(came, Array::length(came));
   match extent {
     _ if Array::length(came) == 0 && after_interim =>
-      Result::Err(CallError::Closed("only an interim answer came back")),
-    _ if Array::length(came) == 0 => Result::Err(CallError::Closed("nothing came back")),
-    Extent::ToTheClose if broke => Result::Err(CallError::Closed("the connection broke before the answer ended")),
+      Result::Err(CallError::Closed("only an interim answer came back", Option::None)),
+    _ if Array::length(came) == 0 => Result::Err(CallError::Closed("nothing came back", Option::None)),
+    Extent::ToTheClose if broke => Result::Err(CallError::Closed("the connection broke before the answer ended", status)),
     Extent::ToTheClose => Result::Ok(came),
-    Extent::InChunks => Result::Err(CallError::Closed("the answer stopped before its last chunk")),
+    Extent::InChunks => Result::Err(CallError::Closed("the answer stopped before its last chunk", status)),
     // Something that never began as an answer is not one cut short.
-    Extent::InHead if !speaks_http(came) => Result::Err(CallError::Malformed("no status line")),
-    Extent::InHead => Result::Err(CallError::Closed("the answer stopped inside its headers")),
-    Extent::Whole(_) => Result::Err(CallError::Closed("the answer stopped short of its length")),
-    Extent::Unclear(why) => Result::Err(CallError::Malformed(why)),
+    Extent::InHead if !speaks_http(came) => Result::Err(CallError::Malformed("no status line", Option::None)),
+    Extent::InHead => Result::Err(CallError::Closed("the answer stopped inside its headers", status)),
+    Extent::Whole(_) => Result::Err(CallError::Closed("the answer stopped short of its length", status)),
+    Extent::Unclear(why) => Result::Err(CallError::Malformed(why, status)),
   }
 }
 
@@ -4842,6 +4938,27 @@ fn speaks_http(bytes: Array<U8>) -> Bool {
   let mut i = 0;
   while i < length && Array::get(bytes, i) == String::byte(start, i) { i = i + 1 };
   i == length
+}
+
+/// The status of the answer that `bytes[.. filled]` begins with, for an error
+/// about the rest of it: `None` until its first line has arrived whole.
+///
+/// **Not that of an interim answer**, which says nothing about the one to come:
+/// a `103` whose headers are still arriving is not what became of the call. Nor
+/// a number no status can be.
+fn status_in(bytes: Array<U8>, filled: Int) -> Option<Int> {
+  let line = line_break(bytes, filled, 0);
+  if line < 0 {
+    Option::None
+  } else {
+    match text_of(bytes_between(bytes, 0, line)) {
+      Option::None => Option::None,
+      Option::Some(first) => match status_of(first) {
+        Option::Some(status) if status == 101 || (status >= 200 && status < 1000) => Option::Some(status),
+        _ => Option::None,
+      },
+    }
+  }
 }
 
 /// Where the body of the answer that begins at `from` starts, or negative if
@@ -5090,15 +5207,15 @@ fn parse_answer(bytes: Array<U8>) -> Result<Answer, CallError> {
   let blank = end_of_headers(bytes, length, 0);
   let after = if blank < 0 { length } else { blank };
   match text_of(byte_prefix(bytes, after)) {
-    Option::None => Result::Err(CallError::Malformed("the headers are not text")),
+    Option::None => Result::Err(CallError::Malformed("the headers are not text", status_in(bytes, length))),
     Option::Some(head) => match String::split_once(head, "\r\n") {
-      Option::None => Result::Err(CallError::Malformed("no status line")),
+      Option::None => Result::Err(CallError::Malformed("no status line", Option::None)),
       Option::Some(first) => match status_of(first.head) {
-        Option::None => Result::Err(CallError::Malformed(first.head)),
+        Option::None => Result::Err(CallError::Malformed(String::printable(first.head, most_said()), Option::None)),
         Option::Some(status) => {
           let whole = if is_chunked(head) { dechunked(bytes, after) } else { bytes_between(bytes, after, length) };
           match text_of(whole) {
-            Option::None => Result::Err(CallError::Malformed("the body is not text")),
+            Option::None => Result::Err(CallError::Malformed("the body is not text", Option::Some(status))),
             Option::Some(body) => Result::Ok({ status: status, headers: parse_headers(first.rest), body: body }),
           }
         },
@@ -5113,10 +5230,16 @@ fn parse_answer(bytes: Array<U8>) -> Result<Answer, CallError> {
 /// answers `HTTP/1.0` to a `1.1` request is doing something legal, and a
 /// client that refused it would be wrong about the specification rather than
 /// strict.
+///
+/// **The line is another server's, so where the number starts is asked first**:
+/// a cut inside a character ends the program.
 fn status_of(line: String) -> Option<Int> {
-  if String::starts_with(line, "HTTP/1.") {
-    match String::split_once(String::slice(line, 9, String::byte_length(line)), " ") {
-      // `HTTP/1.1 200` with no phrase is legal; the phrase is advisory.
+  if String::starts_with(line, "HTTP/1.") && String::is_char_boundary(line, 9) {
+    let rest = String::slice(line, 9, String::byte_length(line));
+    match String::split_once(rest, " ") {
+      // `HTTP/1.1 200` with no space after it is not what the specification
+      // asks for, and some servers send it; the phrase is advisory.
+      Option::None if String::byte_length(rest) == 3 && digits_of(rest) >= 100 => Option::Some(digits_of(rest)),
       Option::None => Option::None,
       Option::Some(rest) => Option::Some(digits_of(trimmed(rest.head))),
     }
@@ -5162,8 +5285,10 @@ fn dechunked(bytes: Array<U8>, from: Int) -> Array<U8> {
 /// **Only what a client needs to dial and ask.** No fragment, because a
 /// fragment never leaves the browser; no userinfo, because credentials in a
 /// URL are deprecated and accepting them would mean deciding how to encode
-/// them; and no normalization of the path, because a server may have signed
-/// exactly the bytes it was given.
+/// them, so a URL that has any is `None` rather than a host called
+/// `ann@example.com`, to be dialed and named in the error; and no
+/// normalization of the path, because a server may have signed exactly the
+/// bytes it was given.
 ///
 /// **A URL with a line break or a NUL in it is `None`**, because the path goes
 /// on the request line and the host in a header as they are: a break in
@@ -5176,19 +5301,14 @@ pub fn parse_url(text: String) -> Option<Url> {
       let scheme = lowered(split.head);
       if scheme == "http" || scheme == "https" {
         let secure = scheme == "https";
-        let cut = String::find(split.rest, "/", 0);
-        let authority = if cut < 0 {
-          split.rest
-        } else {
-          String::slice(split.rest, 0, cut)
-        };
-        let target = if cut < 0 {
-          "/"
-        } else {
-          String::slice(split.rest, cut, String::byte_length(split.rest))
-        };
+        let cut = authority_end(split.rest);
+        let authority = String::slice(split.rest, 0, cut);
+        let after = String::slice(split.rest, cut, String::byte_length(split.rest));
+        let target = if String::starts_with(after, "/") { after } else { "/${after}" };
         match split_authority(authority, secure) {
           Option::None => Option::None,
+          // `ann:secret@host`, or a token in place of both.
+          Option::Some(_) if String::contains(authority, "@") => Option::None,
           Option::Some(endpoint) =>
             Option::Some({
                 secure: secure,
@@ -5202,6 +5322,22 @@ pub fn parse_url(text: String) -> Option<Url> {
       }
     },
   }
+}
+
+/// Where the host and port end: at the path, or at a query or a fragment with
+/// no path before it.
+///
+/// **What this prevents: a query taken for part of the host**, which was then
+/// looked up, and named in the error with whatever key it held.
+fn authority_end(text: String) -> Int {
+  let length = String::byte_length(text);
+  let mut at = 0;
+  let mut going = true;
+  while going && at < length {
+    let byte = U8::to_int(String::byte(text, at));
+    if byte == 47 || byte == 63 || byte == 35 { going = false } else { at = at + 1 }
+  };
+  at
 }
 
 /// A host and a port, however the authority spelled them.

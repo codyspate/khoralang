@@ -474,25 +474,27 @@ fn stop(contained: bool) -> ! {
     std::process::exit(134)
 }
 
-/// Which fiber trapped, when it is not the one the program started on.
+/// Which fiber trapped, when it is not the one the program started on, and
+/// the request it was answering, when it was answering one.
 ///
-/// **A trap takes the whole process down** — see `docs/design/traps.md` for why
-/// that is the current answer and what containing it would cost. Until it is
-/// contained, the least a server can be told is which of its concurrent pieces
-/// of work was the one that was wrong: on a machine handling a thousand
-/// requests, "some addition overflowed" and "fiber 4,102's addition overflowed"
-/// are a different amount of help, because the second can be matched against a
-/// request log.
+/// **A trap with no `contain` around it takes the whole process down**, so the
+/// least a server can be told is which of its concurrent pieces of work was the
+/// one that was wrong: on a machine handling a thousand requests, "some
+/// addition overflowed" and "fiber 4,102's addition overflowed in GET
+/// /items/:id" are a different amount of help. [`crate::request`] says what
+/// the name leaves out.
 ///
-/// Empty on the root fiber, where there is nothing to disambiguate and the
-/// number would be noise on every single-threaded program's worst day.
+/// Empty on the root fiber outside a request, where there is nothing to
+/// disambiguate and the number would be noise on every single-threaded
+/// program's worst day.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn on_which_fiber() -> String {
+    let request = crate::request::in_which_request();
     crate::current::current(|fiber| {
         if fiber.is_spawned() {
-            format!(" on fiber {}", fiber.id())
+            format!(" on fiber {}{request}", fiber.id())
         } else {
-            String::new()
+            request
         }
     })
 }

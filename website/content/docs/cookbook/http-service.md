@@ -126,6 +126,19 @@ A handler should translate application outcomes into HTTP status codes and respo
 
 For typed request/response bodies, continue with [JSON API](/docs/cookbook/json-api/). For failure translation before the HTTP boundary, see [Typed failure with raises](/docs/reference/failures/#translate-failure-types).
 
+**A `204` is a `Response` with an empty body.** There is no constructor of its
+own for it:
+
+```khora
+fn remove(_request: Request) -> Response {
+  Response::text(204, "")
+}
+```
+
+**Leave the body empty.** A client reads no body after a `204` or a `304`,
+whatever its headers say, and the router sends the text it is given. Text in one
+of these is taken for the start of the next answer on the same connection.
+
 ## Two verbs the router answers without being mounted
 
 **A `GET` route is also a `HEAD` route.** The router runs the `GET` handler and
@@ -450,8 +463,16 @@ Two things to know about the wait:
 
 - **The rest of the program runs on during it.** A handler may be waiting for
   a fiber beside the router, a connection pool's for one, so nothing outside
-  the router is canceled until the requests are done. A background worker hears
-  of the signal that much later.
+  the router is canceled until the requests are done.
+- **A background worker gets none of the eight seconds for itself.** It runs on
+  while the router finishes, is not told that the program is stopping, and is
+  canceled the moment the last answer is out, which on an idle service is at
+  once. It then stops at its next wait, wherever in a job that is. What still
+  runs is its finalizers: put what has to happen to a job that was begun in one,
+  with [`Channel::claim`](/docs/cookbook/taking-work-off-a-queue/) or
+  `Region::defer`. A finalizer is not cut short by the cancellation, only by
+  whatever kills the process. To take no new job during the wait, a worker can
+  ask `is_stopping()` before each one.
 - **A streamed response counts as a request.** A stream that finishes in time
   is whole. A feed that never ends uses up the entire limit and is then cut
   off, without the last chunk, so the client can tell, unless it asks
@@ -611,19 +632,42 @@ The router runs each request inside
 overflow, an index outside an array or a division by zero in a handler
 answers `500 Internal Server Error`, and every other request -- the ones in
 flight beside it and the ones after it -- is answered as usual. The trap is
-printed to stderr with the fiber and `(contained; the fiber continues)`, so
-it is in the log for somebody to fix:
+printed to stderr with the fiber, the method and the route, and `(contained;
+the fiber continues)`, so it is in the log for somebody to fix:
 
 ```
-khora: Int addition overflowed on fiber 12 (contained; the fiber continues)
+khora: Int addition overflowed on fiber 12 in GET /orders/:id (contained; the fiber continues)
 note: re-run with KHORA_BACKTRACE=1 to see where
 ```
+
+The route is the one the program mounted. The path and the query are not there,
+because they hold what a client sent. A fiber that the handler spawned is not
+named with a request.
 
 With `KHORA_BACKTRACE=1` in the service's environment, the functions and lines
 that led to it follow instead, for the first ten traps in any 60 seconds.
 
 The client is told nothing about what went wrong; the sentence can name an
 index or a value, which is not its business.
+
+**A line your handler writes when it is done is not written by one that traps.**
+Write it as a scope ends, and the request is in your log with its 500:
+
+```khora
+fn logged(route: String, handle: () -> Response) -> Response with { log: Log } {
+  scoped(fn () => {
+    let status = acquire(Shared::of(500), fn status =>
+      log.record(Severity::Info, "request", [text("route", route), number("status", Shared::get(status))]));
+    let response = handle();
+    Shared::set(status, response.status);
+    response
+  })
+}
+```
+
+The service that `khora new --service` writes does this. A request that is cut
+off when the service stops leaves a line with 500 too, though its client gets no
+answer.
 
 A trap is still a bug, and three things keep it from becoming a quiet stream
 of 500s:

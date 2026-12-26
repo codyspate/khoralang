@@ -215,8 +215,11 @@ change may have been made.
 
 ## What it says when something is wrong
 
-- **The database is away.** The pool logs one line when it cannot connect, with
-  the reason, and one when it has every connection again. `with_db` waits for a
+- **The database is away.** The pool logs one line when it cannot connect or
+  loses the connections it has, with the reason, and one when it has every
+  connection again. [Which of three things is
+  wrong](/docs/packages/postgres/#which-of-three-things-is-wrong) tells that from
+  a locked row and from a pool that is too small. `with_db` waits for a
   connection for as long as the pool is trying to get one, so each handler has
   a `timeout` of its own and answers `503` when it runs out.
 - **A statement hangs.** `statement` ends the worker's after three seconds. A

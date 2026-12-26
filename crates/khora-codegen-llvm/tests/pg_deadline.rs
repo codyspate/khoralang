@@ -48,6 +48,11 @@ const LARGE: &str = "a large statement";
 /// - `deaf` is answered, and nothing more is read on that connection for
 ///   eight seconds, so a large request behind it stops part-way.
 /// - `canceled` is answered with how many `CancelRequest`s have arrived.
+/// - `freeze N` is answered, and for `N` ms after it nothing else is, a new
+///   connection and a `CancelRequest` included. What arrived meanwhile is then
+///   answered, as by a process that was stopped and continued.
+/// - `rude` is refused with a message of two lines that has a terminal escape
+///   and a byte that is not UTF-8 in it.
 /// - Anything else is answered at once.
 struct Silent {
     port: u16,
@@ -77,6 +82,19 @@ struct Heard {
     /// Whether nothing is answered any more, a `CancelRequest` included, as
     /// by a server whose machine has stopped. What is said is still heard.
     frozen: bool,
+    /// When a `freeze` ends.
+    thaws: Option<Instant>,
+}
+
+/// Waits for a `freeze` to end, if there is one.
+fn wait_for_thaw(state: &Mutex<Heard>) {
+    loop {
+        let thaws = state.lock().expect("the log").thaws;
+        match thaws {
+            Some(at) if at > Instant::now() => std::thread::sleep(Duration::from_millis(5)),
+            _ => return,
+        }
+    }
 }
 
 struct Held {
@@ -176,6 +194,7 @@ fn startup(stream: &mut TcpStream) -> Option<(i32, Vec<u8>)> {
 fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
     let _ = stream.set_nodelay(true);
     let Some((code, rest)) = startup(&mut stream) else { return };
+    wait_for_thaw(state);
     if code == CANCEL {
         let word = |at: usize| i32::from_be_bytes(rest[at..at + 4].try_into().expect("four bytes"));
         let (process, key) = (word(0), word(4));
@@ -245,6 +264,7 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
         // By name when it is large: a failed assertion prints what was heard,
         // and 16 MB on one line stopped a CI runner without a word.
         say(if sql.len() > 1000 { LARGE } else { &sql });
+        wait_for_thaw(state);
         {
             let mut heard = state.lock().expect("the log");
             if heard.frozen {
@@ -287,6 +307,7 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
                 framed(b'C', &cstring(&sql))
             }
             _ if sql.starts_with("fail ") => error_frame(&sql["fail ".len()..], "refused on purpose"),
+            "rude" => framed(b'E', b"SERROR\0C22P02\0Mno such \x1b[2Jthing\nas caf\xe9\0\0"),
             _ => {
                 let canceled = state.lock().expect("the log").canceled.len().to_string();
                 let mut rows = number_reply(if sql == "canceled" { &canceled } else { sql.trim_start_matches("select ") });
@@ -295,6 +316,13 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
             }
         };
         let end = framed(b'Z', if open { b"T" } else { b"I" });
+        // **Before the answer, or the client can be quicker**: its next
+        // statement, on another connection, was answered by a server that had
+        // said it was frozen and was not yet.
+        if let Some(millis) = sql.strip_prefix("freeze ") {
+            let millis = millis.parse().expect("a number of milliseconds");
+            state.lock().expect("the log").thaws = Some(Instant::now() + Duration::from_millis(millis));
+        }
         if stream.write_all(&[reply, end].concat()).is_err() {
             return say("gone");
         }
@@ -306,7 +334,7 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
 
 /// What every program here starts with.
 const PRELUDE: &str = r#"module demo::main;
-import std::core::{Fibers, List, Option, Result, print, timeout};
+import std::core::{Fiber, Fibers, List, Option, Result, print, timeout};
 import std::db::{Cell, Db, DbError, Row, transaction};
 import std::resilience::{Schedule};
 import postgres::conn::{Tls};
@@ -837,6 +865,255 @@ fn health_says_why_while_the_pool_is_reconnecting() {
              once it is let in: Ok 42, in time\n1 live: None\n",
             "{backend}"
         );
+    }
+}
+
+/// **A frozen server is an outage with a reason**, from the moment the pool
+/// gives up a connection to it, whether the statement's own limit ran out or
+/// its caller's `timeout` did.
+///
+/// For nine seconds of a stopped PostgreSQL, `health` answered
+/// `reconnecting: 2, why: None` and the log had nothing: a reason was kept
+/// only for an attempt that failed, and each attempt was still waiting for
+/// its ten seconds to run out.
+///
+/// The freeze is longer than the second a statement gets and the two that a
+/// request to stop it does, together, by enough for a slow machine.
+#[test]
+fn a_frozen_server_is_an_outage_with_a_reason() {
+    for (limit, caller, why) in [
+        ("Option::Some(1000)", "5000", "the server did not answer within 1000 ms, so the connection was given up"),
+        ("Option::None", "1500", "a statement on this connection was stopped before its answer came, so the connection was given up"),
+    ] {
+        for backend in ["threads", "scheduler"] {
+            let server = Silent::start(0);
+            let body = r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 2, { ..Reconnect::default(), statement: LIMIT });
+  while health(pool).live < 2 { clock.sleep(5) };
+  let _ = with_db(pool, fn () => ask("freeze 9000"));
+  let _ = timeout(CALLER, fn () => with_db(pool, fn () => ask("select 1")));
+  let mut first = "never short of a connection";
+  let mut unexplained = 0;
+  let mut short = 0;
+  let began = clock.monotonic_millis();
+  while (short == 0 || health(pool).live < 2) && clock.monotonic_millis() - began < 30000 {
+    let h = health(pool);
+    if h.reconnecting + h.down > 0 {
+      match h.why {
+        Option::Some(why) => if short == 0 { first = why },
+        Option::None => unexplained = unexplained + 1,
+      };
+      short = short + 1
+    };
+    clock.sleep(5)
+  };
+  print("unexplained: ${unexplained}");
+  print("first: ${first}");
+  let h = health(pool);
+  print("after: ${h.live} live: ${h.why}");
+  timed("and", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#
+            .replace("LIMIT", limit)
+            .replace("CALLER", caller);
+            let exe = build(&format!("pg_deadline_frozen_{backend}"), &program(server.port, &body));
+            let ran = run_watched(&exe, backend, Duration::from_secs(60));
+            assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+            assert_eq!(
+                ran.stdout,
+                format!("unexplained: 0\nfirst: {why}\nafter: 2 live: None\nand: Ok 42, in time\n"),
+                "{backend}, {limit}: stderr {}",
+                ran.stderr
+            );
+            let lines: Vec<&str> = ran.stderr.lines().collect();
+            assert_eq!(lines.len(), 2, "{backend}, {limit}: one outage: {}", ran.stderr);
+            assert!(
+                lines[0].contains(&format!(
+                    r#""level":"warn","message":"the database pool is losing its connections","why":"{why}, and the server did not answer a request to stop the statement""#
+                )),
+                "{backend}, {limit}: {}",
+                lines[0]
+            );
+            assert!(lines[1].contains(r#""message":"the database pool has all its connections again""#), "{backend}: {}", lines[1]);
+            assert!(!ran.stderr.contains("correct-horse"), "{backend}: {}", ran.stderr);
+        }
+    }
+}
+
+/// **A server that closes a connection in use is a line in the log too**, and
+/// from then on `health` has the reason.
+#[test]
+fn a_connection_lost_in_use_is_logged() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        let exe = build(
+            &format!("pg_deadline_lost_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  timed("lost", pool, 20000, 20000, fn () => ask("drop"));
+  timed("after it", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        let lines: Vec<&str> = ran.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{backend}: {}", ran.stderr);
+        assert!(
+            lines[0].contains(r#""message":"the database pool is losing its connections","why":"the server closed the connection while a reply was expected""#),
+            "{backend}: {}", lines[0]
+        );
+        assert!(lines[1].contains(r#""message":"the database pool has all its connections again""#), "{backend}: {}", lines[1]);
+    }
+}
+
+/// **A locked row is not an outage**: a statement that runs out of time, and
+/// one whose caller does, cost a connection each and log nothing, because the
+/// server answers when it is asked to stop them.
+#[test]
+fn a_locked_row_is_not_logged_as_an_outage() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        let exe = build(
+            &format!("pg_deadline_locked_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, { ..Reconnect::default(), statement: Option::Some(3000) });
+  let _ = with_db(pool, fn () => ask("hold"));
+  let _ = timeout(2000, fn () => with_db(pool, fn () => ask("hold")));
+  timed("after it", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        assert_eq!(ran.stdout, "after it: Ok 42, in time\n", "{backend}");
+        assert_eq!(ran.stderr, "", "{backend}: nothing was wrong with the server");
+        assert_eq!(server.transcript(2).1, vec![1, 2], "{backend}: both statements were stopped");
+    }
+}
+
+/// **`health` counts who holds a connection and who waits for one**, and every
+/// one of them is counted out again however it ended.
+///
+/// Twelve connections waiting for one locked row answered `live: 12,
+/// reconnecting: 0`, which is what a pool with nothing to do answers.
+#[test]
+fn health_counts_the_lent_and_the_waiting() {
+    let runs = run(
+        "pg_deadline_counts",
+        0,
+        2,
+        r#"fn said(h: Health) -> String { "${h.live} live, ${h.lent} lent, ${h.waiting} waiting" }
+
+/// Waits for the pool to be `lent` and `waiting`, and says what it is.
+fn until(pool: Pool, lent: Int, waiting: Int) -> String with { clock: Clock } {
+  let began = clock.monotonic_millis();
+  let mut h = health(pool);
+  while !(h.live == 2 && h.lent == lent && h.waiting == waiting) && clock.monotonic_millis() - began < 20000 {
+    clock.sleep(5);
+    h = health(pool)
+  };
+  said(h)
+}
+
+fn holds(pool: Pool) -> () { let _ = with_db(pool, fn () => ask("hold")); () }
+
+fn asks(pool: Pool) -> () { let _ = with_db(pool, fn () => ask("select 3")); () }
+
+fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 2, Reconnect::default());
+  print("idle: ${until(pool, 0, 0)}");
+  let a = Fiber::spawn(fn () => holds(pool));
+  let b = Fiber::spawn(fn () => holds(pool));
+  print("both taken: ${until(pool, 2, 0)}");
+  let c = Fiber::spawn(fn () => asks(pool));
+  let d = Fiber::spawn(fn () => asks(pool));
+  let e = Fiber::spawn(fn () => asks(pool));
+  print("a queue: ${until(pool, 2, 3)}");
+  Fiber::cancel(c);
+  Fiber::abort(d);
+  print("two gave up: ${until(pool, 2, 1)}");
+  Fiber::cancel(a);
+  Fiber::cancel(b);
+  Fiber::wait(a);
+  Fiber::wait(b);
+  Fiber::wait(c);
+  Fiber::wait(d);
+  Fiber::wait(e);
+  print("nobody left: ${until(pool, 0, 0)}");
+  close(pool);
+  0
+}
+"#,
+    );
+    for (backend, said, _) in runs {
+        assert_eq!(
+            said,
+            "idle: 2 live, 0 lent, 0 waiting\nboth taken: 2 live, 2 lent, 0 waiting\n\
+             a queue: 2 live, 2 lent, 3 waiting\ntwo gave up: 2 live, 2 lent, 1 waiting\n\
+             nobody left: 2 live, 0 lent, 0 waiting\n",
+            "{backend}"
+        );
+    }
+}
+
+/// **What a server says cannot write a line of the log or stop the program**,
+/// and a connection string put where the host goes does not reach the log.
+///
+/// The refusal here ended the program: its last byte is `é` as a server set to
+/// Latin-1 sends it, and reading that as text traps.
+#[test]
+fn a_servers_words_and_a_connection_string_are_safe_to_log() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        let exe = build(
+            &format!("pg_deadline_words_{backend}"),
+            &program(
+                server.port,
+                r#"fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), SETTINGS, 1, Reconnect::default());
+  timed("rude", pool, 20000, 20000, fn () => ask("rude"));
+  timed("after it", pool, 20000, 20000, fn () => ask("select 42"));
+  close(pool);
+  let mistaken: Settings = { host: "postgres://ann:correct-horse@db/app", port: 5432, user: "ann", database: "app", secret: "" };
+  let wrong = open_with(Fibers::open(), mistaken, 1, Reconnect::never());
+  timed("a URL", wrong, 20000, 20000, fn () => ask("select 1"));
+  close(wrong);
+  let pairs = open_with(Fibers::open(), { ..mistaken, host: "host=db user=ann password=correct-horse" }, 1, Reconnect::never());
+  timed("pairs", pairs, 20000, 20000, fn () => ask("select 1"));
+  close(pairs);
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        let refused = "no lease: disconnected: the host is a connection string, and has to be the host name alone: \
+                       the user, the password and the database go in fields of their own, in time";
+        assert_eq!(
+            ran.stdout,
+            format!(
+                "rude: rejected: no such \\u{{1b}}[2Jthing\\nas caf? [22P02], in time\nafter it: Ok 42, in time\n\
+                 a URL: {refused}\npairs: {refused}\n"
+            ),
+            "{backend}"
+        );
+        assert_eq!(ran.stderr.lines().count(), 2, "{backend}: {}", ran.stderr);
+        assert_eq!(ran.stderr.matches(r#""server":"a connection string""#).count(), 2, "{backend}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("correct-horse"), "{backend}: {}", ran.stderr);
     }
 }
 

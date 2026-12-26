@@ -40,10 +40,10 @@ fn worth_retrying(failure: Raised<CallError>) -> Bool {
     CallError::BadHeader(_why) => false,
     CallError::Unreachable(_at) => true,
     CallError::Insecure(_why) => false,
-    CallError::Closed(_why) => true,
-    CallError::Malformed(_why) => false,
-    CallError::TooLarge(_limit) => false,
-    CallError::TimedOut(_millis) => true,
+    CallError::Closed(_why, _status) => true,
+    CallError::Malformed(_why, _status) => false,
+    CallError::TooLarge(_limit, _status) => false,
+    CallError::TimedOut(_millis, _status) => true,
   }
 }
 
@@ -66,7 +66,31 @@ pub fn main() {
 
 The row says what retrying costs: `clock` because it waits, `random` because the schedule is jittered. Neither is hidden, and neither is ambient — which is what makes the test below possible.
 
-`HttpClient::real()` gives every call a deadline of thirty seconds, start to finish, and a call that runs out is `CallError::TimedOut(30000)`, which `worth_retrying` above retries. `HttpClient::within(millis)` is the same client with a different deadline: `HttpClient::within(2000)` gives up on each attempt after two seconds.
+`HttpClient::real()` gives every call a deadline of thirty seconds, start to finish, and a call that runs out is `CallError::TimedOut(30000, _)`, which `worth_retrying` above retries. `HttpClient::within(millis)` is the same client with a different deadline: `HttpClient::within(2000)` gives up on each attempt after two seconds.
+
+**Each attempt opens a connection of its own**, as every call of an `HttpClient` does, and closes it. Nothing is kept open between calls, so a retry pays for the TCP connection and the TLS handshake again, inside its deadline.
+
+### When the answer was cut off
+
+`Closed`, `Malformed`, `TooLarge` and `TimedOut` can come after the other side has said what it did: the status arrives first, and then the body is cut off, too large, not text or too slow. The second field of each is that status, and `why.status()` asks any `CallError` for it:
+
+```khora
+/// What the receiver said, whatever became of the page it said it with.
+fn delivered(call: Call) -> Option<Int> with { client: HttpClient } {
+  match client.send(call) {
+    Result::Ok(answer) => Option::Some(answer.status),
+    Result::Err(why) => why.status(),
+  }
+}
+```
+
+A `POST` that was answered `200` with a body you do not need has been done, and retrying it does it twice. None of the body that did arrive is in the error, so half an answer is never taken for a whole one. `None` means that no status was read, and not that nothing happened at the other end.
+
+### What an error's text holds
+
+The text of a `Malformed` can be the other side's: the line that came where a status line should have been. It is on one line, cut after 200 bytes, with control characters written out (`\u{0}` for a NUL), so it can be logged and stored. It is still what a stranger wrote: escape it in a page, and do not decide anything by it.
+
+A URL that has a user in it, as `https://ann:secret@example.com/` has, is refused as `BadUrl`, and the error shows neither the user nor the password. Send credentials in an `Authorization` header. For text of your own that may hold such a URL, there is `String::hide_userinfo`, and `String::printable` for text from a peer.
 
 ## Say what the policy is
 

@@ -1019,9 +1019,7 @@ pub fn main() -> Int {{
         assert!(!ran.hung, "`{backend}`: still running after {PATIENCE:?}: {}{}", ran.stdout, ran.stderr);
         assert_eq!(
             ran.stdout,
-            "CallError::TimedOut(300): no answer within 300 ms. That is the call's deadline, or, \
-             for a client with no deadline (`HttpClient::within(0)`), the limit on silence between \
-             reads; `HttpClient::within(ms)` or `HttpClient::bounded_within(limit, ms)` sets the deadline\n",
+            "CallError::TimedOut(300): no answer within 300 ms\n",
             "`{backend}`: {}",
             ran.stderr
         );

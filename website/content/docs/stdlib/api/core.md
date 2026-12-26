@@ -3523,6 +3523,46 @@ characters copied whole.
 let row = "<td>${String::escape_html(message)}</td>";
 ```
 
+#### printable
+
+```khora
+pub fn printable(self, most: Int) -> String
+```
+
+The text on one line and at most `most` bytes long, with whatever a
+terminal or a log would act on written out: `\n` for a line feed,
+`\u{1b}` for an escape.
+
+**For text that somebody else wrote and a person will read**: what a
+server answered, a name out of a request. Put in a message as it is, a
+line feed writes a log line of its own, an escape sequence recolors or
+clears the terminal, and a NUL is refused by PostgreSQL when the message
+is stored.
+
+Written out are the control characters, the two Unicode line separators,
+and the marks that change the direction of the text after them. Every
+other character is kept, a `\` included, so this is for reading and
+cannot be undone. `...` follows when there was more.
+
+```khora
+let line = "the server said: ${String::printable(answer, 200)}";
+```
+
+#### hide_userinfo
+
+```khora
+pub fn hide_userinfo(self) -> String
+```
+
+The text with the user name and password taken out of each URL in it:
+`https://ann:secret@example.com/` becomes `https://***@example.com/`.
+
+**What this prevents: a password in a log**, by way of a message that
+names the address it was about. It finds what stands between `://` and an
+`@` in the part of a URL that names the host, and nothing else: a token
+in a query string, or a password with a `/` or a space in it, is not
+found. A secret that a program holds belongs in a `Redacted`.
+
 #### trim_start
 
 ```khora

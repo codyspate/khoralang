@@ -56,6 +56,29 @@ keeps its state in a file should use `save_text`, which is new.
   `khora check` typed there holds the code to the package's `[lints]`, so a lint
   set to `deny` fails it. Fixed, below, has the rest.
 
+- **Four cases of `CallError` have a second field**, the status that had been read
+  when the call ended: `Closed(why, status)`, `Malformed(why, status)`,
+  `TooLarge(limit, status)` and `TimedOut(millis, status)`, an `Option<Int>` in
+  each. A `match` over them needs one more `_`, and code that makes one, such as
+  a test's `HttpClient`, gives `Option::None`.
+
+  Before:
+
+      Result::Err(CallError::TimedOut(millis)) => later(millis),
+
+  After:
+
+      Result::Err(CallError::TimedOut(millis, _)) => later(millis),
+
+- **A URL with a user in it is refused** by `parse_url` and so by `HttpClient`, as
+  `CallError::BadUrl`. `http://ann@example.com/` was dialed as a host called
+  `ann@example.com`. Send credentials in an `Authorization` header.
+- **`Health` in the postgres package has two more fields**, `lent` and `waiting`.
+  Code that builds one has to give them.
+- **`Settings.host` in the postgres package is refused when it is a connection
+  string**, a URL or `host=.. password=..`. One put there was looked up as a host
+  name, and written to the log with its password.
+
 ### Fixed
 
 - **A write that did not reach the disk raises**, as under Breaking.
@@ -113,6 +136,34 @@ keeps its state in a file should use `save_text`, which is new.
   finishes its requests. `khora test` and `khora bench` do the same. On Windows a
   Ctrl-C ends both at once.
 
+- **A postgres pool whose server has stopped answering says so.** With statements
+  given up on a frozen server, `health` had `reconnecting` connections and no
+  `why`, and nothing was logged. `why` has the reason from the moment that a
+  connection is given up, and the log has `the database pool is losing its
+  connections`, once per outage. A statement that ran out of time behind a locked
+  row is not an outage and is not logged as one.
+- **The status of an answer is not lost with its body.** A `200` whose body was too
+  large, cut off, too slow or not text was an error that did not say `200`, so a
+  delivery that had been made could not be told from one that had not.
+  `CallError::status()` answers it.
+- **A password in a URL is not in the text of an error**: `CallError::BadUrl` and
+  `ProcessError` repeated it.
+- **A URL with a query and no path is read**: `http://example.com?key=1` asks for
+  `/?key=1`. The query was taken for part of the host, looked up with it, and
+  named in the error.
+- **Another server cannot end the program with its status line.** One with a
+  character outside ASCII just before the status trapped the client. It is
+  `CallError::Malformed`. `HTTP/1.1 200` with no space after it is read as a
+  `200`; it was `Malformed`.
+- **Text from a peer cannot write a line of the log.** What a server sent in place
+  of an HTTP answer, and PostgreSQL's own error messages, were put into errors as
+  they came, with line feeds, terminal escapes and NULs in them and at any
+  length. They are one line, cut, with control characters written out.
+- **A PostgreSQL error message that is not UTF-8 does not end the program.** A
+  server that refuses a connection in Latin-1 trapped the driver.
+- **A service from `khora new --service` logs the request that trapped**, with its
+  500. It logged every request but that one.
+
 ### Changed
 
 - `khora fmt` and the other commands above need permission to make a file in the
@@ -124,6 +175,12 @@ keeps its state in a file should use `save_text`, which is new.
 - **An output path that is a symbolic link is replaced, and not what it points
   to.** A build that came from the cache did this already.
 
+- **A trap in a request handler names the request**, by its method and route:
+  `khora: Int addition overflowed on fiber 12 in GET /orders/:id (contained; the
+  fiber continues)`. The path and the query are left out.
+- **`CallError::TimedOut` is one short line**, `no answer within 30000 ms`. It
+  explained the client's settings each time, in 270 characters.
+
 ### Added
 
 - **`save_text`, and `save` on `FsWrite` for bytes, replace a file whole or not at
@@ -132,6 +189,12 @@ keeps its state in a file should use `save_text`, which is new.
   bits, the owner and the group. [Save a file
   safely](https://khoralang.com/docs/next/cookbook/saving-a-file/) has an example.
 
+- **`String::printable(most)`** writes text from somebody else as one line that is
+  safe in a log, and **`String::hide_userinfo()`** takes the users and passwords out
+  of the URLs in a text.
+- **`health(pool).lent` and `.waiting`**: how many connections callers hold, and how
+  many callers wait for one. A full pool could not be seen.
+
 ### Documentation
 
 - The Limitations page says which writes survive a crash and a power cut. It
@@ -139,6 +202,13 @@ keeps its state in a file should use `save_text`, which is new.
 
 - Getting started says which package a file is in, what an interrupted build
   leaves, and what a signal to `khora run` does.
+
+- The postgres page tells a locked row, a frozen server and a full pool apart, and
+  counts the package's C functions right.
+- What a signature does not tell you includes the order of a `Map` or `Set` with
+  text keys, which fiber came first, and `is_stopping`.
+- An `HttpClient` opens a connection for each call; how to answer `204`; and what a
+  background worker gets of the time a router has to stop, which is none.
 
 ## 0.5.0-rc.5 — 2026-12-25
 

@@ -310,6 +310,15 @@ row is empty:
   `std::net::http` also write the time of day, to the second, into the `Date`
   header of each response, where a `Transport` of the caller's can read it;
   `Connection::timed` takes a clock instead.
+- **A random number, by way of a `Map` or a `Set` with text keys.** Text hashes
+  under a key drawn once per run, so the order such a collection lists its entries
+  in differs from run to run, and `Hash::hash` of a `String` differs with it. Sort
+  the keys where the order can be seen. Keys that are numbers do not do this.
+- **Which fiber came first.** The order in which fibers run, and so which branch
+  wins a `race` or a `select` and what a `Channel` or a `Shared` cell holds at a
+  given moment, is not the same in every run.
+- **Whether the program is stopping.** `std::net::http::is_stopping` answers
+  whether a signal has asked a server to stop.
 - **The trace a request belongs to.** `std::trace::current` answers the
   identifiers of the span it is called in.
 - **What a value it was given can do.** A closure, a `Db`, a `Transport` or a

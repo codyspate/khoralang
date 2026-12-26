@@ -72,7 +72,11 @@ import std::process::shell::{close_pipe, open_pipe, run};
 /// Note what is *not* here: a command that ran and exited non-zero. It ran.
 /// Its status is the answer, and a caller who wanted that to be a failure says
 /// so by calling [`checked_output`].
-derive(Show, Eq)
+///
+/// A command keeps the URLs in it without their users and passwords, as
+/// `String::hide_userinfo` has it: `Process::shell` takes a whole line, and an
+/// error goes to a log.
+derive(Eq)
 pub type ProcessError =
   | NotStarted(command: String)
   | NotText(command: String)
@@ -90,6 +94,19 @@ pub type ProcessError =
   /// `checked_output("cat", ["/etc/hostname"])` returned the file. A grant
   /// that any subprocess can walk around is not a grant.
   | Denied(command: String);
+
+impl Show for ProcessError {
+  /// The case and what it carries. Hides the users in URLs here too, because
+  /// a caller's own `Process` can make one of these.
+  fn show(self) -> String {
+    match self {
+      ProcessError::NotStarted(command) => "ProcessError::NotStarted(${String::hide_userinfo(command)})",
+      ProcessError::NotText(command) => "ProcessError::NotText(${String::hide_userinfo(command)})",
+      ProcessError::Failed(command, status) => "ProcessError::Failed(${String::hide_userinfo(command)}, ${status})",
+      ProcessError::Denied(command) => "ProcessError::Denied(${String::hide_userinfo(command)})",
+    }
+  }
+}
 
 /// A finished command.
 ///
@@ -355,13 +372,13 @@ fn read_status(bytes: Array<U8>) -> Int {
 /// Turns "the shell would not start" into the error, and anything else into
 /// the status it is.
 fn started(command: String, status: Int) -> Int raises ProcessError {
-  if status < 0 { raise ProcessError::NotStarted(command) } else { status }
+  if status < 0 { raise ProcessError::NotStarted(String::hide_userinfo(command)) } else { status }
 }
 
 fn capture_output(command: String) -> Completed raises ProcessError {
   let pipe = open_pipe(command);
   if Ptr::is_null(pipe) {
-    raise ProcessError::NotStarted(command)
+    raise ProcessError::NotStarted(String::hide_userinfo(command))
   } else {
     // Every path from here reaches `close_pipe` before it can raise, which is
     // why there is no `Region` around this the way `std::fs` has one: the
@@ -373,7 +390,7 @@ fn capture_output(command: String) -> Completed raises ProcessError {
     if Array::is_utf8(bytes) {
       { status: status, text: String::from_bytes(bytes) }
     } else {
-      raise ProcessError::NotText(command)
+      raise ProcessError::NotText(String::hide_userinfo(command))
     }
   }
 }

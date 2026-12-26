@@ -126,6 +126,9 @@ pub(crate) struct Fiber {
     /// `contain` frame runs finalizers, which may park and resume on another
     /// worker.
     trap_message: Mutex<String>,
+    /// The request this fiber is answering, for a trap to name.
+    /// [`crate::request`].
+    request: Mutex<crate::request::Request>,
     /// The `timeout` scopes this fiber is inside, outermost first.
     /// [`crate::timeout`] has the protocol; the lock is what orders a
     /// deadline firing against the scope it belongs to ending.
@@ -307,6 +310,7 @@ impl Fiber {
             acquiring: AtomicUsize::new(0),
             contained: AtomicUsize::new(0),
             trap_message: Mutex::new(String::new()),
+            request: Mutex::default(),
             deadlines: Mutex::new(Vec::new()),
             fired_scopes: AtomicUsize::new(0),
             #[cfg(any(debug_assertions, feature = "fiber-audit"))]
@@ -376,6 +380,7 @@ impl Fiber {
             acquiring: AtomicUsize::new(0),
             contained: AtomicUsize::new(0),
             trap_message: Mutex::new(String::new()),
+            request: Mutex::default(),
             deadlines: Mutex::new(Vec::new()),
             fired_scopes: AtomicUsize::new(0),
             #[cfg(any(debug_assertions, feature = "fiber-audit"))]
@@ -1083,6 +1088,11 @@ impl Fiber {
     /// The last contained trap's sentence. See the field.
     pub(crate) fn trap_message(&self) -> &Mutex<String> {
         &self.trap_message
+    }
+
+    /// The request being answered. See the field.
+    pub(crate) fn request(&self) -> &Mutex<crate::request::Request> {
+        &self.request
     }
 }
 

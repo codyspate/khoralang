@@ -3015,14 +3015,22 @@ fn said(h: Health) -> String {
     + Int::to_string(h.down) + \" down\"
 }
 
-/// Waits up to `within` ms for the pool to reach a state; answers what it
-/// reached.
+/// Waits up to `within` ms for the pool to reach a state; answers the look
+/// that ended the wait.
+///
+/// **One look, tested and answered.** Looking again to answer said `1 live,
+/// 1 reconnecting` for a wait that had just seen `2 live` and ended at once:
+/// a connection on its way home to be replaced counts as live until its slot
+/// takes it, and the slot took it between the two looks. What one look does
+/// not say is that the pool stays there; `rested` does.
 fn until(pool: Pool, live: Int, reconnecting: Int, down: Int, within: Int) -> String with { foreign: Foreign } {
   let deadline = now() + within;
-  while !is(health(pool), live, reconnecting, down) && now() < deadline {
-    khora_sleep(5)
+  let mut seen = health(pool);
+  while !is(seen, live, reconnecting, down) && now() < deadline {
+    khora_sleep(5);
+    seen = health(pool)
   };
-  said(health(pool))
+  said(seen)
 }
 
 /// Waits `ms` by the clock. Used only after the server has been told to hang
@@ -3033,13 +3041,27 @@ fn hold(ms: Int) -> () with { foreign: Foreign } {
   while now() < deadline { khora_sleep(5) }
 }
 
-/// Waits up to five seconds for `want` connections to be idle.
+/// Waits up to five seconds for `want` connections to be idle; answers the
+/// count that ended the wait.
 fn settled(pool: Pool, want: Int) -> Int with { foreign: Foreign } {
   let deadline = now() + 5000;
-  while idle_count(pool) != want && now() < deadline {
-    khora_sleep(5)
+  let mut seen = idle_count(pool);
+  while seen != want && now() < deadline {
+    khora_sleep(5);
+    seen = idle_count(pool)
   };
-  idle_count(pool)
+  seen
+}
+
+/// Waits for all `want` connections to be idle, then says what the pool is.
+///
+/// **For a pool of `want` that nobody is borrowing from**, where this is a
+/// state it cannot leave by itself: a slot is counted live before its
+/// connection is idle, and no connection is on its way home. So `health` is
+/// asked once and not waited for, and a tally left wrong is seen.
+fn rested(pool: Pool, want: Int) -> String with { foreign: Foreign } {
+  let idle = settled(pool, want);
+  Int::to_string(idle) + \" idle, \" + said(health(pool))
 }
 ";
 
@@ -3157,7 +3179,8 @@ fn whole(pool: Pool) -> Bool with { foreign: Foreign } {
   let deadline = now() + 3000;
   let mut ok = false;
   while !ok && now() < deadline {
-    ok = is(health(pool), 1, 0, 0) && idle_count(pool) == 1;
+    let h = health(pool);
+    ok = is(h, 1, 0, 0) && h.lent == 0 && h.waiting == 0 && idle_count(pool) == 1;
     if !ok { khora_sleep(2) }
   };
   ok
@@ -3965,8 +3988,13 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
 /// a fiber looping `select 1`, canceled 1-4 ms in; every tenth trial the
 /// server hangs up the other connection first, so cancels land while a slot
 /// is being checked, handed back and reconnected. Afterwards both
-/// connections must be live and idle, and twenty statements must all be
-/// answered.
+/// connections must be live, then idle and still live, and twenty statements
+/// must all be answered.
+///
+/// The last canceled borrower can leave a connection on its way home, so the
+/// pool may lose and reopen one after `until` has seen two live. A slot that
+/// is lost never becomes idle, and one miscounted is not live once idle;
+/// `rested` sees both.
 ///
 /// With a cancellation point between taking a slot and registering its
 /// give-back (the check run first), the pool loses slots.
@@ -3999,7 +4027,7 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
     trial = trial + 1
   };
   print(\"after: \" + until(pool, 2, 0, 0, 10000));
-  print(\"idle: \" + Int::to_string(settled(pool, 2)));
+  print(\"at rest: \" + rested(pool, 2));
   let mut right = 0;
   let mut n = 1;
   while n <= 20 {
@@ -4015,7 +4043,8 @@ fn pooled_main() -> Int with { clock: Clock, foreign: Foreign, net: Net, nonces:
     let runs = run_scripted("pool_cancel_storm", body, 120);
     assert_ran(
         &runs,
-        "start: 2 live, 0 reconnecting, 0 down\nafter: 2 live, 0 reconnecting, 0 down\nidle: 2\n\
+        "start: 2 live, 0 reconnecting, 0 down\nafter: 2 live, 0 reconnecting, 0 down\n\
+         at rest: 2 idle, 2 live, 0 reconnecting, 0 down\n\
          answered 20 of 20\nclosed\n",
         "no slot may be lost to a cancel",
     );

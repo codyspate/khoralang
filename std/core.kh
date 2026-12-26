@@ -3373,6 +3373,90 @@ impl String {
     }
   }
 
+  /// The text on one line and at most `most` bytes long, with whatever a
+  /// terminal or a log would act on written out: `\n` for a line feed,
+  /// `\u{1b}` for an escape.
+  ///
+  /// **For text that somebody else wrote and a person will read**: what a
+  /// server answered, a name out of a request. Put in a message as it is, a
+  /// line feed writes a log line of its own, an escape sequence recolors or
+  /// clears the terminal, and a NUL is refused by PostgreSQL when the message
+  /// is stored.
+  ///
+  /// Written out are the control characters, the two Unicode line separators,
+  /// and the marks that change the direction of the text after them. Every
+  /// other character is kept, a `\` included, so this is for reading and
+  /// cannot be undone. `...` follows when there was more.
+  ///
+  /// ```khora
+  /// let line = "the server said: ${String::printable(answer, 200)}";
+  /// ```
+  pub fn printable(self, most: Int) -> String {
+    let mut out = "";
+    // Where the plain characters not yet in `out` begin.
+    let mut run = 0;
+    let mut at = 0;
+    let mut used = 0;
+    let mut going = true;
+    while going {
+      match String::char_at(self, at) {
+        Option::None => {
+          out = out + String::slice(self, run, at);
+          going = false
+        },
+        Option::Some(c) => {
+          let width = Char::utf8_length(c);
+          let code = Char::code(c);
+          let written = if is_unprintable(code) { written_out(code) } else { "" };
+          let plain = String::is_empty(written);
+          used = used + if plain { width } else { String::byte_length(written) };
+          if used > most {
+            out = "${out}${String::slice(self, run, at)}...";
+            going = false
+          } else {
+            if !plain {
+              out = out + String::slice(self, run, at) + written;
+              run = at + width
+            };
+            at = at + width
+          }
+        },
+      }
+    };
+    out
+  }
+
+  /// The text with the user name and password taken out of each URL in it:
+  /// `https://ann:secret@example.com/` becomes `https://***@example.com/`.
+  ///
+  /// **What this prevents: a password in a log**, by way of a message that
+  /// names the address it was about. It finds what stands between `://` and an
+  /// `@` in the part of a URL that names the host, and nothing else: a token
+  /// in a query string, or a password with a `/` or a space in it, is not
+  /// found. A secret that a program holds belongs in a `Redacted`.
+  pub fn hide_userinfo(self) -> String {
+    let length = String::byte_length(self);
+    let mut out = "";
+    let mut run = 0;
+    let mut mark = String::find(self, "://", 0);
+    while mark >= 0 {
+      let from = mark + 3;
+      let mut at = from;
+      let mut user_ends = -1;
+      while at < length && !ends_authority(U8::to_int(String::byte(self, at))) {
+        if U8::to_int(String::byte(self, at)) == 64 { user_ends = at };
+        at = at + 1
+      };
+      if user_ends >= 0 {
+        out = "${out}${String::slice(self, run, from)}***";
+        run = user_ends
+      };
+      // Not from `at`: in `http://https://..` the second begins before it.
+      mark = String::find(self, "://", from)
+    };
+    if run == 0 { self } else { out + String::slice(self, run, length) }
+  }
+
   /// The text with leading whitespace removed.
   pub fn trim_start(self) -> String {
     let length = String::byte_length(self);
@@ -3700,6 +3784,38 @@ extern fn khora_float_fixed(value: Float, places: Int, into: Ptr, capacity: Int)
 /// bounds check and a safepoint per byte, and a page escapes every byte of
 /// every value it shows.
 extern fn khora_html_escape(text: Ptr, length: Int, into: Ptr, capacity: Int) -> Int;
+
+/// Whether `String::printable` writes this character out: C0, DEL and C1, the
+/// line and paragraph separators, and the marks, embeddings, overrides and
+/// isolates that set the direction of text.
+fn is_unprintable(code: Int) -> Bool {
+  code < 32 || (code >= 127 && code < 160)
+  || code == 0x061C || code == 0x200E || code == 0x200F || (code >= 0x2028 && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069)
+}
+
+fn written_out(code: Int) -> String {
+  if code == 10 {
+    "\\n"
+  } else if code == 13 {
+    "\\r"
+  } else if code == 9 {
+    "\\t"
+  } else {
+    let mut digits = "";
+    let mut left = code;
+    while left > 0 || String::is_empty(digits) {
+      digits = String::slice("0123456789abcdef", left % 16, left % 16 + 1) + digits;
+      left = left / 16
+    };
+    "\\u{${digits}}"
+  }
+}
+
+/// Whether the part of a URL that names the host ends at this byte: a space or
+/// a control character, a quote, `/`, `?`, `#`, `<`, `>` or `\`.
+fn ends_authority(byte: Int) -> Bool {
+  byte <= 32 || byte == 34 || byte == 39 || byte == 47 || byte == 63 || byte == 35 || byte == 60 || byte == 62 || byte == 92
+}
 
 /// The double nearest the number `text` spells, or `NaN` when it is not one.
 ///
