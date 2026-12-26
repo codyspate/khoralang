@@ -270,6 +270,11 @@ pub struct Runtime<'ctx> {
     /// cancellation point lets `main` return its own value, and without this
     /// a signaled shutdown would exit with it.
     pub root_absorbed: FunctionValue<'ctx>,
+    /// `int32_t khora_output_status(int32_t)`
+    ///
+    /// The last thing an entry point asks: whether standard output took
+    /// everything the program printed.
+    pub output_status: FunctionValue<'ctx>,
     /// `void *khora_shared_open(uint64_t value, bool boxed, void (*glue)(void *))`
     pub shared_open: FunctionValue<'ctx>,
     /// `uint64_t khora_shared_get(void *cell)`
@@ -592,6 +597,7 @@ impl<'ctx> Runtime<'ctx> {
             canceled: declare("khora_canceled", i8t.fn_type(&[], false)),
             entry_canceled: declare("khora_entry_canceled", i8t.fn_type(&[], false)),
             root_absorbed: declare("khora_root_absorbed", i8t.fn_type(&[], false)),
+            output_status: declare("khora_output_status", i32t.fn_type(&[i32t.into()], false)),
             shared_open: declare(
                 "khora_shared_open",
                 ptr.fn_type(&[i64t.into(), ctx.bool_type().into(), ptr.into()], false),

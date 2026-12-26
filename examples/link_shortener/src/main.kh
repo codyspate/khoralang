@@ -3,7 +3,7 @@ module link_shortener::main;
 import std::core::{Changed, ChildFailed, Dict, Eq, Iterator, List, Map, Option, Ord, Pair, Result, Shared, SharedFn, Show, Split, Step, assert, assert_that, print};
 import std::clock::{Clock};
 import std::env::{Env, EnvError, variable_or};
-import std::fs::{FsRead, FsWrite, IoError, read_text, write_text};
+import std::fs::{FsRead, FsWrite, IoError, read_text, save_text};
 import std::json::{Json, encode, parse};
 import std::log::{eprint};
 import std::net::{Net};
@@ -340,7 +340,7 @@ fn save(links: Shared<Dict<String, Link>>) -> ()
       },
     }
   };
-  write_text(links_file()!, text)!
+  save_text(links_file()!, text)!
 }
 
 /// What the last run left, or nothing at all.
@@ -478,6 +478,7 @@ pub fn main() -> Int raises HttpError + EnvError + ChildFailed {
 fn nowhere() -> FsWrite {
   handler for FsWrite {
     write: fn (_path, _bytes) => (),
+    save: fn (_path, _bytes) => (),
     append: fn (_path, _bytes) => (),
     remove: fn _path => (),
     rename: fn (_from, _to) => (),

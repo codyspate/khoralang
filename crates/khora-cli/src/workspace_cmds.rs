@@ -78,7 +78,59 @@ fn package_name(spelled: &str) -> Result<String> {
     }
 }
 
-/// Scaffolds a package at `directory`.
+/// What `khora new` has put in a directory so far, taken out again unless the
+/// whole scaffold got there.
+///
+/// **What this prevents: half a package that is in the way of a whole one.**
+/// On a full disk `khora new` failed and left an empty `khora.toml`, and the
+/// next try was refused because the directory was not empty.
+///
+/// Only the files written here are removed, by name, and then the directories
+/// that are empty without them, so a file somebody else put there meanwhile
+/// stays. Directories above `directory` that did not exist stay too.
+struct Scaffold<'a> {
+    directory: &'a Path,
+    /// Whether `directory` was there before, and so is not to be removed.
+    was_there: bool,
+    written: Vec<PathBuf>,
+    finished: bool,
+}
+
+impl Scaffold<'_> {
+    /// Writes one file, making its directory.
+    fn write(&mut self, at: PathBuf, text: &str) -> Result<()> {
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        // Before the write, which can make the file and then fail.
+        self.written.push(at.clone());
+        std::fs::write(&at, text).with_context(|| format!("writing {}", at.display()))
+    }
+}
+
+impl Drop for Scaffold<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        for file in &self.written {
+            let _ = std::fs::remove_file(file);
+        }
+        let mut emptied: Vec<&Path> = self.written.iter().flat_map(|file| file.ancestors().skip(1)).collect();
+        // Made before the first file was, so no file's name leads to them.
+        let source = self.directory.join("src");
+        emptied.extend([source.as_path(), self.directory]);
+        emptied.retain(|at| at.starts_with(self.directory) && !(self.was_there && *at == self.directory));
+        // The deepest first, since only an empty one can go.
+        emptied.sort_by_key(|at| std::cmp::Reverse(at.components().count()));
+        emptied.dedup();
+        for directory in emptied {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
+}
+
+/// Scaffolds a package at `directory`, or leaves it as it was.
 ///
 /// **The manifest it writes depends on where it lands.** Inside a workspace
 /// that supplies a shared version, the new member says `version.workspace =
@@ -96,14 +148,15 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
         .with_context(|| format!("{} does not name a package", directory.display()))?;
     let name = package_name(&spelled)?;
 
+    let mut scaffold =
+        Scaffold { directory, was_there: directory.exists(), written: Vec::new(), finished: false };
     std::fs::create_dir_all(directory.join("src"))
         .with_context(|| format!("creating {}", directory.display()))?;
     // An empty manifest first, so that the membership question below has
     // something to answer. `packages/*` matches directories *with* a
     // `khora.toml`, deliberately -- see `khora_manifest::workspace` -- so a
     // directory that does not have one yet is not a member yet either.
-    std::fs::write(directory.join("khora.toml"), "")
-        .with_context(|| format!("creating {}", directory.join("khora.toml").display()))?;
+    scaffold.write(directory.join("khora.toml"), "")?;
 
     let shared = shared_fields(directory);
     let mut manifest = format!("[package]\nname = \"{name}\"\n");
@@ -160,8 +213,7 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
              considered.\n[lints]\ndiscarded-result = \"deny\"\n",
         );
     }
-    std::fs::write(directory.join("khora.toml"), manifest)
-        .with_context(|| format!("writing {}", directory.join("khora.toml").display()))?;
+    scaffold.write(directory.join("khora.toml"), &manifest)?;
 
     // The two ways a service depends on a `khora.toml` above it. A package in
     // a workspace that does not list it is no member, and leaves the pin out
@@ -214,12 +266,9 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
             .as_ref()
             .filter(|_| file.ends_with(".kh"))
             .and_then(|options| khora_fmt::format_with(text, options).ok());
-        let at = directory.join(file);
-        if let Some(parent) = at.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        std::fs::write(&at, styled.as_ref().unwrap_or(text)).with_context(|| format!("writing {}", at.display()))?;
+        scaffold.write(directory.join(file), styled.as_ref().unwrap_or(text))?;
     }
+    scaffold.finished = true;
 
     let what = match kind {
         Kind::Program => "program",

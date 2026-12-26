@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn fopen(path: *const u8, mode: *const u8) -> *mut c_void;
     fn fread(into: *mut u8, size: usize, count: usize, file: *mut c_void) -> usize;
     fn fwrite(from: *const u8, size: usize, count: usize, file: *mut c_void) -> usize;
+    fn setvbuf(file: *mut c_void, buffer: *mut u8, mode: i32, size: usize) -> i32;
     fn fclose(file: *mut c_void) -> i32;
     fn ferror(file: *mut c_void) -> i32;
     fn fgetc(file: *mut c_void) -> i32;
@@ -343,32 +344,104 @@ pub unsafe extern "C" fn khora_fs_length_hint(path: *const u8) -> i64 {
     })
 }
 
-/// `fwrite`, off the worker.
+/// Opens `path` in `mode`, writes `size` bytes from `from` and closes it, off
+/// the worker: [`OPEN_OK`], or why not all of it was written.
+///
+/// **What this prevents: a write that failed and was called saved.** `fwrite`
+/// answers for the C library's buffer and not for the disk, so a small write
+/// to a full one failed at the `fclose`. The open, the write and the close
+/// were three calls from Khora, the close was a finalizer's, and a finalizer
+/// has nobody to tell. Here all three have one answer.
+///
+/// **And a cancellation that empties a file.** A fiber may stop after any of
+/// its calls that can fail, and the first of the three had emptied the file
+/// before the second could fill it. One call has no such place: a canceled
+/// fiber has written all of it or not opened it. The close is on every way out
+/// from the open, so there is no handle for a finalizer to close, and none for
+/// [`khora_fs_handles_open`] to count.
+///
+/// Unbuffered, so that on Unix an append is one write to the system, which is
+/// what keeps two programs that append to one log out of each other's lines.
+/// The system may still take part of one, on a full disk above all. **Not on
+/// Windows**: the C library there seeks to the end and then writes, in two
+/// steps, and writes the last byte of an odd number by itself.
 ///
 /// # Safety
 ///
-/// `from` must be readable for `size * count` bytes and `file` must be a live
-/// handle from [`khora_fs_open`].
+/// `path` and `mode` must be NUL-terminated strings and `from` readable for
+/// `size` bytes, all until this returns, which they are because their owner
+/// is suspended for the whole call.
 #[unsafe(no_mangle)]
-// SHARE: a C `FILE *` or `DIR *` and byte buffers; takes no Khora object.
-pub unsafe extern "C" fn khora_fs_write(
+// SHARE: C strings and a byte buffer; takes no Khora object.
+pub unsafe extern "C" fn khora_fs_put(
+    path: *const u8,
+    mode: *const u8,
     from: *const u8,
     size: usize,
-    count: usize,
-    file: *mut c_void,
-) -> usize {
-    let (from, file) = (from as usize, file as usize);
+) -> i64 {
+    let (path, mode, from) = (path as usize, mode as usize, from as usize);
     blocking(move || {
-        // SAFETY: as above; the source outlives the call because its owner is
-        // suspended for the whole of it.
-        unsafe { fwrite(from as *const u8, size, count, file as *mut c_void) }
+        // SAFETY: both strings belong to a fiber that is suspended until this
+        // returns, so neither can move or be freed while it runs.
+        let file = unsafe { fopen(path as *const u8, mode as *const u8) };
+        if file.is_null() {
+            // Read here, before anything else on this thread can overwrite it.
+            return classify(std::io::Error::last_os_error().raw_os_error());
+        }
+        // SAFETY: `file` is the live handle just opened, nothing else has it,
+        // and it is closed once. The source is readable for `size` bytes, for
+        // the reason above.
+        let (written, closed) = unsafe {
+            setvbuf(file, std::ptr::null_mut(), UNBUFFERED, 0);
+            (fwrite(from as *const u8, 1, size, file), fclose(file))
+        };
+        if written == size && closed == 0 { OPEN_OK } else { OPEN_FAILED }
     })
 }
 
-/// `fclose`, off the worker.
+/// C's `_IONBF`.
+#[cfg(unix)]
+const UNBUFFERED: i32 = libc::_IONBF;
+/// C's `_IONBF`, as every Windows C library has it.
+#[cfg(not(unix))]
+const UNBUFFERED: i32 = 4;
+
+/// Replaces the file at `path` with `size` bytes from `from`, whole or not at
+/// all, off the worker: [`OPEN_OK`], or why it was left. [`crate::saving`] has
+/// what that takes and what it costs.
 ///
-/// Closing flushes, so it writes, so it blocks — which is easy to forget when
-/// reading a program that only ever seems to read.
+/// One call for the reason [`khora_fs_put`] is: a fiber canceled part way
+/// would leave a file nobody asked for beside the one it was saving.
+///
+/// # Safety
+///
+/// As [`khora_fs_put`], without the mode.
+#[unsafe(no_mangle)]
+// SHARE: a C string and a byte buffer; takes no Khora object.
+pub unsafe extern "C" fn khora_fs_save(path: *const u8, from: *const u8, size: usize) -> i64 {
+    let (path, from) = (path as usize, from as usize);
+    blocking(move || {
+        // SAFETY: the string belongs to a fiber suspended for the whole call.
+        let Some(path) = (unsafe { path_of(path as *const u8) }) else { return OPEN_FAILED };
+        let bytes: &[u8] = if size == 0 {
+            &[]
+        } else {
+            // SAFETY: readable for `size` bytes and not written meanwhile,
+            // for the same reason. An empty array may have no address.
+            unsafe { std::slice::from_raw_parts(from as *const u8, size) }
+        };
+        match crate::saving::save(&path, bytes) {
+            Ok(()) => OPEN_OK,
+            Err(why) => classify(why.raw_os_error()),
+        }
+    })
+}
+
+/// `fclose`, off the worker, for a file that was read.
+///
+/// The answer says nothing then, and `std::fs` drops it. A file that is
+/// written is closed by [`khora_fs_put`], where it says whether the write
+/// reached the disk.
 ///
 /// # Safety
 ///
@@ -895,7 +968,7 @@ fn real_parent(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
 ///
 /// Linux's own limit, `MAXSYMLINKS`. A path that needs more is refused rather
 /// than followed forever.
-const MOST_LINKS: usize = 40;
+pub(crate) const MOST_LINKS: usize = 40;
 
 /// `path` with every link along it followed, as an absolute path.
 ///
@@ -1033,6 +1106,22 @@ fn prefix_text(kind: std::path::Prefix<'_>, written: &std::ffi::OsStr) -> std::f
 mod tests {
     use super::*;
 
+    /// **`fwrite` said the bytes were written; the disk had not been asked.**
+    /// Five of them stayed in a buffer until the close.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_a_full_disk_refuses_is_not_written() {
+        for size in [1, 5, 100_000] {
+            let bytes = vec![b'x'; size];
+            // SAFETY: literals with a NUL, and a buffer of `size` bytes.
+            let put = |mode: &core::ffi::CStr| unsafe {
+                khora_fs_put(c"/dev/full".as_ptr().cast(), mode.as_ptr().cast(), bytes.as_ptr(), size)
+            };
+            assert_eq!(put(c"wb"), OPEN_FAILED, "{size}");
+            assert_eq!(put(c"ab"), OPEN_FAILED, "{size}");
+        }
+    }
+
     /// The shims work off a scheduler, which is the path every ordinary
     /// program takes and the one where the pool must stay out of the way.
     #[test]
@@ -1046,10 +1135,8 @@ mod tests {
         // strings are literals, each buffer is sized by the length passed with
         // it, and each handle is used only between its open and its one close.
         unsafe {
-            let file = khora_fs_open(name.as_ptr(), c"wb".as_ptr().cast());
-            assert!(!file.is_null(), "could not open {}", path.display());
-            assert_eq!(khora_fs_write(text.as_ptr(), 1, text.len(), file), text.len());
-            assert_eq!(khora_fs_close(file), 0);
+            let put = khora_fs_put(name.as_ptr(), c"wb".as_ptr().cast(), text.as_ptr(), text.len());
+            assert_eq!(put, OPEN_OK, "could not write {}", path.display());
         }
 
         let mut into = vec![0u8; text.len()];

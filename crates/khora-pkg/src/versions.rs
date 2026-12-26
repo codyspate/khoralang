@@ -89,7 +89,7 @@ pub fn tags(url: &str, subdir: Option<&str>, cache_dir: &Path) -> Result<Vec<Tag
             if let Some(parent) = cache.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&cache, &text);
+            let _ = khora_manifest::saving::save(&cache, &text);
             text
         } else {
             let stderr = escaped_lines(&String::from_utf8_lossy(&output.stderr));

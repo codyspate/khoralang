@@ -7608,6 +7608,10 @@ Writes a line to standard output.
 Not an effect, unlike `std::log` — so it needs no `with` clause and can be
 called before any capability is installed.
 
+It cannot fail, and **a line that could not be written makes the program
+fail at its end**: with standard output on a full disk, a `main` that
+returns 0 exits 1, and says why on standard error.
+
 ### todo
 
 ```khora

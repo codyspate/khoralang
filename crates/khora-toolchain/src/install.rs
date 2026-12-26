@@ -509,7 +509,7 @@ pub fn set_default(version: &str) -> Result<()> {
     }
     let home = super::home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    std::fs::write(home.join("default"), format!("{version}\n"))
+    khora_manifest::saving::save(&home.join("default"), format!("{version}\n"))
         .with_context(|| format!("writing {}", home.join("default").display()))
 }
 

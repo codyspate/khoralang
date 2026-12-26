@@ -26,9 +26,9 @@ import std::permissions::grants::{fs_read, fs_write};
 //! imitation of.
 //!
 //! **A free function here is one that does more than an operation.**
-//! `read_text`, `write_text` and `append_text` are text where the operation is
-//! bytes, and `copy` needs both effects and a buffer; each of the four earns a
-//! name because there is a decision inside it. Everything else is called on
+//! `read_text`, `write_text`, `save_text` and `append_text` are text where the
+//! operation is bytes, and `copy` needs both effects and a buffer; each of the
+//! five earns a name because there is a decision inside it. Everything else is called on
 //! the capability -- `writes.create_dir(path)!`, `reads.read_dir(path)!` --
 //! and has no wrapper on purpose, because a wrapper would be the operation's
 //! own argument list typed out a second time. The asymmetry is the rule rather
@@ -195,14 +195,77 @@ pub effect FsRead {
 /// what is on disk; one that takes only [`FsRead`] cannot, and its signature
 /// is the proof.
 pub effect FsWrite {
-  /// Replaces the file's contents, creating it when it is not there.
+  /// Replaces the file's contents where they are, creating it when it is not
+  /// there.
+  ///
+  /// **The old contents go first.** They are gone when the open succeeds, so a
+  /// write that then fails, or a program that is killed in the middle, leaves
+  /// an empty file or part of one. It raises `Failed` when any of it was not
+  /// taken, however small it was. [`FsWrite::save`] is for a file whose
+  /// contents matter; this is for one that can be made again, and for a pipe
+  /// or a device, which cannot be replaced.
+  ///
+  /// Returning means that the system has the bytes, not that the disk does: a
+  /// power cut soon afterward can lose them.
   write: (String, Array<U8>) -> () raises IoError,
+  /// Replaces the file whole or not at all, creating it when it is not there.
+  ///
+  /// The bytes go to a new file beside it, are flushed to the disk, and take
+  /// its name with a rename. Whoever opens the file reads all of the old
+  /// contents or all of the new, at any moment and after a crash. When it
+  /// raises, the file is as it was, and the new one is removed.
+  ///
+  /// - **A symbolic link is followed**, as `write` follows it, and stays a
+  ///   link: what it leads to is replaced.
+  /// - **The permission bits, owner and group are kept.** `Failed` where the
+  ///   program may not give a file away to that owner or group. Access lists
+  ///   and extended attributes are not kept, and a second hard link keeps the
+  ///   old contents.
+  /// - **`Failed` for a file that may not be written**, although the directory
+  ///   would let it be replaced, and for anything that is not a file.
+  /// - **The manifest is asked about `path` alone.** `write = ["./data/**"]`
+  ///   and `write = ["./data/notes.txt"]` both do. The program does need the
+  ///   system's permission to make a file in that directory, and room there
+  ///   for both.
+  /// - **A program killed in the middle leaves the new file**, named
+  ///   `.<name>.khora-save-` and some numbers. Nothing removes it.
+  ///
+  /// After a power cut the file has the old contents or the new, and once this
+  /// has returned, the new. That is the file system's promise and the disk's
+  /// to keep: one that says it has written what is still in its cache breaks
+  /// it, and so may a network file system. In one case the new contents are in
+  /// place although this raised: when the flush of the directory, which comes
+  /// last, is what failed. A directory that the program may write and not read
+  /// cannot be flushed, and a power cut soon afterward can bring the old
+  /// contents back.
+  ///
+  /// On Windows the access list is the directory's, as for any new file, and
+  /// `Failed` also means that another program has the file open. Windows does
+  /// not promise that a replacement survives a power cut in one piece, though
+  /// NTFS keeps a journal of them. A path there has at most 259 characters, and
+  /// the new file's name is up to 50 longer than the old one's, so a path close
+  /// to that limit can be written and not saved. The file is left as it was.
+  ///
+  /// It costs a flush, which is milliseconds on many disks. A test double can
+  /// do what its `write` does.
+  save: (String, Array<U8>) -> () raises IoError,
   /// Adds to the end, creating the file when it is not there.
+  ///
+  /// On Linux and macOS it is one write to the system, so two programs that
+  /// append to one file on a local disk do not mix their records. On Windows,
+  /// and on a network file system, they can write over each other's: let one
+  /// program own the file there. It raises `Failed` when any of it was not taken, and
+  /// then **part of it may be at the end of the file**: a reader of the file
+  /// should expect a last record that is cut off. As with `write`, a power cut
+  /// can lose what was just added.
   append: (String, Array<U8>) -> () raises IoError,
   /// Deletes a file. Not a directory — that is `remove_dir`.
   remove: (String) -> () raises IoError,
   /// Moves or renames. Across file systems C's `rename` fails rather than
   /// copying, and that failure is reported rather than papered over.
+  ///
+  /// Something that already has the second name is replaced, except on
+  /// Windows, where it is `Failed`.
   rename: (String, String) -> () raises IoError,
   /// Creates one directory. The parents are **not** created: a caller that
   /// wants that can walk the path, and one that did not ask should be told the
@@ -238,6 +301,11 @@ impl FsWrite {
   pub fn real() -> FsWrite {
     handler for FsWrite {
       write: fn (path, bytes) => { allow_write(path, through())!; write_whole(path, bytes)! },
+      // The new file beside it needs no grant of its own. Its name is not the
+      // program's to choose and its bytes are only ever read under the name
+      // that was granted; asking for it would refuse `data/*.json`, and every
+      // manifest that names one file.
+      save: fn (path, bytes) => { allow_write(path, through())!; save_whole(path, bytes)! },
       append: fn (path, bytes) => { allow_write(path, through())!; append_whole(path, bytes)! },
       // **The link, not what it leads to.** `remove`, `rename`, `mkdir` and
       // `rmdir` act on the last name itself, so a link inside a granted tree
@@ -314,11 +382,34 @@ pub fn read_text(path: String) -> String
 /// `writes`, not `fs`: the label is chosen by the function being called, and
 /// reading and writing are separate capabilities so that a function which only
 /// reads cannot quietly gain the ability to overwrite.
+///
+/// A failure leaves the file empty or cut short: the old contents go before
+/// the new ones are written. Use [`save_text`] where that matters.
 pub fn write_text(path: String, text: String) -> ()
   with { writes: FsWrite }
   raises IoError
 {
   writes.write(path, String::bytes(text))!
+}
+
+/// Replaces a file with text, whole or not at all.
+///
+/// ```khora
+/// import std::fs::{FsWrite, IoError, save_text};
+///
+/// fn remember(state: String) -> () with { writes: FsWrite } raises IoError {
+///   save_text("data/state.json", state)!
+/// }
+/// ```
+///
+/// When it returns, the text is on the disk. When it raises, the file is what
+/// it was. [`FsWrite::save`], which this calls, has what is kept and what it
+/// costs.
+pub fn save_text(path: String, text: String) -> ()
+  with { writes: FsWrite }
+  raises IoError
+{
+  writes.save(path, String::bytes(text))!
 }
 
 /// Adds text to the end of a file, creating it when it is not there.
@@ -604,6 +695,8 @@ pub fn fold_lines<A>(path: String, start: A, step: (A, String) -> A) -> A
 /// capabilities and says so, where every other helper here needs one.
 ///
 /// The whole file passes through memory, which is the same limit `read` has.
+/// A failure leaves the destination empty or cut short, as `write` does;
+/// `writes.save(to, reads.read(from)!)!` does not.
 ///
 /// ```khora
 /// import std::fs::{FsRead, FsWrite, copy};
@@ -746,7 +839,7 @@ fn ends_with_separator(text: String) -> Bool {
 // Not bound per target: these are the C standard library, spelled the same
 // everywhere Khora runs. `FILE *` is a `Ptr`, which is what `Ptr` is for.
 
-// The four that touch a disk go through the runtime rather than straight to C,
+// The ones that touch a disk go through the runtime rather than straight to C,
 // because a fiber is no longer a thread. `khora_fs_read_to` does the `fread` on a
 // thread from the blocking pool and suspends the calling fiber, so a slow file
 // costs the fiber its turn instead of costing its worker — and every other
@@ -757,8 +850,9 @@ extern fn khora_fs_open(path: Ptr, mode: Ptr) -> Ptr;
 extern fn khora_fs_open_why(path: Ptr, mode: Ptr, why: Ptr) -> Ptr;
 extern fn khora_fs_read_to(into: Ptr, at: Int, capacity: Int, file: Ptr, state: Ptr) -> Int;
 extern fn khora_fs_length(file: Ptr) -> Int;
-extern fn khora_fs_write(from: Ptr, size: Int, count: Int, file: Ptr) -> Int;
 extern fn khora_fs_close(file: Ptr) -> I32;
+extern fn khora_fs_put(path: Ptr, mode: Ptr, from: Ptr, size: Int) -> Int;
+extern fn khora_fs_save(path: Ptr, from: Ptr, size: Int) -> Int;
 
 // `remove` and `rename` are ISO C too, and they reach a disk, so they take the
 // same route off the worker. Both answer zero for success and non-zero for
@@ -846,6 +940,9 @@ fn open_or_say_why(path: String, mode: String) -> Ptr raises IoError {
 
 /// `fclose` on a null pointer is undefined, and an open that failed hands back
 /// exactly that.
+///
+/// **For a file that was read, and no other**: the answer is dropped, and for
+/// a file that was written it is where the write fails. [`put`] closes those.
 fn close(file: Ptr) -> () {
   if Ptr::is_null(file) {} else { khora_fs_close(file); }
 }
@@ -958,21 +1055,6 @@ fn rename_file(from: String, to: String) -> () raises IoError {
   let answer =
     String::with_c_string(from, fn f => String::with_c_string(to, fn t => khora_fs_rename(f, t)));
   if answer == I32::of(0) {} else { raise IoError::Failed(from) }
-}
-
-/// Adds to the end of a file, creating it when it is not there.
-///
-/// `"ab"` rather than `"wb"`, which is the whole difference: the C library
-/// positions every write at the end, so two appenders interleave records
-/// instead of overwriting each other.
-fn append_whole(path: String, bytes: Array<U8>) -> () raises IoError {
-  let region = Region::open();
-  with { scope: handler for Scope { defer: fn f => Region::defer(region, f) } } {
-    let file = acquire(open_or_say_why(path, "ab")!, fn f => close(f));
-    let count = Array::length(bytes);
-    let written = Array::with_data(bytes, fn (from, n) => khora_fs_write(from, 1, n, file));
-    if written == count {} else { raise IoError::Failed(path) }
-  }
 }
 
 /// The most a caller of `read_at` is given room for without asking how much
@@ -1116,13 +1198,47 @@ fn collect_names(dir: Ptr, path: String) -> List<String> raises IoError {
   List::reverse(names)
 }
 
-/// The whole file, replaced.
-fn write_whole(path: String, bytes: Array<U8>) -> () raises IoError {
-  let region = Region::open();
-  with { scope: handler for Scope { defer: fn f => Region::defer(region, f) } } {
-    let file = acquire(open_or_say_why(path, "wb")!, fn f => close(f));
-    let count = Array::length(bytes);
-    let written = Array::with_data(bytes, fn (from, n) => khora_fs_write(from, 1, n, file));
-    if written == count {} else { raise IoError::Failed(path) }
+/// The whole file, replaced where it is.
+fn write_whole(path: String, bytes: Array<U8>) -> () raises IoError { put(path, "wb", bytes)! }
+
+/// Adds to the end of a file, creating it when it is not there.
+///
+/// `"ab"` rather than `"wb"`, which is the whole difference: the C library
+/// positions every write at the end, so two appenders interleave records
+/// instead of overwriting each other.
+fn append_whole(path: String, bytes: Array<U8>) -> () raises IoError { put(path, "ab", bytes)! }
+
+/// Opens `path` in `mode`, writes `bytes` and closes it, in one call to the
+/// runtime.
+///
+/// **No region here, and that is the fix for a write that was lost in
+/// silence.** The close is where a full disk is first heard of for a small
+/// write, and as a finalizer it had nobody to tell: a finalizer cannot raise,
+/// because it runs on the way out of a failure too, which it would replace.
+/// So what can fail late is not left to one. The runtime closes the file, once
+/// and on every way out, and its one answer covers the open, the write and the
+/// close.
+fn put(path: String, mode: String, bytes: Array<U8>) -> () raises IoError {
+  let answer = Array::with_data(bytes, fn (from, n) =>
+    String::with_c_string(path, fn p => String::with_c_string(mode, fn m => khora_fs_put(p, m, from, n))));
+  written(path, answer)!
+}
+
+/// The whole file, replaced by a rename.
+fn save_whole(path: String, bytes: Array<U8>) -> () raises IoError {
+  let answer = Array::with_data(bytes, fn (from, n) =>
+    String::with_c_string(path, fn p => khora_fs_save(p, from, n)));
+  written(path, answer)!
+}
+
+/// What the runtime answered about a write, as `std::fs` reports it. As for
+/// an open, only a name that was not there is `NotFound`: for a write, the
+/// directory.
+fn written(path: String, answer: Int) -> () raises IoError {
+  if answer == 0 {
+  } else if answer == why_not_found() {
+    raise IoError::NotFound(path)
+  } else {
+    raise IoError::Failed(path)
   }
 }

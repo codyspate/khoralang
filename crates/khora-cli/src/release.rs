@@ -171,7 +171,7 @@ pub fn release(
         })?;
         let next = step.applied(&version);
         let draft = draft(&next.to_string(), since, &selection.members, &commits);
-        std::fs::write(out, draft).with_context(|| format!("writing {}", out.display()))?;
+        khora_manifest::saving::save(out, draft).with_context(|| format!("writing {}", out.display()))?;
         println!();
         println!("  notes drafted in {}", out.display());
         println!("  They are a draft. See the empty section it left you.");
@@ -242,7 +242,7 @@ fn write_version(manifest: &Path, from: &str, to: &str) -> Result<()> {
         matches[0]..matches[0] + needle.len(),
         &format!("version = \"{to}\""),
     );
-    std::fs::write(manifest, updated).with_context(|| format!("writing {}", manifest.display()))
+    khora_manifest::saving::save(manifest, updated).with_context(|| format!("writing {}", manifest.display()))
 }
 
 /// How the heading of the list of commits begins; the revision follows.

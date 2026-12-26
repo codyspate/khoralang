@@ -1,7 +1,7 @@
 ---
 title: Put a whole service together
 sidebar:
-  order: 17
+  order: 18
 ---
 
 The other recipes take one piece each. This one is the pieces in one program: a

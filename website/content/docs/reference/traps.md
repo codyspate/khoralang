@@ -238,6 +238,7 @@ they are told apart from outside by the status:
 | --- | --- |
 | the value | `main` returned an `Int`, truncated to what the platform's status holds. `()` is 0. |
 | 1 | An error reached the entry point and nothing handled it. `main` has nowhere to hand one, so it ends here. |
+| 1, instead of 0 | Not all of standard output was written, to a full disk for one. `print` cannot fail, so the program goes on, and at its end `khora: not all of standard output was written:` and the reason are on standard error. A status that is not 0 is kept, and a reader that closed its pipe, as `head` does, is not counted. The same holds for `khora test` and `khora bench`. |
 | 130 | A **cancellation** reached the entry point. 128 + `SIGINT`, which is what a shell already means by "interrupted". |
 | 134 | A trap, everything above — and the runtime's own fatal errors. 128 + `SIGABRT`, and 134 on Windows too rather than a native abort code. |
 | the platform's | The stack ran out: `SIGSEGV` on Unix, which a shell reports as 139; `STATUS_STACK_OVERFLOW` on Windows, which a POSIX shell reports as 127. |

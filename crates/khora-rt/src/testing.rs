@@ -986,7 +986,7 @@ fn emit_result(record: &TestRecord, line: &str) {
 
 /// One line and a newline on stdout, flushed, under one lock.
 fn write_line(line: &str) {
-    let mut out = std::io::stdout().lock();
+    let mut out = crate::print::stdout_locked();
     let _ = out.write_all(line.as_bytes());
     let _ = out.write_all(b"\n");
     let _ = out.flush();
@@ -1126,7 +1126,7 @@ pub extern "C" fn khora_test_run() -> i32 {
         let missed = filter.is_some() && declared > 0;
         match format {
             Format::Human => {
-                let mut out = std::io::stdout().lock();
+                let mut out = crate::print::stdout_locked();
                 let _ = match &filter {
                     Some(want) if missed => writeln!(out, "no tests matching `{want}` ({declared} declared)"),
                     _ => out.write_all(b"no tests\n"),
@@ -1308,7 +1308,7 @@ pub extern "C" fn khora_test_run() -> i32 {
     let passed = total - failed;
     match format {
         Format::Human => {
-            let mut out = std::io::stdout().lock();
+            let mut out = crate::print::stdout_locked();
             let _ = match filtered_out {
                 0 => writeln!(out, "\n{passed} passed, {failed} failed"),
                 skipped => writeln!(out, "\n{passed} passed, {failed} failed, {skipped} filtered out"),

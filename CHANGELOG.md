@@ -10,6 +10,80 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
+## Unreleased
+
+**`write_text` on a full disk said that it had saved the file, and had emptied
+it.** Every published version did, from 0.1.0-rc.1 to 0.5.0-rc.5. A service that
+keeps its state in a file should use `save_text`, which is new.
+
+### Breaking
+
+- **A write that did not reach the disk raises.** `write_text`, `append_text`,
+  `copy`, and the `write` and `append` of `FsWrite::real()` returned normally when
+  a full disk, a quota or a file-size limit refused fewer than about 4,096 bytes,
+  or the last part of more. The file was left empty or cut short, and the program
+  was told it was saved. They raise `IoError::Failed`. This was so in every
+  published version, debug and release.
+
+- **`FsWrite` has a new operation, `save`**, so a `handler for FsWrite` needs one
+  more line. A test's handler can do what its `write` does.
+
+  Before:
+
+      handler for FsWrite {
+        write: fn (path, bytes) => keep(path, bytes),
+        ..
+      }
+
+  After:
+
+      handler for FsWrite {
+        write: fn (path, bytes) => keep(path, bytes),
+        save: fn (path, bytes) => keep(path, bytes),
+        ..
+      }
+
+- **A program whose output was lost exits 1.** `report > out.txt` on a full disk
+  ended with status 0 and an empty `out.txt`. A `main` that returns 0 exits 1 when
+  some of standard output could not be written, and standard error has the reason.
+  Any other status is kept. `khora test` and `khora bench` do the same.
+
+### Fixed
+
+- **A write that did not reach the disk raises**, as under Breaking.
+- **A canceled write does not empty the file.** A fiber canceled while
+  `write_text` was opening its file left it empty. It writes all of the contents
+  or does not open the file.
+- **An append of any size is one write to the system on Linux and macOS**, so the
+  records of two programs that append to one file on a local disk do not mix. One
+  of more than 4,096 bytes could be written in two parts.
+- **A `khora` command that cannot write a file leaves the old one.** On a full
+  disk `khora fmt` left a source file empty, `khora install`, `khora update` and
+  `khora release` did the same to `khora.toml`, and every command that updates
+  `khora.lock` did it to that. `khora sbom --out`, `khora doc` and
+  `khora toolchain default` had the same fault. The command fails and names the
+  file, which is replaced whole or not at all.
+- **`khora new` that fails leaves nothing behind.** It left an empty `khora.toml`,
+  and refused the next try because the directory was not empty.
+
+### Changed
+
+- `khora fmt` and the other commands above need permission to make a file in the
+  directory of the file they replace.
+
+### Added
+
+- **`save_text`, and `save` on `FsWrite` for bytes, replace a file whole or not at
+  all.** The new contents are on the disk when it returns, and the old ones are
+  still there when it raises. It follows a symbolic link, and keeps the permission
+  bits, the owner and the group. [Save a file
+  safely](https://khoralang.com/docs/next/cookbook/saving-a-file/) has an example.
+
+### Documentation
+
+- The Limitations page says which writes survive a crash and a power cut. It
+  recommended an atomic rename, which `std` had no way to do safely.
+
 ## 0.5.0-rc.5 — 2026-12-25
 
 **If a function's signature names no capability, it and everything it calls

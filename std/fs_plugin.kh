@@ -64,6 +64,8 @@ pub effect FsRead {
 pub effect FsWrite {
   /// Replaces the file's contents.
   write: (String, Array<U8>) -> () raises IoError,
+  /// Replaces the file whole or not at all.
+  save: (String, Array<U8>) -> () raises IoError,
   /// Adds to the end of a file.
   append: (String, Array<U8>) -> () raises IoError,
   /// Deletes a file.
@@ -98,6 +100,7 @@ impl FsWrite {
   pub fn real() -> FsWrite {
     handler for FsWrite {
       write: fn (path, _) => raise IoError::Denied(path),
+      save: fn (path, _) => raise IoError::Denied(path),
       append: fn (path, _) => raise IoError::Denied(path),
       remove: fn path => raise IoError::Denied(path),
       rename: fn (from, _) => raise IoError::Denied(from),
@@ -122,6 +125,14 @@ pub fn write_text(path: String, text: String) -> ()
   raises IoError
 {
   writes.write(path, String::bytes(text))!
+}
+
+/// Replaces a file with text, whole or not at all.
+pub fn save_text(path: String, text: String) -> ()
+  with { writes: FsWrite }
+  raises IoError
+{
+  writes.save(path, String::bytes(text))!
 }
 
 /// Adds text to the end of a file. No newline is added.

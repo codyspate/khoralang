@@ -25,9 +25,9 @@ test cannot tell, which is the thing a file system mock is usually a poor
 imitation of.
 
 **A free function here is one that does more than an operation.**
-`read_text`, `write_text` and `append_text` are text where the operation is
-bytes, and `copy` needs both effects and a buffer; each of the four earns a
-name because there is a decision inside it. Everything else is called on
+`read_text`, `write_text`, `save_text` and `append_text` are text where the
+operation is bytes, and `copy` needs both effects and a buffer; each of the
+five earns a name because there is a decision inside it. Everything else is called on
 the capability -- `writes.create_dir(path)!`, `reads.read_dir(path)!` --
 and has no wrapper on purpose, because a wrapper would be the operation's
 own argument list typed out a second time. The asymmetry is the rule rather
@@ -252,6 +252,7 @@ only the glob makes `is_dir("data")` raise `Denied` rather than answer
 ```khora
 pub effect FsWrite {
   write: (String, Array<U8>) -> () raises IoError,
+  save: (String, Array<U8>) -> () raises IoError,
   append: (String, Array<U8>) -> () raises IoError,
   remove: (String) -> () raises IoError,
   rename: (String, String) -> () raises IoError,
@@ -272,7 +273,65 @@ is the proof.
 write: (String, Array<U8>) ->() raises IoError
 ```
 
-Replaces the file's contents, creating it when it is not there.
+Replaces the file's contents where they are, creating it when it is not
+there.
+
+**The old contents go first.** They are gone when the open succeeds, so a
+write that then fails, or a program that is killed in the middle, leaves
+an empty file or part of one. It raises `Failed` when any of it was not
+taken, however small it was. [`FsWrite::save`](#save) is for a file whose
+contents matter; this is for one that can be made again, and for a pipe
+or a device, which cannot be replaced.
+
+Returning means that the system has the bytes, not that the disk does: a
+power cut soon afterward can lose them.
+
+#### save
+
+```khora
+save: (String, Array<U8>) ->() raises IoError
+```
+
+Replaces the file whole or not at all, creating it when it is not there.
+
+The bytes go to a new file beside it, are flushed to the disk, and take
+its name with a rename. Whoever opens the file reads all of the old
+contents or all of the new, at any moment and after a crash. When it
+raises, the file is as it was, and the new one is removed.
+
+- **A symbolic link is followed**, as `write` follows it, and stays a
+  link: what it leads to is replaced.
+- **The permission bits, owner and group are kept.** `Failed` where the
+  program may not give a file away to that owner or group. Access lists
+  and extended attributes are not kept, and a second hard link keeps the
+  old contents.
+- **`Failed` for a file that may not be written**, although the directory
+  would let it be replaced, and for anything that is not a file.
+- **The manifest is asked about `path` alone.** `write = ["./data/**"]`
+  and `write = ["./data/notes.txt"]` both do. The program does need the
+  system's permission to make a file in that directory, and room there
+  for both.
+- **A program killed in the middle leaves the new file**, named
+  `.<name>.khora-save-` and some numbers. Nothing removes it.
+
+After a power cut the file has the old contents or the new, and once this
+has returned, the new. That is the file system's promise and the disk's
+to keep: one that says it has written what is still in its cache breaks
+it, and so may a network file system. In one case the new contents are in
+place although this raised: when the flush of the directory, which comes
+last, is what failed. A directory that the program may write and not read
+cannot be flushed, and a power cut soon afterward can bring the old
+contents back.
+
+On Windows the access list is the directory's, as for any new file, and
+`Failed` also means that another program has the file open. Windows does
+not promise that a replacement survives a power cut in one piece, though
+NTFS keeps a journal of them. A path there has at most 259 characters, and
+the new file's name is up to 50 longer than the old one's, so a path close
+to that limit can be written and not saved. The file is left as it was.
+
+It costs a flush, which is milliseconds on many disks. A test double can
+do what its `write` does.
 
 #### append
 
@@ -281,6 +340,14 @@ append: (String, Array<U8>) ->() raises IoError
 ```
 
 Adds to the end, creating the file when it is not there.
+
+On Linux and macOS it is one write to the system, so two programs that
+append to one file on a local disk do not mix their records. On Windows,
+and on a network file system, they can write over each other's: let one
+program own the file there. It raises `Failed` when any of it was not taken, and
+then **part of it may be at the end of the file**: a reader of the file
+should expect a last record that is cut off. As with `write`, a power cut
+can lose what was just added.
 
 #### remove
 
@@ -298,6 +365,9 @@ rename: (String, String) ->() raises IoError
 
 Moves or renames. Across file systems C's `rename` fails rather than
 copying, and that failure is reported rather than papered over.
+
+Something that already has the second name is replaced, except on
+Windows, where it is `Failed`.
 
 #### create_dir
 
@@ -410,6 +480,29 @@ fn save(report: String) -> () with { writes: FsWrite } raises IoError {
 `writes`, not `fs`: the label is chosen by the function being called, and
 reading and writing are separate capabilities so that a function which only
 reads cannot quietly gain the ability to overwrite.
+
+A failure leaves the file empty or cut short: the old contents go before
+the new ones are written. Use [`save_text`](#save_text) where that matters.
+
+### save_text
+
+```khora
+pub fn save_text(path: String, text: String) ->() with { writes: FsWrite } raises IoError
+```
+
+Replaces a file with text, whole or not at all.
+
+```khora
+import std::fs::{FsWrite, IoError, save_text};
+
+fn remember(state: String) -> () with { writes: FsWrite } raises IoError {
+  save_text("data/state.json", state)!
+}
+```
+
+When it returns, the text is on the disk. When it raises, the file is what
+it was. [`FsWrite::save`](#save), which this calls, has what is kept and what it
+costs.
 
 ### append_text
 
@@ -564,6 +657,8 @@ third thing that agreed with the other two.
 capabilities and says so, where every other helper here needs one.
 
 The whole file passes through memory, which is the same limit `read` has.
+A failure leaves the destination empty or cut short, as `write` does;
+`writes.save(to, reads.read(from)!)!` does not.
 
 ```khora
 import std::fs::{FsRead, FsWrite, copy};

@@ -280,6 +280,7 @@ fn main() -> Int {{
     }},
     writes: handler for FsWrite {{
       write: fn (path, bytes) => (),
+      save: fn (path, bytes) => (),
       append: fn (path, bytes) => (),
       remove: fn path => (),
       rename: fn (from, to) => (),
@@ -526,6 +527,7 @@ fn main() -> Int {{
     }},
     writes: handler for FsWrite {{
       write: fn (path, bytes) => print(String::from_bytes(bytes)),
+      save: fn (path, bytes) => (),
       append: fn (path, bytes) => (),
       remove: fn path => (),
       rename: fn (from, to) => (),

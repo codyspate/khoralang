@@ -514,9 +514,14 @@ arbitrary process to ask another to stop: `TerminateProcess` is `SIGKILL` with
 no notice and nothing to observe. The console events (`CTRL_C_EVENT` and its
 two siblings) are not wired up in this release.
 
-So a program that must not lose work should still be crash-only — durable state
-advancing by one atomic append or rename — because `SIGKILL`, a power cut and
-the cases above all remain. The ordinary deploy on Linux or macOS — one
+So a program that must not lose work should still be crash-only, because
+`SIGKILL`, a power cut and the cases above all remain. Replace a state file with
+`save_text`, which leaves the old contents or the new, whole, and returns once
+the new ones are on the disk: [Save a file
+safely](/docs/cookbook/saving-a-file/). `write_text` does not do that: it
+empties the file first. `append_text` leaves what the file held, but a program
+that is killed or a disk that fills can cut the last record off, and a power cut
+can lose the last ones, because nothing in `std` flushes an append to the disk. The ordinary deploy on Linux or macOS — one
 `SIGTERM` to a program whose `main` loops, serves or waits — is not one of
 them.
 [Running on Linux](/docs/deployment/linux/) and

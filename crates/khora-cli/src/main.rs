@@ -2484,7 +2484,7 @@ fn fmt_one(paths: &[PathBuf], check: bool) -> Result<bool> {
                 }
                 changed.push(path.clone());
                 if !check {
-                    std::fs::write(path, out)
+                    khora_manifest::saving::save(path, out)
                         .with_context(|| format!("writing {}", path.display()))?;
                 }
             }
@@ -4952,7 +4952,7 @@ fn sbom(path: &Path, out: Option<&Path>) -> Result<()> {
         khora_toolchain::RUNNING,
     );
     match out {
-        Some(file) => std::fs::write(file, document)
+        Some(file) => khora_manifest::saving::save(file, document)
             .with_context(|| format!("writing {}", file.display())),
         None => {
             print!("{document}");
@@ -5134,7 +5134,7 @@ fn doc(paths: &[PathBuf], out: &Path, check: bool) -> Result<bool> {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
-            std::fs::write(path, page)
+            khora_manifest::saving::save(path, page)
                 .with_context(|| format!("writing {}", path.display()))?;
         }
     }
@@ -5345,7 +5345,7 @@ fn write_owned<'a>(out: &Path, pages: impl Iterator<Item = &'a PathBuf>) -> Resu
         text.push('\n');
     }
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    std::fs::write(out.join(DOC_OWNED), text)
+    khora_manifest::saving::save(&out.join(DOC_OWNED), text)
         .with_context(|| format!("writing {}", out.join(DOC_OWNED).display()))
 }
 

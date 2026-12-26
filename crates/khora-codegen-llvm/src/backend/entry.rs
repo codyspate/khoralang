@@ -21,6 +21,22 @@ impl<'ctx> Backend<'ctx> {
         self.builder.build_call(close, &[], "").expect("closing the root region");
     }
 
+    /// `code`, or a failing status when standard output did not take all that
+    /// was printed. Asked after [`Backend::close_root_region`], whose
+    /// finalizers may print.
+    ///
+    /// The ways out that already fail -- an uncaught error, a cancellation --
+    /// do not ask: their status says that the output is not to be trusted.
+    fn output_checked(&mut self, code: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        self.builder
+            .build_call(self.rt.output_status, &[code.into()], "output.status")
+            .expect("asking whether the output was written")
+            .try_as_basic_value()
+            .basic()
+            .expect("khora_output_status answers a status")
+            .into_int_value()
+    }
+
     /// Names the error that reached the entry point, on the way out.
     ///
     /// **A program that failed used to say nothing.** Exit 1, both streams
@@ -432,6 +448,7 @@ impl<'ctx> Backend<'ctx> {
         // The root region ends here too: a test that deferred something to it
         // is as entitled to have it run as `main` is.
         self.close_root_region();
+        let status = self.output_checked(status);
         self.builder.build_return(Some(&status)).expect("returning from main");
     }
 
@@ -715,6 +732,7 @@ impl<'ctx> Backend<'ctx> {
             .expect("choosing between a shutdown and the program's own answer")
             .into_int_value();
         self.close_root_region();
+        let code = self.output_checked(code);
         self.builder.build_return(Some(&code)).expect("returning from main");
     }
 

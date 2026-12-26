@@ -164,7 +164,7 @@ pub fn install(
     let entry = entry_line(&offered.name, url, &pin, subdir);
     let (edited, outcome) = with_entry(&text, &offered.name, &entry);
     if outcome != Outcome::Unchanged {
-        std::fs::write(manifest_path, edited)
+        khora_manifest::saving::save(manifest_path, edited)
             .with_context(|| format!("writing {}", manifest_path.display()))?;
     }
 
@@ -222,7 +222,7 @@ impl Before {
             }
             changed = true;
             let done = match before {
-                Some(text) => std::fs::write(path, text),
+                Some(text) => khora_manifest::saving::save(path, text),
                 None => std::fs::remove_file(path),
             };
             if let Err(why) = done.with_context(|| format!("putting {} back as it was", path.display())) {
@@ -573,7 +573,7 @@ pub fn update(manifest_path: &Path, store: &Store, names: &[String]) -> Result<U
             }
         }
         if wrote {
-            std::fs::write(path, &text).with_context(|| format!("writing {}", path.display()))?;
+            khora_manifest::saving::save(path, &text).with_context(|| format!("writing {}", path.display()))?;
         }
     }
 
@@ -605,7 +605,7 @@ pub fn update(manifest_path: &Path, store: &Store, names: &[String]) -> Result<U
         let entry_text = entry_line(name, url, &Pin::Version(newest.to_string()), entry.path.as_deref());
         let text = std::fs::read_to_string(manifest_path)?;
         let (edited, _) = with_entry(&text, name, &entry_text);
-        std::fs::write(manifest_path, edited).with_context(|| format!("writing {}", manifest_path.display()))?;
+        khora_manifest::saving::save(manifest_path, edited).with_context(|| format!("writing {}", manifest_path.display()))?;
         updated.raised.push(Raised {
             name: name.clone(),
             manifest: manifest_path.to_path_buf(),

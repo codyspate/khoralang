@@ -225,7 +225,7 @@ impl Lockfile {
     pub fn write(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self)
             .context("serializing the lockfile")?;
-        std::fs::write(path, format!("{HEADER}{text}"))
+        khora_manifest::saving::save(path, format!("{HEADER}{text}"))
             .with_context(|| format!("writing {}", path.display()))
     }
 

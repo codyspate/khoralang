@@ -96,7 +96,7 @@ pub extern "C" fn khora_bench_run() -> i32 {
 
     let declared = benches.len();
     let filter = crate::testing::name_filter();
-    let mut out = std::io::stdout().lock();
+    let mut out = crate::print::stdout_locked();
 
     let selected: Vec<PendingBench> = benches
         .into_iter()
