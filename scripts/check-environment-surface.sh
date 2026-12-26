@@ -80,6 +80,11 @@ INTERNAL = {
         "handoff tests can show the debug owner check catches a wrong walk. Read "
         "only while the owner check is on (a debug build that spawns); a release "
         "build never reads it.",
+    "KHORA_PASSED_ON_SIGNALS":
+        "set by `khora run`, `test` and `bench` on the program they start: the "
+        "descriptor of the pipe a signal to `khora` is passed on through. A "
+        "protocol between two processes, taken out of the environment before "
+        "the program runs; a value that names no pipe is ignored.",
 }
 
 # **Reachable from a user's shell, and not decided.** These change what a

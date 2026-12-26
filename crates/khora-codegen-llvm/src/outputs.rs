@@ -45,6 +45,9 @@ const MACHINE: [&[u8]; 7] = [
     b"\0\0\xff\xff",
 ];
 
+/// How LLVM begins a module written as text.
+const IR: &[u8] = b"; ModuleID = ";
+
 /// What a build puts in a file, which decides what an earlier one looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contents {
@@ -92,15 +95,29 @@ pub fn outputs(out: &Path, library: bool, debug_info: bool) -> Vec<Output> {
         all.push(at(with_suffix(out, ".ll"), Contents::Ir));
         all.push(at(with_suffix(out, ".opt.ll"), Contents::Ir));
     }
+    all.extend(by_the_link(out, debug_info).into_iter().map(|(path, contents)| at(path, contents)));
+    all
+}
+
+/// What linking `out` may write besides `out` itself.
+fn by_the_link(out: &Path, debug_info: bool) -> Vec<(PathBuf, Contents)> {
     if khora_db::is_plugin_target() {
-        all.push(at(with_suffix(out, ".world"), Contents::World));
+        return vec![(with_suffix(out, ".world"), Contents::World)];
     }
     let wasm = khora_db::code_triple().is_some_and(|triple| triple.contains("wasm"));
     if cfg!(windows) && !wasm {
-        let unnamed = beside_a_windows_link(out, debug_info);
-        all.extend(unnamed.into_iter().map(|(path, contents)| at(path, contents)));
+        return beside_a_windows_link(out, debug_info);
     }
-    all
+    Vec::new()
+}
+
+/// The paths of what linking `out` may write besides it, to be moved into
+/// place with it.
+///
+/// **What a linker writes that is not here is thrown away with the staging
+/// directory.** That is the safe side: nobody asked whether its path is free.
+pub(crate) fn beside_the_link(out: &Path, debug_info: bool) -> Vec<PathBuf> {
+    by_the_link(out, debug_info).into_iter().map(|(path, _)| path).collect()
 }
 
 /// The files `lld-link` writes without being given a name for them.
@@ -117,7 +134,36 @@ fn beside_a_windows_link(out: &Path, debug_info: bool) -> Vec<(PathBuf, Contents
     all
 }
 
+/// How sure it is that a file which is not an earlier output is half of one.
+///
+/// **Never sure enough to replace it.** A disk image starts with zeros too,
+/// and can have a whole Khora program inside; a C program starts as ours do.
+/// So this only picks the words of a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinished {
+    /// Zeros where the format's first bytes go, which `ld` writes last.
+    Probably,
+    /// The right first bytes and none of [`MARKS`]. An object is written from
+    /// the front, and the names in it come at the end.
+    Perhaps,
+}
+
 impl Output {
+    /// Whether the file that is there now, which [`Self::is_an_earlier_one`]
+    /// said no to, looks like what an interrupted build left up to 0.5.0-rc.5,
+    /// when a build wrote to the path itself.
+    pub fn unfinished(&self) -> Option<Unfinished> {
+        let mut start = Vec::new();
+        std::fs::File::open(&self.path).ok()?.take(64).read_to_end(&mut start).ok()?;
+        match self.contents {
+            Contents::Machine if start.iter().all(|byte| *byte == 0) => Some(Unfinished::Probably),
+            Contents::Machine => MACHINE.iter().any(|magic| start.starts_with(magic)).then_some(Unfinished::Perhaps),
+            Contents::Ir => start.starts_with(IR).then_some(Unfinished::Perhaps),
+            // Written in one call, or by a linker that renames its own.
+            Contents::ImportLibrary | Contents::Symbols | Contents::Header | Contents::World => None,
+        }
+    }
+
     /// Whether the file that is there now is one a build wrote, or holds
     /// nothing: `mktemp` makes the file whose name it gives.
     ///
@@ -144,7 +190,7 @@ impl Output {
             Contents::ImportLibrary => Ok(false),
             Contents::Symbols => Ok(begins(b"Microsoft C/C++ MSF 7.00")),
             Contents::Header => Ok(begins(crate::backend::header::FIRST_LINE.as_bytes())),
-            Contents::Ir if begins(b"; ModuleID = ") => carries_a_mark(start, file),
+            Contents::Ir if begins(IR) => carries_a_mark(start, file),
             Contents::Ir => Ok(false),
             // An older compiler's list may be shorter or longer than this
             // one's, and begins the same.

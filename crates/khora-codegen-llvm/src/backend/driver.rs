@@ -389,9 +389,7 @@ pub(super) fn build(
         );
     }
     backend.emit_c_exports(&exports);
-    if entry_point == Entry::Library && stop == Stop::AtExecutable {
-        write_the_header(&backend, out, &exports);
-    }
+    let header = (entry_point == Entry::Library).then(|| the_header(&backend, out, &exports));
 
     // A function with no Khora body taken as a value gets a forwarder, found
     // while lowering the bodies and closures above, and lowered here as one
@@ -515,7 +513,7 @@ pub(super) fn build(
     if let Some(debug) = backend.debug.as_ref() {
         debug.finalize();
     }
-    backend.finish(&machine, out, stop, entry_point == Entry::Library, profile)
+    backend.finish(&machine, out, stop, header, profile)
 }
 
 /// Whether a cancellation can leave the frame of `owner` at `site`: the
@@ -653,22 +651,15 @@ fn enter_debug_scope(
     }
 }
 
-/// Writes the C header beside the library.
-///
-/// A failure here is reported and does not stop the build: the library itself
-/// is the artifact, and a caller who cannot write a header next to it has a
-/// directory problem rather than a compilation one — but saying nothing would
-/// leave them with a library and no prototypes and no reason why.
-fn write_the_header(backend: &Backend<'_>, out: &Path, exports: &[(String, String)]) {
+/// The C header that goes beside the library. `finish` writes it, with the
+/// library: a build that fails, or is stopped, leaves the old pair together.
+fn the_header(backend: &Backend<'_>, out: &Path, exports: &[(String, String)]) -> String {
     let named: Vec<(String, khora_types::Signature)> = exports
         .iter()
         .filter_map(|(name, symbol)| Some((name.clone(), backend.signature_of(symbol)?)))
         .collect();
     let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let path = out.with_extension("h");
-    if let Err(e) = std::fs::write(&path, crate::backend::header::render(&stem, &named)) {
-        eprintln!("khora: the library was built but its header was not: {}: {e}", path.display());
-    }
+    crate::backend::header::render(&stem, &named)
 }
 
 /// Gives the backend every signature it compiles a call against: each

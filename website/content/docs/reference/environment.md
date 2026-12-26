@@ -352,6 +352,8 @@ With the value `0`, every wake goes to the shared queue. That costs a signal to 
 
 `khora` sets **`KHORA_TOOLCHAIN`** and **`KHORA_TOOLCHAIN_FINAL`** itself, on the toolchain it hands a command to, so that a command is handed over twice at most. They do not choose a version: the project's [pin](/docs/reference/manifest/#how-the-pin-is-found) does. With `KHORA_TOOLCHAIN` set by hand, a pin is followed as usual, by `khora --version` too, and your default toolchain is not; with both set, `khora` runs the command itself whatever the project pins. `khora` removes both from its environment when it starts, so a task, or a program under `khora run`, `khora test` or `khora bench`, does not see them.
 
+`khora run`, `khora test` and `khora bench` set **`KHORA_PASSED_ON_SIGNALS`** on the program they start, to pass a `SIGTERM` or `SIGINT` on to it. The program's runtime removes it before `main` begins.
+
 Two more names reach a compiled program and are deliberately not documented above, because setting them is not supported:
 
 - **`KHORA_UNBOXED`** turns off flat layout for small values, across the whole program. Whether a value is laid out inline or behind a header is a compiler decision; it is reachable this way because separating a miscompile from the change that exposed it needed a switch, not because anybody should set it.

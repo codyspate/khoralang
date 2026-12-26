@@ -4,7 +4,6 @@
 //! **The website quotes these messages, so they are compared whole**: text,
 //! place and the count at the end. A change to one is a change to that page.
 
-use std::path::PathBuf;
 use std::process::Command;
 
 const MAIN: &str = r#"module my_api::main;
@@ -42,13 +41,16 @@ pub fn main() -> Int { 0 }
 
 /// Runs `khora <command>` over `source`, and gives back what it printed with
 /// the file called `main.kh`.
+///
+/// In the system's temporary directory and not under `target`: that can be
+/// inside this checkout, and then the file is in the repository's package and
+/// held to its lints.
 fn run(command: &str, name: &str, source: &str) -> (bool, String) {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("homepage_{command}_{name}"));
-    std::fs::create_dir_all(&folder).expect("could not make a folder");
-    std::fs::write(folder.join("main.kh"), source).expect("could not write the example");
+    let folder = tempfile::Builder::new().prefix(&format!("homepage_{command}_{name}")).tempdir().expect("could not make a folder");
+    std::fs::write(folder.path().join("main.kh"), source).expect("could not write the example");
     let out = Command::new(env!("CARGO_BIN_EXE_khora"))
         .args([command, "main.kh"])
-        .current_dir(&folder)
+        .current_dir(folder.path())
         .output()
         .expect("could not run `khora`");
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);

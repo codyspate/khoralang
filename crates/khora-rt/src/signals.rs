@@ -52,7 +52,13 @@
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+/// The variable in which `khora run` and `khora test` say which descriptor to
+/// read passed-on signals from: one byte for each, its number.
+///
+/// Here because the runtime reads it; `khora` sets it.
+pub const PASSED_ON_SIGNALS: &str = "KHORA_PASSED_ON_SIGNALS";
 
 /// Whether the entry point has a `raises` row, and so a channel a cancellation
 /// can travel on.
@@ -120,6 +126,7 @@ pub(crate) fn install() {
         // signal and only one of them would get it.
         return;
     }
+    let passed_on = passed_on();
 
     // SAFETY: `sigemptyset` and `sigaddset` initialize and fill a `sigset_t`
     // this frame owns, and `pthread_sigmask` reads it and writes nothing
@@ -159,7 +166,101 @@ pub(crate) fn install() {
               and no rollback.\n",
         );
     }
+
+    if let Some(pipe) = passed_on {
+        let named = std::thread::Builder::new().name("khora-passed-on".to_string());
+        if crate::stack::spawn_thread(named, move || watch_the_pipe(pipe, id)).is_err() {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"khora: a thread could not be started, so a signal to the `khora` that \
+                  started this program does not reach it.\n",
+            );
+        }
+    }
 }
+
+/// The pipe that [`PASSED_ON_SIGNALS`] names, if `khora` started this program.
+///
+/// **Taken out of the environment, and closed on `exec`**, so that nothing
+/// this program starts takes itself to be the one `khora` started. Called
+/// before any other thread exists, since the environment belongs to the
+/// process. A variable that names anything but a pipe is ignored: the number
+/// may be left over from another process and be some file of this one.
+#[cfg(unix)]
+fn passed_on() -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd as _;
+    let named = std::env::var(PASSED_ON_SIGNALS).ok()?;
+    std::env::remove_var(PASSED_ON_SIGNALS);
+    let pipe: libc::c_int = named.parse().ok().filter(|number| *number > 2)?;
+    // SAFETY: `fstat` fills a `stat` this frame owns, or fails on a descriptor
+    // that is not open and is not believed; zeroes are a valid one to start
+    // from. `fcntl` changes a flag of a descriptor just seen to be open.
+    unsafe {
+        let mut about: libc::stat = std::mem::zeroed();
+        if libc::fstat(pipe, &raw mut about) != 0 || about.st_mode & libc::S_IFMT != libc::S_IFIFO {
+            return None;
+        }
+        libc::fcntl(pipe, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // SAFETY: open, by the above, and nobody else's: `khora` opened it for
+    // this process alone, and no code of the program has run yet.
+    Some(unsafe { std::fs::File::from_raw_fd(pipe) })
+}
+
+/// Hears each signal `khora` passes on, until `khora` is gone.
+#[cfg(unix)]
+fn watch_the_pipe(mut pipe: std::fs::File, id: usize) {
+    let mut signo = [0u8];
+    while std::io::Read::read_exact(&mut pipe, &mut signo).is_ok() {
+        hear(i32::from(signo[0]), id, Way::PassedOn);
+    }
+}
+
+/// How a signal got here.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    /// The operating system delivered it to this process.
+    Direct,
+    /// `khora run` had it, and wrote it into the pipe.
+    PassedOn,
+}
+
+/// How many signals have come each way.
+#[cfg(unix)]
+struct Heard {
+    direct: usize,
+    passed_on: usize,
+    /// How many of them were acted on.
+    acted_on: usize,
+}
+
+#[cfg(unix)]
+impl Heard {
+    /// Counts one, and answers whether it is one more than has been acted on.
+    ///
+    /// **What this prevents: one Ctrl-C killing a program that was asked to
+    /// stop.** It reaches this process and `khora run` both, and `khora run`
+    /// passes on what it gets, so it arrives twice, in either order. The
+    /// number of times somebody asked is at least the larger of the two
+    /// counts, and that is what is taken.
+    ///
+    /// What it costs: a signal to each alone, one after the other, counts as
+    /// one, so whoever insists that way has to insist again.
+    fn is_news(&mut self, way: Way) -> bool {
+        match way {
+            Way::Direct => self.direct += 1,
+            Way::PassedOn => self.passed_on += 1,
+        }
+        let asked = self.direct.max(self.passed_on);
+        let news = asked > self.acted_on;
+        self.acted_on = asked;
+        news
+    }
+}
+
+#[cfg(unix)]
+static HEARD: Mutex<Heard> = Mutex::new(Heard { direct: 0, passed_on: 0, acted_on: 0 });
 
 /// Waits for a signal, for as long as the process lives.
 ///
@@ -208,24 +309,33 @@ fn watch(set: libc::sigset_t, id: usize) {
             );
             return;
         }
-        match crate::stopping::signaled() {
-            crate::stopping::Signaled::Unwind => unwind(signo, id),
-            crate::stopping::Signaled::Die => die_the_way_the_platform_says(signo),
-            crate::stopping::Signaled::Finish(until) => {
-                // On a thread of its own, so that this one is back in
-                // `sigwait` for the signal that cuts the wait short.
-                let waiting = move || {
-                    if crate::stopping::wait_for_servers(until) {
-                        unwind(signo, id);
-                    }
-                };
-                let named = std::thread::Builder::new().name("khora-stopping".to_string());
-                if crate::stack::spawn_thread(named, waiting).is_err() {
-                    // Nothing can wait, so nothing is waited for: a deadline
-                    // that has passed is how that is said.
-                    if crate::stopping::wait_for_servers(Some(std::time::Instant::now())) {
-                        unwind(signo, id);
-                    }
+        hear(signo, id, Way::Direct);
+    }
+}
+
+/// Does what a signal asks for, unless it is one already heard the other way.
+#[cfg(unix)]
+fn hear(signo: i32, id: usize, way: Way) {
+    if !HEARD.lock().unwrap_or_else(|e| e.into_inner()).is_news(way) {
+        return;
+    }
+    match crate::stopping::signaled() {
+        crate::stopping::Signaled::Unwind => unwind(signo, id),
+        crate::stopping::Signaled::Die => die_the_way_the_platform_says(signo),
+        crate::stopping::Signaled::Finish(until) => {
+            // On a thread of its own, so that this one is back to waiting
+            // for the signal that cuts the wait short.
+            let waiting = move || {
+                if crate::stopping::wait_for_servers(until) {
+                    unwind(signo, id);
+                }
+            };
+            let named = std::thread::Builder::new().name("khora-stopping".to_string());
+            if crate::stack::spawn_thread(named, waiting).is_err() {
+                // Nothing can wait, so nothing is waited for: a deadline
+                // that has passed is how that is said.
+                if crate::stopping::wait_for_servers(Some(std::time::Instant::now())) {
+                    unwind(signo, id);
                 }
             }
         }
@@ -304,3 +414,36 @@ fn die_the_way_the_platform_says(signo: i32) -> ! {
 /// program should still run; what it must not do is claim the guarantee.
 #[cfg(not(unix))]
 pub(crate) fn install() {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{Heard, Way};
+
+    /// `D` is a signal straight here, `P` one passed on; what is expected is
+    /// which of them ask for something.
+    #[test]
+    fn a_signal_heard_both_ways_is_one() {
+        for (came, news) in [
+            // To the program alone, and to `khora run` alone.
+            ("DDD", "yyy"),
+            ("PPP", "yyy"),
+            // A Ctrl-C reaches both, and either may be first.
+            ("DP", "y-"),
+            ("PD", "y-"),
+            ("DPDP", "y-y-"),
+            ("DPPD", "y-y-"),
+            ("DDPP", "yy--"),
+            // A Ctrl-C, and then `khora run` alone is told again.
+            ("DPP", "y-y"),
+            ("PDD", "y-y"),
+        ] {
+            let mut heard = Heard { direct: 0, passed_on: 0, acted_on: 0 };
+            let said: String = came
+                .chars()
+                .map(|way| if way == 'D' { Way::Direct } else { Way::PassedOn })
+                .map(|way| if heard.is_news(way) { 'y' } else { '-' })
+                .collect();
+            assert_eq!(said, news, "{came}");
+        }
+    }
+}

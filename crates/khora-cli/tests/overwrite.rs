@@ -382,7 +382,7 @@ fn an_earlier_output_is_replaced() {
         assert_eq!(ran.code(), answer.parse().ok(), "the output should be the new program");
         let (code, output) = khora(&w, &["run", "prog.kh"]);
         assert_eq!(code, answer.parse().ok(), "{output}");
-        assert!(!output.contains(".khora-place"), "{output}");
+        assert!(!output.contains(".khora-build-"), "{output}");
     }
 }
 

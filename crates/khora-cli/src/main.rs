@@ -22,6 +22,8 @@ mod affected;
 mod cache;
 mod dependencies;
 mod overwrite;
+#[cfg(feature = "llvm")]
+mod passing;
 mod publish;
 mod release;
 mod service;
@@ -1142,7 +1144,7 @@ fn write_pass(changed: &[khora_lint::fixing::Changed]) -> std::result::Result<()
 fn fix_all(paths: &[PathBuf]) -> Result<()> {
     const PASSES: usize = 8;
     let (files, dependencies) = check_files(paths)?;
-    let levels = lint_levels(paths.first().map(PathBuf::as_path))?;
+    let levels = PerManifest::of(paths.iter().map(PathBuf::as_path), |path| lint_levels(Some(path)))?;
     let mut fixed: Vec<(PathBuf, usize)> = Vec::new();
     let mut refused: Vec<khora_lint::fixing::Refused> = Vec::new();
     for _ in 0..PASSES {
@@ -1163,7 +1165,10 @@ fn fix_all(paths: &[PathBuf]) -> Result<()> {
         }
 
         let offer = |db: &KhoraDatabase, file: SourceFile| {
-            khora_lint::reported(db, file, &levels)
+            levels
+                .governing(file.path(db))
+                .map(|levels| khora_lint::reported(db, file, levels))
+                .unwrap_or_default()
                 .into_iter()
                 .filter_map(|(finding, _)| finding.fix.map(|fix| (finding.lint, fix)))
                 .collect()
@@ -1423,7 +1428,7 @@ fn package_below(root: &Path) -> Option<PathBuf> {
 }
 
 fn check_one(paths: &[PathBuf]) -> Result<bool> {
-    report_manifest_warnings(paths.first().map(PathBuf::as_path))?;
+    PerManifest::of(paths.iter().map(PathBuf::as_path), |path| report_manifest_warnings(Some(path)))?;
     report_unimportable(paths)?;
 
     let (files, dependencies) = check_files(paths)?;
@@ -1440,8 +1445,10 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
 
     // Read once. A file outside any package gets the defaults, so `khora check
     // scratch.kh` works without a manifest.
-    let levels = lint_levels(paths.first().map(PathBuf::as_path))?;
-    warn_about_unknown_lints(&levels);
+    let levels = PerManifest::of(paths.iter().map(PathBuf::as_path), |path| lint_levels(Some(path)))?;
+    for (_, levels) in &levels.read {
+        warn_about_unknown_lints(levels);
+    }
 
     let mut total = 0usize;
     let mut warnings = 0usize;
@@ -1482,7 +1489,8 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
             continue;
         }
 
-        for (finding, level) in khora_lint::reported(&db, *input, &levels) {
+        let Some(levels) = levels.governing(path) else { continue };
+        for (finding, level) in khora_lint::reported(&db, *input, levels) {
             let error = khora_hir::HirError {
                 message: format!("{} [{}]", finding.message, finding.lint),
                 range: finding.range,
@@ -1590,6 +1598,39 @@ fn manifest_governing(start: Option<&Path>) -> Result<Option<(PathBuf, khora_man
     match khora_manifest::Manifest::load(&manifest_path) {
         Ok(parsed) => Ok(Some((manifest_path, parsed))),
         Err(why) => anyhow::bail!("{why}"),
+    }
+}
+
+/// What the manifests say about the files a command was given, by manifest.
+///
+/// **What this prevents: a file judged by another package's settings.**
+/// `khora fmt a/x.kh b/y.kh` and `khora check` of the same two read the first
+/// one's manifest and held the second to it.
+struct PerManifest<T> {
+    /// By the manifest's real path; `None` for files that no manifest governs.
+    read: Vec<(Option<PathBuf>, T)>,
+}
+
+impl<T> PerManifest<T> {
+    /// `each` of a path governed by each manifest that governs any of `paths`.
+    fn of<'a>(paths: impl Iterator<Item = &'a Path>, mut each: impl FnMut(&Path) -> Result<T>) -> Result<Self> {
+        let mut all = PerManifest { read: Vec::new() };
+        for path in paths {
+            if all.governing(path).is_none() {
+                all.read.push((Self::manifest(path), each(path)?));
+            }
+        }
+        Ok(all)
+    }
+
+    fn manifest(path: &Path) -> Option<PathBuf> {
+        nearest_manifest(path).map(|manifest| manifest.canonicalize().unwrap_or(manifest))
+    }
+
+    /// What was read for the manifest that governs `path`, if it was.
+    fn governing(&self, path: &Path) -> Option<&T> {
+        let manifest = Self::manifest(path);
+        self.read.iter().find(|(read, _)| *read == manifest).map(|(_, held)| held)
     }
 }
 
@@ -2463,13 +2504,14 @@ fn fmt_one(paths: &[PathBuf], check: bool) -> Result<bool> {
     if files.is_empty() {
         anyhow::bail!("no `.kh` files found");
     }
-    let options = fmt_options(paths.first().map(PathBuf::as_path))?;
+    let options = PerManifest::of(files.iter().map(PathBuf::as_path), |path| fmt_options(Some(path)))?;
 
     let mut changed = Vec::new();
     let mut failed = 0usize;
     for path in &files {
         let src = read(path)?;
-        match khora_fmt::format_with(&src, &options) {
+        let options = options.governing(path).context("a file with no settings")?;
+        match khora_fmt::format_with(&src, options) {
             // **Compared and written back in the file's own line endings.**
             // The formatter works in `\n`; a file written by an editor that
             // uses `\r\n` is not thereby unformatted, and saying it was made
@@ -2600,14 +2642,14 @@ fn test_reported(
     let mut command = harness_command(&target, filter);
     command.args(["--format", "json"]).stderr(Stdio::inherit());
     if !read_events {
-        let status = command.status().with_context(|| format!("running {}", target.display()))?;
+        let status = passing::status(&mut command).with_context(|| format!("running {}", target.display()))?;
+        stop_if_asked(status);
         say_an_unreported_ending(&target, status);
         return Ok(test_report::Suite::streamed(name, status.success(), &status.to_string()));
     }
-    let ran = command
-        .stdout(Stdio::piped())
-        .output()
+    let ran = passing::output(command.stdout(Stdio::piped()))
         .with_context(|| format!("running {}", target.display()))?;
+    stop_if_asked(ran.status);
     say_an_unreported_ending(&target, ran.status);
     let status = ran.status.to_string();
     let suite = test_report::Suite::from_events(name, &String::from_utf8_lossy(&ran.stdout), &status);
@@ -2731,9 +2773,22 @@ fn run_harness(target: &Path, filter: Option<&str>, cwd: Option<&Path>) -> Resul
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let status = command.status().with_context(|| format!("running {}", target.display()))?;
+    let status = passing::status(&mut command).with_context(|| format!("running {}", target.display()))?;
+    stop_if_asked(status);
     say_an_unreported_ending(target, status);
     Ok(status.success())
+}
+
+/// Ends `khora` with a harness that a signal ended: whoever sent it wants no
+/// report and none of the other members' tests, and its status is the answer.
+///
+/// A harness that passed all the same goes on to be reported, and
+/// [`build_harness`] starts no other.
+#[cfg(feature = "llvm")]
+fn stop_if_asked(status: std::process::ExitStatus) {
+    if passing::heard() && !status.success() {
+        passing::end_like(status);
+    }
 }
 
 /// The tests of the package at `directory`, run from inside it.
@@ -2745,10 +2800,15 @@ fn run_harness(target: &Path, filter: Option<&str>, cwd: Option<&Path>) -> Resul
 fn test_inside(directory: &Path) -> Result<bool> {
     has_code(directory, "test")?;
     let compile = khora_codegen_llvm::compile_tests_of;
-    match build_harness(directory, false, "khora-tests", cache::Kind::Tests, compile)? {
-        Some(target) => run_harness(&target, None, Some(directory)),
-        None => Ok(false),
+    let Some(target) = build_harness(directory, false, "khora-tests", cache::Kind::Tests, compile)? else {
+        return Ok(false);
+    };
+    let passed = run_harness(&target, None, Some(directory))?;
+    // Its last test can have passed first, and a release must not go out.
+    if passing::heard() {
+        anyhow::bail!("stopped by a signal");
     }
+    Ok(passed)
 }
 
 #[cfg(not(feature = "llvm"))]
@@ -2822,6 +2882,9 @@ fn build_harness(
     kind: cache::Kind,
     compile: CompileHarness,
 ) -> Result<Option<PathBuf>> {
+    if passing::heard() {
+        anyhow::bail!("not run, because a signal stopped the ones before it");
+    }
     // `test` and `bench` both arrive here, and both compile a program from the
     // same manifest `build` would have read. See the note in `build`.
     report_manifest_warnings(Some(path))?;
@@ -3473,7 +3536,9 @@ fn default_output(path: &Path, entry: &Path, lib: bool) -> PathBuf {
 /// Whether `file` is one of a package's `src/bin` programs.
 #[cfg(feature = "llvm")]
 fn in_bin_dir(file: &Path) -> bool {
-    file.parent().is_some_and(is_bin_dir)
+    // `.` typed in `src/bin` has that directory for its parent as well, and is
+    // not a program: the output for it had no name.
+    file.is_file() && file.parent().is_some_and(is_bin_dir)
 }
 
 /// The directory [`default_output`] and the test harness write into.
@@ -3581,7 +3646,8 @@ fn named_as_asked(given: &Path, lib: bool) -> PathBuf {
 ///
 /// The program's exit status becomes ours. That is the whole point of a
 /// runner: `khora run` in a script has to behave the way running the
-/// executable would, including when the program fails.
+/// executable would, including when the program fails and when somebody stops
+/// it ([`passing`]).
 #[cfg(feature = "llvm")]
 fn run_program(
     path: &Path,
@@ -3632,15 +3698,15 @@ fn run_program(
         }
         command.current_dir(directory);
     }
-    let status = command
-        .status()
-        .with_context(|| format!("running {}", target.display()))?;
+    let status = passing::status(&mut command).with_context(|| format!("running {}", target.display()))?;
 
     match status.code() {
         Some(code) => Ok(ExitCode::from(u8::try_from(code.rem_euclid(256)).unwrap_or(1))),
-        // Killed by a signal, which has no exit code to forward. 1 rather
-        // than 0, because the program did not finish.
+        // Killed by a signal, which has no exit code to forward. When it is
+        // one that asks a program to stop, this ends by it too. Otherwise 1
+        // rather than 0, because the program did not finish.
         None => {
+            passing::end_like_a_stop(status);
             eprintln!("khora: {} did not exit normally", target.display());
             Ok(ExitCode::FAILURE)
         }
@@ -4365,7 +4431,8 @@ fn collect_program(paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Dependencies)> {
         let packages: Vec<PathBuf> = roots
             .iter()
             .filter(|r| r.is_file())
-            .filter_map(|r| r.parent()?.parent()?.parent().map(Path::to_path_buf))
+            // Past `bin` and `src`.
+            .filter_map(|r| upward(r).into_iter().nth(2))
             .collect();
         out.retain(|file| {
             !packages.iter().any(|root| {
@@ -5788,56 +5855,67 @@ fn search(words: &[String], refresh: bool, versions: bool) -> Result<()> {
 /// single file compile every member of the workspace: the file's *package* was
 /// the whole repository. So a manifest without a `[package]` is walked past,
 /// exactly as a directory without a manifest is.
+///
+/// **For a directory, the one it is *in***, so not itself: [`package_of`]
+/// asks both.
 fn enclosing_package(start: &Path) -> Option<PathBuf> {
-    let mut here = start.parent();
-    while let Some(directory) = here {
-        let candidate = directory.join("khora.toml");
-        if candidate.is_file() {
-            let declares_package = khora_manifest::Manifest::load(&candidate)
-                .is_ok_and(|parsed| parsed.manifest.package.is_some());
-            if declares_package {
-                // An empty path is the manifest in the working directory,
-                // which is `.` rather than nowhere.
-                return Some(if directory.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    directory.to_path_buf()
-                });
+    upward(start).into_iter().skip(usize::from(start.is_dir())).find(|directory| {
+        let manifest = directory.join("khora.toml");
+        manifest.is_file()
+            && khora_manifest::Manifest::load(&manifest).is_ok_and(|parsed| parsed.manifest.package.is_some())
+    })
+}
+
+/// The directory `start` is, or is in, and every one above it, nearest first.
+///
+/// **What this prevents: a file joining the package its caller stands in.**
+/// Dropping the last word of a relative path goes up only while there are
+/// words. `../loose/tool.kh` went to `../loose`, to `..` and then to the empty
+/// path, which is the working directory: `khora build ../loose/tool.kh` typed
+/// in a package compiled the file with that package's permissions, to that
+/// package's output. And `main.kh` typed in `src` never left `src`, so it was
+/// in no package at all. Here `..` is what comes after the last word.
+///
+/// **A symbolic link that was typed is a directory like any other**: above
+/// `app/src/main.kh` is `app`, wherever `src` leads, because that is the
+/// package whose walk finds the file.
+fn upward(start: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let from = if start.is_dir() { start } else { start.parent().unwrap_or(Path::new(".")) };
+    // The empty path means the working directory, which is `.` rather than
+    // nowhere.
+    let named = |path: &Path| if path.as_os_str().is_empty() { PathBuf::from(".") } else { path.to_path_buf() };
+    let mut here = named(from);
+    let mut found = Vec::new();
+    loop {
+        let above = match here.components().next_back() {
+            Some(Component::Normal(_)) => here.parent().map(named),
+            Some(Component::CurDir | Component::ParentDir) | None => {
+                // Above the root is the root again.
+                let is_below = here.canonicalize().is_ok_and(|real| real.parent().is_some());
+                is_below.then(|| if here == Path::new(".") { PathBuf::from("..") } else { here.join("..") })
             }
+            Some(Component::RootDir | Component::Prefix(_)) => None,
+        };
+        found.push(here);
+        match above {
+            Some(above) => here = above,
+            None => return found,
         }
-        here = directory.parent();
     }
-    None
 }
 
 /// The `khora.toml` governing `start`: in it if it is a directory, beside it if
 /// it is a file, or in the nearest ancestor of either.
 ///
-/// **The directory component is never dropped.** `khora check src/lib.kh`
-/// walked to the empty path and returned the bare name `khora.toml`, and a
-/// manifest spelled with no directory has no parent to look above: reading it
-/// found no workspace root, so a member inheriting `lints.workspace = true`
-/// was told "there is no workspace root above this manifest to take it from"
-/// with the root sitting two directories up. `khora check ./src/lib.kh`
-/// worked, and the difference was two characters somebody did or did not
-/// type. The empty path means the working directory, which is `.` rather than
-/// nowhere -- the same substitution [`enclosing_package`] makes, for the same
-/// reason.
+/// **The directory component is never dropped.** A manifest spelled as the
+/// bare name `khora.toml` has no parent to look above: reading it found no
+/// workspace root, so a member inheriting `lints.workspace = true` was told
+/// "there is no workspace root above this manifest to take it from" with the
+/// root two directories up. `./khora.toml` has one, and [`upward`] spells the
+/// working directory that way.
 fn nearest_manifest(start: &Path) -> Option<PathBuf> {
-    let mut here: Option<&Path> = Some(if start.is_dir() {
-        start
-    } else {
-        start.parent().unwrap_or(Path::new("."))
-    });
-    while let Some(dir) = here {
-        let directory = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let candidate = directory.join("khora.toml");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        here = dir.parent();
-    }
-    None
+    upward(start).into_iter().map(|directory| directory.join("khora.toml")).find(|manifest| manifest.is_file())
 }
 
 /// Whether two paths name the same file.
@@ -5870,11 +5948,15 @@ fn under(directory: &Path, file: &Path) -> bool {
 ///
 /// By position rather than by name: a directory called `bin` three levels down
 /// inside somebody's data is not this, and the one that is has a manifest two
-/// levels up.
+/// levels up. `.` and the empty path are one too, for whoever stands in it.
 fn is_bin_dir(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|n| n == "bin")
-        && dir.parent().is_some_and(|src| src.file_name().is_some_and(|n| n == "src"))
-        && dir.parent().and_then(Path::parent).is_some_and(|root| root.join("khora.toml").is_file())
+    let placed = |dir: &Path| {
+        dir.file_name().is_some_and(|n| n == "bin")
+            && dir.parent().is_some_and(|src| src.file_name().is_some_and(|n| n == "src"))
+            && dir.parent().and_then(Path::parent).is_some_and(|root| root.join("khora.toml").is_file())
+    };
+    let here = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    placed(dir) || here.canonicalize().is_ok_and(|real| placed(&real))
 }
 
 /// Whether a source file declares a `test` block.

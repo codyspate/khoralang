@@ -172,13 +172,26 @@ fn is_root() -> bool {
     false
 }
 
+/// Where a linker writes, and where the result is moved to when it is whole
+/// ([`crate::staging`]).
+///
+/// **Both, because a linker puts a path into what it writes.** A debugger
+/// that follows one into a directory that was removed finds nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct Destination<'a> {
+    /// What the linker is told: a file of the same name as `out`.
+    pub staged: &'a Path,
+    /// Where it will be.
+    pub out: &'a Path,
+}
+
 /// Links object files into an executable.
 ///
 /// `clang` is used as the driver rather than invoking a linker directly: it
 /// already knows how to find the platform's CRT and system libraries, and it
 /// is the same driver that will handle the cross-targets in Phase 6.
 pub fn link_executable(objects: &[&Path], out: &Path) -> Result<(), String> {
-    drive_clang(objects, &[], out, false, Profile::from_env(), &natives())
+    drive_clang(objects, &[], Destination { staged: out, out }, false, Profile::from_env(), &natives())
 }
 
 /// File name of the runtime's static archive, as cargo writes it.
@@ -687,7 +700,7 @@ fn natives() -> Natives {
 /// right, so an archive listed before its user contributes nothing.
 pub fn link_with_runtime(
     objects: &[&Path],
-    out: &Path,
+    to: Destination<'_>,
     library: bool,
     exports: &[String],
     profile: Profile,
@@ -719,7 +732,7 @@ pub fn link_with_runtime(
                         resolve against. Remove `build.link` for this target."
                 .to_string());
         }
-        return drive_wasm_ld(objects, runtime.as_path(), out, exports);
+        return drive_wasm_ld(objects, runtime.as_path(), to.staged, exports);
     }
     // **A shared library on a musl host stays dynamic**, against the machine's
     // own musl: a static one would carry a second copy of `libc.a` into the
@@ -737,7 +750,7 @@ pub fn link_with_runtime(
             ));
         }
         let sysroot = musl_sysroot(&triple, &runtime)?;
-        return drive_static_musl(&triple, objects, &runtime, &sysroot, out, profile, &natives);
+        return drive_static_musl(&triple, objects, &runtime, &sysroot, to.staged, profile, &natives);
     }
     // **A shared library from the musl toolchain needs a musl machine.** The
     // toolchain runs on any Linux, since it is static, and on a glibc one a
@@ -761,7 +774,7 @@ pub fn link_with_runtime(
                     `apk add build-base`."
             .to_string());
     }
-    drive_clang(objects, &[runtime.as_path()], out, library, profile, &natives)
+    drive_clang(objects, &[runtime.as_path()], to, library, profile, &natives)
 }
 
 /// Links a static executable against musl, naming every input.
@@ -1060,14 +1073,21 @@ fn drive_wasm_ld(
 fn drive_clang(
     objects: &[&Path],
     archives: &[&Path],
-    out: &Path,
+    to: Destination<'_>,
     library: bool,
     profile: Profile,
     natives: &Natives,
 ) -> Result<(), String> {
     let clang = linker().ok_or_else(no_linker)?;
+    // See the end of this function: the link that needs a fixed output name
+    // runs in the output's directory, where a relative path means another file.
+    let fixed_name = cfg!(target_os = "macos") && !profile.debug_info();
+    let given = |path: &Path| {
+        let whole = if fixed_name { std::path::absolute(path).ok() } else { None };
+        whole.unwrap_or_else(|| path.to_path_buf())
+    };
 
-    let mut cmd = std::process::Command::new(&clang);
+    let mut cmd = std::process::Command::new(given(&clang));
     // A shared library rather than an executable: no entry point, and the
     // exported symbols are the whole interface. `docs/design/c-export.md`.
     if library {
@@ -1103,13 +1123,13 @@ fn drive_clang(
             }
         }
     }
-    cmd.args(objects).args(archives);
+    cmd.args(objects.iter().chain(archives).map(|path| given(path)));
     // **After the program's own objects, before the system libraries.** A
     // static archive only contributes the members something already undefined
     // asks for, so an archive named ahead of the object that needs it
     // contributes nothing and the symbol is still missing at the end.
     for dir in &natives.search {
-        cmd.arg(format!("-L{}", dir.display()));
+        cmd.arg(format!("-L{}", given(dir).display()));
     }
     for name in &natives.link {
         cmd.arg(format!("-l{name}"));
@@ -1131,6 +1151,20 @@ fn drive_clang(
     // emitting debug information is what buys.
     if profile.debug_info() {
         cmd.arg("-g");
+        // **The program names its `.pdb` by a whole path**, the one the linker
+        // wrote it to, which is a directory that will be gone. This says where
+        // it will be instead. `-Xlinker` and not `-Wl,`, which would cut the
+        // path at a comma.
+        if cfg!(windows) {
+            let symbols = to.out.with_extension("pdb");
+            let symbols = std::path::absolute(&symbols).unwrap_or(symbols);
+            cmd.arg("-Xlinker").arg(format!("-pdbaltpath:{}", symbols.display()));
+        }
+    }
+    // The same for the name a macOS library gives itself, which is what a
+    // program linked against it looks for when it starts.
+    if cfg!(target_os = "macos") && library && !fixed_name {
+        cmd.args(["-Xlinker", "-install_name", "-Xlinker"]).arg(to.out);
     }
 
     // **No timestamp in the artifact.** `docs/project.md` §6.1 asks for
@@ -1169,10 +1203,12 @@ fn drive_clang(
     // file name embedded in the image. Linking one unchanged set of objects to
     // `reused.exe` and to `fresh.exe` differed in both.
     //
-    // So the link writes `khora-release-image` in a `.khora-link` directory
-    // beside the output and the result is renamed into place. One name for
-    // every build makes both fields constant, the caller still gets the path
-    // it asked for, and the bytes that were signed are the bytes that ship.
+    // So the link runs in the staging directory and writes
+    // `khora-release-image` there, which is then renamed to what the caller
+    // wants. One name for every build makes both fields constant, and the
+    // bytes that were signed are the bytes that ship. **The name is relative
+    // and the directory is where the linker runs**, because the directory's
+    // own name differs from build to build and must not be in the path.
     //
     // **`-no_uuid` is not the fix, and was actively wrong.** It removes the
     // load command, and `dyld` on Apple Silicon then refuses to start the
@@ -1185,19 +1221,11 @@ fn drive_clang(
     // cross-linking `arm64` images on Linux and comparing hashes.
     //
     // Release only. Every other platform's link is the command it was before.
-    let staged_name = cfg!(target_os = "macos") && !profile.debug_info();
-    let staging = staged_name
-        .then(|| out.parent().map(|dir| dir.join(".khora-link")))
-        .flatten();
-    let linked = match &staging {
-        Some(dir) => {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("creating {}: {e}", dir.display()))?;
-            dir.join(RELEASE_IMAGE)
-        }
-        None => out.to_path_buf(),
+    let staging = to.staged.parent().filter(|dir| fixed_name && !dir.as_os_str().is_empty());
+    match staging {
+        Some(dir) => cmd.current_dir(dir).arg("-o").arg(RELEASE_IMAGE),
+        None => cmd.arg("-o").arg(to.staged),
     };
-    cmd.arg("-o").arg(&linked);
 
     let output = cmd.output().map_err(|e| format!("running {}: {e}", clang.display()))?;
     if !output.status.success() {
@@ -1224,13 +1252,12 @@ fn drive_clang(
         ));
     }
 
-    // The staged image into place, and the staging directory away with it. A
-    // rename rather than a copy, so the bytes the linker signed are the bytes
-    // that ship and nothing can be observed half-written.
+    // A rename rather than a copy, so the bytes the linker signed are the
+    // bytes that ship.
     if let Some(dir) = staging {
-        std::fs::rename(&linked, out)
-            .map_err(|e| format!("moving {} to {}: {e}", linked.display(), out.display()))?;
-        let _ = std::fs::remove_dir(&dir);
+        let linked = dir.join(RELEASE_IMAGE);
+        std::fs::rename(&linked, to.staged)
+            .map_err(|e| format!("moving {} to {}: {e}", linked.display(), to.staged.display()))?;
     }
     Ok(())
 }

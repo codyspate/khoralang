@@ -48,6 +48,14 @@ keeps its state in a file should use `save_text`, which is new.
   some of standard output could not be written, and standard error has the reason.
   Any other status is kept. `khora test` and `khora bench` do the same.
 
+- **A file is in the package its own directory is in.** `khora build
+  ../loose/tool.kh`, typed inside a package, compiled the file as part of that
+  package. A script that relied on it finds the program beside the file, and the
+  file runs with the default permissions. And `khora build main.kh`, typed in a
+  package's `src`, writes to that package's `build` and not to `src/main`.
+  `khora check` typed there holds the code to the package's `[lints]`, so a lint
+  set to `deny` fails it. Fixed, below, has the rest.
+
 ### Fixed
 
 - **A write that did not reach the disk raises**, as under Breaking.
@@ -66,10 +74,55 @@ keeps its state in a file should use `save_text`, which is new.
 - **`khora new` that fails leaves nothing behind.** It left an empty `khora.toml`,
   and refused the next try because the directory was not empty.
 
+- **An interrupted build blocked every build after it.** A Ctrl-C while `khora
+  build` was linking left half a program at `build/<name>`, and rc.5 refused to
+  replace it: "holds what `khora` did not write". Before rc.5 it was replaced,
+  but the previous program was gone. An output is moved into place when it is
+  whole: the program, the object file, a library with its header, a WebAssembly
+  module, a test or bench program, and what goes into the cache. Until then the
+  previous one is there and works. The next build in that directory removes what
+  the interrupted one left.
+
+  If rc.5 has left you such a file, the refusal says what it probably is. Delete
+  it and build again. It is not replaced for you, since it cannot be told from a
+  file you made.
+
+- **A file in no package was compiled into the package you stood in**, in 0.4.0
+  as well. `khora build ../loose/tool.kh` gave the program that package's
+  permissions and name and wrote it to that package's `build`. In a package with
+  a `main` it was refused for having two, and in one that did not compile `khora
+  check` reported that package's errors. `run`, `test`, `bench`, `fmt`, `sbom`
+  and the rest had the same fault. The directory the file is in decides.
+
+- **A file named from inside its package was in no package.** `khora build
+  main.kh`, typed in `src`, wrote `src/main` and found none of the package's
+  dependencies or permissions, and `khora run tool.kh` in `src/bin` did not find
+  the package's modules. Both work as they do from the package's directory.
+  Commands without a path, or with `.`, had the same fault in a directory inside
+  a package: `khora test` in `src` wrote to `src/build`, `khora check` there
+  passed what `[lints]` denies, and `khora sbom` found no `khora.toml`.
+
+- **`khora fmt` and `khora check` held every file to the first one's
+  `khora.toml`** when given files of several packages. Each file is formatted
+  and linted by its own.
+
+- **A `SIGTERM` or `SIGINT` to `khora run` ended it and left the program
+  running**, with its port. The signal goes to the program, `khora run` waits for
+  it, and ends as it did: with its exit code, or by the signal that killed it.
+  A Ctrl-C in a terminal, which reaches both, counts once, so a service still
+  finishes its requests. `khora test` and `khora bench` do the same. On Windows a
+  Ctrl-C ends both at once.
+
 ### Changed
 
 - `khora fmt` and the other commands above need permission to make a file in the
   directory of the file they replace.
+
+- **`khora run` ends by `SIGTERM` or `SIGINT` when its program was killed by
+  one.** It printed "did not exit normally" and exited 1.
+
+- **An output path that is a symbolic link is replaced, and not what it points
+  to.** A build that came from the cache did this already.
 
 ### Added
 
@@ -83,6 +136,9 @@ keeps its state in a file should use `save_text`, which is new.
 
 - The Limitations page says which writes survive a crash and a power cut. It
   recommended an atomic rename, which `std` had no way to do safely.
+
+- Getting started says which package a file is in, what an interrupted build
+  leaves, and what a signal to `khora run` does.
 
 ## 0.5.0-rc.5 — 2026-12-25
 

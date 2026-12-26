@@ -50,6 +50,7 @@ use khora_types::{Signature, Type, TypeMap, VariantInfo};
 use text_size::TextRange;
 
 use crate::runtime::{self, Runtime};
+use crate::staging::Staging;
 use crate::toolchain;
 use crate::toolchain::Profile;
 
@@ -741,19 +742,25 @@ impl<'ctx> Backend<'ctx> {
     // -----------------------------------------------------------------------
 
     /// Verifies the module, and unless `stop` says otherwise writes an object
-    /// and links an executable.
+    /// and links an executable, or a library when there is a `header` for it.
+    ///
+    /// **Everything is written in a [`Staging`] directory and moved when it is
+    /// whole**, the program last: until then the previous one is there and
+    /// works. The object moves before the link, which reads it from its own
+    /// place, because on macOS a program's debug information *is* that path.
+    /// So a link that fails leaves the new object beside the old program.
     fn finish(
         self,
         machine: &TargetMachine,
         out: &Path,
         stop: Stop,
-        library: bool,
+        header: Option<String>,
         profile: Profile,
     ) -> Result<(), Vec<BuildError>> {
         // Dumped before verification, so that a module which fails to verify is
         // still there to be read — that is precisely when it is wanted.
         if crate::emit_llvm_wanted() {
-            let _ = self.module.print_to_file(with_suffix(out, ".ll"));
+            self.write_ir(&with_suffix(out, ".ll"));
         }
 
         self.module.verify().map_err(|e| {
@@ -796,21 +803,62 @@ impl<'ctx> Backend<'ctx> {
                 ))]
             })?;
             if crate::emit_llvm_wanted() {
-                let _ = self.module.print_to_file(with_suffix(out, ".opt.ll"));
+                self.write_ir(&with_suffix(out, ".opt.ll"));
             }
         }
 
+        let cannot = |path: &Path, why: &dyn std::fmt::Display| {
+            vec![backend_error(format!("writing {}: {why}", path.display()))]
+        };
+        let staging = Staging::beside(out).map_err(|e| cannot(out, &e))?;
         let object = with_suffix(out, ".o");
         {
             let _phase = crate::timings::Phase::start("object");
+            let name = object.file_name().unwrap_or_default();
             machine
-                .write_to_file(&self.module, FileType::Object, &object)
-                .map_err(|e| vec![backend_error(format!("writing {}: {e}", object.display()))])?;
+                .write_to_file(&self.module, FileType::Object, &staging.path(name))
+                .map_err(|e| cannot(&object, &e))?;
+            staging.publish(name, &object).map_err(|e| cannot(&object, &e))?;
         }
 
         let _phase = crate::timings::Phase::start("link");
-        toolchain::link_with_runtime(&[&object], out, library, &self.c_exports, profile)
-            .map_err(|e| vec![backend_error(e)])
+        let name = out.file_name().unwrap_or_default();
+        let to = toolchain::Destination { staged: &staging.path(name), out };
+        toolchain::link_with_runtime(&[&object], to, header.is_some(), &self.c_exports, profile)
+            .map_err(|e| vec![backend_error(e)])?;
+
+        if let Some(text) = header {
+            let path = out.with_extension("h");
+            let name = path.file_name().unwrap_or_default();
+            // Reported, and no reason to withhold the library: whoever cannot
+            // write a header next to it has a directory problem rather than a
+            // compilation one. Silence would leave a library, no prototypes
+            // and no reason why.
+            let written = std::fs::write(staging.path(name), text).and_then(|()| staging.publish(name, &path));
+            if let Err(e) = written {
+                eprintln!("khora: the library was built but its header was not: {}: {e}", path.display());
+            }
+        }
+        for beside in crate::outputs::beside_the_link(out, profile.debug_info()) {
+            let name = beside.file_name().unwrap_or_default();
+            if staging.path(name).exists() {
+                staging.publish(name, &beside).map_err(|e| cannot(&beside, &e))?;
+            }
+        }
+        staging.publish(name, out).map_err(|e| cannot(out, &e))
+    }
+
+    /// Writes the module as text to `path`.
+    ///
+    /// Best-effort: it is read by somebody looking into the compiler, and no
+    /// program depends on it.
+    fn write_ir(&self, path: &Path) {
+        let name = path.file_name().unwrap_or_default();
+        if let Ok(staging) = Staging::beside(path) {
+            if self.module.print_to_file(staging.path(name)).is_ok() {
+                let _ = staging.publish(name, path);
+            }
+        }
     }
 }
 

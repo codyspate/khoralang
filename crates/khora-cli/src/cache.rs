@@ -91,6 +91,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
+use khora_codegen_llvm::staging::{is_staging, retrying, Staging};
 use sha2::{Digest, Sha256};
 
 /// What a build is, for the purpose of naming its output.
@@ -508,18 +509,19 @@ impl Cache {
 
     /// Records a freshly built artifact under `key`.
     ///
-    /// Built under a temporary name and renamed, so an interrupted store
-    /// leaves a stray directory rather than an entry a later build trusts.
-    /// Two processes racing both succeed: the loser's rename fails and the
-    /// answer it wanted is what the winner put there.
+    /// Built in a [`Staging`] directory and renamed, so an interrupted store
+    /// leaves a stray directory, which the next one removes, rather than an
+    /// entry a later build trusts. Two processes racing both succeed: the
+    /// loser's rename fails and the answer it wanted is what the winner put
+    /// there.
     pub fn store(&self, key: &str, artifact: &Path, header: Option<&Path>) -> Result<()> {
         let destination = self.root.join("build").join(key);
         if destination.is_dir() {
             return Ok(());
         }
-        let staged = self.root.join("build").join(format!(".tmp-{key}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staged);
-        std::fs::create_dir_all(&staged)?;
+        let staging = Staging::within(&self.root.join("build"))?;
+        let staged = staging.path("entry");
+        std::fs::create_dir(&staged)?;
 
         let stored = staged.join("artifact");
         copy(artifact, &stored)
@@ -541,12 +543,10 @@ impl Cache {
         // is now there, which is the lost-race case and the only one where
         // there is nothing to say; anything else is a cache that quietly
         // stopped working, which is how a build cache dies.
-        if retrying(|| std::fs::rename(&staged, &destination)).is_err() {
-            let _ = std::fs::remove_dir_all(&staged);
-            if !destination.is_dir() {
-                anyhow::bail!("could not move the entry into {}", destination.display());
-            }
+        if staging.publish("entry", &destination).is_err() && !destination.is_dir() {
+            anyhow::bail!("could not move the entry into {}", destination.display());
         }
+        drop(staging);
         // **Trimmed on the way out of a write, not on the way into a read.** A
         // hit should cost nothing beyond the copy, and this is the only moment
         // the cache is known to have grown.
@@ -562,25 +562,22 @@ impl Cache {
     /// for that vnode, and a file rewritten under it is refused -- seen in CI
     /// with the very same bytes written back. A
     /// reuse that copied over the executable the last run had started died
-    /// that way. So the hit is copied to a temporary beside the target and
-    /// renamed over it, which is atomic and leaves a new vnode at the path; a
-    /// process still running the old file keeps the old one.
+    /// that way. So the hit is copied into a [`Staging`] directory beside the
+    /// target and renamed over it, which is atomic and leaves a new vnode at
+    /// the path; a process still running the old file keeps the old one.
     ///
-    /// It costs a rename per reuse, and a temporary the size of the artifact
-    /// for as long as the copy takes. A crash between the two leaves a
-    /// dot-file beside the output, named for this process.
+    /// It costs a rename per reuse, and a second copy of the artifact for as
+    /// long as the copying takes.
     pub fn place(hit: &Hit, target: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // Copied rather than linked: the output belongs to whoever asked for
         // it, and a hard link would let `strip` reach into the cache.
-        replace(&hit.artifact, target)
-            .with_context(|| format!("writing {}", target.display()))?;
         if let Some(header) = &hit.header {
             replace(header, &target.with_extension("h"))?;
         }
-        Ok(())
+        replace(&hit.artifact, target).with_context(|| format!("writing {}", target.display()))
     }
 
     /// How large the build cache may get before entries are evicted.
@@ -631,7 +628,7 @@ impl Cache {
         // (last used, size, path), oldest first.
         let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = read
             .flatten()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| is_entry(&entry.path()))
             .map(|entry| {
                 let path = entry.path();
                 let mut size = 0;
@@ -671,7 +668,7 @@ impl Cache {
         let mut bytes = 0;
         let Ok(read) = std::fs::read_dir(self.root.join("build")) else { return (0, 0) };
         for entry in read.flatten() {
-            if !entry.path().is_dir() {
+            if !is_entry(&entry.path()) {
                 continue;
             }
             entries += 1;
@@ -689,7 +686,7 @@ impl Cache {
         let Ok(read) = std::fs::read_dir(self.root.join("build")) else { return Vec::new() };
         let mut out: Vec<String> = read
             .flatten()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| is_entry(&entry.path()))
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         out.sort();
@@ -752,12 +749,19 @@ impl Cache {
         // read the memo in between and take an empty or half-written string as
         // the file's identity. A rename is atomic, so a reader sees the old
         // memo or the new one and never a partial one.
-        let staged = memo.with_extension(format!("tmp-{}", std::process::id()));
-        if std::fs::write(&staged, &digest).is_ok() && std::fs::rename(&staged, &memo).is_err() {
-            let _ = std::fs::remove_file(&staged);
+        if let Ok(staging) = Staging::beside(&memo) {
+            if std::fs::write(staging.path("memo"), &digest).is_ok() {
+                let _ = staging.publish("memo", &memo);
+            }
         }
         Some(digest)
     }
+}
+
+/// Whether `path`, in the directory of entries, is one, and not one that is
+/// still being written: evicting that would take it from under another build.
+fn is_entry(path: &Path) -> bool {
+    path.is_dir() && !is_staging(path)
 }
 
 /// Whether a memo holds a whole SHA-256, rather than part of one.
@@ -815,39 +819,13 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `from` copied to a temporary beside `to`, then renamed over it: `to` ends
-/// up a new file, never the old one rewritten ([`Cache::place`] says why).
-/// The temporary is removed if either step fails.
+/// `from` copied beside `to`, then renamed over it: `to` ends up a new file,
+/// never the old one rewritten ([`Cache::place`] says why).
 fn replace(from: &Path, to: &Path) -> Result<()> {
-    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temporary = to.with_file_name(format!(".{name}.khora-place-{}", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let placed = copy(from, &temporary).and_then(|()| {
-        retrying(|| std::fs::rename(&temporary, to))
-            .with_context(|| format!("moving {} to {}", temporary.display(), to.display()))
-    });
-    if placed.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    placed
-}
-
-/// Runs `op` until it stops failing, for about a third of a second.
-///
-/// For the Windows behavior the module comment describes. Short enough that a
-/// genuine failure -- a path that is not there, a directory with no room --
-/// still reports promptly, and long enough to outlast a scanner holding a
-/// freshly linked executable.
-pub fn retrying<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut waited = std::time::Duration::from_millis(5);
-    for _ in 0..6 {
-        match op() {
-            Ok(value) => return Ok(value),
-            Err(_) => std::thread::sleep(waited),
-        }
-        waited *= 2;
-    }
-    op()
+    let name = to.file_name().unwrap_or_default();
+    let staging = Staging::beside(to)?;
+    copy(from, &staging.path(name))?;
+    staging.publish(name, to).with_context(|| format!("replacing {}", to.display()))
 }
 
 #[cfg(test)]
@@ -1002,6 +980,26 @@ mod tests {
             written[3].exists(),
             "the most recently used entry should survive"
         );
+    }
+
+    /// **What another build is still writing is not an entry**: counted, it
+    /// would be listed, and evicting it would take it from under that build.
+    #[test]
+    fn an_entry_being_written_is_none_yet() {
+        let cache = scratch("being_written");
+        let staging = Staging::within(&cache.root.join("build")).expect("a staging directory");
+        std::fs::write(staging.path("artifact"), b"half").expect("half an artifact");
+        assert_eq!(cache.size(), (0, 0));
+        assert!(cache.keys().is_empty(), "{:?}", cache.keys());
+
+        let built = cache.root.join("program");
+        std::fs::write(&built, b"whole").expect("an artifact");
+        cache.store("key", &built, None).expect("a store");
+        assert_eq!(cache.keys(), ["key"]);
+        assert!(staging.path("artifact").is_file(), "a store beside it removed it");
+        drop(staging);
+        let left = std::fs::read_dir(cache.root.join("build")).expect("the entries").count();
+        assert_eq!(left, 1, "a store leaves its entry and nothing else");
     }
 
     /// A cache inside its budget is left alone.

@@ -142,6 +142,11 @@ Hello, Khora!
 its own — so it behaves in a script the way running the executable would. The
 build is cached, so the second run starts immediately.
 
+A `SIGTERM` or `SIGINT` sent to `khora run` goes to the program. `khora run`
+waits until the program has stopped and ends as it did. A Ctrl-C in a terminal
+reaches both and counts once. `khora test` and `khora bench` do the same.
+Windows [has no such signal](/docs/limitations/#what-this-does-not-cover).
+
 ### Arguments
 
 Anything after `--` goes to the program rather than to `khora`:
@@ -209,11 +214,21 @@ write one.
 A single file that is in no package is built beside itself: `khora build
 notes.kh` writes `notes`, or `notes.exe` on Windows.
 
+The directory a file is in decides which package it belongs to, and never the
+one you type the command in. Its permissions, dependencies, formatting and lints
+come from the nearest `khora.toml` above the file, or are the defaults if there
+is none.
+
 `khora build` replaces what an earlier build wrote, and refuses to write over
 any other file, naming it: a source, a script that has the program's name, an
 object file or a header beside it, or a file called `build` where the directory
 goes. `khora run`, `khora test` and `khora bench` build somewhere else then and
 say where, so `khora run prog` works on a source called `prog`.
+
+A program is put in place once it is whole, so a build you interrupt leaves the
+previous one working. What it had written so far is in a directory called
+`.khora-build-` and two numbers beside the output, and the next build there
+removes it.
 
 `khora check` is the fast feedback command: it parses and resolves your package, checks types and exhaustiveness, and reports diagnostics without producing an executable. `khora build` continues through native code generation and linking.
 

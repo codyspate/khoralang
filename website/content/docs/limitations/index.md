@@ -512,7 +512,13 @@ ends holds the lock, and the fiber, until the process ends.
 **Windows has none of this.** Windows has no `SIGTERM`, and no way for an
 arbitrary process to ask another to stop: `TerminateProcess` is `SIGKILL` with
 no notice and nothing to observe. The console events (`CTRL_C_EVENT` and its
-two siblings) are not wired up in this release.
+two siblings) are not wired up in this release. A Ctrl-C in a console therefore
+ends `khora run` and the program it started, both at once, and ending `khora
+run` from another process leaves the program running.
+
+**`khora run` passes on `SIGTERM` and `SIGINT` and no other signal.** A
+`SIGKILL` or a `SIGHUP` to `khora run` alone ends it and leaves the program
+running.
 
 So a program that must not lose work should still be crash-only, because
 `SIGKILL`, a power cut and the cases above all remain. Replace a state file with

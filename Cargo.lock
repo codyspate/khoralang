@@ -1001,6 +1001,7 @@ dependencies = [
  "khora-syntax",
  "khora-toolchain",
  "khora-types",
+ "libc",
  "quick-xml",
  "serde_json",
  "sha2",
