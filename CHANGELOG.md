@@ -10,11 +10,32 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
-## Unreleased
+## 0.5.0-rc.6 — 2026-12-27
 
 **`write_text` on a full disk said that it had saved the file, and had emptied
 it.** Every published version did, from 0.1.0-rc.1 to 0.5.0-rc.5. A service that
 keeps its state in a file should use `save_text`, which is new.
+
+**Coming from rc.5**, run the installer again with `--pre`, move each project's
+`[toolchain] version` to `0.5.0-rc.6` and any `rev = "v0.5.0-rc.5"` to
+`v0.5.0-rc.6`. Then:
+
+- **A `handler for FsWrite` needs a `save`**, and a `match` over `CallError` one
+  more `_` in four of its cases. The compiler names each place.
+- **If rc.5 refuses to build because the program "holds what `khora` did not
+  write"**, an interrupted build left it. Delete that file once; rc.6 does not
+  leave another.
+- **A script that builds a file from inside another project** finds the program
+  beside the file.
+
+**Coming from 0.4.0**, read the rc.5, rc.4, rc.3 and rc.2 sections as well. What
+rc.3's opening says about the installer and the `khora` on your `PATH` holds here,
+with this version's number.
+
+**With a release candidate, install the packages in this repository by its
+tag**, with the candidate's own version:
+
+    khora install postgres --rev v0.5.0-rc.6
 
 ### Breaking
 
