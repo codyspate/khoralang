@@ -1491,56 +1491,121 @@ fn head_end(bytes: Array<U8>, from: Int, filled: Int) -> Int {
 /// around it). Every line `parse` would drop or misname is refused here
 /// instead. `tests/std-suite/src/http_framing.kh` pins these.
 fn framing(bytes: Array<U8>, after: Int) -> RequestLength {
-  let first = line_end(bytes, 0);
-  let last = after - 2;
-  let mut at = first + 2;
+  let feed = line_feed(bytes, 0, after);
+  let first = line_stop(bytes, 0, feed);
+  let said = fields(bytes, feed + 1, after);
+  if String::byte_length(said.why) > 0 {
+    RequestLength::Refused(400, said.why)
+  } else if said.hosts > 1 {
+    // Two readers that each believe a different one send one request to two
+    // sites.
+    RequestLength::Refused(400, "more than one Host")
+  } else if said.hosts == 0 && speaks_1_1(bytes, first) {
+    RequestLength::Refused(400, "no Host")
+  } else if said.lengths > 1 {
+    RequestLength::Refused(400, "more than one Content-Length")
+  } else if said.codings == 0 {
+    // A length within `Int` can still leave no room in it for the head. No
+    // buffer holds either, so the largest `Int` says the same thing.
+    let room = 9223372036854775807 - after;
+    RequestLength::Counted(if said.length > room { 9223372036854775807 } else { after + said.length })
+  } else {
+    match coding_fault(said, modern: speaks_1_1(bytes, first)) {
+      Option::None => RequestLength::Chunked(after),
+      Option::Some(fault) => RequestLength::Refused(fault.status, fault.why),
+    }
+  }
+}
+
+/// What a head's header lines say of the body after them, and whether each is
+/// a header line at all.
+///
+/// **One reader for a request and for an answer**, because the lines have one
+/// grammar whichever way they travel. The client had a reader of its own,
+/// which put the headers in a map: of two lengths it saw the last, and handed
+/// over as much of the body as that one said. What each end does with a count
+/// above one is its own: see `framing` and `answer_body`.
+type Fields = {
+  /// How many `Content-Length` lines there are, what the last one says, and
+  /// whether all say the same number.
+  lengths: Int,
+  length: Int,
+  agreed: Bool,
+  /// How many `Transfer-Encoding` lines there are, and whether the last is
+  /// `chunked` and nothing else.
+  codings: Int,
+  chunked: Bool,
+  hosts: Int,
+  /// What is wrong with the first line that cannot be read, or empty. Never
+  /// has any of the line in it.
+  why: String,
+};
+
+/// Reads the header lines of `bytes[.. after]` that begin at `from`, where
+/// they lie.
+///
+/// Lines end at a line feed, with or without a carriage return before it. A
+/// request that has one without has been refused by then: see `head_end`.
+fn fields(bytes: Array<U8>, from: Int, after: Int) -> Fields {
+  let mut at = from;
   let mut lengths = 0;
   let mut length = 0;
+  let mut agreed = true;
   let mut codings = 0;
   let mut chunked = false;
   let mut hosts = 0;
   let mut why = "";
-  while at < last {
+  let mut going = true;
+  while going {
+    // From the end of the name, which holds no line feed: every request is read
+    // here, and its names would be read twice.
     let colon = name_end(bytes, at);
-    let end = line_end(bytes, colon);
-    if colon == at || U8::to_int(Array::get(bytes, colon)) != 58 {
-      why = "a header line is not a name followed by a colon"
-    } else if named(bytes, at, colon, "content-length") {
-      lengths = lengths + 1;
-      length = whole_number(bytes, colon + 1, end);
-      if length < 0 { why = "Content-Length is not a number" }
-    } else if named(bytes, at, colon, "transfer-encoding") {
-      codings = codings + 1;
-      let start = past_blanks(bytes, colon + 1, end);
-      chunked = named(bytes, start, before_blanks(bytes, start, end), "chunked")
-    } else if named(bytes, at, colon, "host") {
-      hosts = hosts + 1
-    };
-    at = if String::byte_length(why) == 0 { end + 2 } else { last };
+    let feed = line_feed(bytes, colon, after);
+    let end = line_stop(bytes, at, feed);
+    if feed < 0 || end == at {
+      going = false
+    } else {
+      if colon == at || U8::to_int(Array::get(bytes, colon)) != 58 {
+        why = "a header line is not a name followed by a colon"
+      } else if named(bytes, at, colon, "content-length") {
+        let value = whole_number(bytes, colon + 1, end);
+        if value < 0 { why = "Content-Length is not a number" };
+        agreed = agreed && (lengths == 0 || value == length);
+        lengths = lengths + 1;
+        length = value
+      } else if named(bytes, at, colon, "transfer-encoding") {
+        codings = codings + 1;
+        let start = past_blanks(bytes, colon + 1, end);
+        chunked = named(bytes, start, before_blanks(bytes, start, end), "chunked")
+      } else if named(bytes, at, colon, "host") {
+        hosts = hosts + 1
+      };
+      going = String::byte_length(why) == 0;
+      at = feed + 1
+    }
   }
-  if String::byte_length(why) > 0 {
-    RequestLength::Refused(400, why)
-  } else if hosts > 1 {
-    // Two readers that each believe a different one send one request to two
-    // sites.
-    RequestLength::Refused(400, "more than one Host")
-  } else if hosts == 0 && speaks_1_1(bytes, first) {
-    RequestLength::Refused(400, "no Host")
-  } else if lengths > 1 {
-    RequestLength::Refused(400, "more than one Content-Length")
-  } else if codings == 0 {
-    // A length within `Int` can still leave no room in it for the head. No
-    // buffer holds either, so the largest `Int` says the same thing.
-    let room = 9223372036854775807 - after;
-    RequestLength::Counted(if length > room { 9223372036854775807 } else { after + length })
-  } else if lengths > 0 {
-    RequestLength::Refused(400, "both Transfer-Encoding and Content-Length")
-  } else if !speaks_1_1(bytes, first) {
-    RequestLength::Refused(400, "Transfer-Encoding on a request that is not HTTP/1.1")
-  } else if codings > 1 || !chunked {
-    RequestLength::Refused(501, "a Transfer-Encoding other than chunked")
+  { lengths: lengths, length: length, agreed: agreed, codings: codings, chunked: chunked, hosts: hosts, why: why }
+}
+
+/// Why a body cannot be read: what a server answers with, and what it, or a
+/// client's error, says.
+type Fault = { status: Int, why: String };
+
+/// Why the `Transfer-Encoding` a head carries does not say where its body
+/// ends, or `None` when it does: `chunked`, once, alone, from a sender whose
+/// version has it (`modern`).
+///
+/// **What this prevents: a body framed one way here and another way by
+/// whoever sent it or passed it on** (RFC 9112, sections 6.1 and 6.3).
+fn coding_fault(said: Fields, modern: Bool) -> Option<Fault> {
+  if said.lengths > 0 {
+    Option::Some({ status: 400, why: "both Transfer-Encoding and Content-Length" })
+  } else if !modern {
+    Option::Some({ status: 400, why: "Transfer-Encoding from a sender that is not HTTP/1.1" })
+  } else if said.codings > 1 || !said.chunked {
+    Option::Some({ status: 501, why: "a Transfer-Encoding other than chunked" })
   } else {
-    RequestLength::Chunked(after)
+    Option::None
   }
 }
 
@@ -1549,11 +1614,17 @@ fn speaks_1_1(bytes: Array<U8>, end: Int) -> Bool {
   end >= 9 && named(bytes, end - 9, end, " http/1.1")
 }
 
-/// Where the line holding `at` ends: the carriage return at or after it.
-fn line_end(bytes: Array<U8>, at: Int) -> Int {
+/// Where the first line feed of `bytes[at .. end]` is, or -1.
+fn line_feed(bytes: Array<U8>, at: Int, end: Int) -> Int {
   let mut i = at;
-  while U8::to_int(Array::get(bytes, i)) != 13 { i = i + 1 }
-  i
+  while i < end && U8::to_int(Array::get(bytes, i)) != 10 { i = i + 1 }
+  if i < end { i } else { -1 }
+}
+
+/// Where the text of a line ends that begins at or before `from` and whose
+/// line feed is at `feed`: there, or at the carriage return just before it.
+fn line_stop(bytes: Array<U8>, from: Int, feed: Int) -> Int {
+  if feed > from && U8::to_int(Array::get(bytes, feed - 1)) == 13 { feed - 1 } else { feed }
 }
 
 /// Where the header name starting at `at` ends: the first byte no name has.
@@ -2229,12 +2300,11 @@ impl Connection {
   /// Reads a chunked body into `buffer` from `body` on, and answers where it
   /// ends there.
   ///
-  /// **Not the client's reader, which is lenient**: it takes a size with
-  /// blanks around it and does not look at what ends a chunk, because an
-  /// answer it misreads is one bad answer. A request misread here leaves the
-  /// next one starting in the wrong place, so anything but the grammar is
-  /// refused, a line ended by a bare line feed above all: that is the one
-  /// proxies differ over.
+  /// **Not the client's reader**, which has the whole answer in one buffer and
+  /// takes a size with blanks after it, because some servers pad one. Here
+  /// anything but the grammar is refused, a line ended by a bare line feed
+  /// above all: that is the one proxies differ over, and a request misread
+  /// leaves the next one starting in the wrong place.
   ///
   /// What the framing may cost: `spare`, which extensions and trailers are
   /// taken from, starts at the size of the buffer. Without it a client could
@@ -4144,7 +4214,24 @@ pub type Call = {
 ///
 /// Headers keyed by the **lowercased** name, as `Request`'s are and for the
 /// same reason: HTTP header names are case-insensitive and a map is not.
+///
+/// **A header sent more than once is one value**, its values in the order they
+/// came with `, ` between them, which HTTP says means the same: `Vary: Accept`
+/// and `Vary: Origin` are `Accept, Origin`. Two headers differ:
+///
+/// - `Set-Cookie`, whose dates have commas in them. Its values have a line
+///   feed between them, which no value can hold, so
+///   `String::split(cookies, "\n")` gives them back one by one. Such a value
+///   is not one line, so split it before passing it on in a header.
+/// - `Location`, of which there can be only one. An answer with two that
+///   differ is `CallError::Malformed`.
+///
+/// A value that is the same as the one before it is left out. A header that
+/// can have only one value and came with two, such as `Retry-After`, is both
+/// with a comma, and reads as neither.
 pub type Answer = {
+  /// Three digits, 100 to 999. A server may send one that HTTP does not
+  /// define, 600 and up: treat it as a 5xx.
   pub status: Int,
   pub headers: Map<String, String>,
   pub body: String,
@@ -4173,9 +4260,12 @@ pub type Answer = {
 /// }
 /// ```
 ///
-/// **The text in a case may be the peer's.** `Malformed` can hold the line
-/// that came where a status line should have, on one line and cut after 200
+/// **The text in a case may be the peer's.** `Malformed` holds a line that
+/// begins with `HTTP/` and is no status line, on one line and cut after 200
 /// bytes, as `String::printable` writes it. Treat it as you would a request.
+/// Nothing else a peer sent is in it: not a header, nor a first line that does
+/// not begin so, which may be this program's own request sent back to it, with
+/// whatever key was in the URL.
 derive(Eq)
 pub type CallError =
   /// The URL could not be read, has a line break or a NUL in it, or names a
@@ -4196,9 +4286,32 @@ pub type CallError =
   /// short of its `Content-Length`, before its last chunk, or by a connection
   /// that broke. What had arrived is not handed over.
   | Closed(why: String, status: Option<Int>)
-  /// Something arrived and it was not an HTTP answer this can read, a length
-  /// or a chunk size that is not a number, or a body that is not text,
-  /// included.
+  /// Something arrived and it was not an HTTP answer this can read.
+  ///
+  /// **What it prevents: part of an answer taken for all of it.** Refused:
+  ///
+  /// - a status line that is not `HTTP/1.`, a digit, a space and a status of
+  ///   three digits, from 100, then nothing or a space and any phrase;
+  /// - a `Content-Length` that is not digits alone or is past `Int`, and two
+  ///   that disagree. The same number on several lines is one length;
+  /// - `Transfer-Encoding` beside `Content-Length`, on an answer that is
+  ///   HTTP/1.0, or other than `chunked`, once;
+  /// - a header line that is not a name, a colon and a value: no colon, or a
+  ///   space or another byte in the name that no name has;
+  /// - a control character other than a tab in the status line or in a header,
+  ///   a carriage return with no line feed after it included;
+  /// - two `Location` headers that differ;
+  /// - a chunk or a trailer that is not framed as one;
+  /// - headers or a body that are not UTF-8.
+  ///
+  /// An answer with no body, to a `HEAD` or a 204 or a 304, is held to the
+  /// same rules, and so is an interim answer.
+  ///
+  /// Read, because servers send it and it has one meaning: a status with no
+  /// phrase, lines of the head that end with a line feed alone, blanks around
+  /// a value or after a chunk's size, and a header folded over several lines,
+  /// which is one with spaces where the line breaks were. Bytes after the end
+  /// of the answer are dropped.
   | Malformed(why: String, status: Option<Int>)
   /// The answer was longer than the client was willing to hold, or the
   /// interim answers ahead of it were, together. `limit` is in bytes.
@@ -4759,7 +4872,7 @@ fn converse(
   } else {
     match read_answer(dialed, limit, millis, Method::same(call.method, Method::Head)) {
       Result::Err(why) => Result::Err(why),
-      Result::Ok(bytes) => parse_answer(bytes),
+      Result::Ok(bytes) => parse_answer(bytes, Method::same(call.method, Method::Head)),
     }
   }
 }
@@ -4887,7 +5000,7 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Ar
               interim = interim + past;
               answer_extent(into, filled, bare)
             },
-            Extent::InChunks => answer_extent(into, filled, bare),
+            Extent::InChunks(at) => chunked_extent(into, filled, at),
             Extent::ToTheClose => extent,
             Extent::Unclear(_) => extent,
           };
@@ -4906,26 +5019,24 @@ fn read_answer(dialed: Dialed, limit: Int, millis: Int, bare: Bool) -> Result<Ar
 /// Where the interim answers that `bytes[.. filled]` begins with end: 0 when it
 /// begins with none that is whole.
 ///
-/// **Only the status is read.** An interim answer ends at its blank line
-/// whatever its headers say, and since nobody is given them, one that is not
-/// text is no reason to refuse the answer behind it.
+/// **One that cannot be read is not read past.** It stays in front, where
+/// `answer_extent` refuses it: where it ends is as uncertain as anything else
+/// it says, and what follows is only taken for the answer because of that.
 fn interim_end(bytes: Array<U8>, filled: Int) -> Int {
   let mut at = 0;
   let mut going = true;
   while going {
-    let after = end_of_headers(bytes, filled, at);
-    let interim = after >= 0 && match text_of(bytes_between(bytes, at, line_break(bytes, after, at))) {
-      Option::None => false,
-      Option::Some(line) => match status_of(line) {
-        Option::None => false,
-        // After a `101` the connection no longer speaks HTTP.
-        Option::Some(status) => status >= 100 && status < 200 && status != 101,
-      },
-    };
-    if interim { at = after } else { going = false }
+    match answer_head(bytes, filled, at, bare: true) {
+      Head::Read(status, after, _) if is_interim(status) => at = after,
+      _ => going = false,
+    }
   };
   at
 }
+
+/// Whether `status` is of an answer sent ahead of the one that is meant.
+/// After a `101` the connection no longer speaks HTTP, so nothing follows it.
+fn is_interim(status: Int) -> Bool { status >= 100 && status < 200 && status != 101 }
 
 /// What `came` is, when the connection has ended with that much of an answer
 /// read. `broke` is whether it failed rather than closed, and `after_interim`
@@ -4938,21 +5049,20 @@ fn ended(extent: Extent, came: Array<U8>, broke: Bool, after_interim: Bool) -> R
     _ if Array::length(came) == 0 => Result::Err(CallError::Closed("nothing came back", Option::None)),
     Extent::ToTheClose if broke => Result::Err(CallError::Closed("the connection broke before the answer ended", status)),
     Extent::ToTheClose => Result::Ok(came),
-    Extent::InChunks => Result::Err(CallError::Closed("the answer stopped before its last chunk", status)),
+    Extent::InChunks(_) => Result::Err(CallError::Closed("the answer stopped before its last chunk", status)),
     // Something that never began as an answer is not one cut short.
-    Extent::InHead if !speaks_http(came) => Result::Err(CallError::Malformed("no status line", Option::None)),
+    Extent::InHead if !begins(came, 0, Array::length(came), "HTTP/1.") => Result::Err(CallError::Malformed("no status line", Option::None)),
     Extent::InHead => Result::Err(CallError::Closed("the answer stopped inside its headers", status)),
     Extent::Whole(_) => Result::Err(CallError::Closed("the answer stopped short of its length", status)),
     Extent::Unclear(why) => Result::Err(CallError::Malformed(why, status)),
   }
 }
 
-/// Whether `bytes` begin as an answer does, as far as they go.
-fn speaks_http(bytes: Array<U8>) -> Bool {
-  let start = "HTTP/1.";
-  let length = smaller(Array::length(bytes), String::byte_length(start));
+/// Whether `bytes[from .. to]` begins with `start`, as far as it goes.
+fn begins(bytes: Array<U8>, from: Int, to: Int, start: String) -> Bool {
+  let length = smaller(to - from, String::byte_length(start));
   let mut i = 0;
-  while i < length && Array::get(bytes, i) == String::byte(start, i) { i = i + 1 };
+  while i < length && Array::get(bytes, from + i) == String::byte(start, i) { i = i + 1 };
   i == length
 }
 
@@ -4960,44 +5070,200 @@ fn speaks_http(bytes: Array<U8>) -> Bool {
 /// about the rest of it: `None` until its first line has arrived whole.
 ///
 /// **Not that of an interim answer**, which says nothing about the one to come:
-/// a `103` whose headers are still arriving is not what became of the call. Nor
-/// a number no status can be.
+/// a `103` whose headers are still arriving is not what became of the call.
 fn status_in(bytes: Array<U8>, filled: Int) -> Option<Int> {
-  let line = line_break(bytes, filled, 0);
-  if line < 0 {
+  let feed = line_feed(bytes, 0, filled);
+  if feed < 0 {
     Option::None
   } else {
-    match text_of(bytes_between(bytes, 0, line)) {
-      Option::None => Option::None,
-      Option::Some(first) => match status_of(first) {
-        Option::Some(status) if status == 101 || (status >= 200 && status < 1000) => Option::Some(status),
-        _ => Option::None,
+    match status_between(bytes, 0, line_stop(bytes, 0, feed)) {
+      Option::Some(status) if is_interim(status) => Option::None,
+      found => found,
+    }
+  }
+}
+
+/// The number in `HTTP/1.1 200 OK`, when that is what `bytes[from .. to]` is.
+///
+/// The minor version may be any digit: a server that answers `HTTP/1.0` to a
+/// `1.1` request is doing something legal. The phrase may be missing, and the
+/// space before it, because servers leave them out and nothing reads either.
+///
+/// **Everything else is where HTTP says or it is no status.** Read by its
+/// leading digits, `banana` was a status of 0 and `2x0` one of 2, each with an
+/// empty body because no answer so numbered has one. From 600 on it is a
+/// status HTTP does not define, and a client is asked to take it for a 5xx and
+/// not to refuse it (RFC 9110, section 15); servers do send 999.
+fn status_between(bytes: Array<U8>, from: Int, to: Int) -> Option<Int> {
+  let at = from + 9;
+  if to < at + 3 || !begins(bytes, from, to, "HTTP/1.") {
+    Option::None
+  } else {
+    let minor = U8::to_int(Array::get(bytes, from + 7));
+    let spaced = U8::to_int(Array::get(bytes, at - 1)) == 32 && (to == at + 3 || U8::to_int(Array::get(bytes, at + 3)) == 32);
+    // Of three bytes, only three digits make a number from 100 on.
+    let status = whole_number(bytes, at, at + 3);
+    if minor >= 48 && minor <= 57 && spaced && status >= 100 { Option::Some(status) } else { Option::None }
+  }
+}
+
+/// What the head of an answer says.
+type Head =
+  /// The blank line after the headers has not arrived.
+  | Arriving
+  /// It is whole and cannot be read, or not with certainty.
+  | Broken(why: String)
+  /// The body starts at `after`.
+  | Read(status: Int, after: Int, body: Body);
+
+/// What says where an answer's body ends.
+type Body =
+  /// There is none, whatever the headers say of a length.
+  | Bodiless
+  | InChunks
+  | Counted(length: Int)
+  /// Nothing says but the close.
+  | ToTheClose;
+
+/// Reads the head that begins at `from`. `bare` is whether it answers a
+/// `HEAD`.
+///
+/// **Every head goes through here**: an interim one, one whose body does not
+/// matter, and the one that is handed over. What this prevents is an answer
+/// that breaks HTTP coming back as `Ok`, with the length or the header that
+/// this client happened to believe.
+///
+/// Folded lines are unfolded in `bytes` as they are read, so whoever reads the
+/// same bytes after this finds one line per header.
+fn answer_head(bytes: Array<U8>, filled: Int, from: Int, bare: Bool) -> Head {
+  let after = answer_head_end(bytes, filled, from);
+  if after < 0 {
+    Head::Arriving
+  } else {
+    let feed = line_feed(bytes, from, after);
+    let line = line_stop(bytes, from, feed);
+    match status_between(bytes, from, line) {
+      Option::None => Head::Broken(no_status(bytes, from, line)),
+      Option::Some(status) => {
+        unfold(bytes, feed + 1, after);
+        let said = fields(bytes, feed + 1, after);
+        if !has_clean_lines(bytes, from, after) {
+          Head::Broken("a control character in the status line or in a header")
+        } else if String::byte_length(said.why) > 0 {
+          Head::Broken(said.why)
+        } else if !is_interim(status) && !Array::is_utf8(bytes_between(bytes, from, after)) {
+          // Nobody is given an interim answer's headers, so they need not be.
+          Head::Broken("the headers are not text")
+        } else {
+          match answer_body(said, modern: U8::to_int(Array::get(bytes, from + 7)) != 48) {
+            Result::Err(why) => Head::Broken(why),
+            Result::Ok(_) if bare || !carries_body(status) => Head::Read(status, after, Body::Bodiless),
+            Result::Ok(body) => Head::Read(status, after, body),
+          }
+        }
       },
     }
   }
 }
 
-/// Where the body of the answer that begins at `from` starts, or negative if
-/// the blank line has not arrived.
+/// Where the body goes by the headers alone, or why they do not say.
+///
+/// Not `framing`'s answer, for two reasons. No length is a body of zero bytes
+/// in a request; here it means "read until I close", and reading nothing would
+/// empty every HTTP/1.0 answer. And **the same length twice is one length**,
+/// which RFC 9110 (section 8.6) lets a recipient choose: some servers and the
+/// proxies in front of them each add one, and nobody can read two equal
+/// numbers two ways.
+fn answer_body(said: Fields, modern: Bool) -> Result<Body, String> {
+  if said.codings > 0 {
+    match coding_fault(said, modern) {
+      Option::None => Result::Ok(Body::InChunks),
+      Option::Some(fault) => Result::Err(fault.why),
+    }
+  } else if said.lengths == 0 {
+    Result::Ok(Body::ToTheClose)
+  } else if said.agreed {
+    Result::Ok(Body::Counted(said.length))
+  } else {
+    Result::Err("more than one Content-Length, and they disagree")
+  }
+}
+
+/// What to say of a first line that is no status line.
+///
+/// **Only one that begins with `HTTP/` is quoted.** What this prevents: this
+/// program's own request in its log. Something that sends back what it is sent
+/// answers with the request line, and the key in its URL.
+fn no_status(bytes: Array<U8>, from: Int, to: Int) -> String {
+  match text_of(bytes_between(bytes, from, to)) {
+    Option::Some(line) if String::starts_with(line, "HTTP/") => String::printable(line, most_said()),
+    _ => "no status line",
+  }
+}
+
+/// Where the body of the answer that begins at `from` starts, or -1 if the
+/// blank line has not arrived.
+///
+/// **A line may end with a line feed alone**, which RFC 9112 (section 2.2)
+/// lets a recipient take, and some servers send. Waited on for a carriage
+/// return, such an answer never ended; and where only some lines had one, a
+/// header was read as the end of the line above it, a length included.
 ///
 /// Searched over bytes rather than text, because the headers are only complete
 /// once this says so: converting first would mean converting a fragment, and a
 /// fragment can split a character.
-fn end_of_headers(bytes: Array<U8>, filled: Int, from: Int) -> Int {
-  let mut i = from;
-  let mut found = -1;
-  while found < 0 && i + 3 < filled {
-    if U8::to_int(Array::get(bytes, i)) == 13
-    && U8::to_int(Array::get(bytes, i + 1)) == 10
-    && U8::to_int(Array::get(bytes, i + 2)) == 13
-    && U8::to_int(Array::get(bytes, i + 3)) == 10 {
-      found = i + 4;
-    } else {
-      i = i + 1;
-    }
-  }
-  found
+fn answer_head_end(bytes: Array<U8>, filled: Int, from: Int) -> Int {
+  let mut at = from;
+  let mut feed = line_feed(bytes, at, filled);
+  while feed >= 0 && line_stop(bytes, at, feed) > at {
+    at = feed + 1;
+    feed = line_feed(bytes, at, filled)
+  };
+  if feed < 0 { -1 } else { feed + 1 }
 }
+
+/// Joins each line of `bytes[from .. after]` that begins with a blank to the
+/// one above it, with spaces in place of the line break.
+///
+/// RFC 9112 (section 5.2) asks this of a client. What it prevents:
+/// `Transfer-Encoding:` with `chunked` on the line below read as a header with
+/// no value, and the chunks' sizes as part of the body. The first line is not
+/// joined to the status line; a blank at its start makes it no header line.
+fn unfold(bytes: Array<U8>, from: Int, after: Int) -> () {
+  let mut feed = line_feed(bytes, from, after);
+  while feed >= 0 && feed + 1 < after {
+    if blank(Array::get(bytes, feed + 1)) {
+      Array::set(bytes, line_stop(bytes, from, feed), 32);
+      Array::set(bytes, feed, 32)
+    };
+    feed = line_feed(bytes, feed + 1, after)
+  }
+}
+
+/// Whether no line of `bytes[from .. after]` has a control character in it.
+fn has_clean_lines(bytes: Array<U8>, from: Int, after: Int) -> Bool {
+  let mut at = from;
+  let mut clean = true;
+  while clean && at < after {
+    let feed = line_feed(bytes, at, after);
+    clean = is_clean(bytes, at, line_stop(bytes, at, feed));
+    at = feed + 1
+  };
+  clean
+}
+
+/// Whether `bytes[from .. to]` has no control character in it but tabs.
+///
+/// **What this prevents: a value that does to a log or a terminal what no
+/// value should**, and a bare carriage return, which some readers take for the
+/// end of the line and others for part of it.
+fn is_clean(bytes: Array<U8>, from: Int, to: Int) -> Bool {
+  let mut i = from;
+  while i < to && is_printing(U8::to_int(Array::get(bytes, i))) { i = i + 1 };
+  i >= to
+}
+
+fn is_printing(c: Int) -> Bool { (c >= 32 && c != 127) || c == 9 }
 
 /// Where an answer ends, as far as what has arrived can say.
 ///
@@ -5007,8 +5273,9 @@ fn end_of_headers(bytes: Array<U8>, filled: Int, from: Int) -> Int {
 type Extent =
   /// The blank line after the headers has not arrived.
   | InHead
-  /// The last chunk has not arrived.
-  | InChunks
+  /// The last chunk has not arrived, and the first that is not whole begins
+  /// here.
+  | InChunks(Int)
   /// Nothing says but the close.
   | ToTheClose
   /// At this byte, which may not have arrived yet, or anywhere past what the
@@ -5019,70 +5286,17 @@ type Extent =
 
 /// Where the answer in `bytes[.. filled]` ends; `bare` when it has no body
 /// whatever its headers say.
-///
-/// Not `request_length`, because an answer has a third way to end: one with
-/// neither a length nor chunks is framed by the close.
 fn answer_extent(bytes: Array<U8>, filled: Int, bare: Bool) -> Extent {
-  let after = end_of_headers(bytes, filled, 0);
-  if after < 0 {
-    Extent::InHead
-  } else {
-    match text_of(byte_prefix(bytes, after)) {
-      // Nothing more is worth waiting for: `parse_answer` refuses it.
-      Option::None => Extent::Whole(after),
-      Option::Some(head) if bare || is_bodiless(head) => Extent::Whole(after),
-      Option::Some(head) if is_chunked(head) => chunked_extent(bytes, filled, after),
-      Option::Some(head) => match declared_length(head) {
-        Option::None => Extent::ToTheClose,
-        Option::Some(length) if length < 0 => Extent::Unclear("Content-Length is not a number"),
-        // `after + length` can be past the largest `Int`.
-        Option::Some(length) => Extent::Whole(after + smaller(length, Array::length(bytes))),
-      },
-    }
-  }
-}
-
-/// Whether the head is of an answer that has no body, or is of no answer at
-/// all: a server that says something else entirely is not waited for.
-fn is_bodiless(head: String) -> Bool {
-  match String::split_once(head, "\r\n") {
-    Option::None => true,
-    Option::Some(first) => match status_of(first.head) {
-      Option::None => true,
-      Option::Some(status) => !carries_body(status),
-    },
-  }
-}
-
-/// Whether the head says the body is chunked.
-///
-/// Substring rather than equality: the header is a *list*, and
-/// `gzip, chunked` is legal and means chunked. Nothing here decompresses, so a
-/// `gzip` body arrives as bytes the caller must deal with — named in the module
-/// note rather than pretended about.
-fn is_chunked(head: String) -> Bool {
-  match String::split_once(head, "\r\n") {
-    Option::None => false,
-    Option::Some(lines) => match Map::get(parse_headers(lines.rest), "transfer-encoding") {
-      Option::None => false,
-      Option::Some(value) => Option::is_some(String::index_of(lowered(value), "chunked")),
-    },
-  }
-}
-
-/// `Content-Length`, or `None` when the head does not carry one, or -1 when
-/// what it carries is not a number.
-///
-/// Distinct from the server's `framing`, where a missing header is a body of
-/// zero bytes. For a *response* the difference matters: no header means
-/// "read until I close", and reading zero bytes instead would return an empty
-/// body for every HTTP/1.0 answer.
-fn declared_length(head: String) -> Option<Int> {
-  match String::split_once(head, "\r\n") {
-    Option::None => Option::None,
-    Option::Some(lines) => match Map::get(parse_headers(lines.rest), "content-length") {
-      Option::None => Option::None,
-      Option::Some(value) => Option::Some(whole_number(String::bytes(value), 0, String::byte_length(value))),
+  match answer_head(bytes, filled, 0, bare) {
+    Head::Arriving => Extent::InHead,
+    // Nothing more is worth waiting for.
+    Head::Broken(why) => Extent::Unclear(why),
+    Head::Read(_, after, body) => match body {
+      Body::Bodiless => Extent::Whole(after),
+      Body::InChunks => chunked_extent(bytes, filled, after),
+      // `after + length` can be past the largest `Int`.
+      Body::Counted(length) => Extent::Whole(after + smaller(length, Array::length(bytes))),
+      Body::ToTheClose => Extent::ToTheClose,
     },
   }
 }
@@ -5092,25 +5306,29 @@ fn text_of(bytes: Array<U8>) -> Option<String> {
   if Array::is_utf8(bytes) { Option::Some(String::from_bytes(bytes)) } else { Option::None }
 }
 
-/// Where a chunked body that starts at `from` ends. `filled` is how much of
-/// `bytes` has arrived.
+/// Where a chunked body ends whose next chunk begins at `from`. `filled` is how
+/// much of `bytes` has arrived.
 fn chunked_extent(bytes: Array<U8>, filled: Int, from: Int) -> Extent {
   let mut at = from;
-  let mut extent = Extent::InChunks;
+  let mut extent = Extent::InChunks(from);
   let mut going = true;
   while going {
     match chunk_header(bytes, filled, at) {
-      ChunkHeader::Arriving => going = false,
-      ChunkHeader::NoSize => { extent = Extent::Unclear("a chunk's size is not a number"); going = false },
+      ChunkHeader::Arriving => { extent = Extent::InChunks(at); going = false },
+      ChunkHeader::NoSize(why) => { extent = Extent::Unclear(why); going = false },
+      // The last chunk, then a trailer section ending in a blank line.
       ChunkHeader::Sized(size, after) if size == 0 => {
-        // The last chunk, then a trailer section ending in a blank line.
-        let end = trailer_end(bytes, filled, after);
-        if end >= 0 { extent = Extent::Whole(end) };
-        going = false;
+        extent = match trailers(bytes, filled, after) {
+          Trailers::Arriving => Extent::InChunks(at),
+          Trailers::Broken => Extent::Unclear("a trailer is not a name, a colon and a value"),
+          Trailers::End(end) => Extent::Whole(end),
+        };
+        going = false
       },
       ChunkHeader::Sized(size, after) => {
         let next = after + size + 2;
         if next > filled {
+          extent = Extent::InChunks(at);
           going = false
         } else if line_break(bytes, next, next - 2) < 0 {
           extent = Extent::Unclear("a chunk is longer than its size");
@@ -5128,45 +5346,73 @@ fn chunked_extent(bytes: Array<U8>, filled: Int, from: Int) -> Extent {
 type ChunkHeader =
   /// Not all of its first line yet.
   | Arriving
-  /// A line that is not a size.
-  | NoSize
+  /// A line that is not a size, and what is wrong with it.
+  | NoSize(why: String)
   /// A chunk of `size` bytes, which begin at `after`.
   | Sized(size: Int, after: Int);
 
 /// Reads `1a3\r\n`, or `1a3;ext=1\r\n`, at `at`.
+///
+/// Extensions are dropped, as the specification asks, but not unread. **A line
+/// that ends with a line feed alone is refused**, though one in the head is
+/// not: another reader sees the line go on, and the chunk begin elsewhere.
+/// Blanks after the size are read past, because servers pad it so.
 fn chunk_header(bytes: Array<U8>, filled: Int, at: Int) -> ChunkHeader {
-  let line = line_break(bytes, filled, at);
-  if line < 0 {
+  let feed = line_feed(bytes, at, filled);
+  let line = line_stop(bytes, at, feed);
+  if feed < 0 {
     ChunkHeader::Arriving
+  } else if line == feed {
+    ChunkHeader::NoSize("a chunk's size line ends with a line feed alone")
   } else {
-    match text_of(bytes_between(bytes, at, line)) {
-      Option::None => ChunkHeader::NoSize,
-      Option::Some(raw) => {
-        // A chunk size may carry extensions after a `;`. Nothing uses them and
-        // ignoring them is what the specification asks for.
-        let digits = match String::index_of(raw, ";") {
-          Option::None => raw,
-          Option::Some(semi) => String::slice(raw, 0, semi),
-        };
-        match hex_of(trimmed(digits)) {
-          Option::None => ChunkHeader::NoSize,
-          Option::Some(size) => ChunkHeader::Sized(size, line + 2),
-        }
-      },
+    let mut digits = at;
+    while Option::is_some(hex_value(Array::get(bytes, digits))) { digits = digits + 1 };
+    let rest = past_blanks(bytes, digits, line);
+    match hex_of(String::from_bytes(bytes_between(bytes, at, digits))) {
+      Option::Some(_) if rest < line && U8::to_int(Array::get(bytes, rest)) != 59 =>
+        ChunkHeader::NoSize("a chunk's size is not a number"),
+      Option::Some(_) if !is_clean(bytes, rest, line) =>
+        ChunkHeader::NoSize("a control character in a chunk's extensions"),
+      Option::Some(size) => ChunkHeader::Sized(size, line + 2),
+      Option::None => ChunkHeader::NoSize("a chunk's size is not a number"),
     }
   }
 }
 
-/// Where the trailer section after the final chunk ends: after its blank
-/// line, which with no trailers comes at once. -1 while it has not arrived.
-fn trailer_end(bytes: Array<U8>, filled: Int, from: Int) -> Int {
+/// What the trailer section after the last chunk is.
+type Trailers =
+  | Arriving
+  /// Something in it is no header line.
+  | Broken
+  /// It ends here, after its blank line, which with no trailers comes at once.
+  | End(Int);
+
+/// Reads the trailers that begin at `from`. They are dropped: a
+/// `Content-Length` among them says nothing about a body already read. They
+/// are held to the form of a header line all the same, because what is not one
+/// may be the rest of a body whose end is not where it seems.
+fn trailers(bytes: Array<U8>, filled: Int, from: Int) -> Trailers {
   let mut at = from;
-  let mut line = line_break(bytes, filled, at);
-  while line > at {
-    at = line + 2;
-    line = line_break(bytes, filled, at);
+  let mut found = Option::None;
+  while Option::is_none(found) {
+    let feed = line_feed(bytes, at, filled);
+    let line = line_stop(bytes, at, feed);
+    found = if feed < 0 {
+      Option::Some(Trailers::Arriving)
+    } else if line == feed {
+      Option::Some(Trailers::Broken)
+    } else if line == at {
+      Option::Some(Trailers::End(feed + 1))
+    } else {
+      // One that begins with a blank goes on from the line above it.
+      let folded = at > from && blank(Array::get(bytes, at));
+      let colon = name_end(bytes, at);
+      let named = colon > at && U8::to_int(Array::get(bytes, colon)) == 58;
+      if (folded || named) && is_clean(bytes, at, line) { Option::None } else { Option::Some(Trailers::Broken) }
+    };
+    at = feed + 1
   };
-  if line < 0 { -1 } else { line + 2 }
+  Option::unwrap_or(found, Trailers::Broken)
 }
 
 /// Where the first `\r\n` at or after `at` is, or -1.
@@ -5218,50 +5464,91 @@ fn hex_of(text: String) -> Option<Int> {
 /// character; asked too early, half a character is not text, and turning it
 /// into a `String` ended the program. A part that is whole and still not text
 /// is `Malformed`, because an [`Answer`] has no way to hold it.
-fn parse_answer(bytes: Array<U8>) -> Result<Answer, CallError> {
+///
+/// `bare` is whether it answers a `HEAD`, as in `read_answer`, which gave
+/// these bytes back.
+fn parse_answer(bytes: Array<U8>, bare: Bool) -> Result<Answer, CallError> {
   let length = Array::length(bytes);
-  let blank = end_of_headers(bytes, length, 0);
-  let after = if blank < 0 { length } else { blank };
-  match text_of(byte_prefix(bytes, after)) {
-    Option::None => Result::Err(CallError::Malformed("the headers are not text", status_in(bytes, length))),
-    Option::Some(head) => match String::split_once(head, "\r\n") {
-      Option::None => Result::Err(CallError::Malformed("no status line", Option::None)),
-      Option::Some(first) => match status_of(first.head) {
-        Option::None => Result::Err(CallError::Malformed(String::printable(first.head, most_said()), Option::None)),
-        Option::Some(status) => {
-          let whole = if is_chunked(head) { dechunked(bytes, after) } else { bytes_between(bytes, after, length) };
-          match text_of(whole) {
-            Option::None => Result::Err(CallError::Malformed("the body is not text", Option::Some(status))),
-            Option::Some(body) => Result::Ok({ status: status, headers: parse_headers(first.rest), body: body }),
-          }
+  match answer_head(bytes, length, 0, bare) {
+    // `read_answer` gives back neither.
+    Head::Arriving => Result::Err(CallError::Malformed("no status line", Option::None)),
+    Head::Broken(why) => Result::Err(CallError::Malformed(why, status_in(bytes, length))),
+    Head::Read(status, after, body) => {
+      let content = match body {
+        Body::InChunks => dechunked(bytes, after),
+        Body::Bodiless => Array::empty(),
+        Body::Counted(_) => bytes_between(bytes, after, length),
+        Body::ToTheClose => bytes_between(bytes, after, length),
+      };
+      match text_of(content) {
+        Option::None => Result::Err(CallError::Malformed("the body is not text", Option::Some(status))),
+        Option::Some(text) => match answer_headers(String::from_bytes(byte_prefix(bytes, after))) {
+          Result::Err(why) => Result::Err(CallError::Malformed(why, Option::Some(status))),
+          Result::Ok(headers) => Result::Ok({ status: status, headers: headers, body: text }),
         },
-      },
+      }
     },
   }
 }
 
-/// The number in `HTTP/1.1 200 OK`.
+/// The headers of a head `answer_head` has read, keyed by their lowercased
+/// names, or why no one value can stand for one of them. What becomes of a
+/// repeated one is said at [`Answer`].
 ///
-/// The version is checked as far as `HTTP/1.`, and no further: a server that
-/// answers `HTTP/1.0` to a `1.1` request is doing something legal, and a
-/// client that refused it would be wrong about the specification rather than
-/// strict.
+/// **What this prevents: a header lost without a word.** With the last of each
+/// name kept, a login that set two cookies was one that set one, and a
+/// redirect to two places was a redirect to the second.
 ///
-/// **The line is another server's, so where the number starts is asked first**:
-/// a cut inside a character ends the program.
-fn status_of(line: String) -> Option<Int> {
-  if String::starts_with(line, "HTTP/1.") && String::is_char_boundary(line, 9) {
-    let rest = String::slice(line, 9, String::byte_length(line));
-    match String::split_once(rest, " ") {
-      // `HTTP/1.1 200` with no space after it is not what the specification
-      // asks for, and some servers send it; the phrase is advisory.
-      Option::None if String::byte_length(rest) == 3 && digits_of(rest) >= 100 => Option::Some(digits_of(rest)),
-      Option::None => Option::None,
-      Option::Some(rest) => Option::Some(digits_of(trimmed(rest.head))),
+/// The values of a repeated one are kept in a list and joined once: joined as
+/// they came, an answer that is one short line over and over would copy what
+/// it had so far for each.
+fn answer_headers(head: String) -> Result<Map<String, String>, String> {
+  let out: Map<String, String> = Map::new();
+  let repeated: Map<String, List<String>> = Map::new();
+  let mut names = List::Nil;
+  let mut why = "";
+  let length = String::byte_length(head);
+  let mut at = String::find(head, "\n", 0) + 1;
+  while at < length {
+    let feed = String::find(head, "\n", at);
+    let colon = String::find(head, ":", at);
+    // The blank line has none.
+    if colon >= 0 && colon < feed {
+      let end = if U8::to_int(String::byte(head, feed - 1)) == 13 { feed - 1 } else { feed };
+      let name = lowered_between(head, at, colon);
+      let value = trimmed_between(head, colon + 1, end);
+      match Map::get(out, name) {
+        Option::None => Map::insert(out, name, value),
+        // The same number, or the answer was refused before this.
+        Option::Some(_) if name == "content-length" => (),
+        Option::Some(first) if name == "location" => {
+          if first != value { why = "more than one Location, and they differ" }
+        },
+        Option::Some(first) => match Map::get(repeated, name) {
+          Option::None if first == value => (),
+          Option::None => {
+            names = List::Cons(name, names);
+            Map::insert(repeated, name, [value, first])
+          },
+          Option::Some(List::Cons(last, _)) if last == value => (),
+          Option::Some(values) => Map::insert(repeated, name, List::Cons(value, values)),
+        },
+      }
+    };
+    at = feed + 1
+  };
+  let mut walking = true;
+  while walking {
+    match names {
+      List::Nil => walking = false,
+      List::Cons(name, rest) => {
+        let values = List::reverse(Option::unwrap_or(Map::get(repeated, name), List::Nil));
+        Map::insert(out, name, String::join(values, if name == "set-cookie" { "\n" } else { ", " }));
+        names = rest
+      },
     }
-  } else {
-    Option::None
-  }
+  };
+  if String::byte_length(why) > 0 { Result::Err(why) } else { Result::Ok(out) }
 }
 
 /// The chunked body that starts at `from`, with the framing taken back out.
@@ -5286,7 +5573,7 @@ fn dechunked(bytes: Array<U8>, from: Int) -> Array<U8> {
       },
       ChunkHeader::Sized(_, _) => going = false,
       ChunkHeader::Arriving => going = false,
-      ChunkHeader::NoSize => going = false,
+      ChunkHeader::NoSize(_) => going = false,
     }
   };
   byte_prefix(out, written)

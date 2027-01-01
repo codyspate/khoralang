@@ -10,6 +10,80 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
+## Unreleased
+
+**`HttpClient` handed over part of an answer as a whole 200.** Sent
+`Content-Length: 10` and then `Content-Length: 4` with ten bytes of body, it gave
+`Ok`, status 200, and the first four. Every published version does this:
+0.5.0-rc.5 and rc.6 every time, and those before them, from 0.1.0-rc.1, when the
+body arrives in more than one piece. It takes a server or a proxy that breaks
+HTTP. If a program acts on what such an answer says, move it to this version.
+
+### Breaking
+
+- **An answer that breaks HTTP is `CallError::Malformed`.** These came back as
+  `Ok`, some with part of the body or with the framing in it:
+
+  - two `Content-Length` headers that disagree. The last one was believed. The
+    same number twice is one length;
+  - `Transfer-Encoding` beside `Content-Length`, on an HTTP/1.0 answer, or other
+    than `chunked`, once. `gzip, chunked` and even `xchunked` were read as
+    `chunked`;
+  - a status that is not three digits. `HTTP/1.1 banana OK` was status 0, and
+    `2x0` was 2;
+  - a header line with no colon, with no name, or with a space in the name. It
+    was skipped, or was a header nobody looks for: `Content-Length : 2` set no
+    length;
+  - a control character in the status line or in a header, tabs aside;
+  - a chunk's size with a blank before it, a line feed inside a chunk's
+    extensions, and a trailer that is no header line.
+
+  Answers to `HEAD`, a 204, a 304 and interim answers are held to the same rules.
+  The page of `std::net::http` has the whole list, at `CallError::Malformed`.
+
+- **A header that comes more than once keeps every value.** `Answer.headers` had
+  the last one alone. The values are joined with `, `, and those of `Set-Cookie`
+  with a line feed, because a cookie's date has a comma in it. Two `Location`
+  headers that differ are `CallError::Malformed`.
+
+  Before, with two cookies set, this was the second:
+
+      answer.header("set-cookie")
+
+  After, for a list of them:
+
+      Option::map(answer.header("set-cookie"), fn all => String::split(all, "\n"))
+
+  A program that passes an answer's headers on has to send a `Set-Cookie` for
+  each. A `Response` or a `Call` with a line feed in a header is refused.
+
+- **A header folded over two lines is read whole.** `Answer.headers` had the
+  first line alone. Under Fixed is what that did to a body.
+
+### Fixed
+
+- **An answer that breaks HTTP is refused**, as under Breaking.
+- **`HttpClient` reads three kinds of answer that it misread or refused.** Lines
+  of the head may end with a line feed alone. Such an answer was `Closed`, or,
+  where only one line did, lost the header after it, a length included. A header
+  folded over two lines is one header. A folded `Transfer-Encoding` left the
+  chunks' sizes in the body.
+- **No value of a header that comes more than once is lost**, as under Breaking.
+- **This program's own request is not in the text of a `Malformed`.** Something
+  that sends back what it is sent answers with the request line, and the error
+  quoted it, with the key in the URL. Only a line that begins with `HTTP/` is
+  quoted.
+
+### Changed
+
+- A chunked answer is read in time proportional to its length. Each read started
+  over at the first chunk: 1 MB in chunks of 64 bytes took 0.32 s of processor
+  time, and takes 0.005 s.
+
+### Documentation
+
+- The Limitations page says what `HttpClient` refuses.
+
 ## 0.5.0-rc.6 — 2026-12-27
 
 **`write_text` on a full disk said that it had saved the file, and had emptied

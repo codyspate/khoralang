@@ -330,6 +330,18 @@ program.** A `404`, a `405` or a refused request reaches no handler, and there
 is no hook to log or count one. [Serve HTTP requests](/docs/cookbook/http-service/) discusses
 choosing the number.
 
+**`HttpClient` refuses an answer that breaks HTTP, with `CallError::Malformed`.**
+Two lengths that disagree, a length beside `Transfer-Encoding`, a coding other
+than `chunked`, a status that is not three digits, a header line with no colon
+and a control character in a header are all refused, and a browser or `curl`
+reads some of them.
+[`CallError::Malformed`](/docs/stdlib/api/net/http/) lists what is refused and
+what is read although it is untidy. There is no lenient mode: to call a server
+that answers so, put a proxy that repairs its answers in between. Headers and
+bodies have to be UTF-8, so an answer with a Latin-1 byte in a header is
+refused too. Bytes that come after an answer has ended are dropped and not
+reported, so a `Content-Length` that is too small, alone, gives a short body.
+
 **An `HttpClient` call with no deadline can wait forever on a peer that
 stops reading.** `HttpClient::within(0)` (or any value of zero or less) sets
 no deadline over the call. What bounds it then is `default_answer_timeout`:

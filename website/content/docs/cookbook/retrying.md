@@ -88,7 +88,7 @@ A `POST` that was answered `200` with a body you do not need has been done, and 
 
 ### What an error's text holds
 
-The text of a `Malformed` can be the other side's: the line that came where a status line should have been. It is on one line, cut after 200 bytes, with control characters written out (`\u{0}` for a NUL), so it can be logged and stored. It is still what a stranger wrote: escape it in a page, and do not decide anything by it.
+The text of a `Malformed` can be the other side's: a line that begins with `HTTP/` and is not a status line. No header is ever in it, and neither is a first line that begins with anything else, because a service that echoes sends back your own request, key and all. The text is on one line, cut after 200 bytes, with control characters written out (`\u{0}` for a NUL), so it can be logged and stored. It is still what a stranger wrote: escape it in a page, and do not decide anything by it.
 
 A URL that has a user in it, as `https://ann:secret@example.com/` has, is refused as `BadUrl`, and the error shows neither the user nor the password. Send credentials in an `Authorization` header. For text of your own that may hold such a URL, there is `String::hide_userinfo`, and `String::printable` for text from a peer.
 

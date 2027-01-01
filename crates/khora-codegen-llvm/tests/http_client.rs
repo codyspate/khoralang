@@ -801,17 +801,35 @@ fn something_that_is_not_http_is_malformed() {
 /// fill it: the line that was no status line is one line, cut after 200 bytes,
 /// with its NUL and its terminal escape written out. The caller here logs the
 /// text itself, without `show`.
+///
+/// **Nor can it write this program's own secrets there.** Something that sends
+/// back what it is sent answers with the request line, and the key in it; that
+/// line was quoted. Only one that begins with `HTTP/` is.
 #[test]
 fn what_a_peer_said_is_one_short_line() {
-    let long: &'static [u8] = format!("{}\r\n\r\n", "y".repeat(5000)).into_bytes().leak();
+    let long: &'static [u8] = format!("HTTP/{}\r\n\r\n", "y".repeat(5000)).into_bytes().leak();
     let said = each_answer(
         "client_rude",
         "Method::Get",
-        &[b"a\0b\x1b[2Jc\nd\re\r\n\r\n", b"HTTP/1.1 \x1b[31m\r\n\r\n", long],
+        &[
+            b"HTTP/a\0b\x1b[2Jc\rd\r\n\r\n",
+            b"HTTP/1.1 \x1b[31m\r\n\r\n",
+            long,
+            b"GET /hooks/T0/hunter2?key=hunter2 HTTP/1.1\r\nAuthorization: Bearer hunter2\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nAuthorization Bearer hunter2\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: hunter2\r\n\r\n",
+        ],
     );
     assert_eq!(
         said,
-        ["malformed: a\\u{0}b\\u{1b}[2Jc\\nd\\re", "malformed: HTTP/1.1 \\u{1b}[31m", &format!("malformed: {}...", "y".repeat(200))]
+        [
+            "malformed: HTTP/a\\u{0}b\\u{1b}[2Jc\\rd",
+            "malformed: HTTP/1.1 \\u{1b}[31m",
+            &format!("malformed: HTTP/{}...", "y".repeat(195)),
+            "malformed: no status line",
+            "malformed: a header line is not a name followed by a colon after 200",
+            "malformed: Content-Length is not a number after 200",
+        ]
     );
 }
 
@@ -829,6 +847,8 @@ fn a_strange_status_line_is_read_or_refused() {
             b"HTTP/1.1 200\r\nContent-Length: 9\r\n\r\nok",
             b"HTTP/1.1 2000\r\n\r\n",
             b"HTTP/1.\r\n\r\n",
+            // A server may send a status HTTP does not define.
+            b"HTTP/1.1 999 Denied\r\nContent-Length: 2\r\n\r\nno",
         ],
     );
     assert_eq!(
@@ -838,8 +858,247 @@ fn a_strange_status_line_is_read_or_refused() {
             "200 [ok]",
             "closed: the answer stopped short of its length after 200",
             "malformed: HTTP/1.1 2000",
-            "malformed: HTTP/1."
+            "malformed: HTTP/1.",
+            "999 [no]",
         ]
+    );
+}
+
+/// **A status is three digits where a status goes, or there is no answer.**
+/// The leading digits of whatever stood there were read, so `banana` came back
+/// as `Ok` with status 0, `2x0` as 2, and the body was dropped without a word.
+#[test]
+fn a_status_that_is_not_three_digits_is_malformed() {
+    let lines = [
+        "HTTP/1.1 banana OK",
+        "HTTP/1.1 2x0 OK",
+        "HTTP/1.1 20 OK",
+        "HTTP/1.1 2000 OK",
+        "HTTP/1.1 -20 OK",
+        "HTTP/1.1 099 OK",
+        "HTTP/1.1  200 OK",
+        "HTTP/1.x 200 OK",
+        "HTTP/1.1 1xx Odd",
+    ];
+    let answers: Vec<&'static [u8]> = lines
+        .iter()
+        .map(|line| &*format!("{line}\r\nContent-Length: 2\r\n\r\nok").into_bytes().leak())
+        .collect();
+    let said = each_answer("client_bad_status", "Method::Get", &answers);
+    assert_eq!(said, lines.map(|line| format!("malformed: {line}")));
+}
+
+/// **An answer that says where its body ends in two ways, or in one this does
+/// not know, is refused.** Of two lengths the last was believed: ten bytes
+/// sent as `Content-Length: 10` and then `4` came back as a whole 200 of four.
+#[test]
+fn an_answer_framed_two_ways_is_malformed() {
+    let two = "malformed: more than one Content-Length, and they disagree after 200";
+    let both = "malformed: both Transfer-Encoding and Content-Length after 200";
+    let coding = "malformed: a Transfer-Encoding other than chunked after 200";
+    let number = "malformed: Content-Length is not a number after 200";
+    let cases: [(&'static [u8], &str); 14] = [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 4\r\n\r\n0123456789", two),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX: y\r\ncontent-length:10\r\n\r\n0123456789", two),
+        // Not only the last against the first.
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 10\r\nContent-Length: 4\r\n\r\n0123456789", two),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 10, 4\r\n\r\n0123456789", number),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: x\r\nContent-Length: 2\r\n\r\nok", number),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n", both),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", both),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok", coding),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", coding),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", coding),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", coding),
+        // This came back with the chunks' sizes in the body.
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n2\r\nok\r\n0\r\n\r\n", coding),
+        (
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            "malformed: Transfer-Encoding from a sender that is not HTTP/1.1 after 200",
+        ),
+        // The same number twice is one length.
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok", "200 [ok]"),
+    ];
+    let said = each_answer("client_two_framings", "Method::Get", &cases.map(|(answer, _)| answer));
+    assert_eq!(said, cases.map(|(_, says)| says));
+}
+
+/// **Every line of a head is a header or the answer is refused**, wherever the
+/// head is and whether or not a body follows it. A line with no colon was
+/// skipped, and one with a blank before the colon was a header of another
+/// name: a `Content-Length` written so was not one.
+#[test]
+fn a_header_line_that_is_not_one_is_malformed() {
+    let line = "malformed: a header line is not a name followed by a colon";
+    let control = "malformed: a control character in the status line or in a header after 200";
+    let cases: [(&'static [u8], String); 13] = [
+        (b"HTTP/1.1 200 OK\r\nthis is not a header\r\nContent-Length: 2\r\n\r\nok", format!("{line} after 200")),
+        (b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\nokXX", format!("{line} after 200")),
+        (b"HTTP/1.1 200 OK\r\n: x\r\nContent-Length: 2\r\n\r\nok", format!("{line} after 200")),
+        // Folded under the status line, which is no header.
+        (b"HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 2\r\n\r\nok", format!("{line} after 200")),
+        (b"HTTP/1.1 304 Not Modified\r\nnope\r\n\r\n", format!("{line} after 304")),
+        (b"HTTP/1.1 103 Early Hints\r\nnope\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", line.to_string()),
+        (b"HTTP/1.1 200 OK\r\nX: a\0b\r\nContent-Length: 2\r\n\r\nok", control.to_string()),
+        (b"HTTP/1.1 200 OK\r\nX: a\x1b[2J\r\nContent-Length: 2\r\n\r\nok", control.to_string()),
+        (b"HTTP/1.1 200 OK\r\nX: a\x7f\r\nContent-Length: 2\r\n\r\nok", control.to_string()),
+        (b"HTTP/1.1 200 OK\r\nX: a\rContent-Length: 2\r\n\r\nok", control.to_string()),
+        (b"HTTP/1.1 200 O\0K\r\nContent-Length: 2\r\n\r\nok", control.to_string()),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nnope\r\n\r\n",
+            "malformed: a trailer is not a name, a colon and a value after 200".to_string(),
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX: a\nY: b\r\n\r\n",
+            "malformed: a trailer is not a name, a colon and a value after 200".to_string(),
+        ),
+    ];
+    let said = each_answer("client_bad_header", "Method::Get", &cases.each_ref().map(|(answer, _)| *answer));
+    assert_eq!(said, cases.map(|(_, says)| says));
+
+    // A `HEAD` is answered with the length alone, so the length is all of it.
+    let said = each_answer(
+        "client_bad_header_head",
+        "Method::Head",
+        &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 4\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nnope\r\n\r\n",
+        ],
+    );
+    assert_eq!(
+        said,
+        ["malformed: more than one Content-Length, and they disagree after 200".to_string(), format!("{line} after 200")]
+    );
+}
+
+/// **A chunk's size line is read to the letter**, but for blanks after the
+/// size. A line feed alone ends the line for one reader and not for another.
+#[test]
+fn a_chunk_line_that_reads_two_ways_is_malformed() {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let feed = "malformed: a chunk's size line ends with a line feed alone after 200";
+    let size = "malformed: a chunk's size is not a number after 200";
+    let trailer = "malformed: a trailer is not a name, a colon and a value after 200";
+    let cases = [
+        ("2;a\nb\r\nok\r\n0\r\n\r\n", feed),
+        ("2\nok\n0\n\n", feed),
+        ("2;a\rb\r\nok\r\n0\r\n\r\n", "malformed: a control character in a chunk's extensions after 200"),
+        ("2\r\nok\r\n0\r\nX: a\x1b[2J\r\n\r\n", trailer),
+        // Folded under the last chunk, which is no trailer.
+        ("2\r\nok\r\n0\r\n X: a\r\n\r\n", trailer),
+        (" 2\r\nok\r\n0\r\n\r\n", size),
+        ("2 2\r\nok\r\n0\r\n\r\n", size),
+        ("2 \t\r\nok\r\n0 ;x\r\nX: a\r\n b\r\n\r\n", "200 [ok]"),
+    ];
+    let answers = cases.map(|(body, _)| -> &'static [u8] { format!("{head}{body}").into_bytes().leak() });
+    let said = each_answer("client_chunk_lines", "Method::Get", &answers);
+    assert_eq!(said, cases.map(|(_, says)| says));
+
+    // Nor is what ends a chunk let go when it arrives after the chunk.
+    let port = serving_in_pieces(vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok",
+        b"XX0\r\n\r\n",
+    ]);
+    let out = run(
+        "client_chunk_end_late",
+        &format!("  with {{ http: HttpClient::real() }} {{\n    report(http.send(Call::get(\"http://127.0.0.1:{port}/\")));\n  }}"),
+    );
+    assert_eq!(out, "malformed: a chunk is longer than its size after 200\n");
+}
+
+/// Serves one connection with `answer` a byte at a time, and a pause where a
+/// line may end: after each carriage return and each line feed.
+///
+/// **Not a pause for every byte**: a machine that sleeps late would take longer
+/// over an answer than the client's deadline allows.
+fn serving_by_the_byte(answer: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let _ = socket.set_nodelay(true);
+        let _request = read_request(&mut socket);
+        for byte in answer {
+            let _ = socket.write_all(&[*byte]);
+            if matches!(byte, b'\r' | b'\n') {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    });
+    port
+}
+
+/// **What servers get wrong and nobody can read two ways is read**, whole or a
+/// byte at a time: lines of the head that end with a line feed alone, a header
+/// folded over two lines, blanks around a value. The first was waited on until
+/// the close; where one line had no carriage return, the length after it was
+/// taken for part of that line; and a folded `Transfer-Encoding` left the
+/// chunks' sizes in the body.
+#[test]
+fn an_answer_only_untidy_is_read() {
+    let answers: [&'static [u8]; 7] = [
+        b"HTTP/1.1 200 OK\nX: a\nContent-Length: 2\n\nokXX",
+        b"HTTP/1.1 200 OK\nContent-Length: 2\r\nX: a\r\n\r\nokXX",
+        b"HTTP/1.1 200 OK\r\nX:\t a \t\r\nContent-Length:2 \r\n\r\nokXX",
+        b"HTTP/1.1 200 OK\r\nX:\r\n a\r\n\t\r\nContent-Length:\r\n 2\r\n\r\nokXX",
+        b"HTTP/1.1 200 OK\nTransfer-Encoding:\n chunked\nX: a\n\n1\r\no\r\n1\r\nk\r\n0\r\nY: b\r\n\r\nXX",
+        b"HTTP/1.1 103 Early Hints\nLink: a\n\nHTTP/1.1 200\nX: a\nContent-Length: 2\n\nokXX",
+        b"HTTP/1.1 200 \r\nX: a\r\n\r\nok",
+    ];
+    let mut calls = String::new();
+    for answer in answers {
+        let (whole, _asked) = serving(answer);
+        for port in [whole, serving_by_the_byte(answer)] {
+            calls += &format!(
+                "    match http.send(Call::get(\"http://127.0.0.1:{port}/\")) {{\n      \
+                 Result::Ok(got) => print(\"${{got.status}} [${{got.body}}] [${{Option::unwrap_or(got.header(\"x\"), \"-\")}}]\"),\n      \
+                 Result::Err(why) => print(said(why)),\n    }};\n"
+            );
+        }
+    }
+    let out = run("client_untidy", &format!("  with {{ http: HttpClient::real() }} {{\n{calls}  }}"));
+    assert_eq!(out, "200 [ok] [a]\n".repeat(14));
+}
+
+/// **A header sent twice is not one of the two.** The last was kept and the
+/// others lost: a login that set two cookies set one. `Location` can have only
+/// one value, so two that differ are no answer.
+#[test]
+fn a_repeated_header_keeps_every_value() {
+    let answers: [&'static [u8]; 5] = [
+        b"HTTP/1.1 200 OK\r\nVary: Accept\r\nX: y\r\nvary: Origin\r\nVary: Origin\r\nVary: Cookie\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Expires=Wed, 01 Jan 2031 00:00:00 GMT\r\nSet-Cookie: b=2\r\nSet-Cookie: c=3\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: http://a/\r\nLocation: http://a/\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: http://a/\r\nLocation: http://b/\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n",
+    ];
+    let mut calls = String::new();
+    for answer in answers {
+        let (port, _asked) = serving(answer);
+        calls += &format!("    shown(http.send(Call::get(\"http://127.0.0.1:{port}/\")));\n");
+    }
+    let out = run(
+        "client_repeated",
+        &format!(
+            r#"  let shown = fn (answer: Result<Answer, CallError>) => match answer {{
+    Result::Err(why) => print(said(why)),
+    Result::Ok(got) => {{
+      let one = fn (name: String) => Option::unwrap_or(got.header(name), "-");
+      let cookies = String::join(String::split(one("set-cookie"), "\n"), " | ");
+      print("${{one("vary")}}; ${{cookies}}; ${{one("location")}}; ${{one("content-length")}}; ${{one("content-type")}}")
+    }},
+  }};
+  with {{ http: HttpClient::real() }} {{
+{calls}  }}"#
+        ),
+    );
+    assert_eq!(
+        out,
+        "Accept, Origin, Cookie; -; -; 0; -\n\
+         -; a=1; Expires=Wed, 01 Jan 2031 00:00:00 GMT | b=2 | c=3; -; 0; -\n\
+         -; -; http://a/; 0; -\n\
+         malformed: more than one Location, and they differ after 302\n\
+         -; -; -; 0; text/html\n"
     );
 }
 

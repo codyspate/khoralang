@@ -917,6 +917,30 @@ What came back.
 Headers keyed by the **lowercased** name, as `Request`'s are and for the
 same reason: HTTP header names are case-insensitive and a map is not.
 
+**A header sent more than once is one value**, its values in the order they
+came with `, ` between them, which HTTP says means the same: `Vary: Accept`
+and `Vary: Origin` are `Accept, Origin`. Two headers differ:
+
+- `Set-Cookie`, whose dates have commas in them. Its values have a line
+  feed between them, which no value can hold, so
+  `String::split(cookies, "\n")` gives them back one by one. Such a value
+  is not one line, so split it before passing it on in a header.
+- `Location`, of which there can be only one. An answer with two that
+  differ is `CallError::Malformed`.
+
+A value that is the same as the one before it is left out. A header that
+can have only one value and came with two, such as `Retry-After`, is both
+with a comma, and reads as neither.
+
+#### status
+
+```khora
+pub status: Int
+```
+
+Three digits, 100 to 999. A server may send one that HTTP does not
+define, 600 and up: treat it as a 5xx.
+
 ### CallError
 
 ```khora
@@ -956,9 +980,12 @@ fn delivered(call: Call) -> Option<Int> with { client: HttpClient } {
 }
 ```
 
-**The text in a case may be the peer's.** `Malformed` can hold the line
-that came where a status line should have, on one line and cut after 200
+**The text in a case may be the peer's.** `Malformed` holds a line that
+begins with `HTTP/` and is no status line, on one line and cut after 200
 bytes, as `String::printable` writes it. Treat it as you would a request.
+Nothing else a peer sent is in it: not a header, nor a first line that does
+not begin so, which may be this program's own request sent back to it, with
+whatever key was in the URL.
 
 #### BadUrl
 
@@ -1014,9 +1041,32 @@ that broke. What had arrived is not handed over.
 | Malformed(why: String, status: Option<Int>)
 ```
 
-Something arrived and it was not an HTTP answer this can read, a length
-or a chunk size that is not a number, or a body that is not text,
-included.
+Something arrived and it was not an HTTP answer this can read.
+
+**What it prevents: part of an answer taken for all of it.** Refused:
+
+- a status line that is not `HTTP/1.`, a digit, a space and a status of
+  three digits, from 100, then nothing or a space and any phrase;
+- a `Content-Length` that is not digits alone or is past `Int`, and two
+  that disagree. The same number on several lines is one length;
+- `Transfer-Encoding` beside `Content-Length`, on an answer that is
+  HTTP/1.0, or other than `chunked`, once;
+- a header line that is not a name, a colon and a value: no colon, or a
+  space or another byte in the name that no name has;
+- a control character other than a tab in the status line or in a header,
+  a carriage return with no line feed after it included;
+- two `Location` headers that differ;
+- a chunk or a trailer that is not framed as one;
+- headers or a body that are not UTF-8.
+
+An answer with no body, to a `HEAD` or a 204 or a 304, is held to the
+same rules, and so is an interim answer.
+
+Read, because servers send it and it has one meaning: a status with no
+phrase, lines of the head that end with a line feed alone, blanks around
+a value or after a chunk's size, and a header folded over several lines,
+which is one with spaces where the line breaks were. Bytes after the end
+of the answer are dropped.
 
 #### TooLarge
 
