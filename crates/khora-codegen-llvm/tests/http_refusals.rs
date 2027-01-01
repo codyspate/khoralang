@@ -266,7 +266,20 @@ const SLOW: &str = r#"
 def drip(name, opening, piece, least, most):
     """`opening` at once and then `piece` every 100 ms, or nothing more when
     it is empty: a 408, no sooner than `least` seconds after the opening and no
-    later than `most`."""
+    later than `most`.
+
+    On Windows a piece that lands as the server closes can cost the client the
+    408 it had not read, about one time in fifty. So there, and only for a
+    client still sending that was cut off in time and read nothing, it is asked
+    again. Any other answer, and any other time, is wrong the first time."""
+    for attempt in range(5):
+        got, took = dripped(opening, piece, most)
+        if got or not piece or sys.platform != 'win32' or not least <= took <= most:
+            break
+    if statuses(got) != [408] or not least <= took <= most:
+        wrong(name, f'answered {statuses(got)} after {took:.1f} s')
+
+def dripped(opening, piece, most):
     s = connect()
     s.sendall(opening)
     began = time.time()
@@ -287,9 +300,8 @@ def drip(name, opening, piece, least, most):
                 continue
             break
     took = time.time() - began
-    if statuses(got) != [408] or not least <= took <= most:
-        wrong(name, f'answered {statuses(got)} after {took:.1f} s')
     s.close()
+    return got, took
 
 drip('a slow request line', b'G', b'E', 0.5, 3)
 drip('slow headers', b'POST /note HTTP/1.1\r\nHost: x\r\nX-Note: ', b'a', 0.5, 3)
