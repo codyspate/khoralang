@@ -10,7 +10,7 @@ answer that is now right, then the rest. A bug that produced a *silently wrong*
 answer is listed under Breaking as well as Fixed, because code written around
 it will behave differently now.
 
-## Unreleased
+## 0.5.0-rc.7 — 2027-01-01
 
 **`HttpClient` handed over part of an answer as a whole 200.** Sent
 `Content-Length: 10` and then `Content-Length: 4` with ten bytes of body, it gave
@@ -18,6 +18,28 @@ it will behave differently now.
 0.5.0-rc.5 and rc.6 every time, and those before them, from 0.1.0-rc.1, when the
 body arrives in more than one piece. It takes a server or a proxy that breaks
 HTTP. If a program acts on what such an answer says, move it to this version.
+
+**Coming from rc.6**, run the installer again with `--pre`, move each project's
+`[toolchain] version` to `0.5.0-rc.7` and any `rev = "v0.5.0-rc.6"` to
+`v0.5.0-rc.7`. Then:
+
+- **Run `khora check .` first.** What it reports for a lint set to `deny` stops
+  `khora build` now. A new project denies `discarded-result`.
+- **Code that reads `Set-Cookie`**, or another header that comes more than once,
+  gets every value and not the last.
+- **If a connection string was ever put in a postgres `database` or `user`**, its
+  password may be in your logs. Change it.
+- **What an interrupted `khora new`, `fmt`, `install` or `update` of rc.6 left**
+  is not removed for you. Fixed, below, says what to look for.
+
+**Coming from 0.4.0**, read the sections of rc.6, rc.5, rc.4, rc.3 and rc.2 as
+well. What rc.3's opening says about the installer and the `khora` on your `PATH`
+holds here, with this version's number.
+
+**With a release candidate, install the packages in this repository by its
+tag**, with the candidate's own version:
+
+    khora install postgres --rev v0.5.0-rc.7
 
 ### Breaking
 

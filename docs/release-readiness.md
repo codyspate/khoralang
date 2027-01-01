@@ -32,9 +32,9 @@ the API that needs them most, where the work was deciding which those are.
 **One moved back on 2026-10-02:** §21's external validation of *the* release
 candidate, which `v0.3.0-rc.1` discharged and no 0.4 candidate did. The trials
 of `v0.5.0-rc.2` on 2026-12-21, of `v0.5.0-rc.3` on 2026-12-22, of
-`v0.5.0-rc.4` on 2026-12-23 and of `v0.5.0-rc.5` on 2026-12-26 found faults that
-are not only documentation, so it waits for the stranger test to be repeated on
-`v0.5.0-rc.6`; §21 has what they found. Five are open.
+`v0.5.0-rc.4` on 2026-12-23, of `v0.5.0-rc.5` on 2026-12-26 and of
+`v0.5.0-rc.6` on 2026-12-31 found faults that are not only documentation, so it
+waits for the stranger test to be repeated on `v0.5.0-rc.7`; §21 has what they found. Five are open.
 
 **The number is counted, not typed.** `scripts/check-readiness.sh` counts the
 boxes and fails the baseline when this line disagrees with them. It said 153
@@ -615,7 +615,7 @@ Private testing is not a separate product milestone, but public release requires
 
   Not covered by them: the installer through a pipe, Windows, macOS, Alpine, and TLS to the database. What rc.5 changes in answer is its CHANGELOG section. The repeat is needed because it changes what a signature has to say, how files are read, and what a new project is.
 
-  **Run again on 2026-12-26, against `v0.5.0-rc.5`, and to be repeated on `v0.5.0-rc.6`.** Three agent trials; the reports are `REPORT.md` in `khora-agents/release/rc5-stranger`, `rc5-upgrade` and `rc5-service`.
+  **Run again on 2026-12-26, against `v0.5.0-rc.5`.** Three agent trials; the reports are `REPORT.md` in `khora-agents/release/rc5-stranger`, `rc5-upgrade` and `rc5-service`.
 
   | Trial | How far it got | What it found |
   | --- | --- | --- |
@@ -624,6 +624,16 @@ Private testing is not a separate product milestone, but public release requires
   | A webhook service on PostgreSQL under faults | 34,063 events in the largest run; none that was accepted was lost through a database crash, a frozen server, `SIGTERM` and `SIGKILL` | no blocker, 2 bugs: the pool gave no reason and no log line while PostgreSQL was frozen, and the postgres page miscounted its C functions. A full pool could not be seen, and the client lost the status of an answer with its body. Its verdict: run it, on the thread backend |
 
   Not covered by them: the installer through a pipe, Windows, macOS, Alpine, and TLS to the database. What rc.6 changes in answer is its CHANGELOG section. The repeat is needed because it changes how files are written, where a build puts its output, and which package a file is in.
+
+  **Run again on 2026-12-31, against `v0.5.0-rc.6`, and to be repeated on `v0.5.0-rc.7`.** Three agent trials; the reports are `REPORT.md` in `khora-agents/release/rc6-stranger`, `rc6-upgrade` and `rc6-service`.
+
+  | Trial | How far it got | What it found |
+  | --- | --- | --- |
+  | A stranger, homepage to uninstall | all 12 steps; a warehouse service killed 100 times during writes lost none of 14,526 acknowledged changes, and agreed with a Python model on 13,823 requests | 1 blocker, in rc.5 too: `khora build`, `run` and `test` passed what `[lints]` denies, where the Lints page said that `build` fails. A file-size limit killed the program where the rc.6 notes said it raises, and three pages taught that `!` carries a `Result` out. Its verdict: real, for an internal service or a command-line tool today |
+  | Three programs from 0.4.0 and five from rc.5 to the candidate | all 11 steps, but for the installer; all 10 errors in their own code were predicted from the release notes | no blocker, 4 bugs, among them an interrupted `khora new` that blocked the next one, and an interrupted `fmt` or `install` that left files for good. Its verdict: move all three |
+  | An account ledger on PostgreSQL under faults | 40 database crashes and 40 freezes over both fiber backends; no transfer lost or made twice, and the whole pool back within 2.99 s | 1 blocker, in rc.5 too: `HttpClient` returned answers that break HTTP as `Ok`, one with its body cut short. The postgres pool logged the password when `database` held a URL. Its verdict: run it, once both are fixed |
+
+  Not covered by them: the installer, Windows, macOS, Alpine, and a full disk under the service. What rc.7 changes in answer is its CHANGELOG section. The repeat is needed because it changes which answers a client accepts, and which programs `khora build` refuses.
 - [x] This document has been scored against the release candidate itself, item by item, and re-scored at every subsequent candidate. **Done:** Scored against the tree twice now -- #173, and again on 2026-09-03 with every open item checked against what is in the repository and the compiler run wherever a claim could be run. The second pass found four notes that had drifted from the tree: two of Phase 12's named remainders were fixed, the unresolved-name rendering was fixed, and the tracing cookbook it said was missing exists. That is the argument for the item rather than against it -- a gate scored once decays, and the decay is invisible until somebody re-reads it. The tag exists now: `v0.1.0` is `a2f03d1`, and that scoring pass is the one this release was cut from. Three commits landed between the pass and the tag -- `std::log`, this section's own stale note, and the packaging path -- and each updated the entries it touched, which is the discipline the item is asking for rather than an exception to it. A fourth drifted note was found the same way and is fixed above: §17 was still arguing for deferring documentation versioning one commit after it was built. A third read, on 2026-09-22 against `a2593dd`, re-checked the seven open items and the ticked ones the 53 commits since `v0.2.0` touched: two open notes had drifted (§1's 12.9, §2's macOS soak), one ticked note was false (§19's nursery-cancel row), one was overstated (§2's nursery sibling cancellation), and the summary table disagreed with the boxes in fifteen rows. A fourth, on 2026-10-02 against `0b1a240` (`v0.3.0` plus 109 commits), re-checked the five open items and the ticked ones the series touched: none closed, three notes had drifted (§2's soak, §2's safepoints test name, the test counts), and several ticked notes described a `postgres` pool, a stack-overflow handler and an extension that the series replaced. It reopened the item above, which belongs to each release's candidate in turn. This item stays ticked for the pass itself; the re-score at `v0.4.0-rc.1` is still owed. A fifth, on 2026-12-15 against `1d9c6754`, re-checked the six open items (none closed) and found twenty-five ticked notes describing a tree that had moved -- 0.1.0's three targets, the pre-`contain` trap policy, a `/docs/` with no stable entry, a performance page with no numbers -- each rewritten with its evidence; the count did not move. The `v0.4.0-rc.1` re-score was never recorded here. A sixth, on 2026-12-18 against `835a19dd` with the `v0.5.0-rc.1` preparation on top, re-checked the five open items (none closed) and the ticked ones the nine commits since `e9747525` touched: the version-solving note in §13 and the lockfile note in §14 described a `version` key with nothing to resolve against and a branch `rev` nothing moved, the lint count in §1 and §16 was one short after `preview-api`, and §10's monomorphization notes described a build that monomorphized the whole of `std`; each is rewritten with its evidence. That is the read for 0.5.0's first candidate; the next owed is the candidate after it, or 0.5.0. The preparations of `v0.5.0-rc.3` and `v0.5.0-rc.4` did not include one, so it is still owed.
 
 ### Definition of public-release ready
