@@ -41,7 +41,7 @@ fn built(dir: &Path, profile: Profile, main: &str) -> PathBuf {
     let exe = dir.join("program");
     let db = KhoraDatabase::new();
     let mut files = harness::permissions_files(&db, dir);
-    for name in ["core.kh", "fs_native.kh", "fs_lines.kh"] {
+    for name in ["core.kh", "fs_native.kh", "fs_lines.kh", "process_native.kh", "process_posix.kh"] {
         files.push(SourceFile::new(&db, dir.join(name), std_source(name)));
     }
     let here = dir.join("data").to_string_lossy().into_owned();
@@ -56,12 +56,12 @@ fn built(dir: &Path, profile: Profile, main: &str) -> PathBuf {
 
 /// `exe` with no file allowed to grow past `blocks` blocks of 512 bytes.
 ///
-/// `SIGXFSZ` is ignored, so that the write fails with `EFBIG` instead of the
-/// signal ending the process; both outlive the `exec`. Through `sh` for the
-/// reason [`harness::with_stack_limit`] gives.
+/// Such a write fails with `EFBIG`, and the system sends `SIGXFSZ`, whose
+/// default is to end the process; the runtime answers for that. Through `sh`
+/// for the reason [`harness::with_stack_limit`] gives.
 fn with_file_limit(exe: &Path, blocks: u64) -> Command {
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(format!("trap '' XFSZ && ulimit -f {blocks} && exec \"$0\"")).arg(exe);
+    command.arg("-c").arg(format!("ulimit -f {blocks} && exec \"$0\"")).arg(exe);
     command
 }
 
@@ -170,6 +170,57 @@ pub fn main() -> Int {
         );
         let log = std::fs::read_to_string(dir.join("data/log.txt")).expect("the log");
         assert_eq!(log, "the first line\n");
+    }
+}
+
+/// **A program it starts is killed by the limit, as it would be from a
+/// shell**, whichever way it is started. A tool that relies on that, or that
+/// does not look at what its writes answer, must not carry on because a Khora
+/// program started it. Where whoever started the Khora program had the signal
+/// ignored, it stays ignored all the way down.
+///
+/// The writes come from a fiber as well, on both backends: the signal goes to
+/// the thread that wrote.
+#[test]
+fn what_a_program_starts_has_the_limits_own_ending() {
+    let dir = scratch("saving_limit_children");
+    let main = r#"module demo::main;
+import std::core::{Fiber, List, Raised, Result, attempt, print};
+import std::fs::{FsWrite, IoError, save_text};
+import std::process::{Completed, Process, ProcessError};
+
+fn saves(what: String) -> () with { writes: FsWrite } {
+  match attempt(fn () => save_text("@DIR@/large", String::repeat("x", 5000))!) {
+    Result::Ok(_) => print("${what}: saved"),
+    Result::Err(why) => print("${what}: ${why.show()}"),
+  }
+}
+
+pub fn main() -> Int raises ProcessError {
+  with { writes: FsWrite::real() } { saves("main") };
+  Fiber::wait(Fiber::spawn(fn () => { with { writes: FsWrite::real() } { saves("a fiber") } }));
+  let process = Process::real();
+  let line = "exec head -c 5000 /dev/zero > @DIR@/child";
+  print("run: ${process.run("sh", ["-c", line])!}");
+  print("output: ${process.output("sh", ["-c", line])!.status}");
+  print("shell: ${process.shell(line)!.status}");
+  0
+}
+"#;
+    let exe = built(&dir, Profile::Debug, main);
+    let at = dir.join("data/large").display().to_string();
+    let saves = format!("main: IoError::Failed({at})\na fiber: IoError::Failed({at})\n");
+    // 128 + `SIGXFSZ`; and what `head` says for itself when a write fails.
+    for (first, status) in [("", 128 + libc::SIGXFSZ), ("trap '' XFSZ && ", 1)] {
+        for backend in ["threads", "scheduler"] {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!("{first}ulimit -f 1 && exec \"$0\"")).arg(&exe).env("KHORA_FIBERS", backend);
+            assert_eq!(
+                said(command),
+                format!("{saves}run: {status}\noutput: {status}\nshell: {status}\n"),
+                "{backend}, {first:?}"
+            );
+        }
     }
 }
 

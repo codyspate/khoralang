@@ -42,7 +42,9 @@ pub fn offered_files<'f>(files: &[&'f str]) -> Vec<&'f str> {
         .filter(|file| !within(file, "src/bin") && !nested.iter().any(|package| within(file, package)))
         .filter(|file| {
             let mut directories = file.split('/').rev().skip(1);
-            !directories.any(|name| name == "build" || name == "target" || name == ".git")
+            !directories.any(|name| {
+                name == "build" || name == "target" || name == ".git" || khora_manifest::staging::is_staging(Path::new(name))
+            })
         })
         .collect()
 }

@@ -27,6 +27,9 @@ khora-hir.workspace = true
 khora-syntax.workspace = true
 khora-types.workspace = true
 khora-perceus.workspace = true
+# For `staging`, which the build's outputs are written in, like every other file
+# a command replaces.
+khora-manifest.workspace = true
 # Depended on for its `pub` layout constants, not for its code: the header
 # offsets the generated GEPs use come from `khora-rt` so the two sides of the
 # heap contract cannot drift. It also makes cargo build the static archive that
@@ -51,10 +54,6 @@ inkwell = { version = "0.10", default-features = false, features = [
 
 [dev-dependencies]
 khora-pkg.workspace = true
-# `tests/agreement.rs` drives `khora_manifest`'s permission matchers against
-# the same cases it drives `std/permissions.kh` with. The comparison is the
-# test, so the compiler's matcher has to be linked into it.
-khora-manifest.workspace = true
 # The same `match`es `khora-types` checks, for `tests/match_arms.rs` to run.
 khora-testgen.workspace = true
 tempfile = "3"

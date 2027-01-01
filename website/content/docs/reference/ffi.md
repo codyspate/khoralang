@@ -235,6 +235,17 @@ Do not retain those borrowed pointers after `body` returns.
 
 For data returned **to** C, prefer caller-owned buffers: the C caller allocates memory and passes `(Ptr, capacity)`, while the Khora export fills it and returns a scalar length/status. This avoids sharing an allocator or requiring C to free Khora-managed objects.
 
+## Signals the runtime handles
+
+On Linux and macOS a Khora program answers `SIGTERM` and `SIGINT` [by stopping](/docs/limitations/#what-a-signal-does-and-the-three-shapes-it-does-not-reach), and has a handler for `SIGXFSZ` that does nothing. So a write past a file-size limit (`ulimit -f`, or `LimitFSIZE=` in a `systemd` unit) does not end the process, in C code any more than in Khora: `write` answers -1 with `EFBIG`, and `fwrite` or `fclose` fails. **C code that ignores what a write answers loses the data without a word**, where the signal would have stopped it.
+
+- C code may install its own handler or put the default back. The last one to set it wins.
+- A program that yours starts, through `std::process` or from C, gets the default and is ended by the limit.
+- If whoever started your program had `SIGXFSZ` ignored, it stays ignored, for the programs it starts too.
+- A library built with `khora build --lib` changes no signal. What a write past the limit does there is up to the host program.
+
+Windows has no such limit and no such signal.
+
 ## Blocking and suspension
 
 A fiber may resume on a different operating-system thread after a Khora suspension. Foreign code must not retain any of the following across such a suspension unless the native API explicitly makes that safe:

@@ -2283,7 +2283,10 @@ fn walk(root: &Path, out: &mut Vec<PathBuf>, store: Option<&Path>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "target" || n == ".git") || khora_manifest::leads_out(&path) {
+            if path.file_name().is_some_and(|n| n == "target" || n == ".git")
+                || khora_manifest::staging::is_staging(&path)
+                || khora_manifest::leads_out(&path)
+            {
                 continue;
             }
             walk(&path, out, store);

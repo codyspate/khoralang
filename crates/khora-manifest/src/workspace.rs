@@ -291,13 +291,53 @@ pub(crate) fn enclosing_root(start: &Path) -> Option<Root> {
     None
 }
 
+/// Whether the workspace rooted at `root` lists `directory`, or will as soon as
+/// there is a package in it.
+///
+/// For `khora new`, whose manifest depends on the answer and is what makes the
+/// directory a package. **Asked of the entries and not of the disk**, so that
+/// nothing has to be put there first, and be left there by a Ctrl-C.
+pub fn lists(root: &Path, directory: &Path) -> bool {
+    let table = std::fs::read_to_string(root.join("khora.toml"))
+        .ok()
+        .and_then(|text| Manifest::parse(&text).ok())
+        .and_then(|parsed| parsed.manifest.workspace);
+    let Some(table) = table else { return false };
+    let here = resolved(directory);
+    let holder = std::path::absolute(directory).ok().and_then(|at| at.parent().map(resolved));
+    let named = |entry: &String| resolved(&root.join(entry)) == here;
+    !table.exclude.iter().any(named)
+        && table.members.iter().any(|entry| match wildcard(entry) {
+            Some(prefix) => holder.as_ref() == Some(&resolved(&root.join(prefix))),
+            None => named(entry),
+        })
+}
+
+/// `path` with the links in it followed, as far as there is anything there:
+/// `packages/app` is the same place before and after `packages` is made.
+fn resolved(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let there = path.ancestors().find_map(|at| Some((at.canonicalize().ok()?, path.strip_prefix(at).ok()?)));
+    match there {
+        // Joined with nothing, a path gets a separator at its end.
+        Some((found, rest)) if rest.as_os_str().is_empty() => found,
+        Some((found, rest)) => found.join(rest),
+        None => path,
+    }
+}
+
+/// The directory whose directories `pattern` names, if it ends in a wildcard.
+fn wildcard(pattern: &str) -> Option<&str> {
+    pattern.strip_suffix("/*").or_else(|| pattern.strip_suffix("*")).map(|prefix| prefix.trim_end_matches('/'))
+}
+
 /// The directories one pattern names.
 fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
-    let Some(prefix) = pattern.strip_suffix("/*").or_else(|| pattern.strip_suffix("*")) else {
+    let Some(prefix) = wildcard(pattern) else {
         let named = root.join(pattern);
         return if named.is_dir() { vec![named] } else { Vec::new() };
     };
-    let parent = root.join(prefix.trim_end_matches('/'));
+    let parent = root.join(prefix);
     let Ok(entries) = std::fs::read_dir(&parent) else { return Vec::new() };
 
     let mut found: Vec<PathBuf> =

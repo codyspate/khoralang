@@ -296,13 +296,35 @@ fn a_write_that_fails_partway_leaves_every_file_as_it_was() {
     let mut command = Command::new("bash");
     command
         .arg("-c")
-        .arg(format!("ulimit -f 1; trap '' XFSZ; exec {} check --fix .", env!("CARGO_BIN_EXE_khora")))
+        .arg(format!("ulimit -f 1; exec {} check --fix .", env!("CARGO_BIN_EXE_khora")))
         .current_dir(&p.root);
     let out = command.output().expect("running khora under a file-size limit");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(!out.status.success(), "{text}");
     assert_eq!(snapshot(&p), before, "a file changed, or a temporary was left:\n{text}");
     assert!(text.contains("nothing was written"), "{text}");
+}
+
+/// **A pass may change files in more directories than a process may have files
+/// open**, which is 256 on macOS: a lock is held in each until all of them are
+/// written. Only the soft limit is lowered, as it is there.
+#[cfg(unix)]
+#[test]
+fn a_pass_over_many_directories_is_made() {
+    let p = project(GROUP_ON, "module main;\n\npub fn main() -> () {\n}\n");
+    let files: Vec<PathBuf> = (0..100).map(|n| p.root.join(format!("src/d{n}/m.kh"))).collect();
+    for (n, file) in files.iter().enumerate() {
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("a directory");
+        std::fs::write(file, format!("module shop::d{n}::m;\n\npub fn f() -> Int {{ 0 - 2 }}\n")).expect("a source");
+    }
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -Sn 64 && exec \"$0\" check --fix .", env!("CARGO_BIN_EXE_khora")])
+        .current_dir(&p.root)
+        .output()
+        .expect("running khora with few files open");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{text}");
+    assert!(files.iter().all(|file| std::fs::read_to_string(file).expect("the source").contains("{ -2 }")), "{text}");
 }
 
 /// The review's `w_readonly2`: two files with a fix, the second read-only. The

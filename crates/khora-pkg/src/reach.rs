@@ -678,7 +678,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            let skipped = path.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git");
+            let skipped = path.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git")
+                || khora_manifest::staging::is_staging(&path);
             if skipped || path.join("khora.toml").is_file() || is_bin_dir(&path) || khora_manifest::leads_out(&path) {
                 continue;
             }

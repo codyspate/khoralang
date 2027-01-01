@@ -41,8 +41,6 @@ mod lower;
 pub mod outputs;
 #[cfg(feature = "llvm")]
 mod runtime;
-#[cfg(feature = "llvm")]
-pub mod staging;
 // Gated with its only consumer. `backend` is the whole of what reads a phase
 // timer and is `llvm`-only, so without the feature this module compiled with
 // nothing reaching it -- five dead-code warnings, which `-D warnings` turns
@@ -162,6 +160,7 @@ pub use backend::{
     compile_tests, compile_tests_of, compile_with, link_everything, verify_for_target,
     BuildError,
 };
-pub use khora_rt::PASSED_ON_SIGNALS;
+pub use khora_manifest::staging;
+pub use khora_rt::{outlive_a_file_size_limit, PASSED_ON_SIGNALS};
 pub use toolchain::Profile;
 pub use toolchain::{set_natives, Natives};

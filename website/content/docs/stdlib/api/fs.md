@@ -279,7 +279,8 @@ there.
 **The old contents go first.** They are gone when the open succeeds, so a
 write that then fails, or a program that is killed in the middle, leaves
 an empty file or part of one. It raises `Failed` when any of it was not
-taken, however small it was. [`FsWrite::save`](#save) is for a file whose
+taken, however small it was; a file-size limit (`ulimit -f`) refuses as a
+full disk does, and does not end the program. [`FsWrite::save`](#save) is for a file whose
 contents matter; this is for one that can be made again, and for a pipe
 or a device, which cannot be replaced.
 

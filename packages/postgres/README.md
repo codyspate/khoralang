@@ -138,7 +138,9 @@ statement, counted by the client. There is none by default.
 `COMMIT`, or a statement outside a transaction, was sent and never answered.
 
 **The pool logs an outage once when it begins and once when it is over**, on
-standard error as JSON, with the reason and never the password.
+standard error as JSON, with the reason and never the password. A whole
+connection string put in `host`, `user` or `database` by mistake is not repeated
+in the log or in an error.
 
 **A program with a `[permissions]` table** grants the server under `network`
 (`network = ["db.example.com:5432"]`), and under `default = "deny"` lists the

@@ -84,6 +84,7 @@ pub(crate) fn walk(dir: &Path, which: Files, out: &mut Vec<PathBuf>) -> Result<(
             if path
                 .file_name()
                 .is_some_and(|n| n == "build" || n == "target" || n == ".git")
+                || khora_manifest::staging::is_staging(&path)
             {
                 continue;
             }

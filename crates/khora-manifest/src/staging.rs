@@ -1,19 +1,25 @@
 //! Writing a file somewhere else first, and moving it into place whole.
 //!
-//! **What this prevents: a build stopped halfway that breaks the next one.**
+//! **What this prevents: a command stopped halfway that breaks the next one.**
 //! The linker wrote to `build/app` itself, so a Ctrl-C left half a program
-//! where the last good one had been, and [`crate::outputs`] then refused it as
-//! a file `khora` did not write. A file goes into a [`Staging`] directory
-//! beside its place and is renamed over it, so what is at the path is the
-//! previous one or the new one, at every moment.
+//! where the last good one had been, and the next build refused it as a file
+//! `khora` did not write; a stopped `khora new` left half a project, and the
+//! next one refused that. A file goes into a [`Staging`] directory beside its
+//! place and is renamed over it, so what is at the path is the previous one or
+//! the new one, at every moment.
 //!
 //! **A directory rather than a temporary name**, because a linker names files
 //! after its output and writes that name into them: `app.pdb` and `app.lib`
 //! beside `app.exe`, and `app.exe` inside `app.lib`.
 //!
-//! # What becomes of a directory whose build was killed
+//! # What becomes of a directory whose command was killed
 //!
-//! The next [`Staging`] made beside it removes it. One that is in use must be
+//! **Git does not see it**: it holds a `.gitignore` that ignores everything in
+//! it, itself included, so that `git add -A` after a Ctrl-C does not commit it.
+//! That is the first thing in it and the last to go, which leaves the instant
+//! between making that file and filling it.
+//!
+//! The next [`Staging`] made beside it removes it, and so does [`clear`]. One that is in use must be
 //! left, and what tells them apart is a lock its owner holds on a file in it:
 //! the operating system lets go of that however the owner ends, where a
 //! process id written down would outlive it and be given to somebody else.
@@ -23,7 +29,8 @@
 //! may lose the directory it is writing to; nobody is waiting for its output.
 //!
 //! What it costs: the space of a second copy while there are two, a directory
-//! made and removed per build, and the right to create files in the directory,
+//! made and removed each time, an open file for as long as it is there, and the
+//! right to create files in the directory,
 //! where writing over a file in place needed only a right to the file.
 
 use std::ffi::OsStr;
@@ -40,6 +47,9 @@ const PREFIX: &str = ".khora-build-";
 /// linker removes what is at its output's path, and a package may be called
 /// `lock`.
 const LOCK: &str = ".khora-lock";
+
+/// What keeps git from seeing the directory.
+const IGNORED: &str = ".gitignore";
 
 /// A directory of our own in which files are written before they are moved to
 /// where they belong. Removed when dropped.
@@ -61,7 +71,7 @@ impl Staging {
 
     /// One in `directory`, after removing those there that nobody is using.
     pub fn within(directory: &Path) -> io::Result<Staging> {
-        remove_leftovers(directory);
+        clear(directory);
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut refusals = 0;
         loop {
@@ -69,9 +79,25 @@ impl Staging {
             let at = directory.join(format!("{PREFIX}{}-{number}", std::process::id()));
             // A process of this id in another container, or before this one,
             // may have left the name behind.
-            let made = std::fs::create_dir(&at).and_then(|()| claim(&at));
+            let made = std::fs::create_dir(&at).and_then(|()| {
+                hide(&at);
+                let claimed = claim(&at);
+                if !matches!(claimed, Ok(Claim::Ours(_))) {
+                    // Whoever took it has left it if our file was in the way,
+                    // and one that the umask keeps us out of is nobody's.
+                    let _ = std::fs::remove_file(at.join(IGNORED));
+                    let _ = std::fs::remove_dir(&at);
+                }
+                claimed
+            });
             match made {
-                Ok(Claim::Ours(lock)) => return Ok(Staging { at, lock }),
+                Ok(Claim::Ours(lock)) => {
+                    // Taken for a leftover, emptied, and claimed again since.
+                    if !at.join(IGNORED).exists() {
+                        hide(&at);
+                    }
+                    return Ok(Staging { at, lock });
+                }
                 // Taken for a leftover between being made and being locked.
                 Ok(Claim::Theirs) => {}
                 Err(e) if passing(&e) => {
@@ -105,8 +131,32 @@ impl Drop for Staging {
         // Let go of first: Windows removes no directory with an open file in
         // it. Another build may remove it in between, to the same end.
         drop(self.lock.take());
-        let _ = std::fs::remove_dir_all(&self.at);
+        take_down(&self.at);
     }
+}
+
+/// Has git ignore everything in `at`. Where it cannot be written the work is
+/// done all the same.
+fn hide(at: &Path) {
+    let _ = std::fs::write(at.join(IGNORED), "*\n");
+}
+
+/// Removes `at` and what is in it, [`IGNORED`] last: without it git sees the
+/// rest, and this can be stopped halfway like anything else.
+fn take_down(at: &Path) {
+    for inside in std::fs::read_dir(at).into_iter().flatten().flatten() {
+        if [LOCK, IGNORED].iter().any(|kept| inside.file_name() == *kept) {
+            continue;
+        }
+        let path = inside.path();
+        let _ = match inside.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path),
+            _ => std::fs::remove_file(path),
+        };
+    }
+    let _ = std::fs::remove_file(at.join(LOCK));
+    let _ = std::fs::remove_file(at.join(IGNORED));
+    let _ = std::fs::remove_dir(at);
 }
 
 /// Whether another name may do better after `why`.
@@ -179,16 +229,25 @@ fn is_ours(name: &OsStr) -> bool {
 }
 
 /// Whether `path` is a staging directory, for a listing that must not take
-/// one for what is stored beside it.
+/// one for what is stored beside it, and for every walk of a package.
+///
+/// **What this prevents in a walk: `khora check` failing because `khora fmt`
+/// ran beside it.** An editor that formats on save makes and removes one of
+/// these in the middle of a package, and a walk that had listed it then said
+/// that it could not be read.
 pub fn is_staging(path: &Path) -> bool {
     path.file_name().is_some_and(is_ours)
 }
 
 /// Removes every staging directory in `directory` whose owner is gone.
 ///
+/// For a command that may have nothing to write there this time. A program's
+/// own files are never touched: `save_text` makes a file and no directory, and
+/// under another name.
+///
 /// Nothing is reported: what cannot be removed now is tried again by the next
-/// build, and is no reason to stop this one.
-fn remove_leftovers(directory: &Path) {
+/// command, and is no reason to stop this one.
+pub fn clear(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else { return };
     for entry in entries.flatten() {
         // Not through a link: `file_type` answers for the link itself.
@@ -198,19 +257,10 @@ fn remove_leftovers(directory: &Path) {
         let at = entry.path();
         // Without locks it may be in use, so it stays.
         let Ok(Claim::Ours(Some(lock))) = claim(&at) else { continue };
-        for inside in std::fs::read_dir(&at).into_iter().flatten().flatten() {
-            if inside.file_name() == LOCK {
-                continue;
-            }
-            let path = inside.path();
-            let _ = match inside.file_type() {
-                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path),
-                _ => std::fs::remove_file(path),
-            };
-        }
         // While it is held, so that nobody can lock a file about to go.
-        let _ = std::fs::remove_file(at.join(LOCK));
+        take_down(&at);
         drop(lock);
+        // Again for Windows, which keeps the name of a file that is open.
         let _ = std::fs::remove_dir(&at);
     }
 }
@@ -237,6 +287,7 @@ pub fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 mod tests {
     use super::*;
 
+    /// What is in `at`, sorted.
     fn names(at: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(at)
             .expect("a directory")

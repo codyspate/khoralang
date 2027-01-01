@@ -7,16 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use khora_manifest::staging::{self, Staging};
 use khora_manifest::Manifest;
 
 /// Whether a manifest above `directory` already says which Khora to use.
 ///
 /// `khora_toolchain::pinned_version` walks up from a path to the nearest pin,
 /// which is the same walk every command does, so asking it is asking the
-/// question the way it will actually be answered. `directory` does not exist as
-/// a package yet when this is called for the first time -- it has an empty
-/// `khora.toml` and nothing else -- and an empty manifest contributes no pin, so
-/// the walk passes straight over it to the workspace above.
+/// question the way it will actually be answered.
 ///
 /// **Made absolute first, because the walk cannot climb out of a relative
 /// path.** `khora new packages/member` hands this `packages/member`, whose
@@ -24,15 +22,8 @@ use khora_manifest::Manifest;
 /// the walk ended two directories below the workspace root and reported that
 /// nothing above pinned anything.
 ///
-/// **And started at the parent, because `directory` already holds a manifest
-/// and it is a lie.** The scaffold writes an empty `khora.toml` first, so that
-/// `packages/*` matches the directory and the membership question below has
-/// something to answer. Inside a workspace that empty file does not load -- the
-/// root lists it as a member and it declares no package -- and a manifest that
-/// does not load stops the walk, because a manifest that cannot be read has not
-/// said it has no pin. So the walk stopped at the placeholder, every one of
-/// these scaffolds decided nothing above it pinned anything, and every member
-/// got its own copy of the root's pin. Above means above.
+/// **And started at the parent**, because above means above, and `directory`
+/// need not be there yet.
 fn pinned_above(directory: &Path) -> bool {
     let absolute = match std::env::current_dir() {
         Ok(cwd) => cwd.join(directory),
@@ -78,59 +69,86 @@ fn package_name(spelled: &str) -> Result<String> {
     }
 }
 
-/// What `khora new` has put in a directory so far, taken out again unless the
-/// whole scaffold got there.
+/// What is in `directory`, by path from it, or `None` if some of it is not
+/// what `files` would put there.
 ///
-/// **What this prevents: half a package that is in the way of a whole one.**
-/// On a full disk `khora new` failed and left an empty `khora.toml`, and the
-/// next try was refused because the directory was not empty.
-///
-/// Only the files written here are removed, by name, and then the directories
-/// that are empty without them, so a file somebody else put there meanwhile
-/// stays. Directories above `directory` that did not exist stay too.
-struct Scaffold<'a> {
-    directory: &'a Path,
-    /// Whether `directory` was there before, and so is not to be removed.
-    was_there: bool,
-    written: Vec<PathBuf>,
-    finished: bool,
-}
-
-impl Scaffold<'_> {
-    /// Writes one file, making its directory.
-    fn write(&mut self, at: PathBuf, text: &str) -> Result<()> {
-        if let Some(parent) = at.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        // Before the write, which can make the file and then fail.
-        self.written.push(at.clone());
-        std::fs::write(&at, text).with_context(|| format!("writing {}", at.display()))
-    }
-}
-
-impl Drop for Scaffold<'_> {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        for file in &self.written {
-            let _ = std::fs::remove_file(file);
-        }
-        let mut emptied: Vec<&Path> = self.written.iter().flat_map(|file| file.ancestors().skip(1)).collect();
-        // Made before the first file was, so no file's name leads to them.
-        let source = self.directory.join("src");
-        emptied.extend([source.as_path(), self.directory]);
-        emptied.retain(|at| at.starts_with(self.directory) && !(self.was_there && *at == self.directory));
-        // The deepest first, since only an empty one can go.
-        emptied.sort_by_key(|at| std::cmp::Reverse(at.components().count()));
-        emptied.dedup();
-        for directory in emptied {
-            let _ = std::fs::remove_dir(directory);
+/// Not among it is what a command is writing in, or was: [`Staging::within`]
+/// has just removed what was left.
+fn already_put(directory: &Path, files: &[(&str, String)]) -> Option<BTreeSet<PathBuf>> {
+    let mut found = BTreeSet::new();
+    let mut left = vec![directory.to_path_buf()];
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(&at).ok()? {
+            let path = entry.ok()?.path();
+            let name = path.strip_prefix(directory).ok()?.to_path_buf();
+            if at == *directory && staging::is_staging(&path) {
+                continue;
+            }
+            if path.is_dir() && files.iter().any(|(file, _)| Path::new(file).starts_with(&name)) {
+                left.push(path);
+                continue;
+            }
+            let (_, text) = files.iter().find(|(file, _)| Path::new(file) == name)?;
+            if std::fs::read(&path).ok()? != text.as_bytes() {
+                return None;
+            }
+            found.insert(name);
         }
     }
+    Some(found)
+}
+
+/// Puts `files` in `directory`, in the order given: beside it and then as a
+/// whole, or, for one that `was_there`, inside it and then one after the other.
+fn put(directory: &Path, was_there: bool, files: &[(&str, String)]) -> Result<()> {
+    let occupied = "it already exists and is not empty";
+    let staging = if was_there {
+        Staging::within(directory)?
+    } else {
+        // Its parents, which are not part of what is moved.
+        if let Some(parent) = directory.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Staging::beside(directory)?
+    };
+    let already = if was_there { already_put(directory, files).context(occupied)? } else { BTreeSet::new() };
+    let project = staging.path("project");
+    // The manifest first, though it is moved last: a directory with one is a
+    // package of its own, which no walk for another package's sources enters.
+    for (file, text) in files.iter().rev() {
+        let at = project.join(file);
+        std::fs::create_dir_all(at.parent().unwrap_or(&project))
+            .and_then(|()| std::fs::write(&at, text))
+            .with_context(|| format!("writing {}", directory.join(file).display()))?;
+    }
+    if !was_there {
+        // Somebody else's may have appeared meanwhile, and is not replaced.
+        return staging.publish("project", directory).map_err(|why| {
+            if directory.exists() { anyhow::anyhow!(occupied) } else { why.into() }
+        });
+    }
+    for (file, _) in files.iter().filter(|(file, _)| !already.contains(Path::new(file))) {
+        let to = directory.join(file);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        staging.publish(Path::new("project").join(file), &to).with_context(|| format!("writing {}", to.display()))?;
+    }
+    Ok(())
 }
 
 /// Scaffolds a package at `directory`, or leaves it as it was.
+///
+/// **What this prevents: half a package that is in the way of a whole one.** A
+/// full disk or a Ctrl-C left an empty `khora.toml`, and the next try was
+/// refused because the directory was not empty. So the package is written in a
+/// [`Staging`] directory and moved. A directory that is not there yet appears
+/// whole, in one rename. One that is there is kept, because it may be somebody's
+/// working directory, or a volume; its files are moved in one at a time,
+/// `khora.toml` last, and a `khora new` that finds some of them, as it would
+/// write them, goes on from there.
+///
+/// Directories above `directory` that did not exist stay, whatever happens.
 ///
 /// **The manifest it writes depends on where it lands.** Inside a workspace
 /// that supplies a shared version, the new member says `version.workspace =
@@ -138,8 +156,14 @@ impl Drop for Scaffold<'_> {
 /// where every other member inherits one has quietly created the drift the
 /// inheritance existed to prevent.
 pub fn new(directory: &Path, kind: Kind) -> Result<()> {
-    if directory.exists() && std::fs::read_dir(directory).is_ok_and(|mut d| d.next().is_some()) {
-        bail!("{} already exists and is not empty", directory.display());
+    let occupied = || format!("{} already exists and is not empty", directory.display());
+    let was_there = directory.exists();
+    // Also when this one is refused: a whole package can have been stopped
+    // after it was put there and before the rest was cleared away.
+    staging::clear(directory.parent().filter(|at| !at.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+    staging::clear(directory);
+    if directory.join("khora.toml").exists() {
+        bail!(occupied());
     }
     let spelled = directory
         .file_name()
@@ -147,16 +171,6 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
         .filter(|n| !n.is_empty() && n != ".")
         .with_context(|| format!("{} does not name a package", directory.display()))?;
     let name = package_name(&spelled)?;
-
-    let mut scaffold =
-        Scaffold { directory, was_there: directory.exists(), written: Vec::new(), finished: false };
-    std::fs::create_dir_all(directory.join("src"))
-        .with_context(|| format!("creating {}", directory.display()))?;
-    // An empty manifest first, so that the membership question below has
-    // something to answer. `packages/*` matches directories *with* a
-    // `khora.toml`, deliberately -- see `khora_manifest::workspace` -- so a
-    // directory that does not have one yet is not a member yet either.
-    scaffold.write(directory.join("khora.toml"), "")?;
 
     let shared = shared_fields(directory);
     let mut manifest = format!("[package]\nname = \"{name}\"\n");
@@ -195,7 +209,7 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
              listed here.\n[permissions]\ndefault = \"deny\"\n",
         );
     }
-    if shared.fmt {
+    if shared.fmt.is_some() {
         manifest.push_str("\n[fmt]\nworkspace = true\n");
     }
     if shared.lints {
@@ -213,12 +227,10 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
              considered.\n[lints]\ndiscarded-result = \"deny\"\n",
         );
     }
-    scaffold.write(directory.join("khora.toml"), &manifest)?;
-
     // The two ways a service depends on a `khora.toml` above it. A package in
     // a workspace that does not list it is no member, and leaves the pin out
     // of its own manifest all the same, so its Dockerfile would read no version.
-    let nested = pinned_above(directory) || enclosing_root(directory).is_some_and(|root| lists(&root, directory));
+    let nested = pinned_above(directory) || enclosing_root(directory).is_some_and(|root| khora_manifest::lists(&root, directory));
     let mut files: Vec<(&str, String)> = match kind {
         Kind::Library => vec![(
             "src/lib.kh",
@@ -258,17 +270,16 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
 
     // **In the workspace's style where it has one.** The templates are written
     // in the default one, and a member whose first `khora fmt --check` fails
-    // on files nobody has touched is a scaffold nobody trusts. A manifest that
-    // does not load yet is reported below, and leaves them as they are.
-    let style = if shared.fmt { crate::fmt_options(Some(directory)).ok() } else { None };
-    for (file, text) in &files {
-        let styled = style
-            .as_ref()
-            .filter(|_| file.ends_with(".kh"))
-            .and_then(|options| khora_fmt::format_with(text, options).ok());
-        scaffold.write(directory.join(file), styled.as_ref().unwrap_or(text))?;
+    // on files nobody has touched is a scaffold nobody trusts.
+    if let Some(style) = shared.fmt.as_ref().map(crate::fmt_style) {
+        for (_, text) in files.iter_mut().filter(|(file, _)| file.ends_with(".kh")) {
+            if let Ok(styled) = khora_fmt::format_with(text, &style) {
+                *text = styled;
+            }
+        }
     }
-    scaffold.finished = true;
+    files.push(("khora.toml", manifest));
+    put(directory, was_there, &files).with_context(|| format!("creating {}", directory.display()))?;
 
     let what = match kind {
         Kind::Program => "program",
@@ -280,7 +291,7 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
         println!("  the package is `{name}`, because a package name cannot have a hyphen in it");
     }
     println!("  khora.toml");
-    for (file, _) in &files {
+    for (file, _) in files.iter().filter(|(file, _)| *file != "khora.toml") {
         println!("  {file}");
     }
     // **A note about what listing buys, not a warning that something is
@@ -292,7 +303,7 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
     // *workspace-wide* commands sweep it up, which is a choice rather than a
     // repair, so the line says which choice it is.
     match enclosing_root(directory) {
-        Some(root) if !lists(&root, directory) => {
+        Some(root) if !khora_manifest::lists(&root, directory) => {
             println!(
                 "\nThis package works as it is. Add it to `members` in {} to have \n\
                  the workspace's own commands include it.",
@@ -323,27 +334,27 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
 /// Which fields the enclosing workspace root offers to share.
 struct Shared {
     version: bool,
-    fmt: bool,
+    fmt: Option<khora_manifest::Fmt>,
     lints: bool,
     permissions: bool,
 }
 
 fn shared_fields(directory: &Path) -> Shared {
-    let none = Shared { version: false, fmt: false, lints: false, permissions: false };
+    let none = Shared { version: false, fmt: None, lints: false, permissions: false };
     let Some(root) = enclosing_root(directory) else { return none };
     let Ok(parsed) = Manifest::load(&root.join("khora.toml")) else { return none };
     let Some(table) = parsed.manifest.workspace else { return none };
     // Only offered if the directory really is a member: a scaffold that writes
     // `version.workspace = true` somewhere the root does not list produces a
     // manifest that does not load.
-    if !lists(&root, directory) {
+    if !khora_manifest::lists(&root, directory) {
         return none;
     }
     let package = table.package.unwrap_or_default();
     Shared {
         version: package.version.is_some(),
 
-        fmt: table.fmt.is_some(),
+        fmt: table.fmt,
         lints: !table.lints.is_empty(),
         permissions: table.permissions.is_some(),
     }
@@ -687,19 +698,4 @@ fn manifest_of(path: &Path) -> Result<PathBuf> {
 /// The nearest workspace root above `directory`, including one at it.
 fn enclosing_root(directory: &Path) -> Option<PathBuf> {
     khora_manifest::enclosing(directory).map(|found| found.root)
-}
-
-/// Whether the workspace at `root` lists `directory`.
-///
-/// Through [`khora_manifest::enclosing`], which does not mind a member that is
-/// not there yet: `khora new` is what makes them, one at a time.
-fn lists(root: &Path, directory: &Path) -> bool {
-    khora_manifest::enclosing(root).is_some_and(|found| found.members.iter().any(|member| same(member, directory)))
-}
-
-fn same(left: &Path, right: &Path) -> bool {
-    match (left.canonicalize(), right.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => left == right,
-    }
 }

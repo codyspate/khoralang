@@ -10,51 +10,187 @@
 use std::io::{Error, ErrorKind, Result, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::staging::Staging;
+
 /// Puts `bytes` at `path`, whole, or fails and leaves what was there.
 ///
-/// The text goes to a new file beside it, is flushed to the disk, and is
-/// renamed over it. A symbolic link is followed and stays one. The new file
-/// has the old one's permissions, and its owner and group where this process
-/// may give them. A file that may not be written is refused, because a rename
-/// asks only for the directory's permission. Something that is not a file,
-/// such as `/dev/stdout`, is written to directly.
+/// The text goes to a new file in a [`Staging`] directory beside it, is flushed
+/// to the disk, and is renamed over it. A symbolic link is followed and stays
+/// one. The new file has the old one's permissions, and its owner and group
+/// where this process may give them. A file that may not be written is refused,
+/// because a rename asks only for the directory's permission. Something that is
+/// not a file, such as `/dev/stdout`, is written to directly.
 ///
 /// What it costs: one flush to the disk per file, and a directory that takes
-/// a new file, so a writable file in a directory that is not is refused. A
-/// second hard link keeps the old text. A process killed part way leaves a
-/// `.<name>.khora-save-<..>` file, never read as a source because of how it
-/// ends. The rename itself is not flushed: a power cut just afterward can
-/// bring the old text back, whole.
+/// a new one, so a writable file in a directory that is not is refused. A
+/// second hard link keeps the old text. A process killed part way leaves the
+/// staging directory, which git does not see and the next command that writes
+/// there removes. The rename itself is not flushed: a power cut just afterward
+/// can bring the old text back, whole.
 pub fn save(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    let bytes = bytes.as_ref();
-    let before = match std::fs::metadata(path) {
-        Ok(about) => Some(about),
-        Err(why) if why.kind() == ErrorKind::NotFound => None,
-        Err(why) => return Err(why),
-    };
-    if before.is_some() {
-        let mut there = std::fs::OpenOptions::new().write(true).open(path)?;
+    Saving::new().save(path, bytes)
+}
+
+/// Several files put in their places by one command, as [`save`] does it.
+///
+/// Each directory gets one [`Staging`] and not one per file, which is most of
+/// what writing a small file costs when nothing is flushed.
+pub struct Saving {
+    flush: bool,
+    /// The directories written to, as they were spelled.
+    places: Vec<(PathBuf, Staging)>,
+    /// How many files have been staged: a name for each.
+    count: usize,
+}
+
+/// A new text on its way to its place. **To be published before the [`Saving`]
+/// it came from is dropped or asked to [`Saving::save`]**: the text is in a
+/// directory that goes with either, and could then only fail to be published.
+pub struct Staged {
+    to: PathBuf,
+    from: Source,
+}
+
+enum Source {
+    /// A whole file, to be renamed.
+    File(PathBuf),
+    /// What to write to something that is not a file.
+    Text(Vec<u8>),
+}
+
+impl Default for Saving {
+    fn default() -> Saving {
+        Saving::new()
+    }
+}
+
+impl Saving {
+    /// One that flushes each file to the disk before it is renamed.
+    pub fn new() -> Saving {
+        Saving { flush: true, places: Vec::new(), count: 0 }
+    }
+
+    /// One that does not flush, for sources that a command can write again and
+    /// version control has.
+    ///
+    /// **What it gives up is the power cut.** The system may put the rename on
+    /// the disk before the text, so a file written in the last seconds before
+    /// the power went can come back empty or cut short. A full disk, a Ctrl-C
+    /// and a crash of this process still leave the old text or the new.
+    ///
+    /// The flush made `khora fmt` over many files four times slower.
+    pub fn unflushed() -> Saving {
+        Saving { flush: false, ..Saving::new() }
+    }
+
+    /// Puts `bytes` at `path`, as [`save`] does.
+    pub fn save(&mut self, path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+        let target = behind_links(path)?;
+        // Of the last directory only: each one kept is an open file, and a
+        // tree can have more directories than a process may have those.
+        self.places.retain(|(place, _)| *place == directory_of(&target));
+        self.stage(path, bytes)?.publish()
+    }
+
+    /// Writes `bytes` beside `path` and leaves `path` as it is until
+    /// [`Staged::publish`], so that several files can be written before the
+    /// first is replaced.
+    ///
+    /// Holds a file open for each directory, so one that has more directories
+    /// than that allows is refused.
+    pub fn stage(&mut self, path: &Path, bytes: impl AsRef<[u8]>) -> Result<Staged> {
+        let bytes = bytes.as_ref();
+        let before = match std::fs::metadata(path) {
+            Ok(about) => Some(about),
+            Err(why) if why.kind() == ErrorKind::NotFound => None,
+            Err(why) => return Err(why),
+        };
+        if before.is_some() {
+            std::fs::OpenOptions::new().write(true).open(path)?;
+        }
         if before.as_ref().is_some_and(|about| !about.is_file()) {
-            there.write_all(bytes)?;
-            return there.flush();
+            return Ok(Staged { to: path.to_path_buf(), from: Source::Text(bytes.to_vec()) });
+        }
+        let to = behind_links(path)?;
+        if to.file_name().is_none() {
+            return Err(Error::new(ErrorKind::InvalidInput, "the path names no file"));
+        }
+        let (staged, mut out) = self.beside(&to, before.is_some()).map_err(|why| {
+            Error::new(why.kind(), format!("no file could be made beside it to write to: {why}"))
+        })?;
+        let written = (|| {
+            out.write_all(bytes)?;
+            if let Some(about) = &before {
+                keep_owner(&out, about);
+                out.set_permissions(about.permissions())?;
+            }
+            if self.flush { flushed(&out) } else { Ok(()) }
+        })();
+        match written {
+            Ok(()) => Ok(Staged { to, from: Source::File(staged) }),
+            Err(why) => {
+                let _ = std::fs::remove_file(&staged);
+                Err(why)
+            }
         }
     }
-    let target = behind_links(path)?;
-    let (staged, mut out) = beside(&target, before.is_some())?;
-    let saved = (|| {
-        out.write_all(bytes)?;
-        if let Some(about) = &before {
-            keep_owner(&out, about);
-            out.set_permissions(about.permissions())?;
+
+    /// A new, empty file to be renamed to `target`, and its name.
+    ///
+    /// Named by a number: a manifest called `khora.toml` there would make the
+    /// staging directory a package, and `members = ["*"]` would find it.
+    ///
+    /// `private` is for one that will be given the permissions of the file it
+    /// replaces: until then nobody else may open it, because the old file may
+    /// be one that only its owner reads.
+    fn beside(&mut self, target: &Path, private: bool) -> Result<(PathBuf, std::fs::File)> {
+        let directory = directory_of(target);
+        let place = match self.places.iter().position(|(place, _)| *place == directory) {
+            Some(place) => place,
+            None => {
+                let staging = Staging::within(&directory)?;
+                self.places.push((directory, staging));
+                self.places.len() - 1
+            }
+        };
+        let staged = self.places[place].1.path(self.count.to_string());
+        self.count += 1;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        flushed(&out)?;
-        drop(out);
-        renamed(&staged, &target)
-    })();
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&staged);
+        // Windows gives it the directory's access list, whoever it is for.
+        #[cfg(not(unix))]
+        let _ = private;
+        options.open(&staged).map(|file| (staged, file))
     }
-    saved
+}
+
+impl Staged {
+    /// Puts the text in its place.
+    pub fn publish(self) -> Result<()> {
+        match self.from {
+            Source::File(from) => renamed(&from, &self.to).inspect_err(|_| {
+                let _ = std::fs::remove_file(&from);
+            }),
+            Source::Text(text) => {
+                let mut there = std::fs::OpenOptions::new().write(true).open(&self.to)?;
+                there.write_all(&text)?;
+                there.flush()
+            }
+        }
+    }
+}
+
+/// The directory `file` is in, which for a bare name is the working one.
+fn directory_of(file: &Path) -> PathBuf {
+    match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 
 /// Where a write to `path` lands: the end of the links its last name is.
@@ -76,44 +212,6 @@ fn behind_links(path: &Path) -> Result<PathBuf> {
     Err(Error::other("too many symbolic links"))
 }
 
-/// A new, empty file beside `target`, and its name.
-///
-/// Created and never opened, so that it cannot be a file somebody has. The
-/// name is not only the process's number, because two containers that share a
-/// directory can both be process 1.
-///
-/// `private` is for one that will be given the permissions of the file it
-/// replaces: until then nobody else may open it, because the old file may be
-/// one that only its owner reads.
-fn beside(target: &Path, private: bool) -> Result<(PathBuf, std::fs::File)> {
-    let name = target.file_name().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
-    // Short of the 255 bytes a name can have, whatever the target's is.
-    let name: String = name.to_string_lossy().chars().take(40).collect();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    // Windows gives it the directory's access list, whoever it is for.
-    #[cfg(not(unix))]
-    let _ = private;
-    let mut last = Error::other("no name is free");
-    for _ in 0..100 {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let staged = target.with_file_name(format!(".{name}.khora-save-{}-{}", std::process::id(), now.as_nanos()));
-        match options.open(&staged) {
-            Ok(file) => return Ok((staged, file)),
-            Err(why) if why.kind() == ErrorKind::AlreadyExists => last = why,
-            Err(why) => {
-                return Err(Error::new(why.kind(), format!("no file could be made beside it to write to: {why}")));
-            }
-        }
-    }
-    Err(last)
-}
-
 /// Gives `file` the owner and group in `about`, where this process may.
 ///
 /// For `sudo khora fmt`, after which the files would be root's. Anywhere else
@@ -131,6 +229,8 @@ fn keep_owner(_file: &std::fs::File, _about: &std::fs::Metadata) {}
 
 /// Flushes `file` to the disk, where the file system can.
 fn flushed(file: &std::fs::File) -> Result<()> {
+    #[cfg(test)]
+    tests::FLUSHES.set(tests::FLUSHES.get() + 1);
     match file.sync_all() {
         Err(why) if matches!(why.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => Ok(()),
         answer => answer,
@@ -155,6 +255,11 @@ fn renamed(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// How often this thread has flushed a file.
+        pub(super) static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// The names in `dir`, sorted.
     fn names(dir: &Path) -> Vec<String> {
@@ -194,9 +299,40 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("khora-save-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory");
-        let (_, file) = beside(&dir.join("khora.toml"), true).expect("a file");
+        let mut saving = Saving::new();
+        let (_, file) = saving.beside(&dir.join("khora.toml"), true).expect("a file");
         assert_eq!(file.metadata().expect("about it").permissions().mode() & 0o077, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files in several directories, one of them a second time: each is as it
+    /// was until it is published, nothing is flushed, and no directory is held
+    /// open for one that [`Saving::save`] has left.
+    #[test]
+    fn several_files_are_written_without_a_flush() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let files = ["a.kh", "b/a.kh", "b/b.kh", "a.kh"].map(|name| dir.path().join(name));
+        std::fs::create_dir(dir.path().join("b")).expect("a directory");
+        for file in &files {
+            std::fs::write(file, "old").expect("a file");
+        }
+        FLUSHES.set(0);
+        let mut saving = Saving::unflushed();
+        for file in &files {
+            saving.save(file, "saved").expect("saved");
+            assert_eq!(saving.places.len(), 1);
+        }
+        let staged: Vec<Staged> = files[..3].iter().map(|file| saving.stage(file, "new").expect("staged")).collect();
+        assert!(files.iter().all(|file| std::fs::read_to_string(file).expect("the file") == "saved"));
+        for each in staged {
+            each.publish().expect("published");
+        }
+        drop(saving);
+        assert!(files.iter().all(|file| std::fs::read_to_string(file).expect("the file") == "new"));
+        assert_eq!((names(dir.path()), names(&dir.path().join("b"))), (vec!["a.kh".into(), "b".into()], vec!["a.kh".into(), "b.kh".into()]));
+        assert_eq!(FLUSHES.get(), 0);
+        save(&files[0], "flushed").expect("saved");
+        assert_eq!(FLUSHES.get(), 1, "and one that asks for it is flushed");
     }
 
     /// A link to nothing yet is followed to where a write would make the

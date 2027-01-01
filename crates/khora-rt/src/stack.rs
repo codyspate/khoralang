@@ -116,7 +116,10 @@ pub extern "C" fn khora_begin() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(install);
     static SIGNALS: std::sync::Once = std::sync::Once::new();
-    SIGNALS.call_once(crate::signals::install);
+    SIGNALS.call_once(|| {
+        crate::signals::outlive_a_file_size_limit();
+        crate::signals::install();
+    });
     crate::text::draw_text_hash_key();
 }
 

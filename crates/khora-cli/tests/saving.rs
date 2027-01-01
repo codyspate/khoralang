@@ -42,10 +42,10 @@ fn world() -> World {
 
 impl World {
     /// `khora <args>`, with no file allowed to grow past `blocks` blocks of
-    /// 512 bytes when that is given. `SIGXFSZ` is ignored, so that the write
-    /// fails and does not end the process.
+    /// 512 bytes when that is given. The signal that comes with a refused
+    /// write is left as a shell leaves it, which is to end the process.
     fn khora(&self, blocks: Option<u64>, args: &[&str]) -> (bool, String) {
-        let limit = blocks.map_or(String::new(), |n| format!("trap '' XFSZ && ulimit -f {n} && "));
+        let limit = blocks.map_or(String::new(), |n| format!("ulimit -f {n} && "));
         let out = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{limit}exec \"$0\" \"$@\""))
@@ -285,6 +285,152 @@ fn new_leaves_nothing_when_it_could_not_write() {
     assert!(ok, "{output}");
 }
 
+/// The names in the directory `at` that git would add.
+fn untracked(at: &Path) -> String {
+    let out = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(at)
+        .output()
+        .expect("git on the path");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Where a `khora` is writing something, or was.
+fn staging(w: &World) -> Vec<String> {
+    w.names().into_iter().filter(|name| name.contains(".khora-build-")).collect()
+}
+
+/// **An interrupted `khora fmt` leaves nothing for `git add -A`**, what it was
+/// writing in is gone after the next one, and one that is still running keeps
+/// its own.
+///
+/// It is held in the middle by its last source, which is a pipe that nobody
+/// writes to.
+#[test]
+fn an_interrupted_fmt_leaves_nothing_to_commit() {
+    let w = world();
+    let source = w.here.join("src/a.kh");
+    write(&source, UNFORMATTED);
+    git(&["init", "--quiet", "-b", "main"], &w.here);
+    git(&["add", "-A"], &w.here);
+    git(&["commit", "--quiet", "-m", "start"], &w.here);
+    // What a program's own `save_text` left, which is the program's.
+    let theirs = ".notes.txt.khora-save-12749-1798755159847001249-0";
+    write(&w.here.join("src").join(theirs), "a program's");
+    let pipe = w.here.join("src/zz.kh");
+
+    for signal in ["INT", "KILL"] {
+        write(&source, UNFORMATTED);
+        assert!(Command::new("mkfifo").arg(&pipe).status().expect("mkfifo").success());
+        let mut held = Command::new(env!("CARGO_BIN_EXE_khora"))
+            .args(["fmt", "src"])
+            .current_dir(&w.here)
+            .env("KHORA_HOME", &w.home)
+            .spawn()
+            .expect("running khora");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while read(&source) == UNFORMATTED {
+            assert!(std::time::Instant::now() < deadline, "the first source was never written");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let during = staging(&w);
+        let meanwhile = {
+            write(&w.here.join("src/other.kh"), UNFORMATTED);
+            let ran = w.khora(None, &["fmt", "src/other.kh"]);
+            std::fs::remove_file(w.here.join("src/other.kh")).expect("removed");
+            ran
+        };
+        let after = staging(&w);
+        let sent = Command::new("kill").arg(format!("-{signal}")).arg(held.id().to_string()).status();
+        assert!(sent.expect("kill").success());
+        assert!(!held.wait().expect("khora").success(), "{signal}: it should have been interrupted");
+        std::fs::remove_file(&pipe).expect("the pipe");
+
+        assert!(!during.is_empty(), "{signal}: it should have been in the middle");
+        assert!(meanwhile.0, "{}", meanwhile.1);
+        assert_eq!(after, during, "{signal}: another command took what was in use");
+        assert_eq!(untracked(&w.here), format!("src/{theirs}\n"), "{signal}");
+        // Nothing to write this time.
+        let (ok, output) = w.khora(None, &["fmt", "src"]);
+        assert!(ok && output.contains("formatted 0 of 1"), "{output}");
+        assert_eq!(staging(&w), Vec::<String>::new(), "{signal}");
+    }
+    assert_eq!(read(&w.here.join("src").join(theirs)), "a program's");
+}
+
+/// What a `khora` that was killed in `at` leaves there, with `file` in it.
+fn leftover(at: &Path, file: &str) {
+    let left = at.join(".khora-build-1-0");
+    write(&left.join(".khora-lock"), "");
+    write(&left.join(file), "half");
+}
+
+/// **What one command is writing in is no part of the package to another.**
+/// `khora check` beside a `khora fmt` walked into its directory, and failed when
+/// that was gone a moment later. The source in it here is what makes a walk that
+/// enters it fail every time, in the package and in one it depends on.
+#[test]
+fn a_walk_does_not_enter_what_another_command_is_writing_in() {
+    let w = world();
+    for (name, dependencies) in [("dep", ""), ("app", "\n[dependencies]\ndep = { path = \"../dep\" }\n")] {
+        let at = w.here.join(name);
+        write(&at.join("khora.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}{}", pin()));
+        write(&at.join("src/lib.kh"), &format!("//! A page.\nmodule {name};\n\n/// One.\npub fn one() -> Int {{\n  1\n}}\n"));
+    }
+    let commands: [&[&str]; 3] = [&["check", "app"], &["fmt", "--check", "app"], &["doc", "app/src", "--out", "pages"]];
+    for at in ["app/src", "dep/src"] {
+        write(&w.here.join(at).join(".khora-build-1-0/broken.kh"), "module ;\n");
+        for args in commands {
+            let (ok, output) = w.khora(None, args);
+            assert!(ok && !output.contains("broken"), "{at}, {args:?}: {output}");
+        }
+    }
+}
+
+/// **What an interrupted `khora new` left does not refuse the next one**:
+/// neither what it was writing in, nor the files that had already been put in
+/// a directory that was there before.
+#[test]
+fn new_goes_on_where_one_was_interrupted() {
+    let w = world();
+    leftover(&w.here, "app/khora.toml");
+    let (ok, output) = w.khora(None, &["new", "app"]);
+    assert!(ok, "{output}");
+    let whole = w.names();
+    assert_eq!(staging(&w), Vec::<String>::new());
+
+    // As if stopped before each thing it puts there, `khora.toml` last.
+    let app = w.here.join("app");
+    for left in [&[][..], &[".gitignore"], &["src"], &[".gitignore", "src"]] {
+        for name in [".gitignore", "src", "khora.toml"].iter().filter(|name| !left.contains(name)) {
+            let path = app.join(name);
+            if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.expect("removed");
+        }
+        leftover(&app, "khora.toml");
+        let (ok, output) = w.khora(None, &["new", "app"]);
+        assert!(ok, "{left:?}: {output}");
+        assert_eq!(w.names(), whole, "{left:?}");
+    }
+
+    // One that is whole is somebody's project, and so is one with something in
+    // it that is not what would be written.
+    let refused = |what: &str| {
+        let names = w.names();
+        let (ok, output) = w.khora(None, &["new", "app"]);
+        assert!(!ok && output.contains("not empty"), "{what}: {output}");
+        assert_eq!(w.names(), names, "{what}");
+    };
+    refused("whole");
+    std::fs::remove_file(app.join("khora.toml")).expect("removed");
+    write(&app.join("notes.txt"), "mine");
+    refused("a file of somebody's");
+    std::fs::remove_file(app.join("notes.txt")).expect("removed");
+    write(&app.join("src/main.kh"), "mine");
+    refused("a changed file");
+    assert_eq!(read(&app.join("src/main.kh")), "mine");
+}
+
 #[test]
 fn a_release_leaves_a_manifest_it_could_not_write() {
     let w = world();
@@ -303,6 +449,21 @@ fn a_release_leaves_a_manifest_it_could_not_write() {
     git(&["commit", "--quiet", "-am", "two"], &w.here);
     let output = refuses(&w, 200, &["release", "--since", "v0.5.0", "--minor"], "khora.toml");
     assert!(output.contains("File too large"), "{output}");
+}
+
+/// **A build that does not fit says which file did not**, and clears up. LLVM
+/// wrote the object itself, and its answer to a full disk is to end the process
+/// with "IO failure on output stream".
+#[cfg(feature = "llvm")]
+#[test]
+fn a_build_that_does_not_fit_names_the_file() {
+    let w = world();
+    write(&w.here.join("khora.toml"), &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n{}", pin()));
+    write(&w.here.join("src/main.kh"), "module app::main;\n\npub fn main() -> Int { 0 }\n");
+    let (ok, output) = w.khora(Some(1), &["build", "--no-cache"]);
+    assert!(!ok && output.contains("app.o") && output.contains("File too large"), "{output}");
+    let left: Vec<String> = w.names().into_iter().filter(|name| name.starts_with("build/")).collect();
+    assert_eq!(left, Vec::<String>::new(), "{output}");
 }
 
 /// **The manifest is asked about the file that is saved, and not about the one

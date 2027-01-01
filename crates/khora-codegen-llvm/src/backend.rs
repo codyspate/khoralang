@@ -815,9 +815,13 @@ impl<'ctx> Backend<'ctx> {
         {
             let _phase = crate::timings::Phase::start("object");
             let name = object.file_name().unwrap_or_default();
-            machine
-                .write_to_file(&self.module, FileType::Object, &staging.path(name))
+            // Written by us and not by LLVM, which ends the process when the
+            // disk refuses it, naming no file and leaving the directory. It
+            // costs the object's size in memory for as long.
+            let bytes = machine
+                .write_to_memory_buffer(&self.module, FileType::Object)
                 .map_err(|e| cannot(&object, &e))?;
+            std::fs::write(staging.path(name), bytes.as_slice()).map_err(|e| cannot(&object, &e))?;
             staging.publish(name, &object).map_err(|e| cannot(&object, &e))?;
         }
 

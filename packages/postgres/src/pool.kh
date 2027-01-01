@@ -194,7 +194,8 @@ type Voice = {
   write: SharedFn<Line, (), {}>,
   /// The server's host and port, and the database. Never the user or the
   /// password, though the reason beside them is the server's own text and may
-  /// name the user.
+  /// name the user. A connection string put in either field is not written out,
+  /// since it may hold the password.
   server: String,
   database: String,
 };
@@ -500,7 +501,7 @@ pub fn open_tls(crew: Fibers, settings: Settings, tls: Tls, count: Int, plan: Re
         log.record(line.level, line.message, line.attributes)
       }),
     server: if is_a_connection_string(settings.host) { "a connection string" } else { "${settings.host}:${settings.port}" },
-    database: settings.database,
+    database: if is_a_connection_string(settings.database) { "a connection string" } else { settings.database },
   };
   let mut slots: List<Shared<Bool>> = List::Nil;
   let mut made = 0;

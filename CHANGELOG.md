@@ -74,15 +74,58 @@ HTTP. If a program acts on what such an answer says, move it to this version.
   quoted it, with the key in the URL. Only a line that begins with `HTTP/` is
   quoted.
 
+- **A write past a file-size limit killed the program**, with nothing said and no
+  finalizer run. The rc.6 notes said that it raises `IoError::Failed`, and it did
+  only where `SIGXFSZ` was ignored. Under `ulimit -f`, or `LimitFSIZE=` in a
+  `systemd` unit, `write_text`, `append_text` and `save_text` raise, and a `print`
+  that did not fit is told on standard error and in the exit status. `khora`'s own
+  commands report the file they could not write. A program that yours starts is
+  still ended by the limit. C code in your program sees its write fail with
+  `EFBIG`: see "Signals the runtime handles" on the Foreign function interface
+  page.
+
+- **The postgres driver repeated a connection string put in `database` or
+  `user`**, password and all: in the pool's log, in `health`, and in the errors
+  that quote the server's own message. So did `Tls::sslmode` for one given as the
+  mode. None of them does. A server's refusal of such a name says which field to
+  correct, with the SQLSTATE, in place of the server's text. If you have made this
+  mistake, the password is in your logs.
+
+- **An interrupted `khora new` was in the way of the next one**, which said that
+  the directory exists and is not empty. A new project appears whole or not at
+  all, and in an empty directory that was there before, the same `khora new` goes
+  on where the interrupted one stopped. What an earlier version left has to be
+  deleted by hand.
+
+- **An interrupted `khora fmt`, `check --fix`, `install` or `update` left a file
+  that nothing removed and `git add -A` committed.** What such a command was
+  writing in is invisible to git, and the next one removes it. Files of earlier
+  versions, `.<name>.khora-save-<number>-<number>` and `.<name>.khora-fix-<number>`,
+  are not removed for you, since one may belong to a command that is running.
+  Delete them, but not those with three numbers: a program's own `save_text` makes
+  those.
+
+- **A build on a full disk ended with `LLVM ERROR: IO failure on output stream`.**
+  The error names the file.
+
 ### Changed
 
 - A chunked answer is read in time proportional to its length. Each read started
   over at the first chunk: 1 MB in chunks of 64 bytes took 0.32 s of processor
   time, and takes 0.005 s.
 
+- **`khora fmt` and `khora check --fix` do not wait for the disk after each file.**
+  Doing so made `khora fmt` four times slower over many files in rc.6. A full disk
+  or a Ctrl-C still leaves the old text or the new; a power cut within seconds of
+  the command can leave a file it wrote empty or cut short. `save_text` and
+  `khora install` flush as they did.
+
 ### Documentation
 
 - The Limitations page says what `HttpClient` refuses.
+
+- The Foreign function interface page says which signals the runtime handles and
+  what C code in the process sees.
 
 ## 0.5.0-rc.6 — 2026-12-27
 

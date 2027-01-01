@@ -762,6 +762,7 @@ impl Handed {
 
 fn main() -> ExitCode {
     let handed = Handed::take();
+    khora_codegen_llvm::outlive_a_file_size_limit();
     // On a thread of our own, for the stack. `main`'s is fixed by the loader
     // before any of this runs, so the size can only be asked for here.
     let worker = std::thread::Builder::new()
@@ -1037,9 +1038,9 @@ fn check(paths: &[PathBuf], since: Option<&str>, fix: bool) -> Result<bool> {
 /// **The failure it prevents: a source file cut short.** Writing in place
 /// truncates first, so a full disk or a quota partway through the write
 /// leaves the first part of the file and loses the rest. Here each new text
-/// goes to a temporary file beside its target, which is flushed to disk, and
+/// goes to a file of its own ([`khora_manifest::saving::Saving::stage`]), and
 /// only when every one is written are they renamed over their targets. A
-/// rename within one directory replaces the file whole or not at all.
+/// rename within one file system replaces the file whole or not at all.
 ///
 /// A target this process may not write is refused before anything is
 /// written, by opening it for writing (without truncating): a rename would
@@ -1048,59 +1049,38 @@ fn check(paths: &[PathBuf], since: Option<&str>, fix: bool) -> Result<bool> {
 /// bits and its owner still may not write it. A symbolic link is resolved, so
 /// its target is replaced and the link kept.
 ///
-/// What it costs, and what it does not deliver: the new file gets the old
-/// one's permission bits, not its owner or other metadata. A file with a
-/// second hard link is split: the name `--fix` wrote gets the new text, and
-/// the other name keeps the old. A process killed while staging (Ctrl-C, out
-/// of memory) leaves a `.<name>.khora-fix-<pid>` file beside the target;
-/// its sources are untouched, and the leftover is not a `.kh` file, so it is
-/// never read as source. And the renames are not one step across files: if
-/// one fails after others succeeded, the error names exactly which files
-/// were written and which were not.
+/// What it costs, and what it does not deliver: a file with a second hard link
+/// is split: the name `--fix` wrote gets the new text, and the other name keeps
+/// the old. The renames are not one step across files: if one fails after
+/// others succeeded, the error names exactly which files were written and which
+/// were not. And nothing is flushed to the disk, so a power cut just afterward
+/// can leave a file empty or cut short, for version control to give back.
 fn write_pass(changed: &[khora_lint::fixing::Changed]) -> std::result::Result<(), String> {
-    let nothing = |cause: String| format!("nothing was written: {cause}");
+    let nothing = |file: &khora_lint::fixing::Changed, cause: String| {
+        format!("nothing was written: {}{cause}", file.path.display())
+    };
     let mut targets = Vec::with_capacity(changed.len());
     for file in changed {
-        let target = std::fs::canonicalize(&file.path)
-            .map_err(|e| nothing(format!("{}: {e}", file.path.display())))?;
-        let permissions = std::fs::metadata(&target)
-            .map_err(|e| nothing(format!("{}: {e}", file.path.display())))?
-            .permissions();
+        let target = std::fs::canonicalize(&file.path).map_err(|e| nothing(file, format!(": {e}")))?;
         if std::fs::OpenOptions::new().write(true).open(&target).is_err() {
-            return Err(nothing(format!("{} is read-only", file.path.display())));
+            return Err(nothing(file, " is read-only".to_string()));
         }
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        // Not ending in `.kh`, so one left by a crash is never read as source.
-        let temporary = target.with_file_name(format!(".{name}.khora-fix-{}", std::process::id()));
-        targets.push((file, target, temporary, permissions));
+        targets.push((file, target));
     }
 
-    let mut written: Vec<&PathBuf> = Vec::new();
-    let staged = targets.iter().try_for_each(|(file, _, temporary, permissions)| {
-        use std::io::Write;
-        written.push(temporary);
-        let stage = || -> std::io::Result<()> {
-            let mut out = std::fs::File::create(temporary)?;
-            out.write_all(file.text.as_bytes())?;
-            out.sync_all()?;
-            std::fs::set_permissions(temporary, permissions.clone())
-        };
-        stage().map_err(|e| format!("{}: {e}", file.path.display()))
-    });
-    if let Err(e) = staged {
-        for temporary in written {
-            let _ = std::fs::remove_file(temporary);
-        }
-        return Err(nothing(e));
+    allow_many_open_files();
+    let mut saving = khora_manifest::saving::Saving::unflushed();
+    let mut staged = Vec::with_capacity(targets.len());
+    for (file, target) in &targets {
+        staged.push(saving.stage(target, &file.text).map_err(|e| nothing(file, format!(": {e}")))?);
     }
 
-    for (at, (file, target, temporary, _)) in targets.iter().enumerate() {
-        if let Err(e) = std::fs::rename(temporary, target) {
-            for (_, _, rest, _) in &targets[at..] {
-                let _ = std::fs::remove_file(rest);
-            }
-            let done: Vec<String> = targets[..at].iter().map(|(f, ..)| f.path.display().to_string()).collect();
-            let not: Vec<String> = targets[at..].iter().map(|(f, ..)| f.path.display().to_string()).collect();
+    for (at, (new, (file, _))) in staged.into_iter().zip(&targets).enumerate() {
+        if let Err(e) = new.publish() {
+            let named = |files: &[(&khora_lint::fixing::Changed, PathBuf)]| -> Vec<String> {
+                files.iter().map(|(f, _)| f.path.display().to_string()).collect()
+            };
+            let (done, not) = (named(&targets[..at]), named(&targets[at..]));
             return Err(format!(
                 "writing {} failed ({e}); written: {}; not written: {}",
                 file.path.display(),
@@ -1110,6 +1090,47 @@ fn write_pass(changed: &[khora_lint::fixing::Changed]) -> std::result::Result<()
         }
     }
     Ok(())
+}
+
+/// Raises how many files this process may have open, as far as it may itself.
+///
+/// For [`write_pass`], which holds one for each directory it writes in. The
+/// limit a shell on macOS gives is 256, and a pass over more directories than
+/// that was refused. What cannot be raised stays as it is, and the pass then
+/// says which file it could not write.
+fn allow_many_open_files() {
+    #[cfg(unix)]
+    {
+        // As many as macOS takes, where "no limit" is refused.
+        const ENOUGH: libc::rlim_t = 10240;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: both calls are given a `rlimit` this frame owns, the first to
+        // fill and the second to read.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == 0 && limit.rlim_cur < ENOUGH.min(limit.rlim_max) {
+                limit.rlim_cur = ENOUGH.min(limit.rlim_max);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
+            }
+        }
+    }
+}
+
+/// Removes what a killed `khora` was writing in, from the directories these
+/// files are in and those of the manifests that govern them.
+///
+/// Here and not only where a file is written, because the next run may have
+/// nothing to write in that directory, and the leftover would stay for good.
+fn clear_leftovers<'a>(files: impl Iterator<Item = &'a Path>) {
+    let mut directories = BTreeSet::new();
+    for file in files {
+        let directory = file.parent().filter(|at| !at.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if directories.insert(directory.to_path_buf()) {
+            directories.extend(nearest_manifest(directory).and_then(|at| Some(at.parent()?.to_path_buf())));
+        }
+    }
+    for directory in &directories {
+        khora_manifest::staging::clear(directory);
+    }
 }
 
 /// `khora check --fix`: applies every fix a reported finding carries, then
@@ -1144,6 +1165,7 @@ fn write_pass(changed: &[khora_lint::fixing::Changed]) -> std::result::Result<()
 fn fix_all(paths: &[PathBuf]) -> Result<()> {
     const PASSES: usize = 8;
     let (files, dependencies) = check_files(paths)?;
+    clear_leftovers(files.iter().map(PathBuf::as_path).filter(|file| owned(paths, file)));
     let levels = PerManifest::of(paths.iter().map(PathBuf::as_path), |path| lint_levels(Some(path)))?;
     let mut fixed: Vec<(PathBuf, usize)> = Vec::new();
     let mut refused: Vec<khora_lint::fixing::Refused> = Vec::new();
@@ -1645,8 +1667,12 @@ fn fmt_options(start: Option<&Path>) -> Result<khora_fmt::Options> {
     let Some((_, parsed)) = manifest_governing(start)? else {
         return Ok(khora_fmt::Options::default());
     };
-    let Some(table) = parsed.manifest.fmt else { return Ok(khora_fmt::Options::default()) };
-    Ok(match table.indent_style {
+    Ok(parsed.manifest.fmt.map_or_else(khora_fmt::Options::default, |table| fmt_style(&table)))
+}
+
+/// What a `[fmt]` table asks of the formatter.
+fn fmt_style(table: &khora_manifest::Fmt) -> khora_fmt::Options {
+    match table.indent_style {
         Some(khora_manifest::IndentStyle::Tab) => khora_fmt::Options::tabs(),
         // Spaces either way: `indent-width` on its own is a width in spaces,
         // because nobody writes `indent-width = 4` meaning four tabs.
@@ -1654,7 +1680,7 @@ fn fmt_options(start: Option<&Path>) -> Result<khora_fmt::Options> {
             Some(width) => khora_fmt::Options::spaces(width),
             None => khora_fmt::Options::default(),
         },
-    })
+    }
 }
 
 /// How loud each lint is, from the `[lints]` table nearest `start` and the
@@ -2506,6 +2532,10 @@ fn fmt_one(paths: &[PathBuf], check: bool) -> Result<bool> {
     }
     let options = PerManifest::of(files.iter().map(PathBuf::as_path), |path| fmt_options(Some(path)))?;
 
+    if !check {
+        clear_leftovers(files.iter().map(PathBuf::as_path));
+    }
+    let mut saving = khora_manifest::saving::Saving::unflushed();
     let mut changed = Vec::new();
     let mut failed = 0usize;
     for path in &files {
@@ -2526,8 +2556,7 @@ fn fmt_one(paths: &[PathBuf], check: bool) -> Result<bool> {
                 }
                 changed.push(path.clone());
                 if !check {
-                    khora_manifest::saving::save(path, out)
-                        .with_context(|| format!("writing {}", path.display()))?;
+                    saving.save(path, out).with_context(|| format!("writing {}", path.display()))?;
                 }
             }
             Err(errors) => {
@@ -5322,7 +5351,7 @@ fn every_source(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git") {
+            if passed_over(&path) {
                 continue;
             }
             if khora_manifest::leads_out(&path) {
@@ -5473,6 +5502,7 @@ fn update_dependencies(path: &Path, names: &[String]) -> Result<()> {
     let manifest_path = nearest_manifest(path).with_context(|| {
         format!("no `khora.toml` in {} or any directory above it", path.display())
     })?;
+    clear_leftovers(std::iter::once(manifest_path.as_path()));
     let store = khora_pkg::Store::open()?;
     let lock_before = khora_pkg::lock_path_for(&manifest_path);
     let before = khora_pkg::Lockfile::read(&lock_before).unwrap_or_default();
@@ -5602,6 +5632,7 @@ fn install(url: Option<&str>, asked: khora_pkg::Asked<'_>, subdir: Option<&str>,
             path.display()
         )
     })?;
+    clear_leftovers(std::iter::once(manifest_path.as_path()));
     let store = khora_pkg::Store::open()?;
     let mut advice = None;
     let mut changing = None;
@@ -6034,6 +6065,7 @@ enum Files {
 /// A directory no walk looks into, by name.
 fn passed_over(directory: &Path) -> bool {
     directory.file_name().is_some_and(|n| n == "build" || n == "target" || n == ".git")
+        || khora_manifest::staging::is_staging(directory)
 }
 
 /// Says that the sources in a linked directory are not compiled, if there are

@@ -244,6 +244,12 @@ khora test .
 `khora fmt . --check` writes nothing and fails if anything is unformatted,
 which is the form for CI.
 
+`khora fmt` replaces a file whole, so a full disk or a Ctrl-C leaves the old text
+or the new. It does not wait for the disk: a power cut within seconds of it can
+leave a file it wrote empty or cut short, so commit before you format a lot. What
+an interrupted `khora` command was writing in, a directory called `.khora-build-`
+and two numbers, is one that git does not see and the next such command removes.
+
 ## 5. Depend on another package
 
 A package that needs another names it under `[dependencies]`, by path:

@@ -53,6 +53,9 @@ const LARGE: &str = "a large statement";
 ///   answered, as by a process that was stopped and continued.
 /// - `rude` is refused with a message of two lines that has a terminal escape
 ///   and a byte that is not UTF-8 in it.
+/// - `name` is refused with a message that has the database's name in it, whole
+///   and cut to 63 bytes. A connection whose user or database begins with
+///   `postgres://` is refused with one that repeats it.
 /// - Anything else is answered at once.
 struct Silent {
     port: u16,
@@ -191,6 +194,12 @@ fn startup(stream: &mut TcpStream) -> Option<(i32, Vec<u8>)> {
     Some((i32::from_be_bytes(head[4..].try_into().ok()?), rest))
 }
 
+/// The names and values in a startup message.
+fn names_in(rest: &[u8]) -> BTreeMap<String, String> {
+    let texts: Vec<String> = rest.split(|byte| *byte == 0).map(|text| String::from_utf8_lossy(text).into_owned()).collect();
+    texts.as_chunks().0.iter().map(|[name, value]| (name.clone(), value.clone())).collect()
+}
+
 fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
     let _ = stream.set_nodelay(true);
     let Some((code, rest)) = startup(&mut stream) else { return };
@@ -204,6 +213,19 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
         }
         if key == key_of(process) { heard.cancel(process) } else { heard.canceled.push(-process) }
         return;
+    }
+    let names = names_in(&rest);
+    // As PostgreSQL does it: its names have 63 bytes, and a longer one is cut
+    // before it is looked up and quoted.
+    let quoted = |name: &str| names[name].chars().take(63).collect::<String>();
+    for (name, code, before, after) in [
+        ("user", "28P01", "password authentication failed for user", ""),
+        ("database", "3D000", "database", " does not exist"),
+    ] {
+        if names[name].starts_with("postgres://") {
+            let _ = stream.write_all(&error_frame(code, &format!("{before} \"{}\"{after}", quoted(name))));
+            return;
+        }
     }
     let number = {
         let mut heard = state.lock().expect("the log");
@@ -307,6 +329,10 @@ fn converse(mut stream: TcpStream, state: &Mutex<Heard>) {
                 framed(b'C', &cstring(&sql))
             }
             _ if sql.starts_with("fail ") => error_frame(&sql["fail ".len()..], "refused on purpose"),
+            "name" => error_frame(
+                "42501",
+                &format!("permission denied for \"{}\", which is \"{}\" here", names["database"], quoted("database")),
+            ),
             "rude" => framed(b'E', b"SERROR\0C22P02\0Mno such \x1b[2Jthing\nas caf\xe9\0\0"),
             _ => {
                 let canceled = state.lock().expect("the log").canceled.len().to_string();
@@ -1114,6 +1140,82 @@ fn a_servers_words_and_a_connection_string_are_safe_to_log() {
         assert_eq!(ran.stderr.lines().count(), 2, "{backend}: {}", ran.stderr);
         assert_eq!(ran.stderr.matches(r#""server":"a connection string""#).count(), 2, "{backend}: {}", ran.stderr);
         assert!(!ran.stderr.contains("correct-horse"), "{backend}: {}", ran.stderr);
+    }
+}
+
+/// **A connection string in the wrong field is in no message**: not in the
+/// pool's log, its `health` or an error, though the server repeats the name it
+/// was given, and cuts it first.
+///
+/// `libpq` takes a URL where the database's name goes, so the mistake is one
+/// people make. PostgreSQL also has databases called such things, so a name
+/// that is let in works, and is left out of what is said later, also where the
+/// user's text is a part of the database's.
+#[test]
+fn a_connection_string_in_any_field_is_in_no_message() {
+    for backend in ["threads", "scheduler"] {
+        let server = Silent::start(0);
+        let exe = build(
+            &format!("pg_deadline_strings_{backend}"),
+            &program(
+                server.port,
+                r#"fn tried(name: String, settings: Settings) -> () with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let pool = open_with(Fibers::open(), settings, 1, { ..Reconnect::never(), slow: Option::Some(60000) });
+  timed(name, pool, 20000, 20000, fn () => ask("name"));
+  print("health: ${Option::unwrap_or(health(pool).why, "nothing")}");
+  close(pool)
+}
+
+fn go() -> Int with { clock: Clock, net: Net, nonces: SecureRandom, random: Random } {
+  let url = "postgres://ann:correct-horse@db.example.com:5432/a_ledger_with_a_long_name?sslmode=require";
+  tried("database", { ..SETTINGS, database: url });
+  tried("user", { ..SETTINGS, user: url });
+  tried("both", { ..SETTINGS, user: url, database: url });
+  tried("let in", { ..SETTINGS, database: "host=db.example.com user=ann password=correct-horse dbname=a_ledger\n" });
+  tried("one in the other", { ..SETTINGS, user: "user=ann", database: "host=db.example.com user=ann password=correct-horse dbname=a_ledger" });
+  tried("a plain name", { ..SETTINGS, database: "ledger" });
+  match Tls::sslmode(url, "") {
+    Result::Err(why) => print("sslmode: ${why.to_db()}"),
+    Result::Ok(_) => print("sslmode: taken"),
+  };
+  0
+}
+"#,
+            ),
+        );
+        let ran = run_watched(&exe, backend, Duration::from_secs(60));
+        assert!(!ran.hung && ran.code == Some(0), "{backend}: {} {}", ran.stdout, ran.stderr);
+        for part in ["correct-horse", "ann:", "db.example.com"] {
+            assert!(!ran.stdout.contains(part) && !ran.stderr.contains(part), "{backend}: {part}: {} {}", ran.stdout, ran.stderr);
+        }
+        let refused = |fields: &str, code: &str| {
+            format!(
+                "the server refused the connection. Its message is left out because {fields} like a connection \
+                 string, which it may repeat: put the name alone there, and the host, the user, the password and the \
+                 database in fields of their own [{code}]"
+            )
+        };
+        let mut wanted = String::new();
+        for (name, fields, code) in
+            [("database", "`database` looks", "3D000"), ("user", "`user` looks", "28P01"), ("both", "`user` and `database` each look", "28P01")]
+        {
+            let why = refused(fields, code);
+            wanted.push_str(&format!("{name}: no lease: disconnected: {why}, in time\nhealth: {why}\n"));
+        }
+        wanted.push_str(
+            "let in: rejected: permission denied for \"a connection string\", which is \"a connection string\" here \
+             [42501], in time\nhealth: nothing\n\
+             one in the other: rejected: permission denied for \"a connection string\", which is \"a connection \
+             string\" here [42501], in time\nhealth: nothing\n\
+             a plain name: rejected: permission denied for \"ledger\", which is \"ledger\" here [42501], in time\n\
+             health: nothing\n\
+             sslmode: rejected: the sslmode given is a connection string and not a mode: use disable, require, \
+             verify-ca or verify-full\n",
+        );
+        assert_eq!(ran.stdout, wanted, "{backend}");
+        assert_eq!(ran.stderr.lines().count(), 3, "{backend}: {}", ran.stderr);
+        assert_eq!(ran.stderr.matches(r#""database":"a connection string""#).count(), 2, "{backend}: {}", ran.stderr);
+        assert_eq!(ran.stderr.matches(r#""database":"khora""#).count(), 1, "{backend}: {}", ran.stderr);
     }
 }
 

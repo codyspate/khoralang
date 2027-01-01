@@ -1,6 +1,6 @@
 module postgres::conn;
 
-import std::core::{Array, Fiber, Iterator, List, Map, Option, Pair, Raised, Region, Result, Split, Step, Vector, assert, assert_that, attempt, print, scoped, timeout};
+import std::core::{Array, Fiber, Iterator, List, Map, Option, Ord, Pair, Raised, Region, Result, Split, Step, Vector, assert, assert_that, attempt, print, scoped, timeout};
 import std::db::{Cell, DbError, Row};
 import std::decimal::{Decimal};
 import std::net::{Net};
@@ -177,9 +177,11 @@ impl Tls {
     } else if m == "allow" || m == "prefer" || m == "require" || m == "verify-ca" || m == "verify-full" {
       Result::Ok(Tls::Verify(rootcert))
     } else {
-      Result::Err(PgError::Unsupported(
-          "sslmode=${mode} is not a mode this driver knows: use disable, require, verify-ca or verify-full",
-        ))
+      // A whole connection string holds an `sslmode`, and a password.
+      let given = if is_a_connection_string(mode) { "the sslmode given is a connection string and not a mode" } else {
+        "sslmode=${mode} is not a mode this driver knows"
+      };
+      Result::Err(PgError::Unsupported("${given}: use disable, require, verify-ca or verify-full"))
     }
   }
 }
@@ -397,6 +399,9 @@ pub type CancelRequest = { server: Server, backend: Backend };
 /// An open connection.
 pub type Connection = {
   handle: Int,
+  /// The fields it was opened with that may hold a password, which no error
+  /// may repeat; see `may_hold_a_password`. Empty for nearly everybody.
+  hidden: Hidden,
   /// Where this connection goes, for `cancel_request`.
   server: Server,
   /// The backend serving this connection, or `None` until the handshake has
@@ -820,7 +825,10 @@ fn ready(c: Connection, m: Message) -> () {
 /// **The text is the server's, and can hold a value that a stranger sent**:
 /// PostgreSQL quotes what it could not read. So it is taken on one line and
 /// cut after 1000 bytes; see `Reader::said`.
-fn server_error(m: Message) -> PgError {
+///
+/// What `hidden` names is left out of it, before it is cut, so that no end of
+/// a password is left behind where the cut fell.
+fn server_error(m: Message, hidden: Hidden) -> PgError {
   let read = Reader::over(m);
   let mut message = "";
   let mut code = "";
@@ -830,8 +838,9 @@ fn server_error(m: Message) -> PgError {
     if field == 0 {
       going = false
     } else {
-      let value = Reader::said(read, if field == 67 { 16 } else { 1000 });
-      if field == 77 { message = value } else if field == 67 { code = value } else { () }
+      let whole = field == 77 && !List::is_empty(hidden.texts);
+      let value = Reader::said(read, if field == 67 { 16 } else if whole { 100000 } else { 1000 });
+      if field == 77 { message = if whole { String::printable(without(value, hidden.texts), 1000) } else { value } } else if field == 67 { code = value } else { () }
     }
   };
   PgError::Refused(message, if code == "" { Option::None } else { Option::Some(code) })
@@ -949,6 +958,77 @@ pub fn is_a_connection_string(host: String) -> Bool {
   String::contains(host, "://") || String::contains(host, "@") || String::contains(host, "=")
 }
 
+/// Fields that may hold a password: what they are called and the verb after it,
+/// for a message about them, and what is in them.
+type Hidden = { fields: String, texts: List<String> };
+
+/// What of `user` and `database` an error may not repeat.
+///
+/// **What this prevents: the password in every caller's error.** `libpq` takes
+/// a whole URL as the database's name, so people put one there, and the server
+/// answers `database "postgres://ann:...` with all of it.
+///
+/// **They are not refused, as a host is**, because PostgreSQL allows any text
+/// as a name: `create database "a=b"` works, and so does one called
+/// `postgres://x`. Refusing it here would leave such a database out of reach.
+fn hiding(user: String, database: String) -> Hidden {
+  let hides_user = may_hold_a_password(user);
+  let hides_database = is_a_connection_string(database);
+  {
+    fields: if hides_user && hides_database { "`user` and `database` each look" } else if hides_user { "`user` looks" } else { "`database` looks" },
+    texts: [if hides_user => user, if hides_database => database],
+  }
+}
+
+/// Whether a user's name is a connection string that may have a password.
+///
+/// Less than `is_a_connection_string` takes for one, because `ann@server` is
+/// how some hosted servers spell a user, and a refusal that names it is what
+/// somebody with the wrong password needs to read.
+fn may_hold_a_password(user: String) -> Bool {
+  String::contains(user, "://") || String::contains(user, "=") || (String::contains(user, "@") && String::contains(user, ":"))
+}
+
+/// `text` with each of `hidden` in it replaced, and the first 63 bytes of each,
+/// which is all of a name that PostgreSQL keeps.
+///
+/// **The longest first.** With `user=ann` as the user and
+/// `host=db user=ann password=...` as the database, replacing the user first
+/// changes the middle of the database's name, which is then not found, and its
+/// password stays.
+fn without(text: String, hidden: List<String>) -> String {
+  let cut = List::map(List::filter(hidden, fn name => String::byte_length(name) > 63), first_63_bytes);
+  // As the text has them; see `Reader::said`.
+  let shown = List::map(List::concat(hidden, cut), fn name => String::printable(name, 100000));
+  let mut out = text;
+  for name in List::sort_by(shown, fn (a, b) => Ord::cmp(String::byte_length(b), String::byte_length(a))) {
+    out = String::replace(out, name, "a connection string")
+  };
+  out
+}
+
+/// The first 63 bytes of `name`, or fewer where that would divide a character.
+fn first_63_bytes(name: String) -> String {
+  let mut end = 63;
+  while !String::is_char_boundary(name, end) { end = end - 1 };
+  String::slice(name, 0, end)
+}
+
+/// `why` with none of the server's words, when they are about a name that is
+/// hidden.
+///
+/// All of them and not the name alone, because this server has refused it: it
+/// may be a pooler that quotes the part it could not find. The SQLSTATE stays.
+fn refused_unsaid(why: PgError, hidden: Hidden) -> PgError {
+  match why {
+    PgError::Refused(_, code) if !List::is_empty(hidden.texts) => PgError::Refused(
+      "the server refused the connection. Its message is left out because ${hidden.fields} like a connection string, which it may repeat: put the name alone there, and the host, the user, the password and the database in fields of their own",
+      code,
+    ),
+    _ => why,
+  }
+}
+
 /// `open_tls`, saying whether the failure is one a retry could change. For
 /// a pool, which retries.
 pub fn dial_tls(
@@ -1004,7 +1084,7 @@ pub fn dial_tls(
             }),
           Result::Ok(session) => {
             held.session = session;
-            let c = connection(handle, session, { host: host, port: port, tls: tls, net: net });
+            let c = { ..connection(handle, session, { host: host, port: port, tls: tls, net: net }), hidden: hiding(user, database) };
             let answer = greet(c, user, database, secret, millis, began);
             // Only a connection handed back is kept open.
             held.armed = is_err(answer);
@@ -1049,7 +1129,7 @@ fn opening(held: Dialing) -> (() -> ()) with { net: Net } {
 /// A connection to `server` over `handle`, and `session` when it is secured.
 fn connection(handle: Int, session: Option<TlsConnection>, server: Server) -> Connection {
   {
-    handle: handle, server: server, backend: Option::None, tls: session, pending: Array::new(0, 0), start: 0,
+    handle: handle, hidden: { fields: "", texts: List::Nil }, server: server, backend: Option::None, tls: session, pending: Array::new(0, 0), start: 0,
     scram: Option::None, broken: false, fault: Option::None, sending: false, stoppable: false, limit: 0, bound: 0,
     replying: 0, arrived: 0, open_transaction: false, depth: 0, after: 0 - 1, refused: false, inbox: Array::new(read_size(), 0),
     prepared: Map::new(), named: 0, uses: 0, closing: List::Nil,
@@ -1067,8 +1147,10 @@ fn greet(c: Connection, user: String, database: String, secret: String, millis: 
         if millis > 0 { clear_timeout(c) };
         Result::Ok(c)
       },
-      Result::Err(why) =>
-        Result::Err(if millis > 0 { unanswered(why, millis, now(c) - began) } else { why }),
+      Result::Err(why) => {
+        let why = refused_unsaid(why, c.hidden);
+        Result::Err(if millis > 0 { unanswered(why, millis, now(c) - began) } else { why })
+      },
     }
   }
 }
@@ -1213,7 +1295,7 @@ fn handshake(c: Connection, secret: String) -> Result<Bool, PgError> with { nonc
           going = false
         } else if m.kind == 69 {
           // 'E' ErrorResponse. Usually the password or the database name.
-          outcome = Result::Err(server_error(m));
+          outcome = Result::Err(server_error(m, c.hidden));
           going = false
         } else if m.kind == 82 {
           // 'R' Authentication.
@@ -2174,7 +2256,7 @@ fn collect_as(c: Connection, known: List<Column>, known_names: List<String>) -> 
         } else if m.kind == 67 {
           tag = Reader::cstring(Reader::over(m))
         } else if m.kind == 69 {
-          failure = Option::Some(server_error(m))
+          failure = Option::Some(server_error(m, c.hidden))
         } else {
           ()
         }

@@ -165,3 +165,31 @@ fn a_member_finds_the_workspace_above_it() {
     assert_eq!(names(&found.members), vec!["alpha"]);
     assert_eq!(found.root.canonicalize().ok(), dir.canonicalize().ok());
 }
+
+/// **`khora new` asks before the directory is there**, and has to get the
+/// answer every later command will: a member that is told it is none writes a
+/// version of its own.
+#[test]
+fn a_directory_is_listed_before_it_is_there_as_afterward() {
+    let dir = scratch("listed_before");
+    let entries = "members = [\"packages/*\", \"tools/one\", \"./near/\"]\nexclude = [\"packages/left\"]\n";
+    for (at, wanted) in [
+        ("packages/app", true),
+        ("packages/left", false),
+        ("packages/deep/app", false),
+        ("tools/one", true),
+        ("tools/two", false),
+        ("near", true),
+        ("app", false),
+    ] {
+        let _ = std::fs::remove_dir_all(&dir);
+        root(&dir, entries);
+        let at = dir.join(at);
+        assert_eq!(khora_manifest::lists(&dir, &at), wanted, "{} before", at.display());
+        package(&at, "app");
+        assert_eq!(khora_manifest::lists(&dir, &at), wanted, "{} afterward", at.display());
+        let found = khora_manifest::enclosing(&dir).expect("the workspace").members;
+        let listed = found.iter().any(|member| member.canonicalize().ok() == at.canonicalize().ok());
+        assert_eq!(listed, wanted, "{} by the commands", at.display());
+    }
+}

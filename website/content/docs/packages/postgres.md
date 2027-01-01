@@ -283,6 +283,14 @@ A pool reconnects a connection it loses, and never lends one that is down.
   {"timestamp":1757021381442,"level":"info","message":"the database pool has all its connections again","server":"db.internal:5432","database":"orders","live":8,"connections":8}
   ```
 
+- **A connection string in the wrong field is not repeated.** `host`, `user` and
+  `database` each take one name. When a whole `postgres://...` or
+  `host=... password=...` is put in one of them, the log says `a connection
+  string` in its place, and no error, `health` or log line has its text. As a
+  `host` it is refused at once. As a `user` or `database` it is sent, because
+  PostgreSQL allows any text as a name; when the server refuses it, the error
+  has the SQLSTATE and says which field to correct instead of the server's own
+  message.
 - **An empty pool answers at once.** When no connection is live or
   reconnecting, `with_db` returns `Err(DbError::Disconnected(reason))` with
   the reason the last attempt failed, and so do the callers that were

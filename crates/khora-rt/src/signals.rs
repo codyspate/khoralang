@@ -60,6 +60,51 @@ use std::sync::{Mutex, OnceLock};
 /// Here because the runtime reads it; `khora` sets it.
 pub const PASSED_ON_SIGNALS: &str = "KHORA_PASSED_ON_SIGNALS";
 
+/// Has a write past the file-size limit fail, where it would have ended the
+/// process.
+///
+/// **What this prevents: a service killed by one large save, with nothing
+/// said.** The write that `ulimit -f` or a unit's `LimitFSIZE=` refuses comes
+/// with a `SIGXFSZ`, whose default is to end the process, so nobody saw the
+/// error the write was about to answer.
+///
+/// **A handler that does nothing, and not `SIG_IGN`**, because `exec` hands an
+/// ignored signal on and puts a handled one back to its default. So whatever
+/// this process starts, by whichever call -- `popen`, `system`, a C library's
+/// own `fork` -- is ended by the limit as it would be from a shell, and no
+/// place that starts a program can forget to see to it.
+///
+/// A signal that is not at its default is left alone: whoever started this
+/// process with it ignored meant that for what this starts as well. C code in
+/// the process sees its own writes fail with `EFBIG`, and may set the signal
+/// as it likes afterward.
+///
+/// `khora` calls this for itself too.
+pub fn outlive_a_file_size_limit() {
+    #[cfg(unix)]
+    {
+        extern "C" fn nothing(_signo: libc::c_int) {}
+        // SAFETY: zeroes are a valid `sigaction`, with an empty mask, and the
+        // two calls read and fill ones this frame owns. `nothing` has the
+        // signature a handler without `SA_SIGINFO` is called with, and does
+        // nothing that a handler may not. `SA_ONSTACK`, for a fiber near the
+        // end of its stack; where a thread has no other it changes nothing.
+        unsafe {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &raw mut before) != 0
+                || before.sa_sigaction != libc::SIG_DFL
+            {
+                return;
+            }
+            let mut ours: libc::sigaction = std::mem::zeroed();
+            ours.sa_sigaction = nothing as *const () as libc::sighandler_t;
+            ours.sa_flags = libc::SA_RESTART | libc::SA_ONSTACK;
+            libc::sigemptyset(&raw mut ours.sa_mask);
+            libc::sigaction(libc::SIGXFSZ, &raw const ours, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Whether the entry point has a `raises` row, and so a channel a cancellation
 /// can travel on.
 ///

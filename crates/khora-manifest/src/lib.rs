@@ -55,6 +55,7 @@ mod policy;
 pub mod requirement;
 pub mod saving;
 mod semver;
+pub mod staging;
 mod warning;
 mod workspace;
 
@@ -88,7 +89,7 @@ pub fn readable(path: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 pub use crate::warning::{Warning, WarningKind};
-pub use crate::workspace::{enclosing, leads_out, read as read_workspace, Workspace as WorkspaceLayout};
+pub use crate::workspace::{enclosing, leads_out, lists, read as read_workspace, Workspace as WorkspaceLayout};
 
 /// The names no dependency may have, nor start with before a `.`.
 const RESERVED_NAMES: [&str; 2] = ["std", "khora"];

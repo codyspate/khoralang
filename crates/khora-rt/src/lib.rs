@@ -262,7 +262,7 @@ pub use channel::khora_channel_release;
 #[cfg(not(target_family = "wasm"))]
 pub use stack::FIBER_STACK;
 #[cfg(not(target_family = "wasm"))]
-pub use signals::PASSED_ON_SIGNALS;
+pub use signals::{outlive_a_file_size_limit, PASSED_ON_SIGNALS};
 pub use heap::*;
 #[cfg(not(target_family = "wasm"))]
 pub use nursery::*;
