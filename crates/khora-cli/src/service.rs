@@ -45,6 +45,7 @@ nested-verdict = "deny"
 undocumented-export = "deny"
 unreachable-code = "deny"
 unused-capability = "deny"
+unused-mark = "deny"
 # The HTTP router and `timeout` may still change between minor versions.
 preview-api = "allow"
 

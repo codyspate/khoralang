@@ -906,7 +906,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             if out.is_some() {
                 report_programs_out_leaves_out(&path, lib);
             }
-            build(&path, out.as_deref(), lib, release, no_cache)
+            build(&path, out.as_deref(), lib, release, no_cache, Denied::Refused)
         }
         Command::Release { since, path, major, minor, patch, notes, locked: _ } => {
             let step = match (major, minor, patch) {
@@ -1472,28 +1472,68 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         warn_about_unknown_lints(levels);
     }
 
+    let found = report_findings(&db, paths, &inputs, &levels, Findings::All);
+    if found.errors == 0 && found.warnings == 0 {
+        println!("checked {} file(s): no errors", files.len());
+    } else if found.errors == 0 {
+        println!("checked {} file(s): no errors, {} warning(s)", files.len(), found.warnings);
+    }
+    Ok(found.errors == 0)
+}
+
+/// Which findings [`report_findings`] prints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Findings {
+    /// Every one the manifest does not `allow`: `khora check`.
+    All,
+    /// Errors, and what the manifest denies: `khora build`, whose reader asked
+    /// for a program and has `check` for advice.
+    #[cfg_attr(not(feature = "llvm"), allow(dead_code))]
+    Denied,
+}
+
+/// How many of each [`report_findings`] printed.
+struct Tally {
+    errors: usize,
+    warnings: usize,
+}
+
+/// Prints what is wrong in `inputs`: the errors in every file, and the lints
+/// in the files `paths` names, and says how many errors there were.
+///
+/// **One function for `check` and `build`**, so that a denied lint is the same
+/// words about the same files from both. `build` once did not look at `[lints]`
+/// at all: a dropped `Result` that `check` refused was built and shipped.
+fn report_findings<P: AsRef<Path>>(
+    db: &KhoraDatabase,
+    paths: &[PathBuf],
+    inputs: &[(P, SourceFile)],
+    levels: &PerManifest<khora_lint::Levels>,
+    which: Findings,
+) -> Tally {
     let mut total = 0usize;
     let mut warnings = 0usize;
     let mut wrong: Vec<&Path> = Vec::new();
-    for (path, input) in &inputs {
-        let parse = khora_db::parse(&db, *input);
-        let text = input.text(&db);
+    for (path, input) in inputs {
+        let path = path.as_ref();
+        let parse = khora_db::parse(db, *input);
+        let text = input.text(db);
         debug_assert_eq!(parse.syntax().text().to_string(), text);
 
         // A file that did not parse has no meaningful tree to check, and
         // type errors invented on top of a syntax error are noise.
         if !parse.errors().is_empty() {
             total += parse.errors().len();
-            wrong.extend(parse.errors().iter().map(|_| path.as_path()));
+            wrong.extend(parse.errors().iter().map(|_| path));
             eprintln!("{}", render_parse_errors(path, text, parse.errors()));
             eprintln!();
             continue;
         }
 
-        let semantic = khora_types::diagnostics(&db, *input);
+        let semantic = khora_types::diagnostics(db, *input);
         if !semantic.is_empty() {
             total += semantic.len();
-            wrong.extend(semantic.iter().map(|_| path.as_path()));
+            wrong.extend(semantic.iter().map(|_| path));
             eprintln!("{}", render_hir_errors(path, text, semantic));
             eprintln!();
             // Half of what a lint sees downstream of a type error is an
@@ -1512,7 +1552,10 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
         }
 
         let Some(levels) = levels.governing(path) else { continue };
-        for (finding, level) in khora_lint::reported(&db, *input, levels) {
+        for (finding, level) in khora_lint::reported(db, *input, levels) {
+            if which == Findings::Denied && level != LintLevel::Deny {
+                continue;
+            }
             let error = khora_hir::HirError {
                 message: format!("{} [{}]", finding.message, finding.lint),
                 range: finding.range,
@@ -1534,18 +1577,13 @@ fn check_one(paths: &[PathBuf]) -> Result<bool> {
             }
         }
     }
-
-    if total == 0 && warnings == 0 {
-        println!("checked {} file(s): no errors", files.len());
-    } else if total == 0 {
-        println!("checked {} file(s): no errors, {warnings} warning(s)", files.len());
-    } else {
-        eprintln!("{total} error(s) across {} file(s)", files.len());
+    if total != 0 {
+        eprintln!("{total} error(s) across {} file(s)", inputs.len());
         for said in dependencies::misfits(&wrong) {
             eprintln!("\n{said}");
         }
     }
-    Ok(total == 0)
+    Tally { errors: total, warnings }
 }
 
 /// Warns about what a package offers and nobody can import.
@@ -2917,7 +2955,7 @@ fn build_harness(
     // `test` and `bench` both arrive here, and both compile a program from the
     // same manifest `build` would have read. See the note in `build`.
     report_manifest_warnings(Some(path))?;
-    let (db, inputs, root, natives) = load(path)?;
+    let Loaded { db, inputs, root, natives } = load(path)?;
     // The *package's* first source, not the program's: `inputs` carries the
     // standard library too, and `inputs.first()` is whichever of everything
     // sorts earliest. Outside a package that put `khora-tests` in the
@@ -3042,6 +3080,93 @@ fn bench_one(_path: &Path, _filter: Option<&str>, _no_cache: bool) -> Result<boo
     Err(no_backend(""))
 }
 
+/// Whether a command that compiles a program refuses what `[lints]` denies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Denied {
+    /// `khora build`: what it makes is what ships.
+    Refused,
+    /// `khora run`: half-finished code has to run, and `check` and `build`
+    /// are there to say no.
+    #[cfg_attr(not(feature = "llvm"), allow(dead_code))]
+    LetThrough,
+}
+
+/// Whether the lints that the manifest denies find nothing in the files that
+/// `khora check` of `path` would lint; prints what they find.
+///
+/// **Before the cache is asked, and whatever it holds.** `khora run` puts a
+/// program there without asking about lints, so an answer taken from it would
+/// ship what `check` refuses.
+///
+/// `loaded` is the compilation the build has already made, for a package whose
+/// program is all of it, so that nothing is checked twice.
+///
+/// What it costs: nothing for a package that denies nothing. Otherwise the
+/// lints of the package's own files, and with nothing to compile, the type
+/// check that a cached build would have skipped -- so files that were clean are
+/// remembered as [`cache::Cache::lints_were_clean`] and not asked again.
+#[cfg(feature = "llvm")]
+fn nothing_denied(path: &Path, no_cache: bool, loaded: Option<&Loaded>) -> Result<bool> {
+    let paths = [path.to_path_buf()];
+    let levels = PerManifest::of(std::iter::once(path), |path| lint_levels(Some(path)))?;
+    for (_, levels) in &levels.read {
+        // A misspelled `deny` would let the build pass and say nothing.
+        warn_about_unknown_lints(levels);
+    }
+    let denied: Vec<&str> = levels
+        .read
+        .iter()
+        .flat_map(|(_, levels)| khora_lint::LINTS.iter().filter(|lint| khora_lint::level(levels, lint) == LintLevel::Deny))
+        .copied()
+        .collect();
+    if denied.is_empty() {
+        return Ok(true);
+    }
+
+    let whole;
+    let loaded = match loaded {
+        Some(loaded) => loaded,
+        None => {
+            let (files, dependencies) = check_files(&paths)?;
+            whole = open(path, files, &dependencies)?;
+            &whole
+        }
+    };
+    let store = cache::Cache::open().ok();
+    let sources = cache_sources(&loaded.inputs);
+    let linted = |file: &Path| owned(&paths, file) && levels.governing(file).is_some();
+    let digest = store.as_ref().and_then(|store| store.lint_digest(&sources, linted, &denied));
+    if let (false, Some(store), Some(digest)) = (no_cache, &store, &digest) {
+        if store.lints_were_clean(path, digest) {
+            return Ok(true);
+        }
+    }
+
+    let inputs: Vec<(&PathBuf, SourceFile)> = loaded.inputs.iter().map(|(path, _, file)| (path, *file)).collect();
+    let mine = || inputs.iter().filter(|(file, _)| owned(&paths, file));
+    // An error is the compiler's to report, unless a lint is denied as well:
+    // then both are said at once, as `check` does.
+    let checks = |file: SourceFile| {
+        khora_db::parse(&loaded.db, file).errors().is_empty() && khora_types::diagnostics(&loaded.db, file).is_empty()
+    };
+    let refused = mine().any(|(file, input)| {
+        checks(*input)
+            && levels.governing(file).is_some_and(|levels| {
+                khora_lint::reported(&loaded.db, *input, levels).iter().any(|(_, level)| *level == LintLevel::Deny)
+            })
+    });
+    if refused {
+        report_findings(&loaded.db, &paths, &inputs, &levels, Findings::Denied);
+        return Ok(false);
+    }
+    if let (Some(store), Some(digest)) = (&store, &digest) {
+        if mine().all(|(_, input)| checks(*input)) {
+            store.remember_clean_lints(path, digest);
+        }
+    }
+    Ok(true)
+}
+
 /// Compiles a single file to a native executable.
 ///
 /// Semantic errors are reported through the same renderer `check` uses, so a
@@ -3053,6 +3178,7 @@ fn build(
     lib: bool,
     release: bool,
     no_cache: bool,
+    denied: Denied,
 ) -> Result<bool> {
     one_program(path, "build")?;
     // **`check` is not the only command that has to say this.** These warnings
@@ -3064,6 +3190,16 @@ fn build(
     // one command that never printed it. `run` reaches this through `build`.
     // Roadmap 16.5.
     report_manifest_warnings(Some(path))?;
+
+    // `check` of a package reads its `src/bin` programs too, and no one
+    // program here holds them all, so that package is asked about as a whole
+    // and before anything is built. Every other one is asked in `build_one`,
+    // which has it loaded.
+    let several = path.is_dir() && package_of(path).is_some_and(|root| !binaries(&root).is_empty());
+    if several && denied == Denied::Refused && !nothing_denied(path, no_cache, None)? {
+        return Ok(false);
+    }
+    let denied = if several { Denied::LetThrough } else { denied };
 
     // **A package with a `src/bin` builds every program in it.**
     //
@@ -3089,13 +3225,13 @@ fn build(
                 }
                 let mut every = true;
                 for program in &programs {
-                    every &= build_one(program, None, lib, release, no_cache)?;
+                    every &= build_one(program, None, lib, release, no_cache, denied)?;
                 }
                 return Ok(every);
             }
         }
     }
-    build_one(path, out, lib, release, no_cache)
+    build_one(path, out, lib, release, no_cache, denied)
 }
 
 /// Makes `--target` the triple this whole process builds for.
@@ -3171,8 +3307,13 @@ fn build_one(
     lib: bool,
     release: bool,
     no_cache: bool,
+    denied: Denied,
 ) -> Result<bool> {
-    let (db, inputs, root, natives) = load(path)?;
+    let loaded = load(path)?;
+    if denied == Denied::Refused && !nothing_denied(path, no_cache, Some(&loaded))? {
+        return Ok(false);
+    }
+    let Loaded { db, inputs, root, natives } = loaded;
 
     // `--release` wins over the variable, and the variable is how everything
     // without a flag says it. Passed rather than set, because the linker asks
@@ -3688,7 +3829,7 @@ fn run_program(
     one_program(path, "run")?;
     which_program(path)?;
     let target = clear_of_files(executable_for(path)?, profile_for(release), std::iter::once(path))?;
-    if !build(path, Some(&target), false, release, no_cache)? {
+    if !build(path, Some(&target), false, release, no_cache, Denied::LetThrough)? {
         // `build` has already said what was wrong, at the offending line.
         return Ok(ExitCode::FAILURE);
     }
@@ -3869,13 +4010,13 @@ fn run_program(
 /// that does not parse has nothing worth compiling, and the errors are already
 /// on stderr by then.
 #[cfg(feature = "llvm")]
-type Loaded = (
-    KhoraDatabase,
-    Vec<(PathBuf, String, SourceFile)>,
-    SourceRoot,
-    // What `[build]` links, for the cache key.
-    cache::Natives,
-);
+struct Loaded {
+    db: KhoraDatabase,
+    inputs: Vec<(PathBuf, String, SourceFile)>,
+    root: SourceRoot,
+    /// What `[build]` links, for the cache key.
+    natives: cache::Natives,
+}
 
 /// Tells the backend which native libraries the root package asked to link.
 ///
@@ -4133,7 +4274,15 @@ fn load(path: &Path) -> Result<Loaded> {
     if files.is_empty() {
         anyhow::bail!("no `.kh` files found");
     }
+    let loaded = open(path, files, &dependencies)?;
+    refuse_unparsed(path, &loaded)?;
+    Ok(loaded)
+}
 
+/// Reads `files` into a compilation for what `path` names, whether or not
+/// they parse.
+#[cfg(feature = "llvm")]
+fn open(path: &Path, files: Vec<PathBuf>, dependencies: &Dependencies) -> Result<Loaded> {
     let db = KhoraDatabase::new();
     let granted = granted_source(path);
     let natives = record_natives(path)?;
@@ -4149,11 +4298,16 @@ fn load(path: &Path) -> Result<Loaded> {
         inputs.push((path.clone(), text.clone(), SourceFile::new(&db, path.clone(), text)));
     }
     let root = dependencies.root(&db, inputs.iter().map(|(_, _, f)| *f).collect());
+    Ok(Loaded { db, inputs, root, natives })
+}
 
+/// Stops a build of a program that does not parse, and says where.
+#[cfg(feature = "llvm")]
+fn refuse_unparsed(path: &Path, loaded: &Loaded) -> Result<()> {
     let mut clean = true;
     let mut wrong: Vec<&Path> = Vec::new();
-    for (path, text, input) in &inputs {
-        let parse = khora_db::parse(&db, *input);
+    for (path, text, input) in &loaded.inputs {
+        let parse = khora_db::parse(&loaded.db, *input);
         if !parse.errors().is_empty() {
             clean = false;
             wrong.extend(parse.errors().iter().map(|_| path.as_path()));
@@ -4167,7 +4321,7 @@ fn load(path: &Path) -> Result<Loaded> {
         }
         anyhow::bail!("{} did not parse", path.display());
     }
-    Ok((db, inputs, root, natives))
+    Ok(())
 }
 
 /// Prints what stopped a build, each error in the file it is in.
@@ -4216,6 +4370,7 @@ fn build(
     _lib: bool,
     _release: bool,
     _no_cache: bool,
+    _denied: Denied,
 ) -> Result<bool> {
     Err(no_backend(""))
 }

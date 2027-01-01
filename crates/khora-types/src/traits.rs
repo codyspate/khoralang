@@ -922,6 +922,44 @@ pub fn mentions_param(ty: &Type, param: &str) -> bool {
     }
 }
 
+/// Whether `ty` reads an associated type off `param`: the `I::Item` in
+/// `Option<I::Item>`.
+///
+/// Asked before a call is let through on an impl its file does not hold, since
+/// only a held impl can say what `Item` is.
+pub fn projects_param(ty: &Type, param: &str) -> bool {
+    match ty {
+        Type::Assoc { owner, .. } => mentions_param(owner, param),
+        Type::Adt { args, .. } | Type::Tuple(args) => args.iter().any(|a| projects_param(a, param)),
+        Type::Applied { head, args } => {
+            projects_param(head, param) || args.iter().any(|a| projects_param(a, param))
+        }
+        Type::Fn { params, ret, requires, raises } => {
+            params.iter().any(|a| projects_param(a, param))
+                || projects_param(ret, param)
+                || projects_param(requires, param)
+                || projects_param(raises, param)
+        }
+        Type::Row { fields, tail } => {
+            fields.iter().any(|(_, t)| projects_param(t, param))
+                || tail.as_deref().is_some_and(|t| projects_param(t, param))
+        }
+        Type::Int
+        | Type::Fixed(_)
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Unit
+        | Type::Ptr
+        | Type::Char
+        | Type::Const(_)
+        | Type::Param(_)
+        | Type::Var(_)
+        | Type::Never
+        | Type::Unknown => false,
+    }
+}
+
 /// The trait names in a bound list, ignoring anything that is not a plain name.
 ///
 /// The head only. For a supertrait list that is all there is to read — a

@@ -27,7 +27,7 @@ Two mechanical tests, no judgment required. `std` is the part of the ecosystem
 **version-locked to the compiler**, so an item must be in it if either holds.
 
 **The compiler names it.** Remove it and ordinary syntax stops working:
-`List` (literals), `Option` and `Result` (patterns and `!`), `String`, `Int`,
+`List` (literals), `Option` and `Result` (patterns), `String`, `Int`,
 `Float`, `Bool`, `Eq`, `Ord`, `Show`, `Hash` (derive targets), `Iterator`
 (`for`), `Fibers`, `SharedFn`, `Scope`, `Array` (the FFI surface), and
 `Decode`, `Encode`, `Schema`, `Fields`, `Raw` -- `khora-hir`'s `DERIVABLE` and

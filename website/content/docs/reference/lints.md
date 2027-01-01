@@ -4,7 +4,7 @@ sidebar:
   order: 21
 ---
 
-`khora check` runs 22 lints alongside type checking. They are part of the compiler rather than a separate tool, so the editor underlines what the command line reports and there is no second configuration to keep in step.
+`khora check` runs 23 lints alongside type checking. They are part of the compiler rather than a separate tool, so the editor underlines what the command line reports and there is no second configuration to keep in step.
 
 ## The lints
 
@@ -13,7 +13,7 @@ sidebar:
 | `bool-comparison` | `allow` | `b == true` or `b == false`, which are `b` and `!b`. In the `idiomatic` group. |
 | `concatenated-string` | `allow` | `"a " + x + "!"`, which is `"a ${x}!"`. In the `idiomatic` group. |
 | `dangling-expression` | `warn` | A statement that computes something and does nothing with it. |
-| `discarded-result` | `warn` | A statement that produces a `Result` and drops it on the floor. `khora new` writes `discarded-result = "deny"` into a new project's manifest. |
+| `discarded-result` | `warn` | A statement that produces a `Result` and drops it on the floor. `khora new` denies it in a new project's manifest. |
 | `inconsistent-constructor` | `warn` | A constructor whose name disagrees with what it takes — `new`, `empty`, `root` and `of` follow a rule `std` keeps. |
 | `method-call` | `allow` | `x.m(a)`, which is `T::m(x, a)`. In the `idiomatic` group. |
 | `misplaced-main` | `warn` | A `main` in a file that is not an entry point. |
@@ -31,6 +31,7 @@ sidebar:
 | `unused-binding` | `warn` | A binding nothing reads — locals, parameters, and the names a pattern binds. |
 | `unused-capability` | `warn` | A capability a signature asks for that its body cannot be using. A function that calls an `extern fn` declared in its file is not checked. |
 | `unused-import` | `warn` | An imported name the file never mentions. |
+| `unused-mark` | `warn` | A `!` on something that cannot raise, such as a call that answers a `Result`. See [below](#unused-marks). `khora new` denies it in a new project's manifest. |
 | `useless-allow` | `allow` | A `// @klint allow` that suppressed nothing. |
 
 ## Levels
@@ -45,8 +46,14 @@ unreachable-code = "allow"
 | Level | Effect |
 | --- | --- |
 | `allow` | Not reported. |
-| `warn` | Reported; `khora check` still succeeds. |
+| `warn` | Reported by `khora check`, which still succeeds. `khora build` does not print it. |
 | `deny` | Reported as an error; `khora check` and `khora build` fail. |
+
+`khora build` looks at the files that `khora check` of the same path looks at, says the same about them, and builds nothing if one breaks a `deny`. That holds for a debug and a release build, and for a program that is already in the build cache.
+
+`khora run`, `khora test` and `khora bench` do not refuse a denied lint, and do not mention it: code that is half finished has to run. Run `khora check` or `khora build` before the code goes anywhere.
+
+Only the package's own files are linted, by either command. A dependency answers to its own manifest, and the standard library to its own.
 
 The table form carries an option alongside the level, for a lint that takes one:
 
@@ -180,6 +187,26 @@ Two lints are off by default for reasons of their own, below. The eight `idiomat
 
 **`unlabeled-flag`** is off because the call it reports is correct. `reply(connection, "ok", false)` compiles, and a reader cannot tell what `false` switches off without opening `reply`; the lint asks for `reply(connection, "ok", keep_alive: false)`, a [labeled argument](./expressions/#labeled-arguments) the compiler checks against the declaration. It reports only a parameter *declared* `Bool` that is not the first: `fold(true, step)` passes a value of a type variable, not a switch, and `assert_that(false, "unreachable")` is about its first argument, which a label would not explain. A call through a function value is never reported, because a function type has no parameter names to write. Switch it on with the `idiomatic` group or on its own.
 
+## Unused marks
+
+`!` passes on what a call [raises](./failures/#propagate-with-postfix-), and leaves the value the call returns as it was. It does not open a `Result`:
+
+```khora
+// Checks nothing: `decode_or_stop` raises nothing, and answers a `Result`.
+let _port = Schema::decode_or_stop(between(int(), 1, 65535), input)!;
+```
+
+`unused-mark` reports that line, and any other `!` with nothing under it that can raise, down to `(1 + 1)!`. Delete the `!`, and `match` the value if it is a `Result`.
+
+A function that raises whatever its argument raises is never reported, although the argument at hand may not fail: `List::map(items, step)!` is how that function is called. A call through a name that a `let` or a closure's parameter binds is not reported either. A statement that drops a `Result`, `save()!;`, is reported once, by `discarded-result`.
+
+A `!` is also a point where a canceled fiber stops. One that is there only for that takes a pragma:
+
+```khora
+// @klint allow unused-mark
+step()!;
+```
+
 ## Suppressing one line
 
 ```khora
@@ -233,7 +260,7 @@ The language server offers the same fixes as one code action, "Apply idiomatic f
 
 ## Where they run
 
-- `khora check` and `khora build`, against the manifest nearest the file.
+- `khora check`, against the manifest nearest the file, and `khora build`, for what that manifest denies.
 - The language server, at the same levels, so the editor and the command line agree.
 
 There is no `khora lint`. A separate command is a second thing to run and a second answer to disagree with the first.

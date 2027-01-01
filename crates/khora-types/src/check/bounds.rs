@@ -164,14 +164,10 @@ impl<'a> Checker<'a> {
                 .collect();
             let range = self.body.range(id);
 
-            for (arg, required) in args.iter().zip(&bounds) {
+            for ((arg, required), parameter) in args.iter().zip(&bounds).zip(&signature.generics) {
                 let arg = self.unifier.zonk(arg);
                 for wanted in required {
-                    // A trait that does not exist is reported where it is
-                    // written, not once per use of the function.
-                    if !self.types.traits.traits.contains_key(&wanted.name) {
-                        continue;
-                    }
+                    let held = self.types.traits.traits.contains_key(&wanted.name);
                     let at: Vec<Type> = wanted
                         .args
                         .iter()
@@ -184,8 +180,29 @@ impl<'a> Checker<'a> {
                         self.error(message, range);
                         continue;
                     }
-                    if !self.satisfies_bound(wanted, &at, &arg) {
+                    if !(held && self.satisfies_bound(wanted, &at, &arg)) {
                         let called = traits::readable_key(&name);
+                        match self.met_in_the_program(wanted, &at, &arg) {
+                            // The signature reads `I::Item` off the impl, and
+                            // projections are settled from the impls this file
+                            // holds. Without the trait held, that was reported
+                            // where the projection is used.
+                            Some(true) => {
+                                let projects = traits::projects_param(&signature.as_fn(), parameter);
+                                if let Some(message) = projects
+                                    .then(|| self.unseen_impl(&arg, wanted))
+                                    .flatten()
+                                    .filter(|_| held)
+                                {
+                                    self.error(message, range);
+                                }
+                                continue;
+                            }
+                            // A trait that does not exist is reported where it
+                            // is written, not once per use of the function.
+                            None if !held => continue,
+                            Some(false) | None => {}
+                        }
                         // The bound *as the instantiation makes it*, not as it
                         // was written: `Convert<U>` names no type the reader
                         // can go and look at, and `Convert<Bool>` is the whole
@@ -210,6 +227,71 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether `arg` meets `wanted` by any impl in the program, or `None` when
+    /// that cannot be asked.
+    ///
+    /// **What this prevents: an answer that depends on the import list.** An
+    /// impl reaches a file with its trait or its type, and a caller of
+    /// `json_text` need name neither: the bound is written in `std::schema`.
+    /// With neither imported nothing was asked, and a type with no codec
+    /// passed `check` and failed the build inside `std`. With `Encode` alone,
+    /// a type that derives it where it is declared was refused, so one more
+    /// import broke a program that worked. There is one impl of a trait for a
+    /// type in a program, and the build looks for it in all of the program.
+    ///
+    /// Asked only once this file's own impls have not answered: it reads every
+    /// module's declarations, so a body that gets here is checked again when
+    /// any of them changes.
+    ///
+    /// `None` for a bound under an alias the trait's own module does not use,
+    /// for `Share`, which has no impl to find, and for a type that never
+    /// resolved.
+    fn met_in_the_program(&self, wanted: &Bound, args: &[Type], arg: &Type) -> Option<bool> {
+        let root = khora_db::source_root(self.db)?;
+        // A trait's own functions carry their bound on `Self` with no home; the
+        // trait is then the one this file holds by the name.
+        let home = &wanted.home.clone().or_else(|| self.types.traits.home_of_trait(&wanted.name))?;
+        let beside = khora_hir::module_graph(self.db, root).file(home)?;
+        let declares = crate::type_map(self.db, beside).traits.home_of_trait(&wanted.name).as_ref() == Some(home);
+        if !declares || wanted.name == SHARE || self.unresolved_adt(arg) {
+            return None;
+        }
+        match arg {
+            Type::Unknown | Type::Var(_) | Type::Never => Some(true),
+            Type::Assoc { .. } => None,
+            // Its bounds, and what those require, which this file need not
+            // have imported either. A bound that is the trait itself answers
+            // at its own arguments and no others, as in `bounds_answer`.
+            Type::Param(param) => Some(self.bounds_on(param).iter().any(|bound| {
+                if bound.name == wanted.name {
+                    return bound.args.is_empty() || arguments_match(&bound.args, args);
+                }
+                crate::queries::supertraits_in_the_program(self.db, self.file, &bound.name).contains(&wanted.name)
+            })),
+            _ => {
+                let program = &crate::program_types(self.db, root).traits;
+                Some(self.has_impl_in(program, &wanted.name, Some(home), args, arg))
+            }
+        }
+    }
+
+    /// What to import, for a type in `arg` whose impl of `wanted` this file
+    /// does not hold and needs to read. `None` when every type in it is here.
+    fn unseen_impl(&self, arg: &Type, wanted: &Bound) -> Option<String> {
+        let Type::Adt { name, home, args } = arg else { return None };
+        match (self.undeclared_adt(arg), home) {
+            (Some(_), Some(home)) => {
+                let (module, wanted) = (home.segments().join("::"), &wanted.name);
+                Some(format!(
+                    "`{name}` is not in scope here, so nothing is known about its impls, and this call needs to \
+                     read what its `{wanted}` says — an impl reaches a file with its type. Write \
+                     `import {module}::{{{name}}};`"
+                ))
+            }
+            _ => args.iter().find_map(|inner| self.unseen_impl(inner, wanted)),
         }
     }
 
@@ -324,9 +406,32 @@ impl<'a> Checker<'a> {
     /// plain record: `impl<A: Share> Kept for Box<A>` was refused at every
     /// record a program wrote.
     fn has_impl(&self, wanted: &str, home: Option<&khora_hir::ModulePath>, args: &[Type], ty: &Type) -> bool {
-        self.types.traits.satisfies_given(wanted, home, args, ty, &|ty, of| match ty {
+        self.has_impl_in(&self.types.traits, wanted, home, args, ty)
+    }
+
+    /// [`Self::has_impl`], with the impls looked for in `traits`.
+    fn has_impl_in(
+        &self,
+        traits: &crate::traits::Traits,
+        wanted: &str,
+        home: Option<&khora_hir::ModulePath>,
+        args: &[Type],
+        ty: &Type,
+    ) -> bool {
+        traits.satisfies_given(wanted, home, args, ty, &|ty, of| match ty {
             Type::Param(_) => Some(true),
             ty if of == SHARE => Some(self.types.is_shareable(ty, &self.shared_params())),
+            // **What this prevents: `Box<I::Item>` refused where `I::Item`
+            // passes.** A projection has no impl to find; its trait says what
+            // it implements. A bound this file does not hold may require `of`,
+            // and nothing here can say that it does not.
+            Type::Assoc { owner, name } => Some(
+                self.satisfies(of, ty)
+                    || self
+                        .assoc_bounds(owner, name)
+                        .iter()
+                        .any(|bound| !self.types.traits.traits.contains_key(&bound.name)),
+            ),
             _ => None,
         })
     }

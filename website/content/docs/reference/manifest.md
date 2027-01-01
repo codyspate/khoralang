@@ -20,8 +20,10 @@ version = "0.5.0"
 default = "deny"
 
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
+# A `!` on a call that cannot raise checks nothing.
 [lints]
 discarded-result = "deny"
+unused-mark = "deny"
 ```
 
 Tables may appear in any order. A key the compiler does not recognize is a warning rather than an error, so a manifest written for a newer Khora still builds with an older one — you are told what was ignored instead of being stopped.

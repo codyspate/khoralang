@@ -86,6 +86,8 @@ pub struct BodyTypes {
     /// through a trait key is chosen by the receiver's module already; this
     /// gives a call through an impl key the same.
     static_homes: HashMap<ExprId, khora_hir::ModulePath>,
+    /// See [`BodyTypes::unused_marks`].
+    unused_marks: std::collections::BTreeSet<ExprId>,
 }
 
 /// The effect rows one call site asked for.
@@ -124,6 +126,19 @@ impl BodyTypes {
     /// What the call at `id` asked for, if it asked for anything.
     pub fn call_rows(&self, id: ExprId) -> Option<&CallRows> {
         self.call_rows.get(&id)
+    }
+
+    /// Every `f()!` whose operand is declared to raise nothing, and every `!`
+    /// on something that is not a call, in the order lowering made them.
+    ///
+    /// **What it is for: a `!` believed to do something it does not.** The
+    /// mark is the identity on values, so `check(input)!` on a function that
+    /// answers a `Result` drops the refusal and goes on.
+    ///
+    /// A callee whose `raises` ends in a row variable is never here, whatever
+    /// the variable was solved to at this call.
+    pub fn unused_marks(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.unused_marks.iter().copied()
     }
 
     /// Every call site that asked for something, in the order lowering made
@@ -272,6 +287,7 @@ impl BodyTypes {
             caught: self.caught.iter().map(|(k, v)| (*k, settle(v))).collect(),
             total_catches: self.total_catches.clone(),
             static_homes: self.static_homes.clone(),
+            unused_marks: self.unused_marks.clone(),
         }
     }
 }
@@ -490,6 +506,8 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
             closure_for: None,
             hint: None,
             marked: Vec::new(),
+            raises_nothing: HashSet::new(),
+            unused_marks: std::collections::BTreeSet::new(),
             catching: 0,
             pending_raises: Vec::new(),
             derived_tails: Vec::new(),
@@ -656,6 +674,7 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
         let caught = checker.caught.iter().map(|(k, v)| (*k, checker.unifier.zonk(v))).collect();
         let total_catches = std::mem::take(&mut checker.total_catches);
         let static_homes = std::mem::take(&mut checker.static_homes);
+        let unused_marks = std::mem::take(&mut checker.unused_marks);
         out.bodies.push((
             name.clone(),
             BodyTypes {
@@ -668,6 +687,7 @@ pub fn checked(db: &dyn Db, file: SourceFile) -> Checked {
                 caught,
                 total_catches,
                 static_homes,
+                unused_marks,
             },
         ));
     }
@@ -765,7 +785,7 @@ pub fn trait_errors(db: &dyn Db, file: SourceFile) -> Vec<HirError> {
 /// they were declared under, each read beside the trait that lists it.
 ///
 /// [`traits::with_supertraits`] stops at a trait the file did not import.
-fn supertraits_in_the_program(db: &dyn Db, file: SourceFile, name: &str) -> HashSet<String> {
+pub(crate) fn supertraits_in_the_program(db: &dyn Db, file: SourceFile, name: &str) -> HashSet<String> {
     let mut found = HashSet::new();
     let Some(root) = khora_db::source_root(db) else { return found };
     let mut queue = vec![(file, name.to_string())];

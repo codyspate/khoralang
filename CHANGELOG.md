@@ -41,6 +41,16 @@ HTTP. If a program acts on what such an answer says, move it to this version.
   Answers to `HEAD`, a 204, a 304 and interim answers are held to the same rules.
   The page of `std::net::http` has the whole list, at `CallError::Malformed`.
 
+  Before, for the answer at the top of this section:
+
+      Result::Ok({ status: 200, body: "0123", .. })
+
+  After:
+
+      Result::Err(CallError::Malformed("more than one Content-Length, and they disagree", Option::Some(200)))
+
+  A `match` that handles `Malformed` needs no change.
+
 - **A header that comes more than once keeps every value.** `Answer.headers` had
   the last one alone. The values are joined with `, `, and those of `Set-Cookie`
   with a line feed, because a cookie's date has a comma in it. Two `Location`
@@ -57,8 +67,57 @@ HTTP. If a program acts on what such an answer says, move it to this version.
   A program that passes an answer's headers on has to send a `Set-Cookie` for
   each. A `Response` or a `Call` with a line feed in a header is refused.
 
-- **A header folded over two lines is read whole.** `Answer.headers` had the
-  first line alone. Under Fixed is what that did to a body.
+- **A header folded over two lines is read whole**, with spaces where the line
+  break was. Under Fixed is what the first line alone did to a body.
+
+  Before, for `X-Scope: read,` and then ` write`:
+
+      answer.header("x-scope")    // Option::Some("read,")
+
+  After:
+
+      answer.header("x-scope")    // Option::Some("read,   write")
+
+- **`khora build` refuses what `[lints]` denies.** The Lints page said so, and
+  `build` did not look: a program that dropped a `Result`, which `khora new` sets
+  to `deny`, failed `khora check` and was built, debug and release. A Dockerfile
+  that runs only `khora build` shipped it. `build` prints what `check` prints for
+  a `deny`, about the same files, and builds nothing, also when the program is in
+  the build cache. It does not print a `warn`. `run`, `test` and `bench` do not
+  refuse.
+
+  Before:
+
+      $ khora build .
+      built ./build/app from 29 module(s) [debug]
+
+  After:
+
+      $ khora build .
+      error: this produces a `Result` and nothing looks at it, so a failure here is silent. ... [discarded-result]
+       --> ./src/main.kh:8:3
+
+  Fix what it names, or set the lint to `warn` in `khora.toml`.
+
+- **A type that does not implement a trait is refused where it is passed**, when
+  the file imports neither the trait nor the type. `json_text(value)` for a type
+  with no `Encode` passed `khora check` when the file did not import `Encode`, and
+  `khora build` then stopped inside `std::schema` with "`Encode::encode` has no
+  body". Both say that the type does not implement `Encode`, at the call.
+
+  Before:
+
+      $ khora check .
+      checked 30 file(s): no errors
+
+  After:
+
+      $ khora check .
+      error: `Point` does not implement `Encode`, which `json_text` requires
+       --> ./src/main.kh:5:29
+
+  Derive the trait or implement it. A program that ran is refused as well, if the
+  function it calls asks for a trait and never uses it.
 
 ### Fixed
 
@@ -108,6 +167,20 @@ HTTP. If a program acts on what such an answer says, move it to this version.
 - **A build on a full disk ended with `LLVM ERROR: IO failure on output stream`.**
   The error names the file.
 
+- **Importing a trait does not break a call that needs it.** `json_text(point())`
+  compiled in a file that imported only `json_text`. With `Encode` imported as
+  well it was refused, "`Point` does not implement `Encode`", although `Point`
+  derives it in its own module. A bound asks the whole program for the impl, so
+  the answer does not depend on the import list. `Show::show(why)` on an error
+  that the file does not import compiles too.
+- **An associated type inside another type answers a bound with its own.** With
+  `type Item: Show` in a trait `Walk`, `List<I::Item>` was refused as not
+  implementing `Show`, although `I::Item` alone was accepted.
+- **A field of a type that shares its name with one of the file's own is
+  explained.** Reading `health(pool).live` in a file with its own `Health` said
+  that `Health` has no field `live`. The message names the other type and the
+  import that brings it in under a second name.
+
 ### Changed
 
 - A chunked answer is read in time proportional to its length. Each read started
@@ -120,12 +193,32 @@ HTTP. If a program acts on what such an answer says, move it to this version.
   the command can leave a file it wrote empty or cut short. `save_text` and
   `khora install` flush as they did.
 
+- **`khora new` denies `unused-mark`** beside `discarded-result`, in a program, a
+  library and a service.
+
+### Added
+
+- **`unused-mark`, a lint for a `!` on something that cannot raise.**
+  `let _port = Schema::decode_or_stop(schema, input)!;` compiled without a word,
+  checked nothing and let bad input through: `!` passes on what a call raises, and
+  this one answers a `Result`. The lint is `warn` by default, reports `(1 + 1)!`
+  as well, and says to `match` when the value is a `Result`. A call whose row is a
+  variable, such as `List::map(items, step)!`, is never reported.
+
 ### Documentation
 
 - The Limitations page says what `HttpClient` refuses.
 
 - The Foreign function interface page says which signals the runtime handles and
   what C code in the process sees.
+
+- **`!` does not open a `Result`.** Schemas, Decode untrusted input and the
+  `std::schema` page said that it carries one out of the function. They show the
+  `match` that does.
+- **Save a file safely** makes its directory, so its program runs in a new
+  project.
+- **Limitations** said that `attempt` handles a body that raises exactly one type.
+  It handles any number.
 
 ## 0.5.0-rc.6 — 2026-12-27
 

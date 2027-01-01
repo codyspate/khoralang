@@ -813,8 +813,8 @@ records (ambiguous by construction); `is`/`asserts`/`instanceOf` (no
 `unknown` to narrow); `Pretty`, `Equivalence`, `Arbitrary` (`Show`, `Eq`,
 `Hash` derive from the type; a generator can be written over `Shape` when a
 property-testing library exists); the five decode flavors (`decode` and
-`decode_or_stop` are the family, and `Validated::to_result` is the door to
-`!`); one-way transforms with a forbidden encode (`Encode` is total, and a
+`decode_or_stop` are the family, and `Validated::to_result` is the door to a
+`match` that raises); one-way transforms with a forbidden encode (`Encode` is total, and a
 value that must not go back out is a `Redacted`); `examples` annotations
 (deferred; `described` covers the prompt today); Standard Schema interop,
 `propertyOrder`, `concurrency`, `batching`.

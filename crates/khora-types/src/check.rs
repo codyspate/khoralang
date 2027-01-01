@@ -344,6 +344,16 @@ pub(crate) struct Checker<'a> {
     /// `docs/design/effects.md`. Recorded rather than checked inline because
     /// the inner expression is inferred before its parent is known.
     pub(crate) marked: Vec<ExprId>,
+    /// Callees declared to raise nothing, by the callee's expression.
+    ///
+    /// **Declared, not instantiated.** `List::map(xs, f)` raises `'er`, and
+    /// where `f` cannot fail that is nothing at all, but the `!` a caller
+    /// writes there is right for the function and may be right for the next
+    /// `f`. Only a row that is closed and empty where it was written is here.
+    pub(crate) raises_nothing: HashSet<ExprId>,
+    /// Every `!` with nothing under it that could raise; see
+    /// [`crate::BodyTypes::unused_marks`].
+    pub(crate) unused_marks: std::collections::BTreeSet<ExprId>,
     /// How many `catch` operands enclose the expression being inferred, in the
     /// current function or closure — a closure starts again at zero, because
     /// it is compiled as a function of its own and an outer `catch` is not
@@ -1016,6 +1026,9 @@ impl<'a> Checker<'a> {
             return self.why_not_the_errors_field(base, owner, row, name);
         }
         if let Some(type_name) = self.undeclared_adt(owner) {
+            if let Some((whose, instead)) = self.under_a_second_name(owner) {
+                return format!("`{whose}` is not in scope here, so nothing is known about its fields: {instead}");
+            }
             return format!(
                 "`{type_name}` is not in scope here, so nothing is known about its fields \
                  — add it to an `import`"
@@ -1073,10 +1086,45 @@ impl<'a> Checker<'a> {
     /// caller's business when the container's impl needs it, and asking about
     /// one here would name a type the message is not about.
     pub(crate) fn undeclared_adt<'t>(&self, ty: &'t Type) -> Option<&'t str> {
-        let Type::Adt { name, .. } = ty else { return None };
-        (!self.types.adts.contains_key(name)
-            && !self.types.variants.iter().any(|v| &v.type_name == name))
-        .then_some(name.as_str())
+        let Type::Adt { name, home, .. } = ty else { return None };
+        // **By its declaration, not its name.** A file with a `Health` of its
+        // own, reading a field of the `Health` another module's function
+        // returned, was told that `Health` has no such field: true of its own,
+        // which was not the one in hand. A type with no home is the
+        // compiler's or never resolved, and only its name can be asked about.
+        let here = match (home, self.types.homes.of(name)) {
+            (Some(home), Some((module, declared))) => &module == home && &declared == name,
+            (None, _) | (_, None) => self.types.adts.contains_key(name),
+        };
+        let known = here
+            || self
+                .types
+                .variants
+                .iter()
+                .any(|v| &v.type_name == name && (home.is_none() || v.home.is_none() || &v.home == home));
+        (!known).then_some(name.as_str())
+    }
+
+    /// For an undeclared type whose name this file uses for another: the type
+    /// with its module, and the import that brings it in beside the other.
+    ///
+    /// **What this prevents: advice that is refused.** "Add `Health` to an
+    /// `import`" in a file with a `Health` of its own is two types under one
+    /// name.
+    pub(crate) fn under_a_second_name(&self, ty: &Type) -> Option<(String, String)> {
+        let name = self.undeclared_adt(ty)?;
+        self.types.homes.of(name)?;
+        let Type::Adt { home: Some(home), .. } = ty else { return None };
+        let module = home.segments().join("::");
+        let mut letters = home.segments().last()?.chars();
+        let prefix: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+        Some((
+            format!("{module}::{name}"),
+            format!(
+                "`{name}` here is another type. Import it under a second name, as \
+                 `import {module}::{{{name} as {prefix}{name}}};`"
+            ),
+        ))
     }
 
     /// The type argument that cost a generic its `Show`, if that is the story.

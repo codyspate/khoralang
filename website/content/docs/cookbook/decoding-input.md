@@ -57,10 +57,22 @@ as text.
 
 A caller who has nothing to do with a list wants a `Result` instead, and
 [`Schema::decode_or_stop`](/docs/stdlib/api/schema/#decode_or_stop) is that
-shape: `Result<A, List<Rejection>>`, which `!` carries straight out of the
-function. `Validated::to_result` converts a `Validated` you already have, and
-the two are the same call — `decode_or_stop` is `decode` followed by that
-conversion.
+shape: `Result<A, List<Rejection>>`. `match` it, and `raise` the rejections to
+stop the function:
+
+```khora
+fn port(input: Raw) -> Int raises List<Rejection> {
+  match Schema::decode_or_stop(between(int(), 1, 65535), input) {
+    Result::Ok(port) => port,
+    Result::Err(rejections) => raise rejections,
+  }
+}
+```
+
+A `!` after `decode_or_stop` checks nothing: `!` passes on what a call raises,
+and this one raises nothing. `Validated::to_result` converts a `Validated` you
+already have, and the two are the same call — `decode_or_stop` is `decode`
+followed by that conversion.
 
 **It is the caller that stops, not the decode.** The `Err` holds every
 rejection the decode found, because the combinators have no way to

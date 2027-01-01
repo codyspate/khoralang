@@ -197,7 +197,8 @@ round only when a message is built.
 
 A caller with nothing to do with a list wants a `Result` instead:
 [`decode_or_stop`](/docs/stdlib/api/schema/#decode_or_stop) answers
-`Result<A, List<Rejection>>`, which `!` carries straight out of the function.
+`Result<A, List<Rejection>>`. `match` it, and `raise` the rejections to stop the
+function; `!` does not open a `Result`, so one after this call checks nothing.
 `Validated::to_result` converts one that was already decoded, and that is
 exactly what `decode_or_stop` does — it is the shape that differs, not the work.
 **It is the caller that stops, not the decode**: the `Err` still holds every

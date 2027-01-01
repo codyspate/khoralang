@@ -75,8 +75,10 @@ version = "0.5.0"
 default = "deny"
 
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
+# A `!` on a call that cannot raise checks nothing.
 [lints]
 discarded-result = "deny"
+unused-mark = "deny"
 ```
 
 `[package]` and `[toolchain]` are required. `[toolchain]` is what makes "this project builds the
@@ -91,8 +93,8 @@ the entry to add. Leaving the table out allows everything; [the manifest
 reference](/docs/reference/manifest/#permissions--what-the-code-may-reach) has
 the keys.
 
-`[lints]` is optional. The scaffold turns a dropped `Result` into an error, because a failure
-nobody looks at is a failure nobody hears about; [Lints](/docs/reference/lints/)
+`[lints]` is optional. The scaffold turns a dropped `Result`, and a `!` with nothing to
+pass on, into an error, because a failure nobody looks at is a failure nobody hears about; [Lints](/docs/reference/lints/)
 lists the others and their levels.
 
 and `src/main.kh` is a program that compiles:

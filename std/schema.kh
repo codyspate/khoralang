@@ -724,11 +724,24 @@ impl<A> Schema<A> {
 
   /// The same as a `Result`, for a caller that stops at the first problem.
   ///
-  /// For one field, or for a caller with nothing to do with a list.
+  /// For one field, or for a caller with nothing to do with a list. `match` it,
+  /// and `raise` the rejections to stop the function:
+  ///
+  /// ```khora
+  /// fn port(input: Raw) -> Int raises List<Rejection> {
+  ///   match Schema::decode_or_stop(between(int(), 1, 65535), input) {
+  ///     Result::Ok(port) => port,
+  ///     Result::Err(rejections) => raise rejections,
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// A `!` after this call checks nothing: `!` passes on what a call raises,
+  /// and this one raises nothing.
   ///
   /// **It is the caller that stops, not the decode.** A `Validated` invites
-  /// the code around it to carry on and report everything; a `Result` is the
-  /// shape `!` carries straight out of the function. The `Err` still holds
+  /// the code around it to carry on and report everything, and a `Result` asks
+  /// to be matched before there is a value at all. The `Err` still holds
   /// every rejection the decode found, because the combinators have no way to
   /// short-circuit: `read` is one function ending in a `Validated`, and
   /// `Fields::zip` reads both sides to collect both sides. Reading only as far

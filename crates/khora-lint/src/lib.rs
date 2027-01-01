@@ -44,6 +44,7 @@ pub mod groups;
 mod method_call;
 mod preview_api;
 mod unlabeled_flag;
+mod unused_mark;
 pub mod idiomatic;
 
 pub use crate::allow::MARKER;
@@ -55,6 +56,7 @@ pub use crate::idiomatic::{
 pub use crate::method_call::METHOD_CALL;
 pub use crate::preview_api::PREVIEW_API;
 pub use crate::unlabeled_flag::UNLABELED_FLAG;
+pub use crate::unused_mark::UNUSED_MARK;
 
 use khora_db::{Db, SourceFile};
 use khora_types::{BodyTypes, Type};
@@ -102,6 +104,7 @@ pub const LINTS: &[&str] = &[
     UNUSED_BINDING,
     UNUSED_CAPABILITY,
     UNUSED_IMPORT,
+    UNUSED_MARK,
     USELESS_ALLOW,
 ];
 
@@ -249,6 +252,7 @@ pub fn findings(db: &dyn Db, file: SourceFile) -> Vec<Finding> {
         .map(|(name, body)| (body, with_types(name)))
         .collect();
     preview_api::preview_uses(db, file, &every, &mut out);
+    unused_mark::unused_marks(&every, &mut out);
 
     unused_imports(db, file, checked, &mut out);
     undocumented_exports(db, file, &mut out);
@@ -1035,8 +1039,7 @@ fn discarded_results(body: &Body, types: &BodyTypes, out: &mut Vec<Finding>) {
                 "this produces a `Result` and nothing looks at it, so a failure here is \
                  silent. "
             };
-            let raisable = matches!(args.get(1), Some(Type::Adt { .. } | Type::Param(_)));
-            let how = if raisable {
+            let how = if error_can_be_raised(args) {
                 "`match` it -- in a function that raises the error type, \
                  `Result::Err(e) => raise e` passes the failure on -- or write `let _ =` \
                  to say the answer was considered"
@@ -1051,6 +1054,12 @@ fn discarded_results(body: &Body, types: &BodyTypes, out: &mut Vec<Finding>) {
             });
         }
     }
+}
+
+/// Whether the error of a `Result` with these arguments can be raised: only a
+/// declared type can, and a parameter may be one.
+pub(crate) fn error_can_be_raised(args: &[Type]) -> bool {
+    matches!(args.get(1), Some(Type::Adt { .. } | Type::Param(_)))
 }
 
 // --- a verdict nobody will read --------------------------------------------

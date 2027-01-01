@@ -647,7 +647,7 @@ What is missing is the anonymous form. Declaring `Answer` is the cost, and the c
 
 `+` joins the failure types of a `raises` row and means nothing outside one; `T: Eq + Show` is the other meaning of the symbol, a trait bound, and works as it does in Rust. Writing `Int + String` in a value's type is refused by name rather than by a parse error.
 
-The practical consequence is that `attempt` handles a body raising exactly one type. Use [`catch`](/docs/reference/failures/#handle-failures-with-catch) for a wider row — it matches per type and never has to name a combined type.
+Handling a wider row needs no combined type either. [`catch`](/docs/reference/failures/#handle-failures-with-catch) matches per type, and [`attempt`](/docs/reference/failures/#attempt) takes a body that raises any number of types: its `Err` is a [`Raised`](/docs/reference/failures/#failures-as-values), which holds one error and remembers which type it is. What needs the declaration is a *value* that is one of several types, such as a field or a parameter.
 
 [The unions design note](https://github.com/codyspate/khoralang/blob/main/docs/design/unions.md) records what an anonymous union would mean, what it would cost, and why existentials are not part of the same question.
 

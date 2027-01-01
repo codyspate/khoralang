@@ -67,6 +67,12 @@ enum Def {
     Caught(Type, Vec<(String, Type, TextRange)>),
 }
 
+/// Whether `row`, as written, says that nothing is in it: no entry and no
+/// tail. A variable is not that, whatever it is solved to.
+fn is_closed_and_empty(row: &Type) -> bool {
+    matches!(row, Type::Row { fields, tail: None } if fields.is_empty())
+}
+
 impl<'a> Checker<'a> {
     /// Closes every lambda row nothing ever asked to be wider.
     ///
@@ -270,7 +276,48 @@ impl<'a> Checker<'a> {
             .collect();
         let requires = unify::substitute(&signature.requires, &mapping);
         let raises = unify::substitute(&signature.raises, &mapping);
+        if is_closed_and_empty(&signature.raises) {
+            self.raises_nothing.insert(callee_site);
+        }
         self.demand_rows(&requires, &raises, key, Some(callee_site), range);
+    }
+
+    /// Records that `callee`, a value of a function type raising `raises`, was
+    /// declared to raise nothing, if it was.
+    ///
+    /// **A field is asked about where it is declared.** `layer.run` of a
+    /// `Layer<'er>` has the type its instantiation gives it, so a `Layer<{}>`'s
+    /// says that nothing is raised where the declaration says `'er`.
+    ///
+    /// **And of the names a body binds, only the function's own parameters**,
+    /// whose types are written in its signature. A `let` or a closure's
+    /// parameter has the type it was given, where a row that was a variable is
+    /// already solved: `each(pure, fn step => step()!)` was reported, and the
+    /// same call with the arguments the other way round was not.
+    pub(super) fn note_raises_nothing(&mut self, callee: ExprId, raises: &Type) {
+        if !is_closed_and_empty(raises) {
+            return;
+        }
+        if let Expr::Local(local) = self.body.expr(callee) {
+            let mut own = self.body.params.iter().map(|pat| self.body.pat(*pat));
+            if !own.any(|pat| matches!(pat, khora_hir::body::Pat::Bind(own) if own == local)) {
+                return;
+            }
+        }
+        if let Expr::Field { base, name } = self.body.expr(callee) {
+            let Some(Type::Adt { name: owner, home, .. }) = self.exprs.get(base).map(|t| self.unifier.zonk(t)) else {
+                return;
+            };
+            let declared = self.types.variants_of(home.as_ref(), &owner).into_iter().any(|variant| {
+                variant.labels.iter().zip(&variant.fields).any(|(label, field)| {
+                    label == name && matches!(field, Type::Fn { raises, .. } if is_closed_and_empty(raises))
+                })
+            });
+            if !declared {
+                return;
+            }
+        }
+        self.raises_nothing.insert(callee);
     }
 
     /// Records what a call requires, given rows that are already instantiated.

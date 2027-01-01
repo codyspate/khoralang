@@ -551,6 +551,9 @@ impl<'a> Checker<'a> {
             }
             return *ret;
         }
+        if let Some(callee) = callee {
+            self.note_raises_nothing(callee, &raises);
+        }
         if args.len() != params.len() {
             self.error(
                 format!("this call takes {} argument(s), but {} were given", params.len(), args.len()),
@@ -870,6 +873,12 @@ impl<'a> Checker<'a> {
         let unimported = self.undeclared_adt(self_ty).is_some()
             && !head.as_deref().is_some_and(|h| self.types.effects.contains(h));
         let wanted = owners.join("` or `");
+        if let Some((whose, instead)) = self.under_a_second_name(self_ty).filter(|_| unimported) {
+            return format!(
+                "`{whose}` is not in scope here, so nothing is known about its impls, including whether it \
+                 implements `{wanted}`: {instead}"
+            );
+        }
         match (unimported, head, traits::home_of(self_ty)) {
             (true, Some(name), Some(home)) => format!(
                 "`{name}` is not in scope here, so nothing is known about its impls, \

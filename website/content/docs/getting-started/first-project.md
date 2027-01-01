@@ -71,16 +71,19 @@ version = "0.5.0"
 default = "deny"
 
 # A `Result` nobody looks at hides its failure. `let _ =` says it was considered.
+# A `!` on a call that cannot raise checks nothing.
 [lints]
 discarded-result = "deny"
+unused-mark = "deny"
 ```
 
 The `[toolchain]` version is required, and it is what makes a project build the
 same way on the next machine: run any command here with a different Khora on
 your path and it hands the command over to the one this project asks for.
 `[permissions]` says what the program may reach, which is nothing until an entry
-is added. `[lints]` makes a statement that drops a `Result` an error rather than a
-warning. Every key is in [the manifest reference](/docs/reference/manifest/).
+is added. `[lints]` makes two mistakes errors rather than warnings: a statement
+that drops a `Result`, and a `!` on a call that cannot raise. `khora check` and
+`khora build` both refuse them. Every key is in [the manifest reference](/docs/reference/manifest/).
 
 ## Write some Khora
 

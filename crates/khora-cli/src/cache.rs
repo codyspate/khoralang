@@ -493,6 +493,69 @@ impl Cache {
         let _ = std::fs::write(marker, key);
     }
 
+    /// What a build's lints depend on, or `None` if the compiler cannot be
+    /// identified: the compiler, which lints are denied, and every source with
+    /// its path, which decides what `misplaced-main` says of it, and with
+    /// whether it is `linted`.
+    ///
+    /// **That last one because neither the paths nor the texts say it.** A
+    /// dependency kept inside the package becomes part of it when its manifest
+    /// is deleted, with every file where it was, and a mistake in it was then
+    /// built on the answer from when nobody asked.
+    ///
+    /// Not the profile, the target or the linker, so a debug and a release
+    /// build share an answer.
+    pub fn lint_digest(
+        &self,
+        sources: &[(PathBuf, String)],
+        linted: impl Fn(&Path) -> bool,
+        denied: &[&str],
+    ) -> Option<String> {
+        let mut hasher = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        field(b"khora-lints/1");
+        field(self.identity(&std::env::current_exe().ok()?)?.as_bytes());
+        field(&(denied.len() as u64).to_le_bytes());
+        for lint in denied {
+            field(lint.as_bytes());
+        }
+        // In the order given, which is by path.
+        for (path, text) in sources {
+            field(absolute(path).to_string_lossy().as_bytes());
+            field(&[u8::from(linted(path))]);
+            field(text.as_bytes());
+        }
+        Some(format!("{:x}", hasher.finalize()))
+    }
+
+    /// Whether the denied lints found nothing in `asked` when its files were
+    /// what `digest` says.
+    ///
+    /// **What it saves: type-checking a program to hand back the one already
+    /// built.** Only a clean answer is kept, so a refusal is worked out and
+    /// printed every time.
+    pub fn lints_were_clean(&self, asked: &Path, digest: &str) -> bool {
+        std::fs::read_to_string(self.lint_marker(asked)).is_ok_and(|kept| kept.trim() == digest)
+    }
+
+    /// Records that they found nothing. Best-effort, as [`Cache::remember`].
+    pub fn remember_clean_lints(&self, asked: &Path, digest: &str) {
+        let marker = self.lint_marker(asked);
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, digest);
+    }
+
+    /// One per path asked about, written over by the next answer, so what is
+    /// kept does not grow with every edit.
+    fn lint_marker(&self, asked: &Path) -> PathBuf {
+        self.root.join("lints").join(self.marker(asked).file_name().unwrap_or_default())
+    }
+
     /// Where a program goes that cannot be built to `target`, because a file
     /// somebody wrote is there.
     ///
@@ -700,7 +763,7 @@ impl Cache {
         if aside.is_dir() {
             std::fs::remove_dir_all(&aside).with_context(|| format!("clearing {}", aside.display()))?;
         }
-        for name in ["build", "ids"] {
+        for name in ["build", "ids", "lints"] {
             let directory = self.root.join(name);
             if directory.is_dir() {
                 std::fs::remove_dir_all(&directory)

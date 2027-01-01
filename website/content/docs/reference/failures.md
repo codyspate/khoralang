@@ -106,6 +106,21 @@ load_user(id)! // failure propagation
 
 Position disambiguates them.
 
+### It does not open a `Result`
+
+`!` passes on what a call raises. A function that answers a `Result` has put its failure in the value it returns, and a `!` after the call leaves that value as it was, `Err` and all. `match` it, and `raise` the error where the failure should go on:
+
+```khora
+fn port(input: Raw) -> Int raises List<Rejection> {
+  match Schema::decode_or_stop(between(int(), 1, 65535), input) {
+    Result::Ok(port) => port,
+    Result::Err(rejections) => raise rejections,
+  }
+}
+```
+
+[`unused-mark`](./lints/#unused-marks) reports a `!` on a call that cannot raise.
+
 ## Handle failures with `catch`
 
 ```khora

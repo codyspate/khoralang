@@ -12,7 +12,7 @@ one, and the old contents are gone. `save_text`, in
 ```khora
 module visits::main;
 
-import std::core::{Option, Raised, print};
+import std::core::{Option, print};
 import std::fs::{FsRead, FsWrite, IoError, read_text, save_text};
 
 /// The count of the last run, or 0 on the first.
@@ -29,7 +29,10 @@ fn last(path: String) -> Int with { reads: FsRead } raises IoError {
 }
 
 /// Counts one more, and answers the count once it is on the disk.
-fn visit(path: String) -> Int with { reads: FsRead, writes: FsWrite } raises IoError {
+fn visit(directory: String) -> Int with { reads: FsRead, writes: FsWrite } raises IoError {
+  // `save_text` makes the file, and not the directory it goes in.
+  if !reads.is_dir(directory)! { writes.create_dir(directory)! };
+  let path = "${directory}/visits.txt";
   let count = last(path)! + 1;
   save_text(path, "${count}\n")!;
   count
@@ -37,7 +40,7 @@ fn visit(path: String) -> Int with { reads: FsRead, writes: FsWrite } raises IoE
 
 pub fn main() -> Int {
   with { reads: FsRead::real(), writes: FsWrite::real() } {
-    let count = visit("data/visits.txt")! catch {
+    let count = visit("data")! catch {
       why => {
         print("not counted: ${why.show()}");
         return 1
@@ -51,9 +54,12 @@ pub fn main() -> Int {
 
 ```toml
 [permissions.fs]
-read = ["./data/**"]
-write = ["./data/**"]
+read = ["./data", "./data/**"]
+write = ["./data", "./data/**"]
 ```
+
+`./data/**` is what is in the directory, and `./data` is the directory, which the
+first run makes.
 
 When `save_text` returns, the new contents are on the disk. When it raises, the
 file holds what it held before. `writes.save(path, bytes)` does the same for
@@ -64,6 +70,8 @@ bytes.
 The contents go to a new file beside the old one, are flushed to the disk, and
 take the old one's name with a rename. So:
 
+- **The directory has to be there.** `save_text` raises `IoError::NotFound` with
+  the file's name when it is not, as `write_text` does.
 - **The program needs to be allowed to make files in the directory**, and there
   has to be room for both. `[permissions.fs] write` is asked about the file
   alone; the operating system is asked about the directory. A container that

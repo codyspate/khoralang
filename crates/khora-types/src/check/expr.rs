@@ -322,7 +322,22 @@ impl<'a> Checker<'a> {
                 if let Expr::Call { callee, .. } = self.body.expr(inner) {
                     self.marked.push(*callee);
                 }
-                self.infer(inner)
+                let ty = self.infer(inner);
+                let unused = match self.body.expr(inner) {
+                    Expr::Call { callee, .. } => {
+                        self.raises_nothing.contains(callee)
+                            || matches!(self.body.expr(*callee), Expr::Path(khora_hir::Resolution::Variant { .. }))
+                    }
+                    // Already reported, and what it would raise is unknown.
+                    Expr::Missing | Expr::Unresolved(_) => false,
+                    // The mark is for a call. A call inside a block, an `if` or
+                    // an operand needs its own, and is refused without it.
+                    _ => true,
+                };
+                if unused && !matches!(ty, Type::Unknown) {
+                    self.unused_marks.insert(id);
+                }
+                ty
             }
             Expr::Catch { inner, arms } => self.infer_catch(inner, &arms, range),
             Expr::Lambda { evidence, params, param_types, body, .. } => {
@@ -914,21 +929,18 @@ impl<'a> Checker<'a> {
             //
             // The same test `why_no_field` uses: the name is an `Adt` and
             // nothing here declares it.
-            let missing = match ty {
-                Type::Adt { name, .. } => {
-                    !self.types.adts.contains_key(name)
-                        && !self.types.variants.iter().any(|v| &v.type_name == name)
+            let missing = self.undeclared_adt(ty).is_some();
+            let advice = match (self.under_a_second_name(ty), ty) {
+                (Some((whose, instead)), _) => {
+                    format!("`{whose}` is not in scope here, so nothing is known about its impls: {instead}")
                 }
-                _ => false,
-            };
-            let advice = match ty {
-                _ if missing => format!(
+                (None, _) if missing => format!(
                     "`{ty}` is not in scope here, so nothing is known about its impls — add it \
                      to an `import`. If it really has none, write `impl {trait_name} for {ty}` \
                      where it is declared"
                 ),
-                Type::Param(param) => format!("Add the bound, as `{param}: {trait_name}`"),
-                other => format!("Write `impl {trait_name} for {other}`"),
+                (None, Type::Param(param)) => format!("Add the bound, as `{param}: {trait_name}`"),
+                (None, other) => format!("Write `impl {trait_name} for {other}`"),
             };
             let operators = if trait_name == "Eq" {
                 "`==` and `!=` have"
@@ -2710,8 +2722,11 @@ impl<'a> Checker<'a> {
             // `import std::decimal::{Decimal}`, which the message never
             // mentioned. `why_no_field` has said the true thing for a field
             // read for a long time; this says it too.
-            let message = match self.undeclared_adt(&settled) {
-                Some(name) => format!(
+            let message = match (self.under_a_second_name(&settled), self.undeclared_adt(&settled)) {
+                (Some((whose, instead)), _) => {
+                    format!("`{whose}` is not in scope here, so nothing is known about its `Show`: {instead}")
+                }
+                (None, Some(name)) => format!(
                     "`{name}` is not in scope here, so nothing is known about its `Show` \
                      — add it to an `import`"
                 ),
@@ -2726,7 +2741,7 @@ impl<'a> Checker<'a> {
                 // that is `Option<A>` and once because `std` already wrote the
                 // only impl a program may have. `derive(Show)` on `Count` is
                 // the whole fix.
-                None => match self.unshowable_argument(&settled) {
+                (None, None) => match self.unshowable_argument(&settled) {
                     Some(argument) => format!(
                         "`{settled}` has no `Show` because `{argument}` has none, so it \
                          cannot go in a `${{..}}` hole. Write `derive(Show)` on \

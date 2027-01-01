@@ -109,14 +109,17 @@ fn two_builds_of_one_program_agree() {
 /// Run through the binary rather than the library because that is the only way
 /// to get a second seed — within one process every `HashSet` shares one, so
 /// the test above cannot see the failure this one can.
+///
+/// In the system's temporary directory and not under `target`: that can be
+/// inside this checkout, and then the program is in the repository's package
+/// and `khora build` holds it to its lints.
 #[test]
 fn two_processes_agree_too() {
     let khora = harness::khora();
 
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reproducible_across");
+    let folder = tempfile::Builder::new().prefix("reproducible_across").tempdir().expect("a workspace");
+    let dir = folder.path();
     harness::ensure_runtime();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a workspace");
     std::fs::write(dir.join("main.kh"), SHAPED).expect("a program");
 
     let mut hashes = Vec::new();

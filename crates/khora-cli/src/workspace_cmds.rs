@@ -222,9 +222,14 @@ pub fn new(directory: &Path, kind: Kind) -> Result<()> {
         // the lint; a project started here has none, and this is the one
         // place to set the level before there is. Not written where the
         // workspace decides the lints, for the reason the pin is not.
+        //
+        // And a `!` with nothing to mark, which is the same failure one step
+        // on: `let _p = check(input)!;` drops a `Result` and reads as though
+        // it had been opened.
         manifest.push_str(
             "\n# A `Result` nobody looks at hides its failure. `let _ =` says it was \
-             considered.\n[lints]\ndiscarded-result = \"deny\"\n",
+             considered.\n# A `!` on a call that cannot raise checks nothing.\n\
+             [lints]\ndiscarded-result = \"deny\"\nunused-mark = \"deny\"\n",
         );
     }
     // The two ways a service depends on a `khora.toml` above it. A package in

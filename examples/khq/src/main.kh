@@ -29,7 +29,7 @@ module khq::main;
 //! a `String`.
 
 import std::core::{List, Option, Raised, Result, String, Validated, attempt, print};
-import std::env::{Env, EnvError};
+import std::env::{Env};
 import std::fs::{FsRead, IoError, read_text};
 import std::json::{Json, JsonError, parse};
 import std::log::{eprint};
@@ -58,9 +58,9 @@ const failed = 1;
 
 const misused = 2;
 
-pub fn main() -> Int raises EnvError {
+pub fn main() -> Int {
   with { env: Env::real(), reads: FsRead::real() } {
-    let args = List::drop(env.arguments()!, 1);
+    let args = List::drop(env.arguments(), 1);
     match plan(args) {
       Option::None => {
         usage();

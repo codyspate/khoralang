@@ -93,6 +93,10 @@ The same applies to a trait's methods and to an effect's operations. A
 capability can arrive in a function without its type being named anywhere, and
 calling an operation on it needs the effect imported.
 
+A bound needs no import. `json_text(origin())` asks whether `Point` implements
+`Encode`, and the answer is the same whether or not this file imports `Point` or
+`Encode`: a type implements a trait in the whole program or not at all.
+
 ## A package's other programs
 
 `src/main.kh` is the package's program. A package that needs more than one — a

@@ -187,6 +187,30 @@ fn new_denies_a_discarded_result() {
     assert!(output.contains("[discarded-result]"), "{output}");
 }
 
+/// **`let _p = check(input)!;` reads as a check and is none**: `check` answers
+/// a `Result` and raises nothing. The underscore keeps the other lints quiet,
+/// so a new project denies the mark itself.
+#[test]
+fn new_denies_a_mark_on_a_call_that_cannot_raise() {
+    let root = scratch("new_denies_mark");
+    for (directory, extra) in [("plain", None), ("served", Some("--service"))] {
+        let args: Vec<&str> = ["new", directory].into_iter().chain(extra).collect();
+        let (ok, output) = run(&root, &args);
+        assert!(ok, "{output}");
+        let source = format!(
+            "module {directory}::extra;\n\nimport std::core::{{Result}};\n\n\
+             fn half(n: Int) -> Result<Int, String> {{\n  \
+             if n % 2 == 0 {{ Result::Ok(n / 2) }} else {{ Result::Err(\"odd\") }}\n}}\n\n\
+             /// Halves nothing.\npub fn go() -> Int {{\n  let _h = half(3)!;\n  0\n}}\n"
+        );
+        std::fs::write(root.join(directory).join("src").join("extra.kh"), source).expect("a module that marks a Result");
+        let (ok, output) = run(&root.join(directory), &["check", "."]);
+        assert!(!ok, "{directory}: the mark should fail the check: {output}");
+        assert!(output.contains("error: `!` does not open a `Result`"), "{directory}: {output}");
+        assert!(output.contains("[unused-mark]"), "{directory}: {output}");
+    }
+}
+
 /// Inside a workspace that shares its lints, the member inherits them and
 /// says nothing of its own: the root decides, the same as for the pin.
 #[test]
