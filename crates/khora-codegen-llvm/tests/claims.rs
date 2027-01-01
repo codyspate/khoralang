@@ -13,7 +13,8 @@
 //!   cookbook makes, with the plain loop as a control that must lose jobs, and
 //!   the hand-written region pattern the cookbook keeps beside `claim`.
 //! - [`a_cancel_racing_the_take_loses_nothing_and_leaks_nothing`]: a cancel
-//!   delivered right after the take, 1,000 times.
+//!   delivered right after the take, 1,000 times: in half of them by a
+//!   handshake that no scheduling can lose, in the other half by racing it.
 //! - [`every_way_out_of_an_unsettled_claim_runs_its_handler`]: return, raise,
 //!   break, a discarded claim, one stored and dropped later, `done` and
 //!   `give_back`.
@@ -374,16 +375,72 @@ fn two_hundred_cut_rounds_lose_no_claimed_job() {
 }
 
 /// **A cancel delivered right after the take, 1,000 times.** The worker parks
-/// in the take on an empty channel; `main` sends one job and cancels at once.
-/// The send wins, so the take comes back holding the job, and the worker's
-/// next statement is a `!` call where the cancel lands.
+/// in the take on an empty channel and `main` sends it one job. The send
+/// wins, so the take comes back holding the job, and the cancel comes after
+/// that: at the worker's next `!`, or in the wait a held round puts before it.
 ///
-/// The plain receive is the control and loses jobs. A claim loses none, and
-/// `khora_live_count` is unchanged across the 1,000 rounds: a claim that was
-/// abandoned leaves no region, closure or flag behind.
+/// **Even rounds hold the job, and every one must be cut.** The worker says it
+/// has the job and waits to be told; `main` cancels it and only then tells
+/// it. A worker that has been told was canceled before that, by the order of
+/// the two under the channel's lock, so its next `!` has to stop it. One that
+/// gets past is a cancel the runtime missed, whatever ran when: no sleep and
+/// no deadline is involved, and a slow machine only makes the round slower.
+///
+/// **Odd rounds race**, `main` canceling as soon as it has sent. How many of
+/// those are cut is up to the scheduler, and none is a possible answer: if
+/// `main` loses its core at each send, every worker finishes first. This test
+/// asked for at least one, and failed on a macOS runner that gave none. They
+/// are here for the interleavings the handshake rules out, and what they
+/// check is what holds in all of them: nothing lost, and nothing leaked.
+///
+/// The plain receive is the control and loses the job in every held round. A
+/// claim loses none, and `khora_live_count` is unchanged across the 1,000
+/// rounds: a claim that was abandoned leaves no region, closure or flag
+/// behind.
+///
+/// `missed` counts held rounds that were not cut, and `since` is the round
+/// from which none was, or -1 if the last one was: a cancel lost now and then
+/// and cancels lost for good from some moment on are different faults.
 #[test]
 fn a_cancel_racing_the_take_loses_nothing_and_leaks_nothing() {
-    const SOURCE: &str = r#"module main;
+    for (backend, ran) in on_both("claims_race", RACE, Duration::from_secs(240)) {
+        // Standard error too: a count gone wrong is a panic in a debug runtime,
+        // and that ends as a hang whose only explanation is printed there.
+        assert!(!ran.hung, "`{backend}` hung: {}{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.code, Some(0), "`{backend}`: {}", ran.stderr);
+        let field = |name: &str, key: &str| -> i64 {
+            let line = ran.stdout.lines().find(|l| l.starts_with(name)).expect("a line");
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let at = words.iter().position(|w| *w == key).expect("a key");
+            words[at + 1].parse().expect("a number")
+        };
+        for name in ["plain", "claim"] {
+            let (missed, since) = (field(name, "missed"), field(name, "since"));
+            let when = if since < 0 {
+                "but the last held round was cut".to_string()
+            } else {
+                format!("and no cancel was seen from round {since} on")
+            };
+            assert_eq!(
+                missed, 0,
+                "`{backend}`: `{name}` ran on past a cancel in {missed} of 500 held rounds, {when}:\n{}",
+                ran.stdout
+            );
+            assert_eq!(field(name, "cut"), 500, "`{backend}`: `{name}`, held rounds cut:\n{}", ran.stdout);
+        }
+        assert!(
+            field("plain", "lost") >= 500,
+            "`{backend}`: the control kept a job it was cut holding, so a loss would not show:\n{}",
+            ran.stdout
+        );
+        assert_eq!(field("claim", "lost"), 0, "`{backend}`:\n{}", ran.stdout);
+        assert!(field("claim", "abandoned") >= 500, "`{backend}`: a cut claim ran no handler:\n{}", ran.stdout);
+        assert_eq!(field("claim", "live"), 0, "`{backend}`: leaked:\n{}", ran.stdout);
+    }
+}
+
+/// [`a_cancel_racing_the_take_loses_nothing_and_leaks_nothing`]'s program.
+const RACE: &str = r#"module main;
 
 import std::core::{Channel, Claim, Fiber, Option, Shared, print};
 import std::foreign::{Foreign};
@@ -392,27 +449,52 @@ extern fn khora_live_count() -> Int;
 
 pub type Halt = | Now;
 
+type Round = {
+  jobs: Channel<Int>,
+  parked: Channel<Int>,
+  // Held rounds only: the worker has the job; `main` has canceled it.
+  taken: Channel<Int>,
+  told: Channel<Int>,
+  hold: Bool,
+  served: Shared<Int>,
+  abandoned: Shared<Int>,
+  // Set by a worker that got past the point where a cancel had to stop it.
+  passed: Shared<Int>,
+};
+
 fn nothing() -> () raises Halt { () }
 
-fn worker_plain(jobs: Channel<Int>, parked: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>) -> () raises Halt {
-  let _ = Channel::send(parked, 1);
-  match Channel::receive(jobs) {
+// Where the cancel lands. In a held round the wait ends in one of two ways,
+// and both must stop the worker: the cancel ends it, or the word from `main`
+// does, sent after the cancel, and then the `!` is the next point.
+fn work(r: Round) -> () raises Halt {
+  if r.hold {
+    let _ = Channel::send(r.taken, 1);
+    let _ = Channel::receive(r.told);
+  };
+  nothing()!;
+  Shared::set(r.passed, 1);
+}
+
+fn worker_plain(r: Round) -> () raises Halt {
+  let _ = Channel::send(r.parked, 1);
+  match Channel::receive(r.jobs) {
     Option::None => (),
     Option::Some(_v) => {
-      nothing()!;
-      Shared::set(served, 1);
+      work(r)!;
+      Shared::set(r.served, 1);
     },
   }
 }
 
-fn worker_claim(jobs: Channel<Int>, parked: Channel<Int>, served: Shared<Int>, abandoned: Shared<Int>) -> () raises Halt {
-  let _ = Channel::send(parked, 1);
-  match Channel::claim(jobs, fn _ => Shared::set(abandoned, 1)) {
+fn worker_claim(r: Round) -> () raises Halt {
+  let _ = Channel::send(r.parked, 1);
+  match Channel::claim(r.jobs, fn _ => Shared::set(r.abandoned, 1)) {
     Option::None => (),
     Option::Some(c) => {
-      nothing()!;
+      work(r)!;
       c.done();
-      Shared::set(served, 1);
+      Shared::set(r.served, 1);
     },
   }
 }
@@ -424,27 +506,37 @@ fn spin(n: Int) -> Int {
   acc
 }
 
-// 1000 lost, 1 abandoned, 100 served, 10000 never taken.
-fn round(seed: Int, plain: Bool) -> Int {
-  let jobs: Channel<Int> = Channel::bounded(1);
-  let parked: Channel<Int> = Channel::bounded(1);
-  let served = Shared::of(0);
-  let abandoned = Shared::of(0);
-  let f = if plain {
-    Fiber::spawn(fn () => worker_plain(jobs, parked, served, abandoned)!)
-  } else {
-    Fiber::spawn(fn () => worker_claim(jobs, parked, served, abandoned)!)
+// 1000 lost, 1 abandoned, 100 served, 10000 never taken; and 100000 more if
+// the worker got past its cancellation point.
+fn round(seed: Int, plain: Bool, hold: Bool) -> Int {
+  let r: Round = {
+    jobs: Channel::bounded(1),
+    parked: Channel::bounded(1),
+    taken: Channel::bounded(1),
+    told: Channel::bounded(1),
+    hold: hold,
+    served: Shared::of(0),
+    abandoned: Shared::of(0),
+    passed: Shared::of(0),
   };
-  let _ = Channel::receive(parked);
-  let _ = spin(seed % 3000);
-  let _ = Channel::send(jobs, 1);
+  let f = if plain {
+    Fiber::spawn(fn () => worker_plain(r)!)
+  } else {
+    Fiber::spawn(fn () => worker_claim(r)!)
+  };
+  let _ = Channel::receive(r.parked);
+  if !hold { let _ = spin(seed % 3000); };
+  let _ = Channel::send(r.jobs, 1);
+  if hold { let _ = Channel::receive(r.taken); };
   Fiber::cancel(f);
+  if hold { let _ = Channel::send(r.told, 1); };
   Fiber::wait(f)! catch { _ => () };
-  let left = match Channel::poll(jobs) { Option::None => 0, Option::Some(_) => 1 };
+  let left = match Channel::poll(r.jobs) { Option::None => 0, Option::Some(_) => 1 };
   let taken = 1 - left;
-  let s = Shared::get(served);
-  let a = Shared::get(abandoned);
-  if taken != s + a { 1000 } else if a == 1 { 1 } else if s == 1 { 100 } else { 10000 }
+  let s = Shared::get(r.served);
+  let a = Shared::get(r.abandoned);
+  let what = if taken != s + a { 1000 } else if a == 1 { 1 } else if s == 1 { 100 } else { 10000 };
+  what + 100000 * Shared::get(r.passed)
 }
 
 fn series(name: String, plain: Bool) -> () with { foreign: Foreign } {
@@ -453,16 +545,34 @@ fn series(name: String, plain: Bool) -> () with { foreign: Foreign } {
   let mut lost = 0;
   let mut abandoned = 0;
   let mut served = 0;
+  let mut cut = 0;
+  let mut missed = 0;
+  let mut since = -1;
+  let mut raced = 0;
   let mut seed = 99;
   while r < 1000 {
     seed = (seed * 1103515245 + 12345) % 2147483648;
-    let x = round(seed, plain);
+    let hold = r % 2 == 0;
+    let coded = round(seed, plain, hold);
+    let past = coded >= 100000;
+    let x = coded % 100000;
     if x == 1000 { lost = lost + 1; } else if x == 1 { abandoned = abandoned + 1; } else if x == 100 { served = served + 1; };
+    if hold {
+      if past {
+        missed = missed + 1;
+        if since < 0 { since = r; };
+      } else {
+        cut = cut + 1;
+        since = -1;
+      };
+    } else if !past {
+      raced = raced + 1;
+    };
     r = r + 1;
   }
   let after = khora_live_count();
   let delta = after - before;
-  print("${name} lost ${lost} abandoned ${abandoned} served ${served} live ${delta}");
+  print("${name} cut ${cut} missed ${missed} since ${since} raced ${raced} lost ${lost} abandoned ${abandoned} served ${served} live ${delta}");
 }
 
 pub fn main() -> () { with { foreign: Foreign::real() } {
@@ -470,25 +580,6 @@ pub fn main() -> () { with { foreign: Foreign::real() } {
   series("claim", false);
 } }
 "#;
-    for (backend, ran) in on_both("claims_race", SOURCE, Duration::from_secs(240)) {
-        assert!(!ran.hung, "`{backend}` hung: {}", ran.stdout);
-        assert_eq!(ran.code, Some(0), "`{backend}`: {}", ran.stderr);
-        let field = |name: &str, key: &str| -> i64 {
-            let line = ran.stdout.lines().find(|l| l.starts_with(name)).expect("a line");
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let at = words.iter().position(|w| *w == key).expect("a key");
-            words[at + 1].parse().expect("a number")
-        };
-        assert!(
-            field("plain", "lost") > 0,
-            "`{backend}`: the control lost nothing, so the race never happened:\n{}",
-            ran.stdout
-        );
-        assert_eq!(field("claim", "lost"), 0, "`{backend}`:\n{}", ran.stdout);
-        assert!(field("claim", "abandoned") > 0, "`{backend}`: never cut:\n{}", ran.stdout);
-        assert_eq!(field("claim", "live"), 0, "`{backend}`: leaked:\n{}", ran.stdout);
-    }
-}
 
 /// **Every way out of an unsettled claim runs its handler, once.** One job
 /// each, deterministic: exactly one of served, abandoned and returned is 1.
