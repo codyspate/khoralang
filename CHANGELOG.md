@@ -19,6 +19,13 @@ it will behave differently now.
 body arrives in more than one piece. It takes a server or a proxy that breaks
 HTTP. If a program acts on what such an answer says, move it to this version.
 
+**TLS connections could trust a server they should not.** The private keys of
+some emSign intermediate certificates are publicly known, and the TLS library in
+0.1.0 to rc.6 accepts certificates signed with them wherever the system trusts
+emSign's roots, as Debian and Ubuntu do. Somebody between a program and a server
+could pretend to be that server. **Build your programs again with this version**:
+the library is inside each one.
+
 **Coming from rc.6**, run the installer again with `--pre`, move each project's
 `[toolchain] version` to `0.5.0-rc.7` and any `rev = "v0.5.0-rc.6"` to
 `v0.5.0-rc.7`. Then:
@@ -143,6 +150,11 @@ tag**, with the candidate's own version:
 
 ### Fixed
 
+- **TLS refuses the emSign intermediates whose keys are known**, with
+  rustls-webpki 0.103.17 (RUSTSEC-2026-0382, CVE-2026-111943).
+- **Other locked libraries are past their advisories**: serde_json, url and salsa
+  in the `khora` tool, wasmtime 51.0.2 and rustix in the plugin host. The plugin
+  host does not turn on the parts of wasmtime that the three advisories are about.
 - **An answer that breaks HTTP is refused**, as under Breaking.
 - **`HttpClient` reads three kinds of answer that it misread or refused.** Lines
   of the head may end with a line feed alone. Such an answer was `Closed`, or,
